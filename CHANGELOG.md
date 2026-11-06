@@ -2,6 +2,24 @@
 
 > 格式：每个发布版本一节，倒序。版本号真源在 `VERSION`；打 tag 前必须先更新本文件。
 
+## v0.1.2 — 2026-11-07
+
+**性质：依赖锁与可构建性补齐**，仍不含业务逻辑。
+
+### 新增 / 修复
+- 提交 `web/package-lock.json`，快照从此可 `npm ci` 离线复现前端依赖。
+- 修 `web/src/main.ts` 的 TS18047（异步闭包丢失空值收窄），`npm run typecheck` 与 `npm run build` 均通过。
+- 本机安装 Go 1.27.3（用户级 `~/.local/go`），`server/` 的 `go build ./...` 通过；PATH 写入 `~/.zshrc`。
+- 新增 `deploy/TOOLCHAIN.md`：登记各环境工具链版本、构建命令与 bash 3.2 踩坑。
+
+### 验证
+- 后端：`go build ./...` ✅
+- 前端：`npm run typecheck` ✅ / `npm run build`（Vite 6.4.5）✅
+- 回滚链：`PREVIOUS` 指向 v0.1.1，两份快照 SHA256 均通过。
+
+### 回滚目标
+- `releases/PREVIOUS` → v0.1.1 快照。
+
 ## v0.1.1 — 2026-11-07
 
 **性质：回滚链演练 / 工程约束补齐**，仍不含业务逻辑。

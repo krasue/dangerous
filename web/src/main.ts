@@ -7,10 +7,16 @@ interface HealthResponse {
   go_version: string;
 }
 
-const statusEl = document.querySelector<HTMLParagraphElement>('#status');
-if (!statusEl) {
-  throw new Error('#status not found');
+function requireStatusEl(): HTMLParagraphElement {
+  const el = document.querySelector<HTMLParagraphElement>('#status');
+  if (!el) {
+    throw new Error('#status not found');
+  }
+  return el;
 }
+
+// 返回类型即非 null，异步闭包内无需再做空值收窄（TS strict 模式下会报 TS18047）。
+const statusEl = requireStatusEl();
 
 async function checkHealth(): Promise<void> {
   try {

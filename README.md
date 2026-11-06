@@ -12,7 +12,7 @@
 
 | 层 | 选型 | 本仓库位置 |
 |---|---|---|
-| 后端 | Go 1.26 + `pgx/v5` + `coder/websocket` | `server/` |
+| 后端 | Go 1.26+（本机 1.27.3）+ `pgx/v5` + `coder/websocket` | `server/` |
 | 前端 | TypeScript + Vite，纯网页仿微信 | `web/` |
 | 类型契约 | Protobuf（前后端共享） | `proto/` |
 | 数据库 | PostgreSQL 17（**禁用 SQLite**） | `deploy/sql/` |
@@ -35,6 +35,7 @@ dangerous-src/
 ├── deploy/
 │   ├── config/                 *.example 配置模板（真实值绝不入库）
 │   ├── sql/                    数据库迁移（按版本递增）
+│   ├── TOOLCHAIN.md            工具链版本登记（随快照分发）
 │   ├── make-release.sh         ★ 打 tag + 生成可部署快照
 │   ├── rollback.sh             ★ 回滚到上一版本
 │   ├── sync-to-server.sh       ★ 把快照同步到目标服务器
@@ -47,7 +48,7 @@ dangerous-src/
 ## 快速开始（开发机）
 
 ```bash
-# 后端（需 Go 1.26+）
+# 后端（需 Go 1.26+；本机已装 1.27.3 于 ~/.local/go，见 deploy/TOOLCHAIN.md）
 cd server
 go run ./cmd/dangerous-server          # 默认 127.0.0.1:8081
 curl -s http://127.0.0.1:8081/healthz

@@ -90,7 +90,8 @@ button:disabled { opacity: .55; cursor: default; }
 .switch button { min-height: 0; border: none; background: none; color: var(--text); text-decoration: underline; font-size: 13px; padding: 0; }
 
 /* ── 主界面壳 ────────────────────────────────────────── */
-.app-shell { height: 100%; display: flex; }
+/* 手机默认纵向：内容在上、底部 Tab 在下；电脑端切换横向（左竖条 + 右内容） */
+.app-shell { height: 100%; display: flex; flex-direction: column; }
 
 .side-nav {
   display: none;
@@ -143,6 +144,7 @@ button:disabled { opacity: .55; cursor: default; }
 .tab-bar .nav-item {
   flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center;
   gap: 2px; border: none; background: none; color: var(--muted); font-size: 11px;
+  white-space: nowrap; overflow: hidden;
 }
 .tab-bar .nav-item .marker { width: 22px; height: 3px; border-radius: 2px; background: transparent; }
 .tab-bar .nav-item.active { color: var(--text); }
@@ -222,7 +224,8 @@ button:disabled { opacity: .55; cursor: default; }
 }
 
 @media (min-width: 1200px) {
-  /* 电脑：左侧竖条导航，隐藏底部 Tab */
+  /* 电脑：左侧竖条导航，隐藏底部 Tab，切换为横向布局 */
+  .app-shell { flex-direction: row; }
   .side-nav { display: flex; }
   .tab-bar { display: none; }
   .content-inner { max-width: 960px; margin: 0 auto; }

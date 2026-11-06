@@ -92,7 +92,7 @@
     <main id="app">
       <div class="armband" aria-hidden="true"></div>
       <h1>危险</h1>
-      <p class="sub">Dangerous · v0.3.2</p>
+      <p class="sub">Dangerous · v0.4.0</p>
 
       <div class="banner" id="banner" hidden></div>
 
@@ -142,10 +142,25 @@
           <div><dt>用户名</dt><dd id="me-username">—</dd></div>
           <div><dt>昵称</dt><dd id="me-nickname">—</dd></div>
           <div><dt>状态</dt><dd id="me-status">—</dd></div>
+          <div><dt>角色</dt><dd id="me-role">—</dd></div>
         </dl>
-        <div id="admin-panel" hidden>
+        <div id="review-panel" hidden>
           <h2>待审批申请</h2>
           <ul id="pending-list"></ul>
+        </div>
+        <div id="role-panel" hidden>
+          <h2>设置角色</h2>
+          <form id="role-form">
+            <label>用户名<input id="role-username" maxlength="32" required /></label>
+            <label>角色
+              <select id="role-select">
+                <option value="user">普通用户</option>
+                <option value="approver">审批员</option>
+                <option value="admin">管理员</option>
+              </select>
+            </label>
+            <button type="submit" id="role-btn">设置角色</button>
+          </form>
         </div>
         <button type="button" id="logout">退出登录</button>
       </section>

@@ -42,9 +42,11 @@ func NewRouter(app *App) http.Handler {
 	mux.HandleFunc("POST /api/v1/change-password", app.withAccount(app.handleChangePassword))
 	mux.HandleFunc("GET /api/v1/me", app.withAccount(app.handleMe))
 
-	// 管理员。
-	mux.HandleFunc("GET /api/v1/admin/pending", app.withAdmin(app.handleAdminPending))
-	mux.HandleFunc("POST /api/v1/admin/review", app.withAdmin(app.handleAdminReview))
+	// 审批（管理员 + 审批员）。
+	mux.HandleFunc("GET /api/v1/admin/pending", app.withApprover(app.handleAdminPending))
+	mux.HandleFunc("POST /api/v1/admin/review", app.withApprover(app.handleAdminReview))
+	// 角色管理（仅管理员）。
+	mux.HandleFunc("POST /api/v1/admin/set-role", app.withAdmin(app.handleSetRole))
 
 	return mux
 }
@@ -56,7 +58,8 @@ type accountView struct {
 	Nickname string `json:"nickname"`
 	Gender   *int16 `json:"gender"`
 	Status   string `json:"status"`
-	IsAdmin  bool   `json:"is_admin"`
+	Role     string `json:"role"`
+	IsAdmin  bool   `json:"is_admin"` // 兼容旧字段，等价 role == "admin"
 }
 
 func viewAccount(a store.Account) accountView {
@@ -66,7 +69,8 @@ func viewAccount(a store.Account) accountView {
 		Nickname: a.Nickname,
 		Gender:   a.Gender,
 		Status:   a.Status,
-		IsAdmin:  a.IsAdmin,
+		Role:     a.Role,
+		IsAdmin:  a.IsAdmin(),
 	}
 }
 
@@ -104,8 +108,19 @@ func (app *App) withAccount(next accountHandler) http.HandlerFunc {
 // withAdmin 在 withAccount 之上再校验管理员身份。
 func (app *App) withAdmin(next accountHandler) http.HandlerFunc {
 	return app.withAccount(func(w http.ResponseWriter, r *http.Request, a store.Account) {
-		if !a.IsAdmin {
+		if !a.IsAdmin() {
 			writeError(w, http.StatusForbidden, "forbidden", "需要管理员权限")
+			return
+		}
+		next(w, r, a)
+	})
+}
+
+// withApprover 在 withAccount 之上校验审批权限（管理员或审批员）。
+func (app *App) withApprover(next accountHandler) http.HandlerFunc {
+	return app.withAccount(func(w http.ResponseWriter, r *http.Request, a store.Account) {
+		if !a.CanApprove() {
+			writeError(w, http.StatusForbidden, "forbidden", "需要审批权限")
 			return
 		}
 		next(w, r, a)

@@ -7,6 +7,7 @@ interface AccountView {
   nickname: string;
   gender: number | null;
   status: string;
+  role: string;
   is_admin: boolean;
 }
 
@@ -108,6 +109,12 @@ const statusLabel: Record<string, string> = {
   disabled: '已封禁',
 };
 
+const roleLabel: Record<string, string> = {
+  admin: '管理员',
+  approver: '审批员',
+  user: '普通用户',
+};
+
 // ── 登录 ────────────────────────────────────────────────────
 
 async function handleLogin(e: SubmitEvent): Promise<void> {
@@ -200,12 +207,36 @@ function enterHome(account: AccountView): void {
   requireEl<HTMLElement>('me-username').textContent = account.username;
   requireEl<HTMLElement>('me-nickname').textContent = account.nickname || '—';
   requireEl<HTMLElement>('me-status').textContent = statusLabel[account.status] ?? account.status;
-  const adminPanel = requireEl<HTMLElement>('admin-panel');
-  adminPanel.hidden = !account.is_admin;
+  requireEl<HTMLElement>('me-role').textContent = roleLabel[account.role] ?? account.role;
+  const canApprove = account.is_admin || account.role === 'approver';
+  requireEl<HTMLElement>('review-panel').hidden = !canApprove;
+  requireEl<HTMLElement>('role-panel').hidden = !account.is_admin;
   show(views.home);
   hideBanner();
-  if (account.is_admin) {
+  if (canApprove) {
     void loadPending();
+  }
+}
+
+async function handleSetRole(e: SubmitEvent): Promise<void> {
+  e.preventDefault();
+  const btn = requireEl<HTMLButtonElement>('role-btn');
+  btn.disabled = true;
+  hideBanner();
+  try {
+    await api<{ status: string }>('/admin/set-role', {
+      method: 'POST',
+      body: JSON.stringify({
+        username: (requireEl<HTMLInputElement>('role-username')).value.trim(),
+        role: (requireEl<HTMLSelectElement>('role-select')).value,
+      }),
+    });
+    showBanner('info', '角色已更新');
+    (requireEl<HTMLFormElement>('role-form')).reset();
+  } catch (err) {
+    showBanner('error', err instanceof Error ? err.message : String(err));
+  } finally {
+    btn.disabled = false;
   }
 }
 
@@ -311,6 +342,7 @@ async function restore(): Promise<void> {
 requireEl<HTMLFormElement>('login-form').addEventListener('submit', (e) => void handleLogin(e));
 requireEl<HTMLFormElement>('register-form').addEventListener('submit', (e) => void handleRegister(e));
 requireEl<HTMLFormElement>('cp-form').addEventListener('submit', (e) => void handleChangePassword(e));
+requireEl<HTMLFormElement>('role-form').addEventListener('submit', (e) => void handleSetRole(e));
 requireEl<HTMLButtonElement>('logout').addEventListener('click', () => void handleLogout());
 requireEl<HTMLButtonElement>('pending-logout').addEventListener('click', () => {
   setToken(null);

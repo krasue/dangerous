@@ -46,7 +46,8 @@ type reviewRequest struct {
 }
 
 // handleAdminReview 审批/封禁/解封账号，写 admin_audit 留痕。
-func (app *App) handleAdminReview(w http.ResponseWriter, r *http.Request, admin store.Account) {
+// 审批员可 approve/reject；封禁/解封（disable/enable）仅管理员。
+func (app *App) handleAdminReview(w http.ResponseWriter, r *http.Request, operator store.Account) {
 	var req reviewRequest
 	if !decodeJSON(w, r, &req) {
 		return
@@ -58,6 +59,52 @@ func (app *App) handleAdminReview(w http.ResponseWriter, r *http.Request, admin 
 		writeError(w, http.StatusBadRequest, "invalid_action", "action 必须是 approve/reject/disable/enable")
 		return
 	}
+	if (action == "disable" || action == "enable") && !operator.IsAdmin() {
+		writeError(w, http.StatusForbidden, "forbidden", "封禁/解封仅管理员可操作")
+		return
+	}
+
+	norm := normalize.Username(strings.TrimSpace(req.Username))
+	target, err := app.Store.GetAccountByUsernameNorm(r.Context(), norm)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "not_found", "账号不存在")
+		return
+	}
+	if target.ID == operator.ID {
+		writeError(w, http.StatusBadRequest, "self_review", "不能审批自己")
+		return
+	}
+
+	if err := app.Store.ReviewAccount(r.Context(), operator.ID, target.ID, action, strings.TrimSpace(req.Note)); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "not_found", "账号不存在")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "internal", "服务端错误")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+type setRoleRequest struct {
+	Username string `json:"username"`
+	Role     string `json:"role"`
+}
+
+// handleSetRole 由管理员设置其他账号的角色（admin / approver / user），写 admin_audit 留痕。
+// 不能修改自己的角色，避免把自己降级后锁死（保证始终至少有一名管理员）。
+func (app *App) handleSetRole(w http.ResponseWriter, r *http.Request, admin store.Account) {
+	var req setRoleRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	role := strings.TrimSpace(req.Role)
+	switch role {
+	case "admin", "approver", "user":
+	default:
+		writeError(w, http.StatusUnprocessableEntity, "invalid_role", "role 必须是 admin/approver/user")
+		return
+	}
 
 	norm := normalize.Username(strings.TrimSpace(req.Username))
 	target, err := app.Store.GetAccountByUsernameNorm(r.Context(), norm)
@@ -66,11 +113,12 @@ func (app *App) handleAdminReview(w http.ResponseWriter, r *http.Request, admin 
 		return
 	}
 	if target.ID == admin.ID {
-		writeError(w, http.StatusBadRequest, "self_review", "不能审批自己")
+		writeError(w, http.StatusBadRequest, "self_role_change", "不能修改自己的角色")
 		return
 	}
 
-	if err := app.Store.ReviewAccount(r.Context(), admin.ID, target.ID, action, strings.TrimSpace(req.Note)); err != nil {
+	note := "set role to " + role
+	if err := app.Store.SetRole(r.Context(), admin.ID, target.ID, role, note); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "not_found", "账号不存在")
 			return

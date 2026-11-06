@@ -142,7 +142,7 @@ func seedAdmin(ctx context.Context, db *store.Store, phone *crypto.PhoneCipher, 
 		PhoneCipher:        phoneCipher,
 		PhoneHash:          phoneHash,
 		Status:             "active",
-		IsAdmin:            true,
+		Role:               "admin",
 		MustChangePassword: true,
 	})
 	if err != nil {

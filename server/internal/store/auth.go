@@ -29,7 +29,7 @@ type Account struct {
 	Gender             *int16
 	AvatarObject       *string
 	Status             string
-	IsAdmin            bool
+	Role               string // admin / approver / user
 	MustChangePassword bool
 	ApprovedAt         *time.Time
 	ApprovedBy         *int64
@@ -39,8 +39,14 @@ type Account struct {
 }
 
 const accountColumns = `id, username, username_norm, password_hash, phone_cipher, phone_hash,
-	nickname, gender, avatar_object, account_status, is_admin, must_change_password,
+	nickname, gender, avatar_object, account_status, role, must_change_password,
 	approved_at, approved_by, last_seen_at, created_at, updated_at`
+
+// IsAdmin 判断是否管理员（拥有全部权限）。
+func (a Account) IsAdmin() bool { return a.Role == "admin" }
+
+// CanApprove 判断是否可审批注册（管理员或审批员）。
+func (a Account) CanApprove() bool { return a.Role == "admin" || a.Role == "approver" }
 
 // accountColumnsAliased 生成带表别名的列清单，供 JOIN 查询使用。
 // 避免 accounts 与 sessions 同名的 id / created_at 触发「列引用歧义」。
@@ -63,21 +69,25 @@ type CreateAccountParams struct {
 	Nickname           string
 	Gender             *int16
 	Status             string
-	IsAdmin            bool
+	Role               string // 空视为 user
 	MustChangePassword bool
 }
 
 // CreateAccount 插入账号；用户名/手机号冲突转成业务错误，其余唯一冲突原样返回。
 func (s *Store) CreateAccount(ctx context.Context, p CreateAccountParams) (Account, error) {
+	role := p.Role
+	if role == "" {
+		role = "user"
+	}
 	var a Account
 	err := s.pool.QueryRow(ctx, `
 		INSERT INTO accounts
 			(username, username_norm, password_hash, phone_cipher, phone_hash,
-			 nickname, gender, account_status, is_admin, must_change_password)
+			 nickname, gender, account_status, role, must_change_password)
 		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
 		RETURNING `+accountColumns,
 		p.Username, p.UsernameNorm, p.PasswordHash, p.PhoneCipher, p.PhoneHash,
-		p.Nickname, p.Gender, p.Status, p.IsAdmin, p.MustChangePassword,
+		p.Nickname, p.Gender, p.Status, role, p.MustChangePassword,
 	).Scan(scanAccount(&a)...)
 	if err != nil {
 		return Account{}, mapUniqueErr(err)
@@ -138,7 +148,7 @@ func (s *Store) ListPending(ctx context.Context) ([]Account, error) {
 // CountAdmins 统计管理员数量，用于 seed 判断。
 func (s *Store) CountAdmins(ctx context.Context) (int, error) {
 	var n int
-	err := s.pool.QueryRow(ctx, `SELECT count(*) FROM accounts WHERE is_admin`).Scan(&n)
+	err := s.pool.QueryRow(ctx, `SELECT count(*) FROM accounts WHERE role = 'admin'`).Scan(&n)
 	return n, err
 }
 
@@ -175,6 +185,39 @@ func (s *Store) ReviewAccount(ctx context.Context, adminID, targetID int64, acti
 		INSERT INTO admin_audit (admin_id, target_id, action, note)
 		VALUES ($1,$2,$3,$4)`,
 		adminID, targetID, action, note); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+// SetRole 修改账号角色并写 admin_audit 留痕（同一事务）。
+// 角色合法性由调用方（httpapi）校验，此处再兜底。
+func (s *Store) SetRole(ctx context.Context, adminID, targetID int64, role, note string) error {
+	switch role {
+	case "admin", "approver", "user":
+	default:
+		return errors.New("unknown role: " + role)
+	}
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	tag, err := tx.Exec(ctx, `
+		UPDATE accounts SET role = $1, updated_at = now() WHERE id = $2`,
+		role, targetID)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO admin_audit (admin_id, target_id, action, note)
+		VALUES ($1,$2,'set_role',$3)`,
+		adminID, targetID, note); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)
@@ -279,7 +322,7 @@ func mapUniqueErr(err error) error {
 func scanAccount(a *Account) []any {
 	return []any{
 		&a.ID, &a.Username, &a.UsernameNorm, &a.PasswordHash, &a.PhoneCipher, &a.PhoneHash,
-		&a.Nickname, &a.Gender, &a.AvatarObject, &a.Status, &a.IsAdmin, &a.MustChangePassword,
+		&a.Nickname, &a.Gender, &a.AvatarObject, &a.Status, &a.Role, &a.MustChangePassword,
 		&a.ApprovedAt, &a.ApprovedBy, &a.LastSeenAt, &a.CreatedAt, &a.UpdatedAt,
 	}
 }

@@ -2,6 +2,30 @@
 
 > 格式：每个发布版本一节，倒序。版本号真源在 `VERSION`；打 tag 前必须先更新本文件。
 
+## v0.2.1 — 2026-11-07
+
+**性质：修复首次部署阻塞 bug + 补部署手册 + 真实演练升级/回滚。**
+
+### 修复
+- `deploy/sync-to-server.sh`：rsync 不会自动创建多级父目录，首次同步到新服务器报
+  `mkdir ... failed: No such file or directory`。现在先 `ssh <target> mkdir -p -- <dest>`（显式关闭 ControlMaster 复用，避免非交互批量传输的假状态），再 rsync。
+  **这类 bug 直接违反「快照可部署到其他服务器」的验收要求。**
+- 部署手册 `deploy/PI-DEV.md` 新增：Pi 工具链、目录与软链约定、首次部署、升级、回滚、探针、公网暴露面边界。
+- 记录一个操作坑：入口程序不解析 flag，`dangerous-server --help` 会**直接启动服务并阻塞**，冒烟测试不要用 `--help`，用 `curl /healthz`。
+
+### 环境 / 部署（Pi 工作副本）
+- v0.2.0 快照 302 文件同步到 `~/dangerous/releases/v0.2.0_20261107_005239/`，`go build -mod=vendor` 离线编译出 15M 二进制，`npm ci && npm run build` 完成。
+- 用户级 `systemd --user` 单元运行服务（无需 root），`127.0.0.1:8081`：`active`，`/healthz` 返回 `v0.2.0 / database=disabled`，`/readyz` 200。
+- 公网暴露面未改动：nginx 8080 占位站、cpolar 固定域名 + Basic、SSH 加固保持原状。
+
+### 验证
+- `bash -n deploy/*.sh` ✅ / `verify-release.sh` 当前与上一版均通过 ✅
+- 升级：`current` 软链切到 v0.2.1 → 重启 → `/healthz` 的 `version` 为 v0.2.1 ✅
+- 回滚：软链切回 v0.2.0 → 重启 → `version` 回到 v0.2.0 ✅，再切回 v0.2.1 ✅
+
+### 回滚目标
+- `releases/PREVIOUS` → v0.2.0 快照（可连库代码，未配 DSN 时以无数据库模式运行）。
+
 ## v0.2.0 — 2026-11-07
 
 **性质：第一条端到端可运行链路**（Go ↔ PostgreSQL ↔ TS 前端），仍不含 IM 业务逻辑。

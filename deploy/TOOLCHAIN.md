@@ -16,6 +16,7 @@
 - Pi：`~/.local/go`、`~/.local/node` → `~/.local/node-v22.22.2-linux-arm64`，PATH 由 `~/.profile` 提供（原有 `$HOME/.local/bin` 规则已存在）。
 - `server/go.mod` 声明 `go 1.26` 为最低要求，1.27 可编译。
 - PostgreSQL 17 的 `listen_addresses` 保持 `localhost`，5432 **绝对禁止内网穿透**；DSN 由环境变量注入。
+- Pi 上 v0.2.0 已用 `go build -mod=vendor` 离线编译成功（15M 二进制）并以 `systemd --user` 运行；完整步骤见 `deploy/PI-DEV.md`。
 
 ## 依赖锁（快照自包含）
 
@@ -27,7 +28,7 @@
 
 `node_modules/`、`web/dist/`、`server/bin/` 不入库，目标机自行生成。
 
-## 已验证的构建命令（v0.2.0）
+## 已验证的构建命令（v0.2.1）
 
 ```bash
 # 后端（Go 1.26+）

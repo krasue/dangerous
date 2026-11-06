@@ -1,0 +1,93 @@
+# 树莓派开发机部署手册
+
+> Mac 上的 `dangerous-src/` 是**唯一权威源码**，Pi 上永远是工作副本。
+> 本文件随快照分发，换一台服务器时按同样步骤操作即可。
+> 🔴 凭据（DB DSN、各类口令）只在目标机以 `600` 权限文件保存，绝不入库、不进快照。
+
+## 1. 环境（2026-11-07 实测）
+
+| 项 | 值 |
+|---|---|
+| 系统 | Debian 13 trixie aarch64，主机 `<DEPLOY_USER>`，SSH 别名 `pi` |
+| Go | 1.27.3，`~/.local/go` → `~/.local/bin/go` |
+| Node / npm | 22.22.2 / 10.9.7，`~/.local/node` → `~/.local/bin/{node,npm,npx}` |
+| PATH | `~/.profile` 原有 `$HOME/.local/bin` 规则 |
+| npm 源 | `~/.npmrc` → `https://registry.npmmirror.com` |
+| Go 依赖 | 快照自带 `server/vendor/`，`go build -mod=vendor` **无需外网** |
+| PostgreSQL | 17.11（南京大学 trixie 源），`listen_addresses=localhost`，5432 禁止穿透 |
+
+## 2. 目录约定
+
+```
+~/dangerous/
+├── releases/v0.2.0_20261107_005239/    每版一份完整快照，永不删除
+├── releases/v0.2.1_.../
+└── current -> releases/vX.Y.Z_...      软链；systemd 与 nginx 都指向它
+~/.config/dangerous/server.env          600，环境变量（DSN 在这里）
+~/.config/systemd/user/dangerous.service
+```
+
+切软链即换版本，**旧快照保留**，这是部署层回滚（ROLLBACK.md 路径 B）。
+
+## 3. 首次部署
+
+```bash
+# ── 本机 Mac（权威仓库）──
+cd "/Users/qclaw/workspace/其他文档/聊天软件项目/dangerous-src"
+./deploy/sync-to-server.sh pi /home/<DEPLOY_USER>/dangerous/releases/<SNAP_NAME>
+
+# ── 树莓派 ──
+export PATH="$HOME/.local/bin:$PATH"
+cd ~/dangerous/releases/<SNAP_NAME>
+mkdir -p bin
+(cd server && go build -mod=vendor -o ../bin/dangerous-server ./cmd/dangerous-server)
+(cd web && npm ci && npm run build)
+ln -sfn "$PWD" ~/dangerous/current
+
+mkdir -p ~/.config/dangerous ~/.config/systemd/user
+cp deploy/config/server.env.example ~/.config/dangerous/server.env
+chmod 600 ~/.config/dangerous/server.env
+# 按需填入 DANGEROUS_DB_DSN（真实 DSN 只在此处）
+
+cp deploy/config/dangerous.service.example ~/.config/systemd/user/dangerous.service
+# 用 user 单元时把 User/Group/WorkingDirectory/EnvironmentFile 改成 Pi 的绝对路径，
+# 并去掉 ProtectSystem=strict / ProtectHome=true（会挡住 ~ 下的文件）。
+export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+systemctl --user daemon-reload
+systemctl --user enable --now dangerous
+curl -fsS http://127.0.0.1:8081/healthz
+```
+
+## 4. 升级（每次迭代）
+
+1. 本机改代码 → 更新 `VERSION` / `CHANGELOG.md` → commit → `./deploy/make-release.sh vX.Y.Z`
+2. `./deploy/verify-release.sh` 校验，`./deploy/verify-release.sh "$(cat releases/PREVIOUS)"` 确认上一版完好
+3. `./deploy/sync-to-server.sh pi /home/<DEPLOY_USER>/dangerous/releases/<新SNAP>`（**不带 `--delete`**，旧快照保留）
+4. Pi 上编译新快照、`ln -sfn <新SNAP> ~/dangerous/current`、`systemctl --user restart dangerous`
+5. `curl /healthz` 的 `version` 必须等于新版本号，才算升级验收通过
+
+## 5. 回滚到前一版
+
+```bash
+ln -sfn ~/dangerous/releases/<上一版SNAP> ~/dangerous/current
+systemctl --user restart dangerous
+curl -fsS http://127.0.0.1:8081/healthz   # version 应回到上一版
+```
+
+- 也可从本机直接同步上一版快照：`./deploy/sync-to-server.sh pi <目标目录> "$(cat releases/PREVIOUS)"`。
+- 代码层：`git checkout <上一 tag>`；本机指针层：`./deploy/rollback.sh --switch`。
+- **数据层**：`0001_init.sql` 是纯新增表，回退到不连库的 v0.1.x 也无副作用。后续迁移必须向后兼容，见 `deploy/sql/README.md`。
+
+## 6. 公网暴露面（不要动）
+
+- `nginx` 占位站仍只监听 `127.0.0.1:8080`，cpolar 固定域名 `https://<N0_PUBLIC_HOST>` + HTTP Basic 不变。
+- 新后端只监听 `127.0.0.1:8081`；要看前端页面用 SSH 端口转发：`ssh -L 5173:127.0.0.1:5173 pi`。
+- 若要让公网域名指向新前端，须改 nginx 反代（需 root 授权并明确评估暴露面），**不要**直接把后端端口穿透。
+
+## 7. 探针
+
+| 路径 | 语义 | DB 故障时 |
+|---|---|---|
+| `GET /healthz`、`/api/healthz` | 存活 | 200，`status=degraded`、`database=down` |
+| `GET /readyz`、`/api/readyz` | 就绪 | **503**，供流量摘挂 |
+| `healthz` 的 `database` | `up` / `down` / `disabled`（未配 DSN） | — |

@@ -1,7 +1,8 @@
 # 危险（Dangerous）· 源码仓库
 
 > **本机（Mac）此目录是唯一权威源码副本。** 树莓派与其他服务器都是工作副本 / 部署目标。
-> 建立于 2026-11-07，当前 `v0.2.0`：Go ↔ PostgreSQL 17 ↔ TS 前端的端到端可运行链路，**尚未实现 IM 业务逻辑**。
+> 建立于 2026-11-07，当前 `v0.2.1`：Go ↔ PostgreSQL 17 ↔ TS 前端的端到端可运行链路，**尚未实现 IM 业务逻辑**。
+> 树莓派开发机的部署、升级与回滚操作见 **[deploy/PI-DEV.md](deploy/PI-DEV.md)**。
 
 ## 一句话定位
 
@@ -40,6 +41,7 @@ dangerous-src/
 ├── deploy/
 │   ├── config/                 *.example 配置模板（真实值绝不入库）
 │   ├── sql/                    迁移规范与向后兼容约束（不存 SQL 副本）
+│   ├── PI-DEV.md                ★ 树莓派部署 / 升级 / 回滚手册
 │   ├── TOOLCHAIN.md            工具链版本登记（随快照分发）
 │   ├── make-release.sh         ★ 打 tag + 生成可部署快照
 │   ├── rollback.sh             ★ 回滚到上一版本

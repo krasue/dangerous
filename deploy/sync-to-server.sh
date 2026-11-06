@@ -33,6 +33,9 @@ bash "$ROOT/deploy/verify-release.sh" "$SNAP" >/dev/null
 echo "✓ 快照校验通过"
 
 echo "同步 $SNAP → $TARGET:$DEST"
+# rsync 不会自动创建多级父目录，首次部署到新服务器时先在目标机建目录。
+# ControlMaster 复用连接会在非交互批量传输中带来假状态，显式关闭。
+ssh -o ControlMaster=no -o ControlPath=none "$TARGET" "mkdir -p -- $(printf '%q' "$DEST")"
 rsync -avz "$SNAP/" "$TARGET:$DEST/"
 
 echo "✓ 已同步。目标机按快照内 DEPLOY.md 完成配置注入、构建与软链切换。"

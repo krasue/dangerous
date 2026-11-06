@@ -2,6 +2,22 @@
 
 > 格式：每个发布版本一节，倒序。版本号真源在 `VERSION`；打 tag 前必须先更新本文件。
 
+## v0.4.0 — 2026-11-07
+
+**性质：角色体系（admin / approver / user），支持管理员设置管理员与审批员。**
+
+### 新增能力
+- **角色**：`accounts.role`（admin / approver / user）；迁移 0003 将既有 `is_admin=true` 迁移为 `role='admin'`（`is_admin` 列保留但废弃，代码改读 `role`）。
+- **设置角色**：`POST /api/v1/admin/set-role`（仅 admin），可把用户设为 admin / approver / user；**不能修改自己的角色**（防锁死，保证始终至少一名管理员）；写 `admin_audit` 留痕（`action` 扩展 `set_role`）。
+- **审批权限分级**：`/admin/pending`、`/admin/review` 改为 admin + approver 均可；`disable`/`enable`（封禁/解封）仅 admin。
+- **前端**：主页显示角色；审批面板对 admin + approver 可见；管理员面板新增「设置角色」表单。
+
+### 验证
+- `go build/test/vet` ✅；前端 `tsc --noEmit` ✅。
+
+### 回滚目标
+- `releases/PREVIOUS` → v0.3.2 快照（数据模型新增 `role` 列；回滚后该列保留但代码不读，无副作用）。
+
 ## v0.3.2 — 2026-11-07
 
 **性质：会话有效期改为一年（默认 8760 小时），配合公网直通登录/注册页。**

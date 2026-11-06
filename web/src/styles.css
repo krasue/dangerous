@@ -115,8 +115,9 @@ ul { padding: 0; list-style: none; }
 }
 .armband {
   position: absolute; left: 0; top: 0; bottom: 0;
-  width: 4px; background: var(--armband);
+  width: 5px; background: #ffffff;
   border-radius: 10px 0 0 10px;
+  box-shadow: 1px 0 0 var(--line), 3px 0 8px rgba(0, 0, 0, 0.06);
 }
 .auth-card h1 {
   font-size: 28px; font-weight: 600; letter-spacing: 0.14em; color: var(--text);

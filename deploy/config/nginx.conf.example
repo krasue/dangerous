@@ -1,8 +1,9 @@
 # 危险（Dangerous）反向代理模板
 #
-# ⚠️ 这是给「以后部署的其他服务器」用的示例，不要直接覆盖开发机上
-#    现有的 127.0.0.1:8080 占位页配置（/etc/nginx/sites-available/danger-placeholder）。
-# 部署时按目标机的域名/证书/路径调整，放在 /etc/nginx/sites-available/dangerous。
+# ⚠️ 这是给「以后部署的其他服务器」用的通用示例。
+#    开发机（树莓派）的实际配置见同目录 nginx.pi-dev.conf，已打通公网反代；
+#    本模板 root 用 /opt/dangerous/current/web/dist，换服务器时按实际路径调整，
+#    放在 /etc/nginx/sites-available/dangerous。
 
 server {
     # 开发机上保持回环监听，公网入口由 cpolar + HTTP Basic 承担。

@@ -102,12 +102,18 @@ curl -fsS http://127.0.0.1:8081/healthz   # version 应回到上一版
 - 代码层：`git checkout <上一 tag>`；本机指针层：`./deploy/rollback.sh --switch`。
 - **数据层**：`0001_init.sql` 是纯新增表且幂等，回退到不连库的 v0.1.x 也无副作用；回滚时**保留 DSN**，服务重启不会重复执行迁移。后续迁移必须向后兼容，见 `deploy/sql/README.md`。
 
-## 6. 公网暴露面（不要动）
+## 6. 公网暴露面（2026-11-07 已打通，变更需 root 授权 + 评估暴露面）
 
-- `nginx` 占位站仍只监听 `127.0.0.1:8080`，cpolar 固定域名 `https://<N0_PUBLIC_HOST>` + HTTP Basic 不变。
+- `nginx` 已从占位页切换为**反向代理**：`/etc/nginx/sites-available/dangerous`（本仓库对应 `deploy/config/nginx.pi-dev.conf`），仍只监听 `127.0.0.1:8080`。
+  - `/api/` → 后端 `127.0.0.1:8081`（保留 URI，前端 `/api/v1/*` 直通后端）
+  - `= /healthz`、`= /readyz` → 后端探针
+  - `/` → 前端静态产物 `/home/<DEPLOY_USER>/dangerous/current/web/dist`（`current` 软链，切软链即切前端）
+  - 🔴 为让 nginx 的 `www-data` 读到 dist，`/home/<DEPLOY_USER>` 已 `chmod 711`（仅加 `o+x`，不可列目录）；换服务器重做时勿忘此步。
+- 公网入口：cpolar 固定域名 `https://<N0_PUBLIC_HOST>` + **HTTP Basic**（隧道 `addr: 8080`，region `cn_vip`，subdomain `dangerous`，纯小写）。
+  - 不带 Basic → 401 `realm="cpolar"`；Basic 凭据仅存 Pi `/usr/local/etc/cpolar/cpolar.yml`（640 root:nogroup，`sudo cat` 查 `auth` 字段），**不写文档/日志/记忆**。
+  - 内网主机自访问该公网域名会因 NAT hairpin 返回 000，属正常，不代表公网不通。
 - PostgreSQL 17 只监听 `127.0.0.1:5432` / `[::1]:5432`，**不穿透、不对外**。
-- 新后端只监听 `127.0.0.1:8081`；要看前端页面用 SSH 端口转发：`ssh -L 5173:127.0.0.1:5173 pi`。
-- 若要让公网域名指向新前端，须改 nginx 反代（需 root 授权并明确评估暴露面），**不要**直接把后端端口穿透。
+- 后端只监听 `127.0.0.1:8081`，**绝不要**直接把 8081 或 5432 穿透到公网。
 
 ## 7. 探针
 

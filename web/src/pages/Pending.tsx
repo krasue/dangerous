@@ -1,0 +1,23 @@
+import { useNavigate } from 'react-router-dom';
+import { setToken } from '../api';
+
+export default function Pending() {
+  const navigate = useNavigate();
+
+  function backToLogin() {
+    setToken(null);
+    navigate('/login', { replace: true });
+  }
+
+  return (
+    <div className="auth-scene">
+      <div className="auth-card">
+        <div className="armband" aria-hidden="true" />
+        <h1>危险</h1>
+        <p className="sub">Dangerous</p>
+        <div className="banner" data-kind="info">你的申请已提交，等待管理员批准后才能登录。</div>
+        <button type="button" onClick={backToLogin}>返回登录</button>
+      </div>
+    </div>
+  );
+}

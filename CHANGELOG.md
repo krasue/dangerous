@@ -2,6 +2,24 @@
 
 > 格式：每个发布版本一节，倒序。版本号真源在 `VERSION`；打 tag 前必须先更新本文件。
 
+## v0.2.2 — 2026-11-07
+
+**性质：接入真实 PostgreSQL 17，端到端链路从「无数据库模式」切换为「连库模式」；文档与版本链同步。**
+
+### 环境 / 部署（Pi 工作副本）
+- 一次性提权安装 `postgresql-17` **17.11**（南京大学 trixie 源）；`listen_addresses='localhost'`，5432 仅 `127.0.0.1` / `::1`，未对外。
+- 建 `dangerous` 角色与同名库；DSN 使用 48 位随机口令，只写入 `~/.config/dangerous/server.env`（`600 <DEPLOY_USER>:<DEPLOY_USER>`）。**口令不入库、不进快照、不进文档/日志/记忆**；提权脚本用完即删。
+- 服务重启后 `/healthz` → `status=ok, database=up`、`/readyz` → 200；`0001_init.sql` 自动落表（`accounts` 11 列、`schema_migrations` 一条记录）。
+- 公网暴露面未改动：nginx 8080 占位站、cpolar 固定域名 + Basic、公网 SSH 关闭、dashboard 关闭均复核通过。
+
+### 验证
+- `go build -mod=vendor ./...` / `go test ./...` / `go vet` ✅，`npm run typecheck` + `build` ✅
+- 连库模式升级 → 回滚到 `PREVIOUS` → 恢复，`/healthz` 的 `version` 与 `database` 均正确跟随；迁移重复启动幂等（不重复写 `schema_migrations`）。
+- `verify-release.sh` 当前与上一版均通过；快照内零凭据。
+
+### 回滚目标
+- `releases/PREVIOUS` → v0.2.1 快照（同样是可连库代码，回滚时保留 DSN 即可）。
+
 ## v0.2.1 — 2026-11-07
 
 **性质：修复首次部署阻塞 bug + 补部署手册 + 真实演练升级/回滚。**

@@ -14,7 +14,8 @@
 | PATH | `~/.profile` 原有 `$HOME/.local/bin` 规则 |
 | npm 源 | `~/.npmrc` → `https://registry.npmmirror.com` |
 | Go 依赖 | 快照自带 `server/vendor/`，`go build -mod=vendor` **无需外网** |
-| PostgreSQL | 17.11（南京大学 trixie 源）可装；系统级安装需 sudo 授权。**未装前服务以无数据库模式运行**（`database=disabled`） |
+| PostgreSQL | **17.11 已装并接入**（南京大学 trixie 源）；`listen_addresses=localhost`，5432 仅 `127.0.0.1` / `::1`，服务 `database=up` |
+| 数据库 | 角色/库均 `dangerous`；DSN 仅在 `~/.config/dangerous/server.env`（600），`0001_init.sql` 已落表 |
 
 > 🔴 `DANGEROUS_VERSION` 由**部署配置**（`server.env`）注入，不随二进制走。
 > 因此升级 / 回滚切软链时，**必须同步改 `server.env` 里的这一行**，否则 `/healthz` 会报旧版本号，回滚验收失真。
@@ -25,6 +26,7 @@
 ~/dangerous/
 ├── releases/v0.2.0_20261107_005239/    每版一份完整快照，永不删除
 ├── releases/v0.2.1_.../
+├── releases/v0.2.2_.../
 └── current -> releases/vX.Y.Z_...      软链；systemd 与 nginx 都指向它
 ~/.config/dangerous/server.env          600，环境变量（DSN 在这里）
 ~/.config/systemd/user/dangerous.service
@@ -50,7 +52,8 @@ ln -sfn "$PWD" ~/dangerous/current
 mkdir -p ~/.config/dangerous ~/.config/systemd/user
 cp deploy/config/server.env.example ~/.config/dangerous/server.env
 chmod 600 ~/.config/dangerous/server.env
-# 按需填入 DANGEROUS_DB_DSN（真实 DSN 只在此处）
+# 按 §3.1 初始化 PostgreSQL 并填入 DANGEROUS_DB_DSN（真实 DSN 只在此处）
+# 留空则服务以无数据库模式运行（database=disabled），不报错
 
 cp deploy/config/dangerous.service.example ~/.config/systemd/user/dangerous.service
 # 用 user 单元时把 User/Group/WorkingDirectory/EnvironmentFile 改成 Pi 的绝对路径，
@@ -60,6 +63,22 @@ systemctl --user daemon-reload
 systemctl --user enable --now dangerous
 curl -fsS http://127.0.0.1:8081/healthz
 ```
+
+### 3.1 数据库初始化（2026-11-07 已在 Pi 完成，换服务器照做）
+
+```bash
+sudo apt-get install -y postgresql-17
+sudo sed -i -E "s/^#?[[:space:]]*listen_addresses[[:space:]]*=.*/listen_addresses = 'localhost'/" \
+  /etc/postgresql/17/main/postgresql.conf
+sudo systemctl restart postgresql
+sudo -u postgres psql -c "CREATE ROLE dangerous LOGIN PASSWORD '<随机口令>';"
+sudo -u postgres createdb -O dangerous dangerous
+```
+
+- DSN 形如 `postgres://dangerous:<随机口令>@127.0.0.1:5432/dangerous?sslmode=disable`，**只写进** `~/.config/dangerous/server.env`（600）。
+- 服务启动时自动执行 `server/internal/store/migrations/*.sql`，`schema_migrations` 记录版本，重复启动幂等；**禁止改写已发布的迁移文件**。
+- 验收：`/healthz` 的 `database=up`、`/readyz` 200；`accounts` 表 11 列、`schema_migrations` 有 `0001_init.sql`。
+- 🔴 5432 **绝对禁止内网穿透**；数据库口令与提权口令绝不入库 / 快照 / 文档 / 日志 / 记忆。
 
 ## 4. 升级（每次迭代）
 
@@ -81,11 +100,12 @@ curl -fsS http://127.0.0.1:8081/healthz   # version 应回到上一版
 
 - 也可从本机直接同步上一版快照：`./deploy/sync-to-server.sh pi <目标目录> "$(cat releases/PREVIOUS)"`。
 - 代码层：`git checkout <上一 tag>`；本机指针层：`./deploy/rollback.sh --switch`。
-- **数据层**：`0001_init.sql` 是纯新增表，回退到不连库的 v0.1.x 也无副作用。后续迁移必须向后兼容，见 `deploy/sql/README.md`。
+- **数据层**：`0001_init.sql` 是纯新增表且幂等，回退到不连库的 v0.1.x 也无副作用；回滚时**保留 DSN**，服务重启不会重复执行迁移。后续迁移必须向后兼容，见 `deploy/sql/README.md`。
 
 ## 6. 公网暴露面（不要动）
 
 - `nginx` 占位站仍只监听 `127.0.0.1:8080`，cpolar 固定域名 `https://<N0_PUBLIC_HOST>` + HTTP Basic 不变。
+- PostgreSQL 17 只监听 `127.0.0.1:5432` / `[::1]:5432`，**不穿透、不对外**。
 - 新后端只监听 `127.0.0.1:8081`；要看前端页面用 SSH 端口转发：`ssh -L 5173:127.0.0.1:5173 pi`。
 - 若要让公网域名指向新前端，须改 nginx 反代（需 root 授权并明确评估暴露面），**不要**直接把后端端口穿透。
 

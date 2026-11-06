@@ -19,6 +19,21 @@ if [[ ! -f "$SNAP/MANIFEST.json" || ! -f "$SNAP/SHA256SUMS" || ! -f "$SNAP/DEPLO
   exit 1
 fi
 
+# 自包含检查：只对声明了 dependency_locks 的快照启用，v0.1.x 旧快照仍可校验/回滚。
+if grep -q '"dependency_locks"' "$SNAP/MANIFEST.json"; then
+  for f in VERSION CHANGELOG.md server/go.mod server/go.sum server/vendor/modules.txt web/package-lock.json; do
+    if [[ ! -f "$SNAP/$f" ]]; then
+      echo "快照缺少自包含必需文件：$f" >&2
+      exit 1
+    fi
+  done
+  MIG_SQL="$(find "$SNAP/server/internal/store/migrations" -maxdepth 1 -type f -name '*.sql' -print -quit 2>/dev/null || true)"
+  if [[ -z "$MIG_SQL" ]]; then
+    echo "快照缺少数据库迁移 SQL" >&2
+    exit 1
+  fi
+fi
+
 (
   cd "$SNAP"
   if command -v sha256sum >/dev/null 2>&1; then

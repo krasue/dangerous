@@ -49,6 +49,11 @@ mkdir -p "$SNAP"
 git archive --format=tar "$VERSION" | tar -x -f - -C "$SNAP"
 
 CREATED="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+# 最新迁移文件名写入 MANIFEST，供目标机核对数据库版本。
+LATEST_MIGRATION="$(find server/internal/store/migrations -maxdepth 1 -type f -name '*.sql' -print 2>/dev/null | sed 's|.*/||' | LC_ALL=C sort | tail -1)"
+if [[ -z "${LATEST_MIGRATION}" ]]; then
+  LATEST_MIGRATION="none"
+fi
 # 🔴 macOS bash 3.2 坑：heredoc 里变量紧跟中文标点（如 $VERSION。）时，
 #    多字节字符会被吞进变量名导致 unbound variable。所有变量一律用 ${} 包裹。
 cat > "$SNAP/MANIFEST.json" <<EOF
@@ -59,7 +64,9 @@ cat > "$SNAP/MANIFEST.json" <<EOF
   "commit": "${COMMIT}",
   "created_at": "${CREATED}",
   "source": "git archive ${VERSION}",
-  "contents": "source + dependency locks + config templates + deploy scripts",
+  "latest_migration": "${LATEST_MIGRATION}",
+  "dependency_locks": ["server/go.sum", "server/vendor/modules.txt", "web/package-lock.json"],
+  "contents": "source + vendored Go deps + dependency locks + migrations + config templates + deploy scripts",
   "credentials": "none; inject via environment variables on the target host"
 }
 EOF
@@ -76,7 +83,8 @@ cat > "$SNAP/DEPLOY.md" <<EOF
 2. 同步：./deploy/sync-to-server.sh user@host /opt/dangerous/releases/${SNAP_NAME} <本快照目录>
 3. 配置：按 deploy/config/*.example 在目标机生成真实配置（/etc/dangerous/server.env，权限 600）；
    凭据由环境变量注入，不随快照分发。
-4. 构建：后端 go build -o bin/dangerous-server ./cmd/dangerous-server；前端 npm ci && npm run build。
+4. 构建（vendor 已随快照，无需外网）：后端 mkdir -p bin && (cd server && go build -mod=vendor -o ../bin/dangerous-server ./cmd/dangerous-server)；
+   前端 (cd web && npm ci && npm run build)。服务启动时自动执行数据库迁移。
 5. 切换：ln -sfn /opt/dangerous/releases/${SNAP_NAME} /opt/dangerous/current && sudo systemctl restart dangerous
 6. 验收：curl -fsS http://127.0.0.1:8081/healthz 返回的 version 应为 ${VERSION}。
 

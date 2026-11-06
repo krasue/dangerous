@@ -27,6 +27,11 @@ server {
         access_log off;
     }
 
+    location /readyz {
+        proxy_pass http://127.0.0.1:8081/readyz;
+        access_log off;
+    }
+
     # 前端静态产物；current 为软链，回滚只改链接（见 ROLLBACK.md 路径 B）
     location / {
         root /opt/dangerous/current/web/dist;

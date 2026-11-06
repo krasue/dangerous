@@ -4,11 +4,19 @@ package dangerous.api.v1;
 
 option go_package = "github.com/qclaw/dangerous/gen/api/v1;apiv1";
 
-// 前后端共享的类型契约。v0.1.0 只放健康检查响应，
+// 前后端共享的类型契约。v0.2.0 覆盖存活 / 就绪双探针响应，
 // 与 server/internal/httpapi/health.go、web/src/main.ts 中的手写结构一一对应。
 // 正式接入代码生成后，这两处手写定义应删除，统一改为 generated 类型。
 message HealthResponse {
-  string status = 1;
+  string status = 1;       // "ok" | "degraded"
   string version = 2;
   string go_version = 3;
+  string database = 4;     // "up" | "down" | "disabled"
+  string time = 5;         // RFC3339 UTC
+}
+
+message ReadyResponse {
+  string status = 1;       // "ready" | "not_ready"
+  string version = 2;
+  string database = 3;
 }

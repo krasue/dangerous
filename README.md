@@ -1,7 +1,7 @@
 # 危险（Dangerous）· 源码仓库
 
 > **本机（Mac）此目录是唯一权威源码副本。** 树莓派与其他服务器都是工作副本 / 部署目标。
-> 建立于 2026-11-07，当前 `v0.1.0`：可运行的工程骨架，**不含任何 v1.2 业务逻辑**。
+> 建立于 2026-11-07，当前 `v0.2.0`：Go ↔ PostgreSQL 17 ↔ TS 前端的端到端可运行链路，**尚未实现 IM 业务逻辑**。
 
 ## 一句话定位
 
@@ -15,7 +15,7 @@
 | 后端 | Go 1.26+（本机 1.27.3）+ `pgx/v5` + `coder/websocket` | `server/` |
 | 前端 | TypeScript + Vite，纯网页仿微信 | `web/` |
 | 类型契约 | Protobuf（前后端共享） | `proto/` |
-| 数据库 | PostgreSQL 17（**禁用 SQLite**） | `deploy/sql/` |
+| 数据库 | PostgreSQL 17（**禁用 SQLite**） | 迁移 SQL 在 `server/internal/store/migrations/`，说明在 `deploy/sql/` |
 | 部署 | systemd + nginx，配置模板 | `deploy/config/` |
 | 版本交付 | Git tag + 完整 release 快照 | `releases/` |
 
@@ -24,9 +24,14 @@
 ```
 dangerous-src/
 ├── server/                     Go 后端
-│   ├── go.mod
+│   ├── go.mod / go.sum          依赖锁（go.sum 必须入库）
+│   ├── vendor/                  离线依赖，快照自带，无需外网
 │   ├── cmd/dangerous-server/    进程入口
-│   └── internal/{config,httpapi}/
+│   └── internal/
+│       ├── config/              环境变量配置（凭据全外置）
+│       ├── httpapi/             /healthz 存活探针 + /readyz 就绪探针
+│       └── store/               pgxpool 连接池 + 版本化迁移框架
+│           └── migrations/      0001_init.sql（唯一权威迁移源）
 ├── web/                        TS 前端（Vite）
 │   ├── package.json / tsconfig.json / vite.config.ts
 │   ├── index.html
@@ -34,7 +39,7 @@ dangerous-src/
 ├── proto/api/v1/               Protobuf 契约
 ├── deploy/
 │   ├── config/                 *.example 配置模板（真实值绝不入库）
-│   ├── sql/                    数据库迁移（按版本递增）
+│   ├── sql/                    迁移规范与向后兼容约束（不存 SQL 副本）
 │   ├── TOOLCHAIN.md            工具链版本登记（随快照分发）
 │   ├── make-release.sh         ★ 打 tag + 生成可部署快照
 │   ├── rollback.sh             ★ 回滚到上一版本
@@ -50,14 +55,22 @@ dangerous-src/
 ```bash
 # 后端（需 Go 1.26+；本机已装 1.27.3 于 ~/.local/go，见 deploy/TOOLCHAIN.md）
 cd server
-go run ./cmd/dangerous-server          # 默认 127.0.0.1:8081
-curl -s http://127.0.0.1:8081/healthz
+go build -mod=vendor -o ../bin/dangerous-server ./cmd/dangerous-server
+go test ./...
+../bin/dangerous-server                 # 默认 127.0.0.1:8081，未设 DSN 时为无数据库模式
+
+# 有 PostgreSQL 17 时（DSN 由本机 600 权限的 env 文件注入，勿写进仓库）
+# export DANGEROUS_DB_DSN='postgres://<user>:<password>@127.0.0.1:5432/dangerous?sslmode=disable'
+# 启动时自动执行 0001_init.sql 迁移
+
+curl -s http://127.0.0.1:8081/healthz   # status / version / database / time
+curl -s http://127.0.0.1:8081/readyz    # DB down 时返回 503
 
 # 前端（需 Node 22+）
 cd web
-npm install
+npm ci
 npm run dev                           # 127.0.0.1:5173，/api 代理到后端
-npm run build                         # 产出 web/dist/
+npm run typecheck && npm run build     # 产出 web/dist/
 ```
 
 配置一律走环境变量，模板见 `deploy/config/server.env.example`。
@@ -71,12 +84,13 @@ npm run build                         # 产出 web/dist/
 
 1. 改代码 → `git add/commit`
 2. 更新 `VERSION` 与 `CHANGELOG.md`，再提交一次
-3. `./deploy/make-release.sh v0.2.0`
-   → 打 annotated tag、从 tag 导出纯净源码、生成 `releases/v0.2.0_时间戳/`
-   → 内含 `MANIFEST.json` / `SHA256SUMS` / `DEPLOY.md`
+3. `./deploy/make-release.sh v0.3.0`
+   → 打 annotated tag、从 tag 导出纯净源码、生成 `releases/v0.3.0_时间戳/`
+   → 内含 `MANIFEST.json`（含 `latest_migration` 与依赖锁清单）/ `SHA256SUMS` / `DEPLOY.md`
+   → 源码 + `go.sum` + `vendor/` + `package-lock.json` + 迁移 SQL，目标机可离线编译
    → 自动维护 `releases/CURRENT` 与 `releases/PREVIOUS`
 4. `./deploy/verify-release.sh` 校验
-5. `./deploy/sync-to-server.sh user@host /opt/dangerous` 部署到目标机
+5. `./deploy/sync-to-server.sh user@host /opt/dangerous/releases/v0.3.0_时间戳` 部署到目标机
 
 回滚三条路径与具体命令见 **[ROLLBACK.md](ROLLBACK.md)**。
 `releases/` 不进 Git（避免仓库膨胀），但**任何 tag 都能用 make-release 的导出逻辑重建快照**。

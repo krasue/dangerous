@@ -2,6 +2,33 @@
 
 > 格式：每个发布版本一节，倒序。版本号真源在 `VERSION`；打 tag 前必须先更新本文件。
 
+## v0.2.0 — 2026-11-07
+
+**性质：第一条端到端可运行链路**（Go ↔ PostgreSQL ↔ TS 前端），仍不含 IM 业务逻辑。
+
+### 新增
+- 后端接入 `pgx/v5`（v5.12.0）+ `pgxpool`：DSN 全由 `DANGEROUS_DB_DSN` 注入，池大小与探测超时可配且带边界回退。
+- `internal/store`：**版本化迁移框架**，`//go:embed` 把 SQL 编译进二进制，DDL 与 `schema_migrations` 记录在同一事务内提交，幂等可重复执行；启动时自动跑。
+- `0001_init.sql`：按 v1.2 建 `accounts`（`username_norm` 唯一索引、`account_status` 审批状态机、`phone_cipher` 密文列、昵称不加密、头像只存对象键）。
+- **双探针**：`/healthz`（存活，DB 故障标记 `degraded` 仍 200）与 `/readyz`（就绪，DB down 返回 503），各带 `/api` 前缀供前端代理。
+- 未配置 DSN 时以**无数据库模式**启动，方便在无 PG 的机器上先跑通链路。
+- 前端状态页：展示版本 / Go 运行时 / 数据库 / 检查时间，15 秒轮询（页面隐藏跳过），`textContent` 写入防 XSS；告警态用警笛斜条纹。
+- 单元测试：`internal/config`（默认值、非法数值回退、min/max 钳制、日志级别）与 `internal/httpapi`（探针状态码与响应体）。
+- **依赖随快照离线可编译**：`server/go.sum` + `server/vendor/`（268 文件），目标机 `go build -mod=vendor` 无需外网。
+- 部署资产：`make-release.sh` 的 MANIFEST 记录 `latest_migration` 与依赖锁清单；`verify-release.sh` 强制检查锁文件与迁移文件存在。
+
+### 工具链 / 环境
+- 树莓派 Debian 13 trixie aarch64 装齐 **Go 1.27.3 / Node 22.22.2 / npm 10.9.7**（用户级 `~/.local`），PATH 已持久化；PostgreSQL 17 由南京大学镜像提供 17.11。
+- 公网暴露面不变：`127.0.0.1:8080` 占位站与 cpolar 隧道保持原状，新服务只监听 `127.0.0.1:8081`，PG 5432 仅本地。
+
+### 验证
+- 后端：`go build ./...` ✅ / `go test ./...`（config、httpapi）✅ / `go vet ./...` ✅ / `gofmt -l` 干净 ✅
+- 前端：`npm run typecheck` ✅ / `npm run build` ✅
+- 版本链：`CURRENT` → v0.2.0，`PREVIOUS` → v0.1.2，两版快照 SHA256 均通过，`rollback.sh` 可执行。
+
+### 回滚目标
+- `releases/PREVIOUS` → v0.1.2 快照（纯骨架、不连库）。数据层：`0001_init.sql` 为纯新增，回退到 v0.1.2 时多余的表不影响旧代码运行。
+
 ## v0.1.2 — 2026-11-07
 
 **性质：依赖锁与可构建性补齐**，仍不含业务逻辑。

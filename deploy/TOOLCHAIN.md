@@ -2,28 +2,68 @@
 
 > 本文件随每个 release 快照分发。部署到其他服务器时**以锁文件为准**，不依赖开发机的全局工具版本。
 
-| 组件 | v1.2 方案基线 | 本机 Mac 实测（2026-11-07） | 说明 |
+| 组件 | v1.2 方案基线 | 本机 Mac（权威源码） | 树莓派（开发/部署机） |
 |---|---|---|---|
-| Go | 1.26.10 | **1.27.3** `darwin/arm64` | 用户级装于 `~/.local/go`，PATH 已写入 `~/.zshrc`；`server/go.mod` 声明 `go 1.26` 为最低要求，1.27 可编译 |
-| Node.js | — | 22.22.2 | `web/package.json` 的 `engines: >=22` |
-| npm | — | 10.9.7 | `engines: >=10`；目标机用 `npm ci` 复现 |
-| TypeScript / Vite | — | 由 `web/package-lock.json` 锁定 | `npm run typecheck` / `npm run build` |
-| Git | — | 2.50.1 | annotated tag + `git archive` 生成快照 |
-| PostgreSQL | 17 | 本机未安装 | 部署机装 17；5432 绝对禁止内网穿透 |
-| rsync | — | openrsync 29（Mac）/ 3.5.0（Pi） | 快照同步 |
+| 系统 | — | macOS arm64 | Debian 13 trixie aarch64 |
+| Go | 1.26.10 | **1.27.3** `darwin/arm64` | **1.27.3** `linux/arm64` |
+| Node.js | — | 22.22.2 | **22.22.2**（npmmirror 二进制） |
+| npm | — | 10.9.7 | **10.9.7** |
+| Git | — | 2.50.1 | 2.47.3 |
+| PostgreSQL | 17 | 未安装 | **17.11**（南京大学 trixie 源） |
+| rsync | — | openrsync 29 | 3.5.0 |
 
-## 已验证的构建命令（v0.1.2）
+- Mac：`~/.local/go`，PATH 写入 `~/.zshrc`，另有 `~/.local/bin/{go,gofmt}` 软链。
+- Pi：`~/.local/go`、`~/.local/node` → `~/.local/node-v22.22.2-linux-arm64`，PATH 由 `~/.profile` 提供（原有 `$HOME/.local/bin` 规则已存在）。
+- `server/go.mod` 声明 `go 1.26` 为最低要求，1.27 可编译。
+- PostgreSQL 17 的 `listen_addresses` 保持 `localhost`，5432 **绝对禁止内网穿透**；DSN 由环境变量注入。
+
+## 依赖锁（快照自包含）
+
+| 锁文件 | 作用 |
+|---|---|
+| `server/go.sum` | pgx/v5 v5.12.0 及传递依赖的校验和 |
+| `server/vendor/modules.txt` + `server/vendor/` | 268 个文件，目标机 `go build -mod=vendor` **无需外网** |
+| `web/package-lock.json` | 前端 `npm ci` 离线复现 |
+
+`node_modules/`、`web/dist/`、`server/bin/` 不入库，目标机自行生成。
+
+## 已验证的构建命令（v0.2.0）
 
 ```bash
-cd server && export PATH="$HOME/.local/go/bin:$PATH" && go build ./...
-cd web    && npm ci && npm run typecheck && npm run build
+# 后端（Go 1.26+）
+cd server
+go build -mod=vendor ./...
+go test ./...
+go vet ./...
+go build -mod=vendor -o ../bin/dangerous-server ./cmd/dangerous-server
+
+# 前端（Node 22+）
+cd web
+npm ci
+npm run typecheck
+npm run build
 ```
 
-- 后端目前只用标准库，**无 `go.sum`**；引入 `pgx/v5` 等依赖后必须提交 `go.sum`，否则快照不自包含。
-- 前端 `package-lock.json` 已入库；`node_modules/` 与 `dist/` 不入库，目标机由 `npm ci` / `npm run build` 生成。
-- 树莓派（部署开发机）当前仍无 Go / Node / PostgreSQL，正式部署前需按此表安装。
+- 国内拉 Go 模块可用 `GOPROXY=https://goproxy.cn,direct`；**发布快照后不需要**（vendor 已在）。
+- Node 二进制国内源：`https://npmmirror.com/mirrors/node/v22.22.2/`。
+
+## 运行与探针
+
+```bash
+# 无数据库模式（未设 DANGEROUS_DB_DSN）
+DANGEROUS_VERSION=v0.2.0 ./bin/dangerous-server
+curl -s http://127.0.0.1:8081/healthz      # status=ok, database=disabled
+curl -s http://127.0.0.1:8081/readyz       # 200
+
+# 有数据库模式：DSN 从部署机的 600 权限 env 文件注入
+# /healthz  → 200，database=up / down（down 时 status=degraded）
+# /readyz   → database=down 时 503，供流量摘挂
+```
 
 ## 踩坑登记
 
 - **macOS bash 3.2**：heredoc 中变量紧跟中文标点（如 `$VERSION。`）会把多字节字节吞进变量名，触发 `unbound variable`。
   `deploy/make-release.sh` 内所有 heredoc 变量一律写 `${VAR}`。
+- **TS strict**：异步闭包内会丢失 DOM 查询结果的空值收窄（TS18047），用返回非 null 类型的 `requireEl<T>()` 解决。
+- **Pi sudo**：`sudo -n` 依赖 15 分钟时间戳缓存，过期后非交互会话会报 `a password is required`；装系统包需先在设备上刷新缓存或由用户提供授权。
+- **cpolar 固定域名**：`region` 必须与被保留区域一致（China VIP → `cn_vip`），`subdomain` 与 URL 一律纯小写，大写写法实测 404。

@@ -49,34 +49,36 @@ mkdir -p "$SNAP"
 git archive --format=tar "$VERSION" | tar -x -f - -C "$SNAP"
 
 CREATED="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+# 🔴 macOS bash 3.2 坑：heredoc 里变量紧跟中文标点（如 $VERSION。）时，
+#    多字节字符会被吞进变量名导致 unbound variable。所有变量一律用 ${} 包裹。
 cat > "$SNAP/MANIFEST.json" <<EOF
 {
   "project": "dangerous",
-  "version": "$VERSION",
-  "tag": "$VERSION",
-  "commit": "$COMMIT",
-  "created_at": "$CREATED",
-  "source": "git archive $VERSION",
+  "version": "${VERSION}",
+  "tag": "${VERSION}",
+  "commit": "${COMMIT}",
+  "created_at": "${CREATED}",
+  "source": "git archive ${VERSION}",
   "contents": "source + dependency locks + config templates + deploy scripts",
   "credentials": "none; inject via environment variables on the target host"
 }
 EOF
 
 cat > "$SNAP/DEPLOY.md" <<EOF
-# $VERSION 部署说明
+# ${VERSION} 部署说明
 
-快照目录：$SNAP_NAME
-生成时间：$CREATED
-来源：git tag $VERSION @ $COMMIT
+快照目录：${SNAP_NAME}
+生成时间：${CREATED}
+来源：git tag ${VERSION} @ ${COMMIT}
 
 ## 步骤
 1. 校验：./deploy/verify-release.sh <本快照目录>
-2. 同步：./deploy/sync-to-server.sh user@host /opt/dangerous/releases/$SNAP_NAME <本快照目录>
+2. 同步：./deploy/sync-to-server.sh user@host /opt/dangerous/releases/${SNAP_NAME} <本快照目录>
 3. 配置：按 deploy/config/*.example 在目标机生成真实配置（/etc/dangerous/server.env，权限 600）；
    凭据由环境变量注入，不随快照分发。
 4. 构建：后端 go build -o bin/dangerous-server ./cmd/dangerous-server；前端 npm ci && npm run build。
-5. 切换：ln -sfn /opt/dangerous/releases/$SNAP_NAME /opt/dangerous/current && sudo systemctl restart dangerous
-6. 验收：curl -fsS http://127.0.0.1:8081/healthz 返回的 version 应为 $VERSION。
+5. 切换：ln -sfn /opt/dangerous/releases/${SNAP_NAME} /opt/dangerous/current && sudo systemctl restart dangerous
+6. 验收：curl -fsS http://127.0.0.1:8081/healthz 返回的 version 应为 ${VERSION}。
 
 ## 回滚
 见仓库 ROLLBACK.md 路径 B；上一版快照由 releases/PREVIOUS 指向。

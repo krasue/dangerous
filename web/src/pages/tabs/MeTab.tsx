@@ -17,22 +17,38 @@ export default function MeTab() {
 
   return (
     <>
-      <div className="profile-head">
+      <div className="me-head">
         <div className="avatar" aria-hidden="true">{avatarText}</div>
-        <div>
+        <div style={{ flex: 1, minWidth: 0 }}>
           <div className="name">{account.nickname || account.username}</div>
-          <div className="uname">@{account.username} · {roleLabel[account.role] ?? account.role}</div>
+          <div className="uname">微信号：{account.username}</div>
+          <div className="uname">
+            <span className="role-badge" data-role={account.role}>
+              {roleLabel[account.role] ?? account.role}
+            </span>
+          </div>
         </div>
+        <span className="chev chev-light" aria-hidden="true">›</span>
       </div>
 
       <div className="menu">
         <button type="button" className="menu-row" onClick={() => navigate('/change-password')}>
-          <span className="icon" aria-hidden="true">密</span>
+          <span className="icon" aria-hidden="true">
+            <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round">
+              <rect x="4" y="10" width="16" height="10" rx="2" />
+              <path d="M8 10V7a4 4 0 0 1 8 0v3" />
+            </svg>
+          </span>
           <span className="label">修改密码</span>
           <span className="chev">›</span>
         </button>
         <button type="button" className="menu-row" onClick={() => void logout()}>
-          <span className="icon" aria-hidden="true">出</span>
+          <span className="icon" aria-hidden="true">
+            <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" />
+              <path d="M16 17l5-5-5-5M21 12H9" />
+            </svg>
+          </span>
           <span className="label">退出登录</span>
           <span className="chev">›</span>
         </button>
@@ -77,9 +93,9 @@ function ReviewPanel() {
       <h2>待审批申请</h2>
       {msg && <div className="banner" data-kind="error">{msg}</div>}
       {items === null ? (
-        <div style={{ color: 'var(--hint)' }}>加载中…</div>
+        <div style={{ color: 'var(--text-3)' }}>加载中…</div>
       ) : items.length === 0 ? (
-        <div style={{ color: 'var(--hint)' }}>暂无待审批申请</div>
+        <div style={{ color: 'var(--text-3)' }}>暂无待审批申请</div>
       ) : (
         items.map((it) => (
           <div className="pending-li" key={it.id}>
@@ -138,7 +154,7 @@ function RolePanel() {
             <option value="admin">管理员</option>
           </select>
         </label>
-        <button type="submit" disabled={busy}>设置角色</button>
+        <button type="submit" className="btn-primary" disabled={busy}>设置角色</button>
       </form>
     </div>
   );

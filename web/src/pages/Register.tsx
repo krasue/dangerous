@@ -63,7 +63,7 @@ export default function Register() {
               <option value="2">女</option>
             </select>
           </label>
-          <button type="submit" disabled={busy}>提交注册</button>
+          <button type="submit" className="btn-primary" disabled={busy}>提交注册</button>
         </form>
         <p className="switch">已有账号？<Link to="/login">登录</Link></p>
       </div>

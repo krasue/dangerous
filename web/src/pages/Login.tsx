@@ -40,8 +40,9 @@ export default function Login() {
     <div className="auth-scene">
       <div className="auth-card">
         <div className="armband" aria-hidden="true" />
+        <span className="logo-mark" aria-hidden="true">危</span>
         <h1>危险</h1>
-        <p className="sub">Dangerous · v0.5.1</p>
+        <p className="sub">Dangerous · v0.6.0</p>
         {error && <div className="banner" data-kind="error">{error}</div>}
         <form className="form" onSubmit={onSubmit}>
           <label className="field">用户名
@@ -52,7 +53,7 @@ export default function Login() {
             <input type="password" value={password} onChange={(e) => setPassword(e.target.value)}
               autoComplete="current-password" required />
           </label>
-          <button type="submit" disabled={busy}>登录</button>
+          <button type="submit" className="btn-primary" disabled={busy}>登录</button>
         </form>
         <p className="switch">还没有账号？<Link to="/register">注册</Link></p>
       </div>

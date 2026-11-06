@@ -45,7 +45,7 @@ export default function ChangePassword() {
           <label className="field">新密码
             <input type="password" value={newPassword} onChange={(e) => setNewPassword(e.target.value)} minLength={8} required />
           </label>
-          <button type="submit" disabled={busy}>修改密码</button>
+          <button type="submit" className="btn-primary" disabled={busy}>修改密码</button>
         </form>
       </div>
     </div>

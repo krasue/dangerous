@@ -4,7 +4,7 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <meta name="color-scheme" content="dark" />
-    <title>危险 · 开发机</title>
+    <title>危险 · 登录</title>
     <style>
       :root {
         color-scheme: dark;
@@ -15,6 +15,7 @@
         --armband: #f4f5f7;
         --line: #262a30;
         --alert: #d94a4a;
+        --accent: #22262c;
       }
       * { box-sizing: border-box; }
       html, body { min-height: 100%; margin: 0; }
@@ -35,71 +36,119 @@
         border: 1px solid var(--line);
         border-radius: 10px;
       }
-      /* 白袖章 → 选中态竖条（危险 UI 视觉规范） */
       .armband {
-        position: absolute;
-        left: 0; top: 0; bottom: 0;
-        width: 3px;
-        background: var(--armband);
+        position: absolute; left: 0; top: 0; bottom: 0;
+        width: 3px; background: var(--armband);
         border-radius: 10px 0 0 10px;
       }
       h1 { margin: 0; font-size: 26px; letter-spacing: .12em; font-weight: 600; }
       .sub { margin: 4px 0 20px; color: var(--muted); font-size: 13px; letter-spacing: .06em; }
       .banner {
-        margin: 0 0 18px;
-        padding: 10px 12px;
-        border: 1px solid var(--line);
-        border-radius: 6px;
-        font-size: 14px;
-        color: var(--muted);
-        word-break: break-all;
+        margin: 0 0 16px; padding: 10px 12px;
+        border: 1px solid var(--line); border-radius: 6px;
+        font-size: 14px; color: var(--muted); word-break: break-all;
       }
-      .banner[data-state="ok"] { color: var(--text); border-color: #3a4048; }
-      /* 警笛 → 斜条纹警示态 */
-      .banner[data-state="down"] {
-        color: #ffc9c9;
-        border-color: #6a2b2f;
+      .banner[data-kind="error"] {
+        color: #ffc9c9; border-color: #6a2b2f;
         background: repeating-linear-gradient(45deg, #2a1416 0, #2a1416 8px, #351a1d 8px, #351a1d 16px);
       }
-      .meta { margin: 0; display: grid; gap: 10px; }
-      .meta > div {
-        display: flex;
-        justify-content: space-between;
-        gap: 12px;
-        padding-bottom: 10px;
-        border-bottom: 1px solid var(--line);
+      .banner[data-kind="info"] { color: var(--text); border-color: #3a4048; }
+      form { display: grid; gap: 12px; }
+      label { display: grid; gap: 5px; font-size: 13px; color: var(--muted); }
+      input, select {
+        width: 100%; min-height: 44px; padding: 0 12px;
+        font: inherit; font-size: 16px; color: var(--text);
+        background: #0e0f11; border: 1px solid #343a42; border-radius: 6px;
       }
-      .meta dt { color: var(--muted); font-size: 13px; flex: 0 0 auto; }
-      .meta dd { margin: 0; font-size: 14px; text-align: right; word-break: break-all; }
-      #refresh {
-        margin-top: 18px;
-        width: 100%;
-        min-height: 44px;
-        font: inherit;
-        font-size: 16px;
-        color: var(--text);
-        background: #22262c;
-        border: 1px solid #343a42;
-        border-radius: 6px;
-        cursor: pointer;
+      input:focus-visible, select:focus-visible { outline: 2px solid var(--armband); outline-offset: 1px; }
+      button {
+        min-height: 44px; font: inherit; font-size: 16px;
+        color: var(--text); background: var(--accent);
+        border: 1px solid #343a42; border-radius: 6px; cursor: pointer;
       }
-      #refresh:disabled { opacity: .55; cursor: default; }
-      #refresh:focus-visible { outline: 2px solid var(--armband); outline-offset: 2px; }
+      button:disabled { opacity: .55; cursor: default; }
+      .switch { margin: 14px 0 0; font-size: 13px; color: var(--muted); text-align: center; }
+      .switch a { color: var(--text); text-decoration: underline; cursor: pointer; }
+      h2 { font-size: 16px; margin: 16px 0 8px; letter-spacing: .04em; }
+      ul#pending-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
+      ul#pending-list li {
+        padding: 10px 12px; border: 1px solid var(--line); border-radius: 6px;
+        display: grid; gap: 6px; font-size: 14px;
+      }
+      .row { display: flex; justify-content: space-between; gap: 8px; }
+      .row .k { color: var(--muted); }
+      .actions { display: flex; gap: 8px; margin-top: 4px; }
+      .actions button { min-height: 36px; font-size: 14px; flex: 1; }
+      .approve { color: #c7f0cf; }
+      .reject { color: #ffc9c9; }
+      .meta { margin: 0 0 16px; display: grid; gap: 10px; }
+      .meta > div { display: flex; justify-content: space-between; gap: 12px; padding-bottom: 10px; border-bottom: 1px solid var(--line); }
+      .meta dt { color: var(--muted); font-size: 13px; }
+      .meta dd { margin: 0; font-size: 14px; }
+      [hidden] { display: none !important; }
     </style>
   </head>
   <body>
     <main id="app">
       <div class="armband" aria-hidden="true"></div>
       <h1>危险</h1>
-      <p class="sub">Dangerous · 工程骨架 v0.2.2</p>
-      <div class="banner" id="banner" data-state="checking" role="status">正在检查后端…</div>
-      <dl class="meta">
-        <div><dt>服务状态</dt><dd id="service">—</dd></div>
-        <div><dt>Go 运行时</dt><dd id="runtime">—</dd></div>
-        <div><dt>数据库</dt><dd id="database">—</dd></div>
-        <div><dt>检查时间</dt><dd id="checked">—</dd></div>
-      </dl>
-      <button id="refresh" type="button">重新检查</button>
+      <p class="sub">Dangerous · v0.3.0</p>
+
+      <div class="banner" id="banner" hidden></div>
+
+      <section id="view-login">
+        <form id="login-form">
+          <label>用户名<input id="login-username" autocomplete="username" required /></label>
+          <label>密码<input id="login-password" type="password" autocomplete="current-password" required /></label>
+          <button type="submit" id="login-btn">登录</button>
+        </form>
+        <p class="switch">还没有账号？<a id="to-register">注册</a></p>
+      </section>
+
+      <section id="view-register" hidden>
+        <form id="register-form">
+          <label>用户名<input id="reg-username" maxlength="32" required /></label>
+          <label>密码<input id="reg-password" type="password" minlength="8" required /></label>
+          <label>微信手机号<input id="reg-phone" inputmode="numeric" maxlength="11" required /></label>
+          <label>昵称（选填）<input id="reg-nickname" maxlength="64" /></label>
+          <label>性别（选填）
+            <select id="reg-gender">
+              <option value="">不填</option>
+              <option value="1">男</option>
+              <option value="2">女</option>
+            </select>
+          </label>
+          <button type="submit" id="register-btn">提交注册</button>
+        </form>
+        <p class="switch">已有账号？<a id="to-login">登录</a></p>
+      </section>
+
+      <section id="view-pending" hidden>
+        <div class="banner" data-kind="info">你的申请已提交，等待管理员批准后才能登录。</div>
+        <button type="button" id="pending-logout">返回登录</button>
+      </section>
+
+      <section id="view-change-password" hidden>
+        <div class="banner" data-kind="info">首次登录请修改初始密码。</div>
+        <form id="cp-form">
+          <label>当前密码<input id="cp-old" type="password" required /></label>
+          <label>新密码<input id="cp-new" type="password" minlength="8" required /></label>
+          <button type="submit" id="cp-btn">修改密码</button>
+        </form>
+      </section>
+
+      <section id="view-home" hidden>
+        <dl class="meta">
+          <div><dt>用户名</dt><dd id="me-username">—</dd></div>
+          <div><dt>昵称</dt><dd id="me-nickname">—</dd></div>
+          <div><dt>状态</dt><dd id="me-status">—</dd></div>
+        </dl>
+        <div id="admin-panel" hidden>
+          <h2>待审批申请</h2>
+          <ul id="pending-list"></ul>
+        </div>
+        <button type="button" id="logout">退出登录</button>
+      </section>
     </main>
     <script type="module" src="/src/main.ts"></script>
   </body>

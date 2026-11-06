@@ -16,19 +16,19 @@
 - Pi：`~/.local/go`、`~/.local/node` → `~/.local/node-v22.22.2-linux-arm64`，PATH 由 `~/.profile` 提供（原有 `$HOME/.local/bin` 规则已存在）。
 - `server/go.mod` 声明 `go 1.26` 为最低要求，1.27 可编译。
 - PostgreSQL 17 的 `listen_addresses` 保持 `localhost`，5432 **绝对禁止内网穿透**；DSN 由环境变量注入。
-- Pi 上 v0.2.x 已用 `go build -mod=vendor` 离线编译成功（15M 二进制）并以 `systemd --user` 运行；v0.2.2 起接入 PostgreSQL 17，`/healthz` 的 `database=up`、`0001_init.sql` 已落表。完整步骤见 `deploy/PI-DEV.md`。
+- Pi 上 v0.2.x 已用 `go build -mod=vendor` 离线编译成功（15M 二进制）并以 `systemd --user` 运行；v0.2.2 起接入 PostgreSQL 17，`/healthz` 的 `database=up`；v0.3.0 起 `0002_auth.sql` 落表（`sessions`/`sensitive_words`/`admin_audit`）。完整步骤见 `deploy/PI-DEV.md`。
 
 ## 依赖锁（快照自包含）
 
 | 锁文件 | 作用 |
 |---|---|
-| `server/go.sum` | pgx/v5 v5.12.0 及传递依赖的校验和 |
-| `server/vendor/modules.txt` + `server/vendor/` | 268 个文件，目标机 `go build -mod=vendor` **无需外网** |
+| `server/go.sum` | pgx/v5 v5.12.0、x/crypto、x/text 及传递依赖的校验和 |
+| `server/vendor/modules.txt` + `server/vendor/` | 目标机 `go build -mod=vendor` **无需外网** |
 | `web/package-lock.json` | 前端 `npm ci` 离线复现 |
 
 `node_modules/`、`web/dist/`、`server/bin/` 不入库，目标机自行生成。
 
-## 已验证的构建命令（v0.2.2）
+## 已验证的构建命令（v0.3.0）
 
 ```bash
 # 后端（Go 1.26+）
@@ -52,7 +52,7 @@ npm run build
 
 ```bash
 # 无数据库模式（未设 DANGEROUS_DB_DSN）
-DANGEROUS_VERSION=v0.2.2 ./bin/dangerous-server
+DANGEROUS_VERSION=v0.3.0 ./bin/dangerous-server
 curl -s http://127.0.0.1:8081/healthz      # status=ok, database=disabled
 curl -s http://127.0.0.1:8081/readyz       # 200
 

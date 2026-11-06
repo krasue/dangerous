@@ -1,0 +1,273 @@
+package store
+
+import (
+	"context"
+	"errors"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+)
+
+// 认证/账号相关的业务错误。
+var (
+	ErrUsernameTaken = errors.New("username already taken")
+	ErrPhoneTaken    = errors.New("phone already registered")
+	ErrNotFound      = errors.New("not found")
+)
+
+// Account 对应 accounts 表一行。密码哈希与手机号密文仅存于此结构，绝不进日志。
+type Account struct {
+	ID                 int64
+	Username           string
+	UsernameNorm       string
+	PasswordHash       string
+	PhoneCipher        []byte
+	PhoneHash          []byte
+	Nickname           string
+	Gender             *int16
+	AvatarObject       *string
+	Status             string
+	IsAdmin            bool
+	MustChangePassword bool
+	ApprovedAt         *time.Time
+	ApprovedBy         *int64
+	LastSeenAt         *time.Time
+	CreatedAt          time.Time
+	UpdatedAt          time.Time
+}
+
+const accountColumns = `id, username, username_norm, password_hash, phone_cipher, phone_hash,
+	nickname, gender, avatar_object, account_status, is_admin, must_change_password,
+	approved_at, approved_by, last_seen_at, created_at, updated_at`
+
+// CreateAccountParams 是创建账号的入参。
+type CreateAccountParams struct {
+	Username           string
+	UsernameNorm       string
+	PasswordHash       string
+	PhoneCipher        []byte
+	PhoneHash          []byte
+	Nickname           string
+	Gender             *int16
+	Status             string
+	IsAdmin            bool
+	MustChangePassword bool
+}
+
+// CreateAccount 插入账号；用户名/手机号冲突转成业务错误，其余唯一冲突原样返回。
+func (s *Store) CreateAccount(ctx context.Context, p CreateAccountParams) (Account, error) {
+	var a Account
+	err := s.pool.QueryRow(ctx, `
+		INSERT INTO accounts
+			(username, username_norm, password_hash, phone_cipher, phone_hash,
+			 nickname, gender, account_status, is_admin, must_change_password)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+		RETURNING `+accountColumns,
+		p.Username, p.UsernameNorm, p.PasswordHash, p.PhoneCipher, p.PhoneHash,
+		p.Nickname, p.Gender, p.Status, p.IsAdmin, p.MustChangePassword,
+	).Scan(scanAccount(&a)...)
+	if err != nil {
+		return Account{}, mapUniqueErr(err)
+	}
+	return a, nil
+}
+
+// GetAccountByUsernameNorm 按归一化用户名查账号（含 pending，用于登录与唯一性判断）。
+func (s *Store) GetAccountByUsernameNorm(ctx context.Context, norm string) (Account, error) {
+	var a Account
+	err := s.pool.QueryRow(ctx,
+		`SELECT `+accountColumns+` FROM accounts WHERE username_norm = $1`, norm,
+	).Scan(scanAccount(&a)...)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Account{}, ErrNotFound
+	}
+	if err != nil {
+		return Account{}, err
+	}
+	return a, nil
+}
+
+// GetAccountByID 按主键查账号。
+func (s *Store) GetAccountByID(ctx context.Context, id int64) (Account, error) {
+	var a Account
+	err := s.pool.QueryRow(ctx,
+		`SELECT `+accountColumns+` FROM accounts WHERE id = $1`, id,
+	).Scan(scanAccount(&a)...)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Account{}, ErrNotFound
+	}
+	if err != nil {
+		return Account{}, err
+	}
+	return a, nil
+}
+
+// ListPending 列出待审批账号（按注册时间升序）。
+func (s *Store) ListPending(ctx context.Context) ([]Account, error) {
+	rows, err := s.pool.Query(ctx,
+		`SELECT `+accountColumns+` FROM accounts WHERE account_status = 'pending' ORDER BY created_at`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make([]Account, 0)
+	for rows.Next() {
+		var a Account
+		if err := rows.Scan(scanAccount(&a)...); err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+// CountAdmins 统计管理员数量，用于 seed 判断。
+func (s *Store) CountAdmins(ctx context.Context) (int, error) {
+	var n int
+	err := s.pool.QueryRow(ctx, `SELECT count(*) FROM accounts WHERE is_admin`).Scan(&n)
+	return n, err
+}
+
+// ReviewAccount 执行审批/封禁/解封，并写 admin_audit 留痕（同一事务）。
+func (s *Store) ReviewAccount(ctx context.Context, adminID, targetID int64, action, note string) error {
+	status := map[string]string{
+		"approve": "active",
+		"reject":  "rejected",
+		"disable": "disabled",
+		"enable":  "active",
+	}[action]
+	if status == "" {
+		return errors.New("unknown review action: " + action)
+	}
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	tag, err := tx.Exec(ctx, `
+		UPDATE accounts
+		   SET account_status = $1, approved_at = now(), approved_by = $2, updated_at = now()
+		 WHERE id = $3`,
+		status, adminID, targetID)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO admin_audit (admin_id, target_id, action, note)
+		VALUES ($1,$2,$3,$4)`,
+		adminID, targetID, action, note); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+// UpdatePassword 改密并清除首登改密标记。
+func (s *Store) UpdatePassword(ctx context.Context, accountID int64, passwordHash string) error {
+	_, err := s.pool.Exec(ctx, `
+		UPDATE accounts
+		   SET password_hash = $1, must_change_password = FALSE, updated_at = now()
+		 WHERE id = $2`, passwordHash, accountID)
+	return err
+}
+
+// CreateSession 落一条会话（存 token 的 SHA-256）。
+func (s *Store) CreateSession(ctx context.Context, accountID int64, tokenHash []byte, expiresAt time.Time) error {
+	_, err := s.pool.Exec(ctx, `
+		INSERT INTO sessions (account_id, token_hash, expires_at) VALUES ($1,$2,$3)`,
+		accountID, tokenHash, expiresAt)
+	return err
+}
+
+// GetAccountBySession 按 token 摘要取账号；过期视为未找到。同时刷新最近活跃时间。
+func (s *Store) GetAccountBySession(ctx context.Context, tokenHash []byte) (Account, error) {
+	var a Account
+	err := s.pool.QueryRow(ctx, `
+		SELECT `+accountColumns+`
+		  FROM accounts a
+		  JOIN sessions se ON se.account_id = a.id
+		 WHERE se.token_hash = $1 AND se.expires_at > now()`,
+		tokenHash,
+	).Scan(scanAccount(&a)...)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Account{}, ErrNotFound
+	}
+	if err != nil {
+		return Account{}, err
+	}
+	_, _ = s.pool.Exec(ctx, `UPDATE accounts SET last_seen_at = now() WHERE id = $1`, a.ID)
+	return a, nil
+}
+
+// DeleteSession 注销指定会话。
+func (s *Store) DeleteSession(ctx context.Context, tokenHash []byte) error {
+	_, err := s.pool.Exec(ctx, `DELETE FROM sessions WHERE token_hash = $1`, tokenHash)
+	return err
+}
+
+// ListRejectTerms 加载启用的、作用于用户名的 reject 敏感词（返回归一化后的词）。
+func (s *Store) ListRejectTerms(ctx context.Context) ([]string, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT term FROM sensitive_words
+		 WHERE enabled AND rule_type = 'reject' AND scope IN ('username', 'both')`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	terms := make([]string, 0)
+	for rows.Next() {
+		var t string
+		if err := rows.Scan(&t); err != nil {
+			return nil, err
+		}
+		terms = append(terms, t)
+	}
+	return terms, rows.Err()
+}
+
+// SeedAdmin 若尚无管理员则创建一个 active + is_admin + 首登改密 的账号。
+// 返回是否实际创建。密码哈希与手机号密文由调用方（crypto 层）准备好。
+func (s *Store) SeedAdmin(ctx context.Context, p CreateAccountParams) (bool, error) {
+	n, err := s.CountAdmins(ctx)
+	if err != nil {
+		return false, err
+	}
+	if n > 0 {
+		return false, nil
+	}
+	_, err = s.CreateAccount(ctx, p)
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// mapUniqueErr 把 Postgres 唯一约束冲突映射为业务错误。
+func mapUniqueErr(err error) error {
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+		switch pgErr.ConstraintName {
+		case "accounts_username_norm_uq":
+			return ErrUsernameTaken
+		case "accounts_phone_hash_uq":
+			return ErrPhoneTaken
+		}
+	}
+	return err
+}
+
+// scanAccount 返回按 accountColumns 顺序扫描 Account 的指针切片。
+func scanAccount(a *Account) []any {
+	return []any{
+		&a.ID, &a.Username, &a.UsernameNorm, &a.PasswordHash, &a.PhoneCipher, &a.PhoneHash,
+		&a.Nickname, &a.Gender, &a.AvatarObject, &a.Status, &a.IsAdmin, &a.MustChangePassword,
+		&a.ApprovedAt, &a.ApprovedBy, &a.LastSeenAt, &a.CreatedAt, &a.UpdatedAt,
+	}
+}

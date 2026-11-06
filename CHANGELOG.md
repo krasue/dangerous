@@ -2,6 +2,33 @@
 
 > 格式：每个发布版本一节，倒序。版本号真源在 `VERSION`；打 tag 前必须先更新本文件。
 
+## v0.3.0 — 2026-11-07
+
+**性质：实现认证与审批闭环（注册 → 管理员审批 → 登录），账号/会话/敏感词数据落 PostgreSQL。**
+
+### 新增能力
+- **注册**：必填用户名 / 密码 / 微信手机号，性别选填。用户名走六步归一化（NFKC → 去零宽 → 去分隔符 → 大小写折叠；简繁/谐音留待后续），归一化后做敏感词 `reject`（命中即拒绝注册），唯一索引建在归一化值上。
+- **密码**：Argon2id 哈希，参数固化，验证用常数时间比较。
+- **手机号**：`HKDF(KEK, phone)` 派生查重键（HMAC 形态）+ `AES-GCM` 密文存储；KEK 由环境变量注入，换 KEK 需重新加密历史密文。
+- **审批状态机**：`pending → active / rejected`，`admin_audit` 留痕（谁在何时批准/拒绝、理由）。
+- **登录/会话**：成功签发随机 Bearer token，落 `sessions` 表，TTL 可配；`/me` 返回脱敏视图。
+- **管理员**：`/admin/pending`（列表，含手机号脱敏/明文可解密视图）、`/admin/approve`、`/admin/reject`；`SeedAdmin` 仅在库中无管理员时用环境变量注入创建（D21，首登强制改密）。
+- **改密**：`/change-password`，管理员 seed 首登强制改密（`must_change_password`）。
+
+### 数据层
+- 迁移 `0002_auth.sql`：`accounts` 补列（`username_norm`、`phone_cipher`、`phone_hash`、`status`、`is_admin`、`must_change_password` 等）、新增 `sessions`、`sensitive_words`、`admin_audit`。
+- `store/auth.go`：Account 读写、唯一冲突区分、状态流转 + 审计、pending 列表、session 增删查、reject 词加载、`SeedAdmin`。
+
+### 前端
+- 登录 / 注册 / 等待审批 / 首登改密 / 管理员审批面板（Dangerous 暗色 + 白袖章选中态 + 警笛警示条）。
+- 所有外部数据走 `textContent` 写入防 XSS；token 存 `localStorage`，密码不落盘。
+
+### 依赖
+- 新增 `golang.org/x/crypto`（argon2）、`golang.org/x/text`（unicode/norm NFKC），`vendor/` 与 `go.sum` 已锁定，快照可离线编译。
+
+### 回滚目标
+- `releases/PREVIOUS` → v0.2.2 快照（无认证逻辑）。回滚后新表仍在（`0002` 为纯新增，幂等），不影响 v0.2.2 探针运行；数据层不自动降级。
+
 ## v0.2.2 — 2026-11-07
 
 **性质：接入真实 PostgreSQL 17，端到端链路从「无数据库模式」切换为「连库模式」；文档与版本链同步。**

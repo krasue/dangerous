@@ -21,6 +21,14 @@ type Config struct {
 	DBMaxConns int32
 	DBMinConns int32
 	DBTimeout  time.Duration
+
+	// 手机号加密 master KEK（32 字节 hex）。未配置时注册/审批的手机号功能不可用。
+	PhoneKEK string
+	// 初始管理员账号（D21：部署时注入，首登强制改密）。仅在 DB 无管理员时 seed 一次。
+	AdminUsername string
+	AdminPassword string
+	// 会话有效期。
+	SessionTTL time.Duration
 }
 
 // Load 从环境变量读取配置，缺省值适用于本机开发。
@@ -38,6 +46,11 @@ func Load() Config {
 		DBMaxConns: maxConns,
 		DBMinConns: minConns,
 		DBTimeout:  time.Duration(envInt("DANGEROUS_DB_TIMEOUT_MS", 1500, 100, 30000)) * time.Millisecond,
+
+		PhoneKEK:      env("DANGEROUS_PHONE_KEK", ""),
+		AdminUsername: env("DANGEROUS_ADMIN_USERNAME", ""),
+		AdminPassword: env("DANGEROUS_ADMIN_PASSWORD", ""),
+		SessionTTL:    time.Duration(envInt("DANGEROUS_SESSION_TTL_HOURS", 720, 1, 8760)) * time.Hour,
 	}
 }
 

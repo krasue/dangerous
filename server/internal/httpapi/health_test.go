@@ -15,8 +15,12 @@ func get(t *testing.T, h http.Handler, path string) *httptest.ResponseRecorder {
 	return rec
 }
 
+func newTestApp(version string, db DBStateFunc) *App {
+	return &App{Version: version, DBState: db}
+}
+
 func TestHealthzWithoutDatabase(t *testing.T) {
-	rec := get(t, NewRouter("v0.2.0", nil), "/healthz")
+	rec := get(t, NewRouter(newTestApp("v0.2.0", nil)), "/healthz")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("want 200, got %d", rec.Code)
 	}
@@ -36,7 +40,7 @@ func TestHealthzWithoutDatabase(t *testing.T) {
 }
 
 func TestHealthzWithDatabaseUp(t *testing.T) {
-	h := NewRouter("v0.2.0", func(context.Context) string { return "up" })
+	h := NewRouter(newTestApp("v0.2.0", func(context.Context) string { return "up" }))
 	var body healthResponse
 	if err := json.Unmarshal(get(t, h, "/api/healthz").Body.Bytes(), &body); err != nil {
 		t.Fatal(err)
@@ -47,7 +51,7 @@ func TestHealthzWithDatabaseUp(t *testing.T) {
 }
 
 func TestReadyzDegradesOnlyWhenDatabaseDown(t *testing.T) {
-	down := NewRouter("v0.2.0", func(context.Context) string { return "down" })
+	down := NewRouter(newTestApp("v0.2.0", func(context.Context) string { return "down" }))
 	if rec := get(t, down, "/readyz"); rec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("down: want 503, got %d", rec.Code)
 	}
@@ -64,7 +68,7 @@ func TestReadyzDegradesOnlyWhenDatabaseDown(t *testing.T) {
 		t.Fatalf("unexpected body: %+v", body)
 	}
 
-	disabled := NewRouter("v0.2.0", nil)
+	disabled := NewRouter(newTestApp("v0.2.0", nil))
 	if rec := get(t, disabled, "/api/readyz"); rec.Code != http.StatusOK {
 		t.Fatalf("disabled: want 200, got %d", rec.Code)
 	}

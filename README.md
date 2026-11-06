@@ -1,7 +1,7 @@
 # 危险（Dangerous）· 源码仓库
 
 > **本机（Mac）此目录是唯一权威源码副本。** 树莓派与其他服务器都是工作副本 / 部署目标。
-> 建立于 2026-11-07，当前 `v0.2.2`：Go ↔ PostgreSQL 17 ↔ TS 前端的端到端可运行链路（Pi 上已连库），**尚未实现 IM 业务逻辑**。
+> 建立于 2026-11-07，当前 `v0.3.0`：认证与审批闭环（注册 → 管理员审批 → 登录）已落地，Go ↔ PostgreSQL 17 ↔ TS 前端端到端可运行；**IM 消息业务尚未实现**。
 > 树莓派开发机的部署、升级与回滚操作见 **[deploy/PI-DEV.md](deploy/PI-DEV.md)**。
 
 ## 一句话定位
@@ -30,9 +30,12 @@ dangerous-src/
 │   ├── cmd/dangerous-server/    进程入口
 │   └── internal/
 │       ├── config/              环境变量配置（凭据全外置）
-│       ├── httpapi/             /healthz 存活探针 + /readyz 就绪探针
-│       └── store/               pgxpool 连接池 + 版本化迁移框架
-│           └── migrations/      0001_init.sql（唯一权威迁移源）
+│       ├── crypto/              Argon2id 密码 + AES-GCM 手机号 + HKDF 查重键
+│       ├── normalize/           用户名六步归一化
+│       ├── sensitive/           敏感词 reject 匹配器
+│       ├── httpapi/             探针 + 注册/登录/审批/改密接口
+│       └── store/               pgxpool 连接池 + 版本化迁移框架 + 数据访问层
+│           └── migrations/      0001_init.sql / 0002_auth.sql（唯一权威迁移源）
 ├── web/                        TS 前端（Vite）
 │   ├── package.json / tsconfig.json / vite.config.ts
 │   ├── index.html
@@ -63,10 +66,23 @@ go test ./...
 
 # 有 PostgreSQL 17 时（DSN 由本机 600 权限的 env 文件注入，勿写进仓库）
 # export DANGEROUS_DB_DSN='postgres://<user>:<password>@127.0.0.1:5432/dangerous?sslmode=disable'
-# 启动时自动执行 0001_init.sql 迁移
+# export DANGEROUS_PHONE_KEK=$(openssl rand -hex 32)   # 手机号加密主密钥，务必固定备份
+# export DANGEROUS_ADMIN_USERNAME=admin                 # 初始管理员，仅库中无管理员时 seed 一次
+# export DANGEROUS_ADMIN_PASSWORD='<初始口令>'           # 首登强制改密
+# 启动时自动执行迁移（0001_init.sql + 0002_auth.sql）
 
 curl -s http://127.0.0.1:8081/healthz   # status / version / database / time
 curl -s http://127.0.0.1:8081/readyz    # DB down 时返回 503
+
+# 认证与审批接口（详见方案文档与后端 httpapi 层）
+# POST /api/v1/auth/register  注册（用户名归一化 + 敏感词 reject + Argon2id + AES-GCM 手机号）
+# POST /api/v1/auth/login     登录（Bearer token）
+# GET  /api/v1/auth/me        当前账号脱敏视图
+# POST /api/v1/auth/logout    登出
+# POST /api/v1/auth/change-password  改密（管理员 seed 首登强制）
+# GET  /api/v1/admin/pending  待审批列表（管理员）
+# POST /api/v1/admin/approve  批准
+# POST /api/v1/admin/reject   拒绝
 
 # 前端（需 Node 22+）
 cd web

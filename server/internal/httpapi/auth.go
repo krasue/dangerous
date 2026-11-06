@@ -1,0 +1,281 @@
+package httpapi
+
+import (
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/qclaw/dangerous/internal/crypto"
+	"github.com/qclaw/dangerous/internal/normalize"
+	"github.com/qclaw/dangerous/internal/sensitive"
+	"github.com/qclaw/dangerous/internal/store"
+)
+
+type registerRequest struct {
+	Username string `json:"username"`
+	Password string `json:"password"`
+	Phone    string `json:"phone"`
+	Nickname string `json:"nickname"`
+	Gender   *int16 `json:"gender"`
+}
+
+type registerResponse struct {
+	ID       int64  `json:"id"`
+	Username string `json:"username"`
+	Status   string `json:"status"`
+}
+
+// handleRegister 处理注册：归一化 + 敏感词 reject + 密码哈希 + 手机号加密，落库为 pending。
+func (app *App) handleRegister(w http.ResponseWriter, r *http.Request) {
+	var req registerRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	req.Username = strings.TrimSpace(req.Username)
+
+	// 基础校验（在归一化之前先挡明显非法输入）。
+	if len(req.Username) < 1 || len([]rune(req.Username)) > 32 {
+		writeError(w, http.StatusUnprocessableEntity, "invalid_username", "用户名长度需在 1–32 个字符之间")
+		return
+	}
+	if len(req.Password) < 8 {
+		writeError(w, http.StatusUnprocessableEntity, "weak_password", "密码至少 8 位")
+		return
+	}
+	if !validPhone(req.Phone) {
+		writeError(w, http.StatusUnprocessableEntity, "invalid_phone", "手机号格式不正确")
+		return
+	}
+	if req.Gender != nil && (*req.Gender < 0 || *req.Gender > 2) {
+		writeError(w, http.StatusUnprocessableEntity, "invalid_gender", "性别取值非法")
+		return
+	}
+
+	// 归一化（R15：校验与唯一索引都建在归一化值上）。
+	norm := normalize.Username(req.Username)
+	if norm == "" {
+		writeError(w, http.StatusUnprocessableEntity, "invalid_username", "用户名不能只含符号或空白")
+		return
+	}
+
+	if app.Store == nil {
+		writeError(w, http.StatusServiceUnavailable, "db_unavailable", "数据库未配置")
+		return
+	}
+	if app.Phone == nil {
+		writeError(w, http.StatusServiceUnavailable, "kek_missing", "手机号密钥未配置，无法注册")
+		return
+	}
+
+	// 敏感词 reject（服务端权威校验，第二道关口；客户端提示为第一道）。
+	terms, err := app.Store.ListRejectTerms(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal", "服务端错误")
+		return
+	}
+	normalizedTerms := make([]string, 0, len(terms))
+	for _, t := range terms {
+		if n := normalize.Username(t); n != "" {
+			normalizedTerms = append(normalizedTerms, n)
+		}
+	}
+	if hit, _ := sensitive.New(normalizedTerms).Hit(norm); hit {
+		writeError(w, http.StatusUnprocessableEntity, "sensitive_word", "用户名包含敏感词，请更换")
+		return
+	}
+
+	// 密码哈希 + 手机号加密/查重。
+	hash, err := crypto.HashPassword(req.Password)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal", "服务端错误")
+		return
+	}
+	phoneCipher, err := app.Phone.Encrypt(req.Phone)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal", "服务端错误")
+		return
+	}
+	phoneHash := app.Phone.LookupHash(req.Phone)
+
+	a, err := app.Store.CreateAccount(r.Context(), store.CreateAccountParams{
+		Username:     req.Username,
+		UsernameNorm: norm,
+		PasswordHash: hash,
+		PhoneCipher:  phoneCipher,
+		PhoneHash:    phoneHash,
+		Nickname:     strings.TrimSpace(req.Nickname),
+		Gender:       req.Gender,
+		Status:       "pending",
+	})
+	if err != nil {
+		switch {
+		case errors.Is(err, store.ErrUsernameTaken):
+			writeError(w, http.StatusConflict, "username_taken", "该用户名已被占用")
+		case errors.Is(err, store.ErrPhoneTaken):
+			// R15/§4.3：手机号是否已注册不可被探测，统一模糊文案。
+			writeError(w, http.StatusConflict, "registration_failed", "注册失败，请检查提交的信息")
+		default:
+			writeError(w, http.StatusInternalServerError, "internal", "服务端错误")
+		}
+		return
+	}
+
+	writeJSON(w, http.StatusCreated, registerResponse{ID: a.ID, Username: a.Username, Status: a.Status})
+}
+
+type loginRequest struct {
+	Username string `json:"username"`
+	Password string `json:"password"`
+}
+
+type loginResponse struct {
+	Token              string      `json:"token"`
+	Account            accountView `json:"account"`
+	MustChangePassword bool        `json:"must_change_password"`
+}
+
+// handleLogin 校验凭据后按账号状态分流：active 发 token，其余状态返回对应 code。
+func (app *App) handleLogin(w http.ResponseWriter, r *http.Request) {
+	var req loginRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	if app.Store == nil {
+		writeError(w, http.StatusServiceUnavailable, "db_unavailable", "数据库未配置")
+		return
+	}
+
+	norm := normalize.Username(strings.TrimSpace(req.Username))
+	a, err := app.Store.GetAccountByUsernameNorm(r.Context(), norm)
+	if err != nil || a.ID == 0 {
+		// 统一文案防用户名枚举。
+		writeError(w, http.StatusUnauthorized, "bad_credentials", "用户名或密码错误")
+		return
+	}
+	ok, err := crypto.VerifyPassword(req.Password, a.PasswordHash)
+	if err != nil || !ok {
+		writeError(w, http.StatusUnauthorized, "bad_credentials", "用户名或密码错误")
+		return
+	}
+
+	switch a.Status {
+	case "pending":
+		writeError(w, http.StatusForbidden, "pending", "账号等待管理员批准")
+		return
+	case "rejected":
+		writeError(w, http.StatusForbidden, "rejected", "申请未通过")
+		return
+	case "disabled":
+		writeError(w, http.StatusForbidden, "disabled", "账号已被封禁")
+		return
+	case "active":
+		// 正常登录。
+	default:
+		writeError(w, http.StatusForbidden, "unknown_status", "账号状态异常")
+		return
+	}
+
+	token, hash, err := newToken()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal", "服务端错误")
+		return
+	}
+	ttl := app.SessionTTL
+	if ttl <= 0 {
+		ttl = 30 * 24 * time.Hour
+	}
+	if err := app.Store.CreateSession(r.Context(), a.ID, hash, time.Now().Add(ttl)); err != nil {
+		writeError(w, http.StatusInternalServerError, "internal", "服务端错误")
+		return
+	}
+	writeJSON(w, http.StatusOK, loginResponse{
+		Token:              token,
+		Account:            viewAccount(a),
+		MustChangePassword: a.MustChangePassword,
+	})
+}
+
+// handleLogout 注销当前会话。
+func (app *App) handleLogout(w http.ResponseWriter, r *http.Request, _ store.Account) {
+	token := bearerToken(r)
+	sum := sha256.Sum256([]byte(token))
+	if err := app.Store.DeleteSession(r.Context(), sum[:]); err != nil {
+		writeError(w, http.StatusInternalServerError, "internal", "服务端错误")
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+type changePasswordRequest struct {
+	OldPassword string `json:"old_password"`
+	NewPassword string `json:"new_password"`
+}
+
+// handleChangePassword 校验旧密码后更新，并清除首登改密标记。
+func (app *App) handleChangePassword(w http.ResponseWriter, r *http.Request, a store.Account) {
+	var req changePasswordRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	if len(req.NewPassword) < 8 {
+		writeError(w, http.StatusUnprocessableEntity, "weak_password", "密码至少 8 位")
+		return
+	}
+	ok, err := crypto.VerifyPassword(req.OldPassword, a.PasswordHash)
+	if err != nil || !ok {
+		writeError(w, http.StatusUnauthorized, "bad_credentials", "旧密码错误")
+		return
+	}
+	hash, err := crypto.HashPassword(req.NewPassword)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal", "服务端错误")
+		return
+	}
+	if err := app.Store.UpdatePassword(r.Context(), a.ID, hash); err != nil {
+		writeError(w, http.StatusInternalServerError, "internal", "服务端错误")
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// meResponse 是 /me 的响应，额外携带首登改密标记。
+type meResponse struct {
+	accountView
+	MustChangePassword bool `json:"must_change_password"`
+}
+
+// handleMe 返回当前登录账号的脱敏视图与首登改密标记。
+func (app *App) handleMe(w http.ResponseWriter, r *http.Request, a store.Account) {
+	writeJSON(w, http.StatusOK, meResponse{
+		accountView:        viewAccount(a),
+		MustChangePassword: a.MustChangePassword,
+	})
+}
+
+// newToken 生成 32 字节随机 token（hex），并返回其 SHA-256 摘要用于落库。
+func newToken() (string, []byte, error) {
+	b := make([]byte, 32)
+	if _, err := rand.Read(b); err != nil {
+		return "", nil, err
+	}
+	token := hex.EncodeToString(b)
+	sum := sha256.Sum256([]byte(token))
+	return token, sum[:], nil
+}
+
+// validPhone 校验中国大陆手机号：11 位、1 开头、全数字。
+func validPhone(phone string) bool {
+	if len(phone) != 11 || phone[0] != '1' {
+		return false
+	}
+	for _, c := range phone {
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	return true
+}

@@ -41,7 +41,7 @@ export default function Login() {
       <div className="auth-card">
         <div className="armband" aria-hidden="true" />
         <h1>危险</h1>
-        <p className="sub">Dangerous · v0.5.0</p>
+        <p className="sub">Dangerous · v0.5.1</p>
         {error && <div className="banner" data-kind="error">{error}</div>}
         <form className="form" onSubmit={onSubmit}>
           <label className="field">用户名

@@ -2,6 +2,20 @@
 
 > 格式：每个发布版本一节，倒序。版本号真源在 `VERSION`；打 tag 前必须先更新本文件。
 
+## v0.5.1 — 2026-11-07
+
+**性质：修复 v0.5.0 主界面布局 bug（底部 Tab 误排到右侧）。**
+
+### 修复
+- `styles.css`：`.app-shell` 默认 `flex-direction: column`（手机纵向：内容在上、底部 Tab 在下）；电脑端（≥1200px）才切 `flex-direction: row`（左侧竖条 + 右侧内容）。
+- 底部 Tab 文字 `white-space: nowrap` 防换行。
+
+### 验证
+- `npm run build` ✅。
+
+### 回滚目标
+- `releases/PREVIOUS` → v0.5.0 快照。
+
 ## v0.5.0 — 2026-11-07
 
 **性质：前端重构为 React + 仿微信四 Tab 界面（登录后从简陋主页升级为微信形态）。**

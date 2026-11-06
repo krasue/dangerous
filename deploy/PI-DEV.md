@@ -14,7 +14,10 @@
 | PATH | `~/.profile` 原有 `$HOME/.local/bin` 规则 |
 | npm 源 | `~/.npmrc` → `https://registry.npmmirror.com` |
 | Go 依赖 | 快照自带 `server/vendor/`，`go build -mod=vendor` **无需外网** |
-| PostgreSQL | 17.11（南京大学 trixie 源），`listen_addresses=localhost`，5432 禁止穿透 |
+| PostgreSQL | 17.11（南京大学 trixie 源）可装；系统级安装需 sudo 授权。**未装前服务以无数据库模式运行**（`database=disabled`） |
+
+> 🔴 `DANGEROUS_VERSION` 由**部署配置**（`server.env`）注入，不随二进制走。
+> 因此升级 / 回滚切软链时，**必须同步改 `server.env` 里的这一行**，否则 `/healthz` 会报旧版本号，回滚验收失真。
 
 ## 2. 目录约定
 
@@ -63,13 +66,15 @@ curl -fsS http://127.0.0.1:8081/healthz
 1. 本机改代码 → 更新 `VERSION` / `CHANGELOG.md` → commit → `./deploy/make-release.sh vX.Y.Z`
 2. `./deploy/verify-release.sh` 校验，`./deploy/verify-release.sh "$(cat releases/PREVIOUS)"` 确认上一版完好
 3. `./deploy/sync-to-server.sh pi /home/<DEPLOY_USER>/dangerous/releases/<新SNAP>`（**不带 `--delete`**，旧快照保留）
-4. Pi 上编译新快照、`ln -sfn <新SNAP> ~/dangerous/current`、`systemctl --user restart dangerous`
+4. Pi 上编译新快照、`ln -sfn <新SNAP> ~/dangerous/current`、
+   **同步改 `~/.config/dangerous/server.env` 的 `DANGEROUS_VERSION`**、`systemctl --user restart dangerous`
 5. `curl /healthz` 的 `version` 必须等于新版本号，才算升级验收通过
 
 ## 5. 回滚到前一版
 
 ```bash
 ln -sfn ~/dangerous/releases/<上一版SNAP> ~/dangerous/current
+# 同步把 server.env 的 DANGEROUS_VERSION 改回上一版
 systemctl --user restart dangerous
 curl -fsS http://127.0.0.1:8081/healthz   # version 应回到上一版
 ```

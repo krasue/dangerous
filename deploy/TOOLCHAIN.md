@@ -28,7 +28,7 @@
 
 `node_modules/`、`web/dist/`、`server/bin/` 不入库，目标机自行生成。
 
-## 已验证的构建命令（v0.3.0）
+## 已验证的构建命令（v0.3.1）
 
 ```bash
 # 后端（Go 1.26+）
@@ -52,7 +52,7 @@ npm run build
 
 ```bash
 # 无数据库模式（未设 DANGEROUS_DB_DSN）
-DANGEROUS_VERSION=v0.3.0 ./bin/dangerous-server
+DANGEROUS_VERSION=v0.3.1 ./bin/dangerous-server
 curl -s http://127.0.0.1:8081/healthz      # status=ok, database=disabled
 curl -s http://127.0.0.1:8081/readyz       # 200
 

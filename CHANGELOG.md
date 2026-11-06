@@ -2,6 +2,22 @@
 
 > 格式：每个发布版本一节，倒序。版本号真源在 `VERSION`；打 tag 前必须先更新本文件。
 
+## v0.3.1 — 2026-11-07
+
+**性质：修复 session 鉴权的 JOIN 列歧义 bug（登录成功但带 token 调接口仍 401）。**
+
+### 修复
+- `store.GetAccountBySession` 用 `accountColumns`（无表前缀）做 `accounts JOIN sessions`，两表同名的 `id`、`created_at` 触发 Postgres「column reference is ambiguous」，查询报错 → 被当成「认证无效/已过期」返回 401。
+- 新增 `accountColumnsAliased(alias)` 生成带 `a.` 前缀的列清单，JOIN 查询改用它；单表查询保持 `accountColumns` 不变。
+- 补 `store/auth_test.go`：校验别名清单与原始清单列数/顺序一致、每列带前缀，防两处失同步回归。
+- 该 bug 只有连真实库才暴露（store 层此前无集成测试、单测无 DB 覆盖不到），由端到端冒烟捕获。
+
+### 验证
+- `go build/test/vet` ✅；`/me`、`/admin/pending` 带 token 调用恢复 200。
+
+### 回滚目标
+- `releases/PREVIOUS` → v0.3.0 快照（含此 bug；数据模型一致，仅代码层修复）。
+
 ## v0.3.0 — 2026-11-07
 
 **性质：实现认证与审批闭环（注册 → 管理员审批 → 登录），账号/会话/敏感词数据落 PostgreSQL。**

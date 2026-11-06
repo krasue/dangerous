@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -40,6 +41,17 @@ type Account struct {
 const accountColumns = `id, username, username_norm, password_hash, phone_cipher, phone_hash,
 	nickname, gender, avatar_object, account_status, is_admin, must_change_password,
 	approved_at, approved_by, last_seen_at, created_at, updated_at`
+
+// accountColumnsAliased 生成带表别名的列清单，供 JOIN 查询使用。
+// 避免 accounts 与 sessions 同名的 id / created_at 触发「列引用歧义」。
+func accountColumnsAliased(alias string) string {
+	fields := strings.Fields(accountColumns)
+	parts := make([]string, 0, len(fields))
+	for _, f := range fields {
+		parts = append(parts, alias+"."+strings.TrimSuffix(f, ","))
+	}
+	return strings.Join(parts, ", ")
+}
 
 // CreateAccountParams 是创建账号的入参。
 type CreateAccountParams struct {
@@ -189,7 +201,7 @@ func (s *Store) CreateSession(ctx context.Context, accountID int64, tokenHash []
 func (s *Store) GetAccountBySession(ctx context.Context, tokenHash []byte) (Account, error) {
 	var a Account
 	err := s.pool.QueryRow(ctx, `
-		SELECT `+accountColumns+`
+		SELECT `+accountColumnsAliased("a")+`
 		  FROM accounts a
 		  JOIN sessions se ON se.account_id = a.id
 		 WHERE se.token_hash = $1 AND se.expires_at > now()`,

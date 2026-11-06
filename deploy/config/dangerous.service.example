@@ -1,0 +1,40 @@
+# 危险（Dangerous）后端 systemd 单元模板
+# 部署到 /etc/systemd/system/dangerous.service，然后：
+#   sudo systemctl daemon-reload && sudo systemctl enable --now dangerous
+#
+# 🔴 使用专用系统用户，避免 cpolar 官方单元那种 `User=nobody` 告警。
+#    首次部署先建账号：sudo useradd --system --shell /usr/sbin/nologin dangerous
+
+[Unit]
+Description=Dangerous IM backend
+Documentation=file:///opt/dangerous/current/README.md
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=dangerous
+Group=dangerous
+WorkingDirectory=/opt/dangerous/current
+EnvironmentFile=/etc/dangerous/server.env
+ExecStart=/opt/dangerous/current/bin/dangerous-server
+Restart=on-failure
+RestartSec=5
+
+# 最小权限
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+ReadWritePaths=/var/lib/dangerous
+
+# 日志走 journald，不在磁盘另存可能含敏感信息的明文日志
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=dangerous
+
+[Install]
+WantedBy=multi-user.target

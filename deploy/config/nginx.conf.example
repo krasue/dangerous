@@ -1,0 +1,38 @@
+# 危险（Dangerous）反向代理模板
+#
+# ⚠️ 这是给「以后部署的其他服务器」用的示例，不要直接覆盖开发机上
+#    现有的 127.0.0.1:8080 占位页配置（/etc/nginx/sites-available/danger-placeholder）。
+# 部署时按目标机的域名/证书/路径调整，放在 /etc/nginx/sites-available/dangerous。
+
+server {
+    # 开发机上保持回环监听，公网入口由 cpolar + HTTP Basic 承担。
+    # 目标机若直接对外，改为 listen 443 ssl 并配置证书。
+    listen 127.0.0.1:8080;
+    server_name _;
+
+    client_max_body_size 12m;   # 图片/头像密文，按 v1.2 图片上限调整
+
+    location /api/ {
+        proxy_pass http://127.0.0.1:8081;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 60s;
+    }
+
+    location /healthz {
+        proxy_pass http://127.0.0.1:8081/healthz;
+        access_log off;
+    }
+
+    # 前端静态产物；current 为软链，回滚只改链接（见 ROLLBACK.md 路径 B）
+    location / {
+        root /opt/dangerous/current/web/dist;
+        try_files $uri $uri/ /index.html;
+    }
+
+    add_header X-Content-Type-Options nosniff always;
+    add_header Referrer-Policy no-referrer always;
+}

@@ -1,0 +1,27 @@
+# ── 构建产物 / 依赖 ───────────────────────────────────────────
+server/bin/
+server/dangerous-server
+web/node_modules/
+web/dist/
+web/.vite/
+*.log
+
+# ── 凭据与本机配置（🔴 严禁入库）────────────────────────────────
+.env
+.env.*
+deploy/config/*.env
+deploy/config/server.env
+*.pem
+*.key
+*.p12
+!deploy/config/*.example
+
+# ── 版本快照（由 git tag 可重建，不进仓库）──────────────────────
+# releases/ 保留在本机，供整体拷贝到其他服务器部署。
+releases/
+
+# ── 编辑器 / 系统 ──────────────────────────────────────────────
+.DS_Store
+.idea/
+.vscode/*
+!.vscode/extensions.json

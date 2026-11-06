@@ -50,7 +50,7 @@ func Load() Config {
 		PhoneKEK:      env("DANGEROUS_PHONE_KEK", ""),
 		AdminUsername: env("DANGEROUS_ADMIN_USERNAME", ""),
 		AdminPassword: env("DANGEROUS_ADMIN_PASSWORD", ""),
-		SessionTTL:    time.Duration(envInt("DANGEROUS_SESSION_TTL_HOURS", 720, 1, 8760)) * time.Hour,
+		SessionTTL:    time.Duration(envInt("DANGEROUS_SESSION_TTL_HOURS", 8760, 1, 8760)) * time.Hour,
 	}
 }
 

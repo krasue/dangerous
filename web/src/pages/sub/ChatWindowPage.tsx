@@ -15,6 +15,7 @@ import SubPage from '../SubPage';
 import { Avatar } from '../../components/Avatar';
 import { ImageMessage } from '../../components/ImageMessage';
 import { CHAT_IMAGE_OPTIONS, compressImage, uploadImage } from '../../upload';
+import { newId } from '../../uuid';
 import type { MessageView } from '../../types';
 import type { OpenChatParams } from '../../realtime';
 
@@ -210,7 +211,7 @@ export default function ChatWindowPage() {
   async function sendText(retry = false) {
     const t = text.trim();
     if (!t || busy) return;
-    const clientMsgId = retry && pendingIdRef.current ? pendingIdRef.current : crypto.randomUUID();
+    const clientMsgId = retry && pendingIdRef.current ? pendingIdRef.current : newId();
     pendingIdRef.current = clientMsgId;
     setBusy(true);
     setError('');

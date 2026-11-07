@@ -233,7 +233,7 @@ input:focus-visible, select:focus-visible {
   font-size: 14px; color: var(--text); text-align: left;
 }
 .dropdown button:hover { background: var(--panel-2); }
-.mask { position: fixed; inset: 0; z-index: 30; background: transparent; }
+.mask { position: fixed; top: 0; right: 0; bottom: 0; left: 0; inset: 0; z-index: 30; background: transparent; }
 
 /* ── 内容区 ──────────────────────────────────────────── */
 .content {
@@ -393,7 +393,7 @@ input:focus-visible, select:focus-visible {
   margin-bottom: 12px;
 }
 /* 整行命中区在底层；二维码按钮是行内独立的第二个入口，故单独恢复 pointer-events。 */
-.me-head-hit { position: absolute; inset: 0; width: 100%; z-index: 0; }
+.me-head-hit { position: absolute; top: 0; right: 0; bottom: 0; left: 0; inset: 0; width: 100%; z-index: 0; }
 .me-head-hit:active { background: var(--line); }
 .me-head-content {
   position: relative; z-index: 1;
@@ -789,13 +789,13 @@ select.profile-input { text-align-last: right; }
 .img-msg--local { position: relative; }
 .img-msg--local img { opacity: 0.86; }
 .img-upload-mask {
-  position: absolute; inset: 0; display: grid; place-items: center;
+  position: absolute; top: 0; right: 0; bottom: 0; left: 0; inset: 0; display: grid; place-items: center;
   background: rgba(0, 0, 0, 0.34); color: #fff; font-size: 15px; font-weight: 600;
   letter-spacing: 0.5px; pointer-events: none;
 }
 .img-msg--failed img { opacity: 0.5; }
 .img-retry {
-  position: absolute; inset: 0; display: grid; place-items: center; padding: 8px;
+  position: absolute; top: 0; right: 0; bottom: 0; left: 0; inset: 0; display: grid; place-items: center; padding: 8px;
   background: rgba(0, 0, 0, 0.46); color: #fff; font-size: 13px; line-height: 1.4;
   text-align: center;
 }
@@ -885,7 +885,7 @@ select.profile-input { text-align-last: right; }
 .toggle.on .knob { transform: translateX(20px); }
 
 /* ── 通用确认弹窗 ───────────────────────────────────── */
-.dialog-mask { position: fixed; inset: 0; z-index: 80; background: var(--mask); display: grid; place-items: center; padding: 24px; }
+.dialog-mask { position: fixed; top: 0; right: 0; bottom: 0; left: 0; inset: 0; z-index: 80; background: var(--mask); display: grid; place-items: center; padding: 24px; }
 .dialog { width: min(360px, 100%); background: var(--panel); border-radius: 12px; padding: 20px 18px 16px; box-shadow: 0 8px 40px rgba(0, 0, 0, 0.2); }
 .dialog-title { font-size: 17px; font-weight: 600; margin-bottom: 8px; }
 .dialog-msg { font-size: 14px; color: var(--text-2); line-height: 1.6; margin-bottom: 16px; }

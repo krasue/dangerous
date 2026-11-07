@@ -12,6 +12,7 @@ import {
 } from 'react';
 import type { ReactNode } from 'react';
 import { api, getDeviceKey } from './api';
+import { newId } from './uuid';
 import { useAuth } from './auth';
 import { connectWs } from './ws';
 import type { WsFrame, WsHandle, WsState, SyncBatchData, NoticeData } from './ws';
@@ -465,7 +466,7 @@ export default function RealtimeProvider({ children }: { children: ReactNode }) 
 
   async function sendText(params: SendTextParams): Promise<void> {
     const body: Record<string, unknown> = {
-      client_msg_id: params.client_msg_id ?? crypto.randomUUID(),
+      client_msg_id: params.client_msg_id ?? newId(),
       conversation_type: params.conversation_type,
       kind: 'text',
       text: params.text,
@@ -479,7 +480,7 @@ export default function RealtimeProvider({ children }: { children: ReactNode }) 
 
   async function sendImage(params: SendImageParams): Promise<void> {
     const body: Record<string, unknown> = {
-      client_msg_id: crypto.randomUUID(),
+      client_msg_id: newId(),
       conversation_type: params.conversation_type,
       kind: 'image',
       blob_id: params.blob_id,

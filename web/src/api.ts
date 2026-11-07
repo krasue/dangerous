@@ -1,6 +1,8 @@
 // API 封装：同源 /api/v1 请求，token 从 localStorage 读取，统一错误抛出。
 // 所有外部数据由调用方走 React 文本渲染，天然防 XSS；密码不落 localStorage。
 
+import { newId } from './uuid';
+
 interface ApiErrorBody {
   error?: { code?: string; message?: string };
 }
@@ -130,15 +132,19 @@ export async function getWsTicket(): Promise<WsTicket> {
  * 客户端稳定的设备标识：首次生成一次并持久化（localStorage）。
  * 作为 WS 的 device_id，以及发送消息可选的 device_key（抑制本设备 REST 回声）。
  * 隐私模式不可用时退化为每次启动的临时串（仅影响多设备去重精度，不阻塞功能）。
+ *
+ * v0.9.4：不再直接调用 crypto.randomUUID —— 旧版 iOS / 微信 X5 / 老安卓 WebView
+ * 没有这个方法，抛「crypto.randomUUID is not a function」会连带打挂发送流程。
+ * 统一走 newId() 的三级降级。
  */
 export function getDeviceKey(): string {
   try {
     const existing = localStorage.getItem(DEVICE_KEY);
     if (existing) return existing;
-    const key = crypto.randomUUID();
+    const key = newId();
     localStorage.setItem(DEVICE_KEY, key);
     return key;
   } catch {
-    return crypto.randomUUID();
+    return newId();
   }
 }

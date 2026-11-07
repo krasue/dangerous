@@ -171,7 +171,9 @@ function MainShell() {
     setStack((s) => s.slice(0, -1));
   }
 
-  const current = stack.at(-1) ?? null;
+  // 不用 Array.prototype.at 取末元素：它要 iOS 15.4 / Chrome 92 才有，
+  // 老内核会直接抛 TypeError，整页白屏。
+  const current = stack.length > 0 ? stack[stack.length - 1] : null;
   const nav: SubNav = { push: pushSub, pop: popSub, current };
 
   // 「+」菜单：只保留真正不同的两件事。此前「发起群聊」和「建房」两个入口指向同一页面，

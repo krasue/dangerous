@@ -2,6 +2,32 @@
 
 > 格式：每个发布版本一节，倒序。版本号真源在 `VERSION`；打 tag 前必须先更新本文件。
 
+## v0.9.4 — 2026-11-08
+
+**性质：手机浏览器兼容性修复（发送功能全挂）。** 用户反馈：某手机浏览器能输入，但「按发送没反应，发图片也发不出去」，控制台报 `crypto.randomUUID is not a function`。
+
+> 根因先说：`crypto.randomUUID()` 只在「安全上下文 + 较新内核」存在（Safari/iOS 需 15.4+，Chromium 需 92+）。微信 X5、旧安卓 WebView、iOS 14 及以下都拿不到这个方法。而发送文本、发送图片都要先生成 `client_msg_id`（服务端用它做幂等去重），于是**一处缺失，整个发送链路一起失效**——按钮点了没反应，连错误提示都不会出现，因为异常在 `try` 之前就抛了。
+>
+> 这类问题在本机 Chrome 上永远复现不出来：Chrome 一直有 randomUUID。
+
+### 1. client_msg_id 改为三级降级
+
+- 新增 `web/src/uuid.ts`：`newId()` 按 原生 `randomUUID` → `crypto.getRandomValues` 手搓 UUID v4 → 时间戳+随机数 依次降级，**任何一级可用即可，永不抛错**。
+- 替换 5 处直接调用：`api.ts` 的 `getDeviceKey()`（设备标识）、`realtime.tsx` 的 `sendText` / `sendImage`、`ChatWindowPage` 的发消息 ID。
+- 服务端只校验「非空且 ≤128 字符」，不要求 RFC 4122 格式，所以降级不影响幂等语义。
+
+### 2. 其他同代 API 一并清理
+
+- `MainLayout` 的 `stack.at(-1)` → `stack[stack.length - 1]`：`Array.prototype.at` 同样需要 iOS 15.4 / Chrome 92，缺失时会在渲染阶段抛 TypeError，整页白屏。
+- `vite build.target` 由默认 `modules`（≈ES2020）降到 **es2017**：可选链、空值合并等语法在老 X5 内核是硬错误，会被转译掉（esbuild 只转语法，不 polyfill 内置方法，所以 api 仍须自己兜底）。
+- CSS `inset: 0` 补 `top/right/bottom/left` 四边回退：`inset` 简写需 iOS 14.5 / Chrome 87，缺失会让遮罩层塌成内容尺寸、点不到。
+
+### 3. 测试
+
+- 新增 `httpapi/browser_compat_test.go`：扫描 `web/src` 禁止 `crypto.randomUUID(` / `.at(-1)` / `structuredClone(` / `Object.hasOwn(` / `.replaceAll(` / `AbortSignal.timeout` 直接出现（`uuid.ts` 白名单）；断言 `uuid.ts` 三级降级齐全、`vite.config.ts` 的 target 为 es2017、CSS inset 回退数量对齐。
+- 同步更新两处既有源码契约断言（`me-head-hit` 样式、MainLayout 页面栈）。
+- 用真实 Chromium 做兼容自检：分别模拟「原生有 randomUUID」「只有 getRandomValues（≈iOS 14 / 微信 X5）」「连 crypto 都没有」三种环境，`newId()` 三次调用均唯一且形状正确。
+
 ## v0.9.3 — 2026-11-07
 
 **性质：注册门槛重做（手机号选填 + 可重复 + 申请留言）。** 用户反馈「我注册，显示注册失败」，随后拍板：手机号重复也能注册、手机号不做必选、加一个注册申请留言（提示词「告诉管理员你是谁」），目的是让管理员知道申请人是谁。

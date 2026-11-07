@@ -30,5 +30,11 @@ export default defineConfig({
   build: {
     outDir: 'dist',
     sourcemap: true,
+    // v0.9.4：把语法降级到 ES2017。默认的 'modules'（≈ES2020）会保留可选链、
+    // 空值合并等新语法，iOS 13 以下与老版微信 X5 内核直接语法报错 → 白屏。
+    // 注意 esbuild 只转语法、不 polyfill 内置方法：Array.prototype.at、
+    // crypto.randomUUID 这类仍需业务代码自己兜底（见 src/uuid.ts、MainLayout）。
+    target: 'es2017',
+    cssTarget: 'chrome61',
   },
 });

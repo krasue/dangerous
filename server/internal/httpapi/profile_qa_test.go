@@ -727,7 +727,8 @@ func TestQAMeTabHasNoDeadButtonsAndLayoutContract(t *testing.T) {
 	if !strings.Contains(css, ".me-qr-btn {") || !strings.Contains(css, "pointer-events: auto;") {
 		t.Error("二维码按钮未恢复 pointer-events，可能被整行命中区吞掉")
 	}
-	if !strings.Contains(css, ".me-head-hit { position: absolute; inset: 0;") {
+	// v0.9.4：inset 简写需 iOS 14.5 / Chrome 87，故同时写四边回退。
+	if !strings.Contains(css, ".me-head-hit { position: absolute;") || !strings.Contains(css, "inset: 0;") {
 		t.Error("整行命中区样式缺失")
 	}
 
@@ -736,7 +737,8 @@ func TestQAMeTabHasNoDeadButtonsAndLayoutContract(t *testing.T) {
 		"const [stack, setStack] = useState<SubPageStackItem[]>([])",
 		"function pushSub(key: SubPageKey, params?: Record<string, string>)",
 		"function popSub()",
-		"const current = stack.at(-1) ?? null;",
+		// v0.9.4：Array.prototype.at 需 iOS 15.4 / Chrome 92，改写为下标访问。
+		"const current = stack.length > 0 ? stack[stack.length - 1] : null;",
 		"renderSub(current.key, popSub)",
 		// v0.8.4：宽屏（≥1024px）改为「导航 + 列表 + 详情」三栏，侧栏必须与二级页并存，
 		// 故侧栏条件由 `!current` 放宽为 `!current || wide`。

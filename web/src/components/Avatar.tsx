@@ -132,6 +132,11 @@ export function Avatar({ objectKey, name, size, className }: AvatarProps) {
           onLoad={(e) => {
             e.currentTarget.dataset.loaded = '1';
           }}
+          onError={() => {
+            // blob 不可解码 / objectURL 在加载完成前被 LRU 淘汰：退回文字首字母，
+            // 否则配着 .avatar-img{opacity:0} 会永久只剩灰底。
+            setUrl(null);
+          }}
         />
       ) : (
         initial

@@ -720,11 +720,27 @@ func TestQAMeTabHasNoDeadButtonsAndLayoutContract(t *testing.T) {
 		"function popSub()",
 		"const current = stack.at(-1) ?? null;",
 		"renderSub(current.key, popSub)",
-		"{!current && (",
+		// v0.8.4：宽屏（≥1024px）改为「导航 + 列表 + 详情」三栏，侧栏必须与二级页并存，
+		// 故侧栏条件由 `!current` 放宽为 `!current || wide`。
+		"{(!current || wide) && (",
+		// 底部 Tab 栏仍只在「无二级页且窄屏」时出现，宽屏交给左侧竖导航。
+		"{!current && !wide && (",
 	} {
 		if !strings.Contains(layout, need) {
 			t.Errorf("MainLayout 缺少页面栈契约 %q", need)
 		}
+	}
+	// v0.8.4 宽屏布局锚点：≥1024px 必须有左侧竖导航，否则「底栏已隐藏 + 侧栏未显示」= 无法切 Tab。
+	if !strings.Contains(layout, `<aside className="side-nav">`) {
+		t.Error("MainLayout 缺少左侧竖导航 <aside className=\"side-nav\">，≥1024px 将没有 Tab 入口")
+	}
+	// v0.8.4 聊天页锚点：flush 模式消除「.sub-inner 与 .msg-list 各自滚动」的双层滚动。
+	subPage := qaReadRepoFile(t, filepath.Join("web", "src", "pages", "SubPage.tsx"))
+	if !strings.Contains(subPage, "sub-page--flush") {
+		t.Error("SubPage 缺少 flush 模式（sub-page--flush 类名）")
+	}
+	if !strings.Contains(css, ".sub-page--flush .sub-inner") {
+		t.Error("styles.css 缺少 .sub-page--flush .sub-inner 规则，聊天页会退回双层滚动")
 	}
 	// 桌面端不应塌陷
 	if !strings.Contains(css, "@media (min-width: 1200px)") || !strings.Contains(css, ".sub-inner { max-width: 960px; }") {

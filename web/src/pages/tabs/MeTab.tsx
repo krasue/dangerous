@@ -88,7 +88,7 @@ export default function MeTab({ onOpen }: MeTabProps) {
       <div className="me-head">
         <button type="button" className="me-head-hit" onClick={() => onOpen('profile')} aria-label="查看个人信息" />
         <div className="me-head-content">
-          <Avatar objectKey={account.avatar_object} name={displayName} size={56} className="me-avatar" />
+          <Avatar objectKey={account.avatar_object} name={displayName} size={64} className="me-avatar" />
           <span className="me-head-info">
             <span className="me-name">{displayName}</span>
             <span className="me-uname">微信号：{account.username}</span>

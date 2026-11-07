@@ -192,7 +192,9 @@ input:focus-visible, select:focus-visible {
 }
 .side-nav .nav-item.active { color: var(--green); }
 
-.main { flex: 1; display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+/* overflow: hidden 只做「裁剪」，滚动仍由 .content / .sub-inner / .msg-list 各自负责：
+   .sub-page 的入场动画会 translateY(10px)，无裁剪时会在桌面端把文档撑高 ~10px 并闪一次根滚动条。 */
+.main { flex: 1; display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden; }
 
 /* ── 顶部导航栏 ──────────────────────────────────────── */
 .topbar {

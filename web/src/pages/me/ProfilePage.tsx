@@ -1,0 +1,124 @@
+// 个人信息页：头像（占位，诚实标注后续开放）、只读用户名/角色/账号状态，
+// 可编辑昵称与性别；保存走真实的 PATCH /api/v1/me/profile，成功后 refresh() 同步全局账号。
+import { useState } from 'react';
+import type { FormEvent } from 'react';
+import { api } from '../../api';
+import { useAuth } from '../../auth';
+import { roleLabel, statusLabel } from '../../types';
+import type { UpdateProfileRequest, UpdateProfileResponse } from '../../types';
+import SubPage from '../SubPage';
+
+export default function ProfilePage({ onBack }: { onBack: () => void }) {
+  const { account, refresh } = useAuth();
+
+  // hooks 必须在任何提前 return 之前调用。
+  const initialNickname = account?.nickname ?? '';
+  const initialGender = account?.gender ?? null;
+  const [nickname, setNickname] = useState(initialNickname);
+  const [gender, setGender] = useState<number | null>(initialGender);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const [success, setSuccess] = useState('');
+
+  if (!account) return null; // RequireAuth 保证非空，此处仅作类型收窄。
+
+  const displayName = account.nickname || account.username;
+  const avatarText = displayName.charAt(0).toUpperCase();
+
+  async function onSubmit(e: FormEvent) {
+    e.preventDefault();
+    setError('');
+    setSuccess('');
+
+    // 只提交发生变化的字段，避免触发与本字段无关的后端校验。
+    const body: UpdateProfileRequest = {};
+    if (nickname !== initialNickname) body.nickname = nickname;
+    if (gender !== initialGender) body.gender = gender;
+    if (Object.keys(body).length === 0) {
+      setSuccess('资料没有变化');
+      return;
+    }
+
+    setBusy(true);
+    try {
+      const updated = await api<UpdateProfileResponse>('/me/profile', {
+        method: 'PATCH',
+        body: JSON.stringify(body),
+      });
+      // 以服务端返回的（已去空格的）值为准，再刷新全局账号。
+      setNickname(updated.nickname);
+      setGender(updated.gender);
+      await refresh();
+      setSuccess('已保存');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <SubPage
+      title="个人信息"
+      onBack={onBack}
+      right={
+        <button type="submit" form="profile-form" className="sub-action" disabled={busy}>
+          {busy ? '保存中…' : '保存'}
+        </button>
+      }
+    >
+      {error && <div className="banner sub-banner" data-kind="error">{error}</div>}
+      {success && <div className="banner sub-banner" data-kind="info">{success}</div>}
+
+      <form id="profile-form" className="form" onSubmit={onSubmit}>
+        <div className="profile-group">
+          <div className="profile-row profile-row--avatar">
+            <span className="profile-label">头像</span>
+            <span className="profile-hint">头像上传将在后续版本开放</span>
+            <span className="avatar profile-avatar" aria-hidden="true">{avatarText}</span>
+          </div>
+          <div className="profile-row">
+            <span className="profile-label">用户名</span>
+            <span className="profile-value">{account.username}</span>
+          </div>
+          <label className="profile-row">
+            <span className="profile-label">昵称</span>
+            <input
+              className="profile-input"
+              value={nickname}
+              onChange={(e) => setNickname(e.target.value)}
+              maxLength={32}
+              placeholder="未设置"
+              autoComplete="nickname"
+            />
+          </label>
+          <label className="profile-row">
+            <span className="profile-label">性别</span>
+            <select
+              className="profile-input"
+              value={gender === null ? '' : String(gender)}
+              onChange={(e) => setGender(e.target.value === '' ? null : Number(e.target.value))}
+            >
+              <option value="">未设置</option>
+              <option value="0">保密</option>
+              <option value="1">男</option>
+              <option value="2">女</option>
+            </select>
+          </label>
+          <div className="profile-row">
+            <span className="profile-label">角色</span>
+            <span className="profile-value">{roleLabel[account.role] ?? account.role}</span>
+          </div>
+          <div className="profile-row">
+            <span className="profile-label">账号状态</span>
+            <span className="profile-value">{statusLabel[account.status] ?? account.status}</span>
+          </div>
+        </div>
+
+        <p className="profile-tip">昵称最多 32 个字符，保存时会进行敏感词校验；资料仅本人可见与修改。</p>
+        {/* 供键盘回车与辅助技术触发表单提交，视觉上隐藏。 */}
+        <button type="submit" className="sr-only" disabled={busy}>保存</button>
+      </form>
+    </SubPage>
+  );
+}

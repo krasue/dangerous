@@ -27,12 +27,15 @@
   --avatar-bg: #d9d9d9;
   --bubble-mine: #95ec69;
   --bubble-other: #ffffff;
-  --me-head: #111111;          /* 我页深色头部（浅色主题下也深） */
-  --me-head-text: #ffffff;
-  --me-head-sub: rgba(255, 255, 255, 0.7);
   --mask: rgba(0, 0, 0, 0.45);
   --toast: rgba(17, 17, 17, 0.9);
   --toast-text: #ffffff;
+
+  /* 我页彩色图标块：扁平装饰色，浅/深主题下都保持足够对比，故不随主题翻转 */
+  --icon-blue: #3b8eea;
+  --icon-gray: #9aa0a6;
+  --icon-purple: #8a7be0;
+  --icon-orange: #f0a13c;
 
   /* 尺寸 */
   --topbar-h: 48px;
@@ -41,25 +44,27 @@
   --radius: 8px;
 }
 
-@media (prefers-color-scheme: dark) {
-  :root {
-    color-scheme: dark;
-    --link: #7d90a9;
-    --bg: #111111;
-    --topbar-bg: #191919;
-    --nav-bg: #191919;
-    --panel: #191919;
-    --panel-2: #232323;
-    --text: rgba(255, 255, 255, 0.9);
-    --text-2: rgba(255, 255, 255, 0.5);
-    --text-3: rgba(255, 255, 255, 0.3);
-    --line: rgba(255, 255, 255, 0.08);
-    --avatar-bg: #3a3a3a;
-    --bubble-mine: #2bb158;
-    --bubble-other: #2c2c2c;
-    --me-head: #202020;
-    --toast: rgba(40, 40, 40, 0.95);
-  }
+/* 深色主题令牌。
+   浅色为默认；「跟随系统」由 src/theme.ts + index.html 的引导脚本通过 matchMedia
+   解析成具体的 data-theme="light" / "dark" 后写到 <html>，因此这里只保留一份深色定义，
+   无需与 @media 规则重复。用户强制浅色时 data-theme="light"，直接落回 :root 的浅色值。
+   未执行脚本的极端情况下也保持浅色默认。 */
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --link: #7d90a9;
+  --bg: #111111;
+  --topbar-bg: #191919;
+  --nav-bg: #191919;
+  --panel: #191919;
+  --panel-2: #232323;
+  --text: rgba(255, 255, 255, 0.9);
+  --text-2: rgba(255, 255, 255, 0.5);
+  --text-3: rgba(255, 255, 255, 0.3);
+  --line: rgba(255, 255, 255, 0.08);
+  --avatar-bg: #3a3a3a;
+  --bubble-mine: #2bb158;
+  --bubble-other: #2c2c2c;
+  --toast: rgba(40, 40, 40, 0.95);
 }
 
 /* ── Reset ───────────────────────────────────────────── */
@@ -321,27 +326,63 @@ input:focus-visible, select:focus-visible {
 .menu-row .val { color: var(--text-3); font-size: 13px; }
 .menu-row .chev { color: var(--text-3); font-size: 16px; }
 
-/* ── 我页头部（深色，微信风） ────────────────────────── */
+/* ── 我页头部（白底，微信 iOS 风） ────────────────────── */
 .me-head {
-  display: flex; align-items: center; gap: 16px;
-  padding: 24px 16px;
-  background: var(--me-head);
-  color: var(--me-head-text);
+  position: relative;
+  padding: 26px 16px 24px;
+  background: var(--panel);
+  border-bottom: 1px solid var(--line);
+  margin-bottom: 12px;
 }
-.me-head .avatar {
-  width: 64px; height: 64px; flex-basis: 64px;
-  border-radius: 6px; font-size: 28px; background: #4c4c4c;
+/* 整行命中区在底层；二维码按钮是行内独立的第二个入口，故单独恢复 pointer-events。 */
+.me-head-hit { position: absolute; inset: 0; width: 100%; z-index: 0; }
+.me-head-hit:active { background: var(--line); }
+.me-head-content {
+  position: relative; z-index: 1;
+  display: flex; align-items: center; gap: 8px;
+  pointer-events: none;
 }
-.me-head .name { font-size: 20px; font-weight: 500; color: var(--me-head-text); }
-.me-head .uname { font-size: 13px; color: var(--me-head-sub); margin-top: 2px; }
-.chev-light { color: var(--me-head-sub); font-size: 22px; }
-.role-badge {
-  display: inline-block; padding: 1px 8px;
-  font-size: 11px; border-radius: 4px;
-  background: rgba(255, 255, 255, 0.18); color: var(--me-head-text);
+.me-head-info { display: flex; flex-direction: column; flex: 1; min-width: 0; }
+.me-avatar {
+  width: 64px; height: 64px; flex: 0 0 64px;
+  margin-right: 6px;
+  border-radius: 6px; font-size: 26px;
 }
-.role-badge[data-role="admin"] { background: #e6a23c; color: #1a1a1a; }
-.role-badge[data-role="approver"] { background: var(--green); color: #ffffff; }
+.me-name {
+  font-size: 20px; font-weight: 600; color: var(--text);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.me-uname {
+  font-size: 13px; color: var(--text-2); margin-top: 4px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.me-qr-btn {
+  width: 32px; height: 32px; flex: 0 0 32px;
+  display: grid; place-items: center;
+  color: var(--text-2); border-radius: 6px;
+  pointer-events: auto;
+}
+.me-qr-btn:active { background: var(--panel-2); }
+.me-chev { color: var(--text-3); font-size: 22px; flex: 0 0 auto; }
+
+/* 我页分组菜单：整幅白行 + 组间灰色间隔；角色徽章已移入个人信息页 */
+.me-menu { margin: 0 0 12px; border-radius: 0; }
+.me-menu .menu-row { min-height: 52px; padding: 0 16px; }
+.me-menu .menu-row + .menu-row::before { left: 54px; }
+.menu-row--static { cursor: default; }
+.menu-row--static:active { background: transparent; }
+.me-icon {
+  width: 28px; height: 28px; flex: 0 0 28px;
+  border-radius: 7px;
+  display: grid; place-items: center;
+  color: #ffffff;
+}
+.me-icon svg { display: block; width: 18px; height: 18px; }
+.me-icon[data-tone="green"] { background: var(--green); }
+.me-icon[data-tone="blue"] { background: var(--icon-blue); }
+.me-icon[data-tone="gray"] { background: var(--icon-gray); }
+.me-icon[data-tone="purple"] { background: var(--icon-purple); }
+.me-icon[data-tone="orange"] { background: var(--icon-orange); }
 
 /* ── 面板（审批 / 设置角色，接微信风格） ─────────────── */
 .panel { margin: 12px; padding: 16px; background: var(--panel); border-radius: var(--radius); }
@@ -385,4 +426,114 @@ input:focus-visible, select:focus-visible {
   .side-nav { display: flex; }
   .tab-bar { display: none; }
   .content-inner { max-width: 960px; margin: 0 auto; }
+  .sub-inner { max-width: 960px; }
 }
+
+/* ── 二级页面（页面栈） ───────────────────────────────── */
+.sub-page {
+  display: flex; flex-direction: column;
+  flex: 1; min-height: 0;
+  background: var(--bg);
+}
+.sub-navbar {
+  height: var(--topbar-h);
+  flex: 0 0 var(--topbar-h);
+  display: flex; align-items: center;
+  padding: 0 8px;
+  background: var(--topbar-bg);
+  border-bottom: 1px solid var(--line);
+  position: relative; z-index: 20;
+}
+.sub-back {
+  width: 44px; height: 44px;
+  display: grid; place-items: center;
+  font-size: 32px; line-height: 1;
+  color: var(--text); border-radius: 6px;
+}
+.sub-back:active { background: var(--panel-2); }
+.sub-title {
+  position: absolute; left: 50%; transform: translateX(-50%);
+  font-size: 17px; font-weight: 500; white-space: nowrap;
+  pointer-events: none;
+}
+.sub-right { margin-left: auto; display: flex; align-items: center; gap: 4px; z-index: 1; }
+.sub-action {
+  min-width: 44px; height: 32px; padding: 0 10px;
+  font-size: 14px; font-weight: 500;
+  color: var(--green); border-radius: 6px;
+}
+.sub-action:active { background: var(--panel-2); }
+.sub-action:disabled { opacity: 0.5; cursor: default; }
+.sub-body { flex: 1; min-height: 0; overflow-y: auto; }
+.sub-inner { max-width: 720px; margin: 0 auto; padding: 12px 0 32px; }
+.sub-banner { margin: 12px; }
+.sr-only {
+  position: absolute; width: 1px; height: 1px;
+  padding: 0; margin: -1px;
+  overflow: hidden; clip: rect(0, 0, 0, 0);
+  white-space: nowrap; border: 0;
+}
+
+/* ── 个人信息页 ──────────────────────────────────────── */
+.profile-group {
+  margin: 12px; overflow: hidden;
+  background: var(--panel); border-radius: var(--radius);
+}
+.profile-row {
+  display: flex; align-items: center; gap: 12px;
+  min-height: 52px; padding: 0 16px;
+  font-size: 16px; position: relative;
+}
+.profile-row + .profile-row::before {
+  content: ""; position: absolute; top: 0; left: 16px; right: 0; height: 1px;
+  background: var(--line);
+}
+.profile-row--avatar { min-height: 84px; }
+.profile-label { flex: 0 0 84px; color: var(--text-2); font-size: 15px; }
+.profile-value {
+  flex: 1; min-width: 0; text-align: right; color: var(--text);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.profile-hint { flex: 1; text-align: right; font-size: 12px; color: var(--text-3); }
+.profile-avatar { width: 56px; height: 56px; flex: 0 0 56px; border-radius: 6px; font-size: 24px; }
+.profile-input {
+  flex: 1; min-width: 0;
+  min-height: 36px; height: 36px; padding: 0 10px;
+  font-size: 15px; text-align: right;
+  background: transparent; border: 1px solid transparent; border-radius: 6px;
+}
+.profile-input:focus { background: var(--panel-2); border-color: var(--green); outline: none; }
+select.profile-input { text-align-last: right; }
+.profile-tip { margin: 8px 16px 0; font-size: 12px; line-height: 1.6; color: var(--text-3); }
+
+/* ── 我的二维码页 ────────────────────────────────────── */
+/* 二维码卡片固定白底黑块：不受主题影响，保证可扫描对比度。 */
+.qr-card {
+  margin: 12px; padding: 22px 20px 26px;
+  background: #ffffff; color: #191919;
+  border-radius: var(--radius); text-align: center;
+}
+.qr-card-head { display: flex; align-items: center; gap: 12px; text-align: left; }
+.qr-avatar { width: 52px; height: 52px; flex: 0 0 52px; font-size: 22px; }
+.qr-card-info { min-width: 0; }
+.qr-name {
+  font-size: 18px; font-weight: 600; color: #191919;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.qr-uname { margin-top: 2px; font-size: 13px; color: #888888; }
+.qr-canvas { margin: 24px auto 16px; width: min(240px, 70vw); }
+.qr-svg { display: block; width: 100%; height: auto; background: #ffffff; }
+.qr-tip { font-size: 13px; color: #888888; }
+.qr-payload {
+  margin-top: 12px; padding: 8px 10px;
+  background: #f5f5f5; border-radius: 6px;
+  font-size: 11px; color: #666666; word-break: break-all;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+/* ── 设置页 ──────────────────────────────────────────── */
+.menu-group-title { padding: 6px 16px 8px; font-size: 13px; color: var(--text-2); }
+.settings-hint { margin: 0 16px 12px; font-size: 12px; line-height: 1.6; color: var(--text-3); }
+.theme-check { width: 22px; text-align: center; font-size: 16px; color: var(--green); }
+.menu-row--danger .label { color: var(--red); text-align: center; }
+.menu-row--danger { justify-content: center; }

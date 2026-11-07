@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"errors"
+	"strconv"
 	"strings"
 	"time"
 
@@ -12,9 +13,10 @@ import (
 
 // 认证/账号相关的业务错误。
 var (
-	ErrUsernameTaken = errors.New("username already taken")
-	ErrPhoneTaken    = errors.New("phone already registered")
-	ErrNotFound      = errors.New("not found")
+	ErrUsernameTaken   = errors.New("username already taken")
+	ErrPhoneTaken      = errors.New("phone already registered")
+	ErrNotFound        = errors.New("not found")
+	ErrNoProfileChange = errors.New("no profile fields to update")
 )
 
 // Account 对应 accounts 表一行。密码哈希与手机号密文仅存于此结构，绝不进日志。
@@ -57,6 +59,16 @@ func accountColumnsAliased(alias string) string {
 		parts = append(parts, alias+"."+strings.TrimSuffix(f, ","))
 	}
 	return strings.Join(parts, ", ")
+}
+
+// UpdateProfileParams 描述一次资料更新。
+// Set 标志用于区分「本次请求未提供该字段」与「显式清空该字段」：
+// NicknameSet + Nickname="" 表示清空昵称；GenderSet + Gender=nil 表示把 gender 置为 SQL NULL。
+type UpdateProfileParams struct {
+	NicknameSet bool
+	Nickname    string
+	GenderSet   bool
+	Gender      *int16
 }
 
 // CreateAccountParams 是创建账号的入参。
@@ -230,6 +242,43 @@ func (s *Store) UpdatePassword(ctx context.Context, accountID int64, passwordHas
 		   SET password_hash = $1, must_change_password = FALSE, updated_at = now()
 		 WHERE id = $2`, passwordHash, accountID)
 	return err
+}
+
+// UpdateProfile 只更新 Set 标志为 true 的字段，返回更新后的完整账号行。
+//
+// SET 子句中的列名来自固定白名单、占位符编号由参数个数推出，外部值一律走参数绑定，
+// 不拼接任何用户输入；列清单沿用 accountColumns + scanAccount 约定，不使用 SELECT *。
+func (s *Store) UpdateProfile(ctx context.Context, accountID int64, p UpdateProfileParams) (Account, error) {
+	sets := make([]string, 0, 3)
+	args := make([]any, 0, 3)
+
+	if p.NicknameSet {
+		args = append(args, p.Nickname)
+		sets = append(sets, "nickname = $"+strconv.Itoa(len(args)))
+	}
+	if p.GenderSet {
+		// 传入 *int16 的 nil 时 pgx 会写成 SQL NULL。
+		args = append(args, p.Gender)
+		sets = append(sets, "gender = $"+strconv.Itoa(len(args)))
+	}
+	if len(sets) == 0 {
+		return Account{}, ErrNoProfileChange
+	}
+	sets = append(sets, "updated_at = now()")
+	args = append(args, accountID)
+
+	query := `UPDATE accounts SET ` + strings.Join(sets, ", ") +
+		` WHERE id = $` + strconv.Itoa(len(args)) + ` RETURNING ` + accountColumns
+
+	var a Account
+	err := s.pool.QueryRow(ctx, query, args...).Scan(scanAccount(&a)...)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Account{}, ErrNotFound
+	}
+	if err != nil {
+		return Account{}, err
+	}
+	return a, nil
 }
 
 // CreateSession 落一条会话（存 token 的 SHA-256）。

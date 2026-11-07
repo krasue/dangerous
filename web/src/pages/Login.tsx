@@ -42,7 +42,7 @@ export default function Login() {
         <div className="armband" aria-hidden="true" />
         <span className="logo-mark" aria-hidden="true">危</span>
         <h1>危险</h1>
-        <p className="sub">Dangerous · v0.6.0</p>
+        <p className="sub">Dangerous · v0.7.0</p>
         {error && <div className="banner" data-kind="error">{error}</div>}
         <form className="form" onSubmit={onSubmit}>
           <label className="field">用户名

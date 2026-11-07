@@ -3,8 +3,25 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-    <meta name="color-scheme" content="dark" />
+    <meta name="color-scheme" content="light dark" />
     <title>危险</title>
+    <script>
+      // 在样式生效前落地外观偏好：默认 auto（跟随系统），也可强制 light / dark。
+      // 与 src/theme.ts 使用同一个 localStorage key，逻辑保持一致。
+      (function () {
+        var theme = 'light';
+        try {
+          var pref = localStorage.getItem('dangerous.theme');
+          var dark = pref === 'dark' || (pref !== 'light' && pref !== 'dark'
+            && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+          theme = dark ? 'dark' : 'light';
+        } catch (e) {
+          theme = 'light';
+        }
+        document.documentElement.setAttribute('data-theme', theme);
+        document.documentElement.style.colorScheme = theme;
+      })();
+    </script>
   </head>
   <body>
     <div id="root"></div>

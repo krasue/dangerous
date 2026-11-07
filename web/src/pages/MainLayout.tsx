@@ -4,6 +4,11 @@ import ChatsTab from './tabs/ChatsTab';
 import ContactsTab from './tabs/ContactsTab';
 import DiscoverTab from './tabs/DiscoverTab';
 import MeTab from './tabs/MeTab';
+import ProfilePage from './me/ProfilePage';
+import QrcodePage from './me/QrcodePage';
+import SettingsPage from './me/SettingsPage';
+import AdminToolsPage from './me/AdminToolsPage';
+import type { SubPageKey } from './SubPage';
 
 type TabKey = 'chats' | 'contacts' | 'discover' | 'me';
 
@@ -77,6 +82,8 @@ export type ToastFn = (msg: string) => void;
 
 export default function MainLayout() {
   const [tab, setTab] = useState<TabKey>('chats');
+  // 「我」页的二级页面栈：非空时隐藏顶部栏 / 侧栏 / 底部 Tab，由二级页自带微信式导航栏。
+  const [subPage, setSubPage] = useState<SubPageKey | null>(null);
   const [toast, setToast] = useState('');
   const [menuOpen, setMenuOpen] = useState(false);
   const timer = useRef<number | undefined>(undefined);
@@ -85,6 +92,21 @@ export default function MainLayout() {
     setToast(msg);
     window.clearTimeout(timer.current);
     timer.current = window.setTimeout(() => setToast(''), 1800);
+  }
+
+  function switchTab(key: TabKey) {
+    setTab(key);
+    setSubPage(null);
+    setMenuOpen(false);
+  }
+
+  function openSub(page: SubPageKey) {
+    setSubPage(page);
+    setMenuOpen(false);
+  }
+
+  function closeSub() {
+    setSubPage(null);
   }
 
   const current = TABS.find((t) => t.key === tab)!;
@@ -115,54 +137,69 @@ export default function MainLayout() {
 
   return (
     <div className="app-shell">
-      <aside className="side-nav">
-        {TABS.map((t) => (
-          <NavItem key={t.key} active={tab === t.key} label={t.label} icon={<TabIcon name={t.key} />} onClick={() => setTab(t.key)} />
-        ))}
-      </aside>
+      {!subPage && (
+        <aside className="side-nav">
+          {TABS.map((t) => (
+            <NavItem key={t.key} active={tab === t.key} label={t.label} icon={<TabIcon name={t.key} />} onClick={() => switchTab(t.key)} />
+          ))}
+        </aside>
+      )}
 
       <div className="main">
-        {tab !== 'me' && (
-          <header className="topbar">
-            <span className="title">{current.label}</span>
-            <div className="top-actions">{topActions()}</div>
-            {menuOpen && tab === 'chats' && (
-              <>
-                <div className="mask" onClick={() => setMenuOpen(false)} />
-                <div className="dropdown">
-                  {plusMenu.map((m) => (
-                    <button
-                      key={m.label}
-                      type="button"
-                      onClick={() => {
-                        setMenuOpen(false);
-                        m.fn();
-                      }}
-                    >
-                      {m.label}
-                    </button>
-                  ))}
-                </div>
-              </>
+        {subPage ? (
+          <>
+            {subPage === 'profile' && <ProfilePage onBack={closeSub} />}
+            {subPage === 'qrcode' && <QrcodePage onBack={closeSub} />}
+            {subPage === 'settings' && <SettingsPage onBack={closeSub} />}
+            {subPage === 'admin-tools' && <AdminToolsPage onBack={closeSub} />}
+          </>
+        ) : (
+          <>
+            {tab !== 'me' && (
+              <header className="topbar">
+                <span className="title">{current.label}</span>
+                <div className="top-actions">{topActions()}</div>
+                {menuOpen && tab === 'chats' && (
+                  <>
+                    <div className="mask" onClick={() => setMenuOpen(false)} />
+                    <div className="dropdown">
+                      {plusMenu.map((m) => (
+                        <button
+                          key={m.label}
+                          type="button"
+                          onClick={() => {
+                            setMenuOpen(false);
+                            m.fn();
+                          }}
+                        >
+                          {m.label}
+                        </button>
+                      ))}
+                    </div>
+                  </>
+                )}
+              </header>
             )}
-          </header>
-        )}
 
-        <div className="content">
-          <div className="content-inner">
-            {tab === 'chats' && <ChatsTab />}
-            {tab === 'contacts' && <ContactsTab />}
-            {tab === 'discover' && <DiscoverTab onToast={showToast} />}
-            {tab === 'me' && <MeTab />}
-          </div>
-        </div>
+            <div className="content">
+              <div className="content-inner">
+                {tab === 'chats' && <ChatsTab />}
+                {tab === 'contacts' && <ContactsTab />}
+                {tab === 'discover' && <DiscoverTab onToast={showToast} />}
+                {tab === 'me' && <MeTab onOpen={openSub} />}
+              </div>
+            </div>
+          </>
+        )}
       </div>
 
-      <nav className="tab-bar">
-        {TABS.map((t) => (
-          <NavItem key={t.key} active={tab === t.key} label={t.label} icon={<TabIcon name={t.key} />} onClick={() => setTab(t.key)} />
-        ))}
-      </nav>
+      {!subPage && (
+        <nav className="tab-bar">
+          {TABS.map((t) => (
+            <NavItem key={t.key} active={tab === t.key} label={t.label} icon={<TabIcon name={t.key} />} onClick={() => switchTab(t.key)} />
+          ))}
+        </nav>
+      )}
 
       {toast && <div className="toast" role="status">{toast}</div>}
     </div>

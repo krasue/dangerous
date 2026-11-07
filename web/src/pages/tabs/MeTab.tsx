@@ -1,161 +1,140 @@
-import { useEffect, useState } from 'react';
-import type { FormEvent } from 'react';
-import { useNavigate } from 'react-router-dom';
-import { api } from '../../api';
+// 「我」页：对齐微信 iOS 的视觉结构 —— 白底资料头（大头像 + 名字 + 微信号 + 二维码图标），
+// 下面 3 组白色分组菜单（组间灰色间隔 + 彩色扁平圆角图标块）。
+// 原则：页面上每一个可点项都有真实后端接口或真实本地行为，不摆设、不放「即将上线」占位。
+import type { ReactNode } from 'react';
 import { useAuth } from '../../auth';
-import type { PendingItem } from '../../types';
-import { roleLabel } from '../../types';
+import { statusLabel } from '../../types';
+import type { SubPageKey } from '../SubPage';
 
-export default function MeTab() {
-  const { account, logout } = useAuth();
-  const navigate = useNavigate();
-  if (!account) return null;
+interface MeTabProps {
+  onOpen: (page: SubPageKey) => void;
+}
 
-  const canApprove = account.is_admin || account.role === 'approver';
-  const isAdmin = account.is_admin;
-  const avatarText = (account.nickname || account.username).charAt(0).toUpperCase();
+type Tone = 'green' | 'blue' | 'gray' | 'purple' | 'orange';
+
+function MenuIcon({ tone, children }: { tone: Tone; children: ReactNode }) {
+  return <span className="me-icon" data-tone={tone} aria-hidden="true">{children}</span>;
+}
+
+function QrIcon() {
+  return (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+      <rect x="3" y="3" width="7" height="7" rx="1" />
+      <rect x="14" y="3" width="7" height="7" rx="1" />
+      <rect x="3" y="14" width="7" height="7" rx="1" />
+      <path d="M14 14h3v3h-3zM20 14v3M14 20h3M20 20h1" />
+    </svg>
+  );
+}
+
+function QrMiniIcon() {
+  return (
+    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round">
+      <rect x="3" y="3" width="7" height="7" rx="1" />
+      <rect x="14" y="3" width="7" height="7" rx="1" />
+      <rect x="3" y="14" width="7" height="7" rx="1" />
+      <path d="M14 14h3v3h-3zM20 14v3M14 20h3M20 20h1" />
+    </svg>
+  );
+}
+
+function ProfileIcon() {
+  return (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+      <circle cx="12" cy="8" r="3.6" />
+      <path d="M4.5 20c0-3.9 3.4-6.2 7.5-6.2s7.5 2.3 7.5 6.2" />
+    </svg>
+  );
+}
+
+function StatusIcon() {
+  return (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+      <circle cx="12" cy="12" r="9" />
+      <path d="M8 12.3l2.6 2.6L16.5 9" />
+    </svg>
+  );
+}
+
+function SettingsIcon() {
+  return (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+      <circle cx="12" cy="12" r="3" />
+      <path d="M19.4 15a1.6 1.6 0 0 0 .3 1.8l.1.1-2.1 3.6-.1-.1a1.6 1.6 0 0 0-1.8-.3 1.6 1.6 0 0 0-1 1.5v.2h-4.2v-.2a1.6 1.6 0 0 0-1-1.5 1.6 1.6 0 0 0-1.8.3l-.1.1-2.1-3.6.1-.1a1.6 1.6 0 0 0 .3-1.8 1.6 1.6 0 0 0-1.5-1H3.3v-4.2h.2a1.6 1.6 0 0 0 1.5-1 1.6 1.6 0 0 0-.3-1.8l-.1-.1L6.7 4.3l.1.1a1.6 1.6 0 0 0 1.8.3 1.6 1.6 0 0 0 1-1.5v-.2h4.2v.2a1.6 1.6 0 0 0 1 1.5 1.6 1.6 0 0 0 1.8-.3l.1-.1 2.1 3.6-.1.1a1.6 1.6 0 0 0-.3 1.8 1.6 1.6 0 0 0 1.5 1h.2v4.2h-.2a1.6 1.6 0 0 0-1.5 1z" />
+    </svg>
+  );
+}
+
+function AdminIcon() {
+  return (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M12 3l7.5 3v5.4c0 4.5-3.1 8.2-7.5 9.6-4.4-1.4-7.5-5.1-7.5-9.6V6L12 3z" />
+      <path d="M9 12l2.2 2.2L15.5 10" />
+    </svg>
+  );
+}
+
+export default function MeTab({ onOpen }: MeTabProps) {
+  const { account } = useAuth();
+  if (!account) return null; // RequireAuth 保证非空。
+
+  const displayName = account.nickname || account.username;
+  const avatarText = displayName.charAt(0).toUpperCase();
+  const hasTools = account.is_admin || account.role === 'approver';
 
   return (
     <>
+      {/* 整行可点进个人信息；二维码小图标是行内独立的第二个真实入口。 */}
       <div className="me-head">
-        <div className="avatar" aria-hidden="true">{avatarText}</div>
-        <div style={{ flex: 1, minWidth: 0 }}>
-          <div className="name">{account.nickname || account.username}</div>
-          <div className="uname">微信号：{account.username}</div>
-          <div className="uname">
-            <span className="role-badge" data-role={account.role}>
-              {roleLabel[account.role] ?? account.role}
-            </span>
-          </div>
+        <button type="button" className="me-head-hit" onClick={() => onOpen('profile')} aria-label="查看个人信息" />
+        <div className="me-head-content">
+          <span className="avatar me-avatar" aria-hidden="true">{avatarText}</span>
+          <span className="me-head-info">
+            <span className="me-name">{displayName}</span>
+            <span className="me-uname">微信号：{account.username}</span>
+          </span>
+          <button type="button" className="me-qr-btn" onClick={() => onOpen('qrcode')} aria-label="我的二维码" title="我的二维码">
+            <QrMiniIcon />
+          </button>
+          <span className="me-chev" aria-hidden="true">›</span>
         </div>
-        <span className="chev chev-light" aria-hidden="true">›</span>
       </div>
 
-      <div className="menu">
-        <button type="button" className="menu-row" onClick={() => navigate('/change-password')}>
-          <span className="icon" aria-hidden="true">
-            <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round">
-              <rect x="4" y="10" width="16" height="10" rx="2" />
-              <path d="M8 10V7a4 4 0 0 1 8 0v3" />
-            </svg>
-          </span>
-          <span className="label">修改密码</span>
-          <span className="chev">›</span>
-        </button>
-        <button type="button" className="menu-row" onClick={() => void logout()}>
-          <span className="icon" aria-hidden="true">
-            <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
-              <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" />
-              <path d="M16 17l5-5-5-5M21 12H9" />
-            </svg>
-          </span>
-          <span className="label">退出登录</span>
+      <div className="menu me-menu">
+        <button type="button" className="menu-row" onClick={() => onOpen('qrcode')}>
+          <MenuIcon tone="green"><QrIcon /></MenuIcon>
+          <span className="label">我的二维码</span>
           <span className="chev">›</span>
         </button>
       </div>
 
-      {canApprove && <ReviewPanel />}
-      {isAdmin && <RolePanel />}
+      <div className="menu me-menu">
+        <button type="button" className="menu-row" onClick={() => onOpen('profile')}>
+          <MenuIcon tone="blue"><ProfileIcon /></MenuIcon>
+          <span className="label">个人信息</span>
+          <span className="chev">›</span>
+        </button>
+        <div className="menu-row menu-row--static">
+          <MenuIcon tone="gray"><StatusIcon /></MenuIcon>
+          <span className="label">账号状态</span>
+          <span className="val">{statusLabel[account.status] ?? account.status}</span>
+        </div>
+      </div>
+
+      <div className="menu me-menu">
+        <button type="button" className="menu-row" onClick={() => onOpen('settings')}>
+          <MenuIcon tone="purple"><SettingsIcon /></MenuIcon>
+          <span className="label">设置</span>
+          <span className="chev">›</span>
+        </button>
+        {hasTools && (
+          <button type="button" className="menu-row" onClick={() => onOpen('admin-tools')}>
+            <MenuIcon tone="orange"><AdminIcon /></MenuIcon>
+            <span className="label">管理工具</span>
+            <span className="chev">›</span>
+          </button>
+        )}
+      </div>
     </>
-  );
-}
-
-function ReviewPanel() {
-  const [items, setItems] = useState<PendingItem[] | null>(null);
-  const [msg, setMsg] = useState('');
-
-  async function load() {
-    try {
-      setItems(await api<PendingItem[]>('/admin/pending'));
-    } catch (err) {
-      setMsg(err instanceof Error ? err.message : String(err));
-    }
-  }
-
-  useEffect(() => {
-    void load();
-  }, []);
-
-  async function review(username: string, action: string) {
-    try {
-      await api<{ status: string }>('/admin/review', {
-        method: 'POST',
-        body: JSON.stringify({ username, action }),
-      });
-      await load();
-    } catch (err) {
-      setMsg(err instanceof Error ? err.message : String(err));
-    }
-  }
-
-  return (
-    <div className="panel">
-      <h2>待审批申请</h2>
-      {msg && <div className="banner" data-kind="error">{msg}</div>}
-      {items === null ? (
-        <div style={{ color: 'var(--text-3)' }}>加载中…</div>
-      ) : items.length === 0 ? (
-        <div style={{ color: 'var(--text-3)' }}>暂无待审批申请</div>
-      ) : (
-        items.map((it) => (
-          <div className="pending-li" key={it.id}>
-            <div className="kv"><dt>用户名</dt><dd>{it.username}</dd></div>
-            <div className="kv"><dt>手机号</dt><dd>{it.phone || '—'}</dd></div>
-            <div className="actions">
-              <button type="button" className="approve" onClick={() => void review(it.username, 'approve')}>批准</button>
-              <button type="button" className="reject" onClick={() => void review(it.username, 'reject')}>拒绝</button>
-            </div>
-          </div>
-        ))
-      )}
-    </div>
-  );
-}
-
-function RolePanel() {
-  const [username, setUsername] = useState('');
-  const [role, setRole] = useState('user');
-  const [busy, setBusy] = useState(false);
-  const [msg, setMsg] = useState('');
-  const [kind, setKind] = useState<'info' | 'error'>('info');
-
-  async function submit(e: FormEvent) {
-    e.preventDefault();
-    setBusy(true);
-    setMsg('');
-    try {
-      await api<{ status: string }>('/admin/set-role', {
-        method: 'POST',
-        body: JSON.stringify({ username: username.trim(), role }),
-      });
-      setKind('info');
-      setMsg('角色已更新');
-      setUsername('');
-    } catch (err) {
-      setKind('error');
-      setMsg(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  return (
-    <div className="panel">
-      <h2>设置角色</h2>
-      {msg && <div className="banner" data-kind={kind}>{msg}</div>}
-      <form className="form" onSubmit={submit}>
-        <label className="field">用户名
-          <input value={username} onChange={(e) => setUsername(e.target.value)} maxLength={32} required />
-        </label>
-        <label className="field">角色
-          <select value={role} onChange={(e) => setRole(e.target.value)}>
-            <option value="user">普通用户</option>
-            <option value="approver">审批员</option>
-            <option value="admin">管理员</option>
-          </select>
-        </label>
-        <button type="submit" className="btn-primary" disabled={busy}>设置角色</button>
-      </form>
-    </div>
   );
 }

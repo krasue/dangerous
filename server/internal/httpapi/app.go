@@ -41,6 +41,9 @@ func NewRouter(app *App) http.Handler {
 	mux.HandleFunc("POST /api/v1/logout", app.withAccount(app.handleLogout))
 	mux.HandleFunc("POST /api/v1/change-password", app.withAccount(app.handleChangePassword))
 	mux.HandleFunc("GET /api/v1/me", app.withAccount(app.handleMe))
+	// 个人资料与二维码名片（均需登录）。
+	mux.HandleFunc("PATCH /api/v1/me/profile", app.withAccount(app.handleUpdateProfile))
+	mux.HandleFunc("GET /api/v1/me/qrcode", app.withAccount(app.handleMyQrcode))
 
 	// 审批（管理员 + 审批员）。
 	mux.HandleFunc("GET /api/v1/admin/pending", app.withApprover(app.handleAdminPending))
@@ -52,25 +55,28 @@ func NewRouter(app *App) http.Handler {
 }
 
 // accountView 是脱敏后的账号视图：绝不含密码哈希、手机号密文/哈希。
+// avatar_object 只是对象存储的键（不暴露访问地址/凭据），可安全下发。
 type accountView struct {
-	ID       int64  `json:"id"`
-	Username string `json:"username"`
-	Nickname string `json:"nickname"`
-	Gender   *int16 `json:"gender"`
-	Status   string `json:"status"`
-	Role     string `json:"role"`
-	IsAdmin  bool   `json:"is_admin"` // 兼容旧字段，等价 role == "admin"
+	ID           int64   `json:"id"`
+	Username     string  `json:"username"`
+	Nickname     string  `json:"nickname"`
+	Gender       *int16  `json:"gender"`
+	AvatarObject *string `json:"avatar_object"`
+	Status       string  `json:"status"`
+	Role         string  `json:"role"`
+	IsAdmin      bool    `json:"is_admin"` // 兼容旧字段，等价 role == "admin"
 }
 
 func viewAccount(a store.Account) accountView {
 	return accountView{
-		ID:       a.ID,
-		Username: a.Username,
-		Nickname: a.Nickname,
-		Gender:   a.Gender,
-		Status:   a.Status,
-		Role:     a.Role,
-		IsAdmin:  a.IsAdmin(),
+		ID:           a.ID,
+		Username:     a.Username,
+		Nickname:     a.Nickname,
+		Gender:       a.Gender,
+		AvatarObject: a.AvatarObject,
+		Status:       a.Status,
+		Role:         a.Role,
+		IsAdmin:      a.IsAdmin(),
 	}
 }
 

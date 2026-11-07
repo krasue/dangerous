@@ -748,9 +748,10 @@ select.profile-input { text-align-last: right; }
   box-shadow: 0 1px 1px rgba(0, 0, 0, 0.04);
 }
 .msg-row.mine .bubble { background: var(--bubble-mine); }
-/* 图片气泡不吃自己的绿色底：.msg-row.mine .bubble 的特异性(0,2,0)比 .bubble--img(0,1,0)
-   高，只写 .bubble--img 会被绿色背景盖出一圈描边。v0.9.2 改用同级特异性。 */
-.msg-row .bubble--img { padding: 3px; background: transparent; box-shadow: none; }
+/* 图片气泡不吃绿色底：`.msg-row.mine .bubble` 是三个 class 的特异性，
+   只写 .bubble--img（一个）会被背景色盖出一圈 3px 绿边。这里用同等特异性
+   且定义在其后，才能压住。 */
+.msg-row .bubble.bubble--img { padding: 3px; background: transparent; box-shadow: none; }
 .bubble-text { white-space: pre-wrap; }
 .chat-input {
   flex: 0 0 auto; display: flex; align-items: center; gap: 8px;

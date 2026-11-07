@@ -109,20 +109,34 @@ function CommentIcon() {
   );
 }
 
-/** 九宫格。1 张按原比例显示，2/4 张两列，其余三列方形裁切。 */
+/** 九宫格。1 张按原比例显示，2/4 张两列，3 张「左大右二」，其余三列方形裁切。 */
 function MomentGrid({ images, onOpen }: { images: string[]; onOpen: (blobId: string) => void }) {
   const n = images.length;
   if (n === 0) return null;
-  const shape = n === 1 ? 'is-1' : n === 2 || n === 4 ? 'is-2' : 'is-3';
-  const cells = [];
-  for (let i = 0; i < n; i += 1) {
-    const blobId = images[i];
-    cells.push(
-      <div className="mm-grid-cell" key={`${blobId}_${i}`}>
-        <ImageMessage blobId={blobId} onClick={() => onOpen(blobId)} />
-      </div>,
+
+  const cell = (blobId: string, i: number) => (
+    <div className="mm-grid-cell" key={`${blobId}_${i}`}>
+      <ImageMessage blobId={blobId} onClick={() => onOpen(blobId)} />
+    </div>
+  );
+
+  // 三张不按三列切：微信是「左边一大格、右边上下两小格」，
+  // 三张等分会让横图被压成窄条，也不像朋友圈。
+  if (n === 3) {
+    return (
+      <div className="mm-grid is-3s">
+        {cell(images[0], 0)}
+        <div className="mm-grid-split">
+          {cell(images[1], 1)}
+          {cell(images[2], 2)}
+        </div>
+      </div>
     );
   }
+
+  const shape = n === 1 ? 'is-1' : n === 2 || n === 4 ? 'is-2' : 'is-3';
+  const cells = [];
+  for (let i = 0; i < n; i += 1) cells.push(cell(images[i], i));
   return <div className={`mm-grid ${shape}`}>{cells}</div>;
 }
 
@@ -152,7 +166,8 @@ function MomentItem({
   onDeleteComment,
 }: MomentItemProps) {
   const author = moment.author;
-  const name = moment.mine ? '我' : shortName(author);
+  // 微信里自己的动态也显示自己的昵称（只有评论/点赞里才写「我」），照做。
+  const name = shortName(author, moment.mine ? '我' : '已注销用户');
   const hidden = !expanded && moment.comments.length > VISIBLE_COMMENTS;
   const shown = hidden ? moment.comments.slice(0, VISIBLE_COMMENTS) : moment.comments;
 

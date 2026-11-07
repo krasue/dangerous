@@ -149,6 +149,9 @@ func TestMomentWeChatLikeLayout(t *testing.T) {
 		".mm-cover-ava {",
 		".mm-grid.is-1 {",
 		".mm-grid.is-3 {",
+		".mm-grid.is-3s {",      // 三张「左大右二」
+		".mm-grid-split {",      // 右侧上下两小格
+		".mm-ava-btn .avatar {", // 列表头像方角
 		".mm-pop {",
 		".mm-social::before",
 		".mm-composer-text {",
@@ -157,6 +160,10 @@ func TestMomentWeChatLikeLayout(t *testing.T) {
 		if !strings.Contains(c, want) {
 			t.Errorf("styles.css 缺少 %q", want)
 		}
+	}
+	// 昵称必须整块落在封面上：底部留白要盖过头像骑线的 34px，否则白字压在白底上看不见。
+	if !strings.Contains(c, "padding: 0 10px 42px 0;") {
+		t.Error("封面昵称的底部留白不足，白字会跨到封面下的浅色区域")
 	}
 	// 老内核：aspect-ratio 要 Safari 15 / Chrome 88，方形栅格改用 padding-top 撑。
 	// 只查属性写法（`aspect-ratio:`），注释里提到这个词是在解释为什么不用它。

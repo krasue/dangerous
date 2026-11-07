@@ -2,6 +2,7 @@
 // 下面 3 组白色分组菜单（组间灰色间隔 + 彩色扁平圆角图标块）。
 // 原则：页面上每一个可点项都有真实后端接口或真实本地行为，不摆设、不放「即将上线」占位。
 import type { ReactNode } from 'react';
+import { Avatar } from '../../components/Avatar';
 import { useAuth } from '../../auth';
 import { statusLabel } from '../../types';
 import type { SubPageKey } from '../SubPage';
@@ -79,7 +80,6 @@ export default function MeTab({ onOpen }: MeTabProps) {
   if (!account) return null; // RequireAuth 保证非空。
 
   const displayName = account.nickname || account.username;
-  const avatarText = displayName.charAt(0).toUpperCase();
   const hasTools = account.is_admin || account.role === 'approver';
 
   return (
@@ -88,7 +88,7 @@ export default function MeTab({ onOpen }: MeTabProps) {
       <div className="me-head">
         <button type="button" className="me-head-hit" onClick={() => onOpen('profile')} aria-label="查看个人信息" />
         <div className="me-head-content">
-          <span className="avatar me-avatar" aria-hidden="true">{avatarText}</span>
+          <Avatar objectKey={account.avatar_object} name={displayName} size={56} className="me-avatar" />
           <span className="me-head-info">
             <span className="me-name">{displayName}</span>
             <span className="me-uname">微信号：{account.username}</span>

@@ -247,7 +247,7 @@ export default function ChatWindowPage() {
   }
 
   return (
-    <SubPage title={title} onBack={nav.pop}>
+    <SubPage title={title} onBack={nav.pop} flush>
       {(error || sendFailed) && (
         <div className="banner sub-banner" data-kind="error">
           <span>{error || '发送失败，请重试'}</span>

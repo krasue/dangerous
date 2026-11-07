@@ -24,6 +24,7 @@ import MutePage from './sub/admin/MutePage';
 import SensitiveWordsPage from './sub/admin/SensitiveWordsPage';
 import AuditLogPage from './sub/admin/AuditLogPage';
 import RealtimeProvider, { useRealtime } from '../realtime';
+import { useWideLayout } from '../useViewport';
 import type { SubPageKey, SubPageStackItem, SubNav } from './SubPage';
 import { SubNavContext } from './SubPage';
 
@@ -190,11 +191,52 @@ function MainShell() {
   }
 
   const currentTabLabel = TABS.find((t) => t.key === tab)!.label;
+  const wide = useWideLayout();
+
+  // 列表区（顶部导航栏 + 可滚动内容）。手机单栏时它就是整页；宽屏时它落在左侧 .pane-list。
+  const listPane = (
+    <>
+      {tab !== 'me' && (
+        <header className="topbar">
+          <span className="title">{currentTabLabel}</span>
+          <div className="top-actions">{topActions()}</div>
+          {menuOpen && tab === 'chats' && (
+            <>
+              <div className="mask" onClick={() => setMenuOpen(false)} />
+              <div className="dropdown">
+                {plusMenu.map((m) => (
+                  <button
+                    key={m.label}
+                    type="button"
+                    onClick={() => {
+                      setMenuOpen(false);
+                      m.fn();
+                    }}
+                  >
+                    {m.label}
+                  </button>
+                ))}
+              </div>
+            </>
+          )}
+        </header>
+      )}
+
+      <div className="content">
+        <div className="content-inner">
+          {tab === 'chats' && <ChatsTab />}
+          {tab === 'contacts' && <ContactsTab />}
+          {tab === 'discover' && <DiscoverTab />}
+          {tab === 'me' && <MeTab onOpen={pushSub} />}
+        </div>
+      </div>
+    </>
+  );
 
   return (
     <SubNavContext.Provider value={nav}>
       <div className="app-shell">
-        {!current && (
+        {(!current || wide) && (
           <aside className="side-nav">
             {TABS.map((t) => (
               <NavItem key={t.key} active={tab === t.key} label={t.label} icon={<TabIcon name={t.key} />} onClick={() => switchTab(t.key)} />
@@ -203,49 +245,21 @@ function MainShell() {
         )}
 
         <div className="main">
-          {current ? (
-            renderSub(current.key, popSub)
-          ) : (
+          {wide ? (
             <>
-              {tab !== 'me' && (
-                <header className="topbar">
-                  <span className="title">{currentTabLabel}</span>
-                  <div className="top-actions">{topActions()}</div>
-                  {menuOpen && tab === 'chats' && (
-                    <>
-                      <div className="mask" onClick={() => setMenuOpen(false)} />
-                      <div className="dropdown">
-                        {plusMenu.map((m) => (
-                          <button
-                            key={m.label}
-                            type="button"
-                            onClick={() => {
-                              setMenuOpen(false);
-                              m.fn();
-                            }}
-                          >
-                            {m.label}
-                          </button>
-                        ))}
-                      </div>
-                    </>
-                  )}
-                </header>
-              )}
-
-              <div className="content">
-                <div className="content-inner">
-                  {tab === 'chats' && <ChatsTab />}
-                  {tab === 'contacts' && <ContactsTab />}
-                  {tab === 'discover' && <DiscoverTab />}
-                  {tab === 'me' && <MeTab onOpen={pushSub} />}
-                </div>
+              <div className="pane-list">{listPane}</div>
+              <div className="pane-detail">
+                {current ? renderSub(current.key, popSub) : <div className="pane-empty">选择一个会话开始聊天</div>}
               </div>
             </>
+          ) : current ? (
+            renderSub(current.key, popSub)
+          ) : (
+            listPane
           )}
         </div>
 
-        {!current && (
+        {!current && !wide && (
           <nav className="tab-bar">
             {TABS.map((t) => (
               <NavItem key={t.key} active={tab === t.key} label={t.label} icon={<TabIcon name={t.key} />} onClick={() => switchTab(t.key)} />

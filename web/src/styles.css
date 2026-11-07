@@ -70,6 +70,11 @@
 /* ── Reset ───────────────────────────────────────────── */
 * { box-sizing: border-box; }
 html, body, #root { height: 100%; margin: 0; }
+/* 移动浏览器：地址栏收放 / 软键盘 / 微信 X5 下 100% 不等于可视高度，
+   用动态视口单位兜底（不用 JS 计算 --vh，避免滚动时抖动）。 */
+@supports (height: 100dvh) {
+  html, body, #root { height: 100dvh; }
+}
 body {
   background: var(--bg);
   color: var(--text);
@@ -166,7 +171,7 @@ input:focus-visible, select:focus-visible {
 .switch a { color: var(--link); text-decoration: none; }
 
 /* ── 主界面壳 ────────────────────────────────────────── */
-.app-shell { height: 100%; display: flex; flex-direction: column; }
+.app-shell { height: 100%; min-height: 0; display: flex; flex-direction: column; }
 
 /* 电脑左侧竖条导航 */
 .side-nav {
@@ -194,7 +199,7 @@ input:focus-visible, select:focus-visible {
   height: var(--topbar-h);
   flex: 0 0 var(--topbar-h);
   display: flex; align-items: center;
-  padding: 0 12px;
+  padding: 0 max(12px, env(safe-area-inset-right)) 0 max(12px, env(safe-area-inset-left));
   background: var(--topbar-bg);
   border-bottom: 1px solid var(--line);
   position: relative;
@@ -229,7 +234,12 @@ input:focus-visible, select:focus-visible {
 .mask { position: fixed; inset: 0; z-index: 30; background: transparent; }
 
 /* ── 内容区 ──────────────────────────────────────────── */
-.content { flex: 1; min-height: 0; overflow-y: auto; }
+.content {
+  flex: 1; min-height: 0; overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-gutter: stable;
+}
 .content-inner { min-height: 100%; }
 
 /* ── 底部 Tab 栏 ─────────────────────────────────────── */
@@ -427,6 +437,27 @@ input:focus-visible, select:focus-visible {
   .content-inner { max-width: 720px; margin: 0 auto; }
 }
 
+/* 宽屏（平板横屏 / 电脑）：列表 + 详情双栏；≥1200px 再叠加左侧竖导航成三栏。
+   注意：本块必须排在下面的 1200px 块之前，让 1200px 的 side-nav / 限宽规则覆盖它。 */
+@media (min-width: 1024px) {
+  .main { flex-direction: row; }
+  .pane-list {
+    flex: 0 0 320px; min-width: 0; min-height: 0;
+    display: flex; flex-direction: column;
+    border-right: 1px solid var(--line); background: var(--bg);
+    overscroll-behavior: contain;
+  }
+  .pane-detail {
+    flex: 1 1 auto; min-width: 0; min-height: 0;
+    display: flex; flex-direction: column; background: var(--bg);
+    overscroll-behavior: contain;
+  }
+  .pane-empty { flex: 1; display: grid; place-items: center; color: var(--text-3); font-size: 14px; }
+  .content-inner { max-width: none; }
+  .sub-inner { max-width: none; }
+  .tab-bar { display: none; }
+}
+
 @media (min-width: 1200px) {
   /* 电脑：左侧竖条导航，隐藏底部 Tab */
   .app-shell { flex-direction: row; }
@@ -434,6 +465,11 @@ input:focus-visible, select:focus-visible {
   .tab-bar { display: none; }
   .content-inner { max-width: 960px; margin: 0 auto; }
   .sub-inner { max-width: 960px; }
+}
+
+/* 横屏手机：垂直空间紧张，压缩顶栏与底部 Tab 高度 */
+@media (max-height: 480px) and (orientation: landscape) {
+  :root { --topbar-h: 40px; --nav-h: 48px; }
 }
 
 /* ── 二级页面（页面栈） ───────────────────────────────── */
@@ -472,13 +508,57 @@ input:focus-visible, select:focus-visible {
 .sub-action:active { background: var(--panel-2); }
 .sub-action:disabled { opacity: 0.5; cursor: default; }
 .sub-body { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
-.sub-inner { flex: 1 1 auto; min-height: 0; overflow-y: auto; max-width: 720px; margin: 0 auto; padding: 12px 0 32px; }
+.sub-inner {
+  flex: 1 1 auto; min-height: 0; overflow-y: auto; margin: 0 auto;
+  padding: 12px 0 32px;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+}
+/* 限宽只作用于窄屏（手机 / 平板竖屏）；宽屏的宽度由上面的 1024px / 1200px 响应式块决定。
+   放在基础规则之后单独声明，避免基础规则覆盖上面媒体查询里的 max-width。 */
+@media (max-width: 1023px) {
+  .sub-inner { max-width: 720px; }
+}
+/* 贴边铺满（聊天页）：去掉内层滚动 / 限宽 / 内边距，滚动权交给页面自身的 .msg-list。
+   这样 .sub-inner 不再与 .msg-list 形成双层滚动，输入框也不会被 padding 顶出可视区。 */
+.sub-page--flush .sub-inner { padding: 0; max-width: none; overflow: hidden; display: flex; flex-direction: column; }
+.sub-page--flush .sub-banner { margin: 0; }
 .sub-banner { margin: 12px; }
 .sr-only {
   position: absolute; width: 1px; height: 1px;
   padding: 0; margin: -1px;
   overflow: hidden; clip: rect(0, 0, 0, 0);
   white-space: nowrap; border: 0;
+}
+
+/* ── 动效 ─────────────────────────────────────────────── */
+/* 只做「出场」动效（进入页面 / 内容出现 / 图片与头像淡入），不做位移动画循环，避免滚动时抖动。
+   本块必须排在上面的 .sub-page / .content-inner / .img-msg 原定义之后，只追加 animation，不改原属性。 */
+@keyframes subIn { from { opacity: 0; transform: translate3d(0, 10px, 0); } to { opacity: 1; transform: none; } }
+@keyframes fadeUp { from { opacity: 0; transform: translate3d(0, 4px, 0); } to { opacity: 1; transform: none; } }
+
+.sub-page { animation: subIn 200ms cubic-bezier(0.22, 0.8, 0.24, 1); }
+.content-inner { animation: fadeUp 180ms ease-out; }
+.img-msg img { animation: fadeUp 200ms ease-out; }
+
+.cell, .menu-row, .nav-item, .top-icon, .sub-back, .mini {
+  transition: background-color 120ms ease, opacity 120ms ease;
+}
+
+/* 头像淡入：Avatar 组件在 <img onLoad> 后写 data-loaded。 */
+.avatar-img { opacity: 0; transition: opacity 180ms ease; }
+.avatar-img[data-loaded] { opacity: 1; }
+
+/* 移动端：去掉长按图片拖拽与双击缩放延迟。 */
+img { -webkit-user-drag: none; }
+button, a, .cell, .menu-row, .nav-item { touch-action: manipulation; }
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
 }
 
 /* ── 个人信息页 ──────────────────────────────────────── */
@@ -590,10 +670,14 @@ select.profile-input { text-align-last: right; }
 .cell--invite .body { min-width: 0; }
 
 /* ── 聊天窗口 ───────────────────────────────────────── */
-.chat-win { display: flex; flex-direction: column; height: 100%; background: var(--bg); }
+/* 高度交给父级 flex（.sub-page--flush .sub-inner），不再用 height: 100%：
+   100% 在「sub-inner 有 padding」时会溢出可视区，是「聊天页不能上下滑 / 输入框被裁」的根因。 */
+.chat-win { display: flex; flex-direction: column; flex: 1; min-height: 0; background: var(--bg); }
 .msg-list {
   flex: 1; min-height: 0; overflow-y: auto;
   padding: 14px 12px 8px; display: flex; flex-direction: column; gap: 12px;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
 }
 .msg-row { display: flex; gap: 8px; align-items: flex-start; }
 .msg-row.mine { justify-content: flex-end; }
@@ -623,7 +707,9 @@ select.profile-input { text-align-last: right; }
 .bubble-text { white-space: pre-wrap; }
 .chat-input {
   flex: 0 0 auto; display: flex; align-items: center; gap: 8px;
-  padding: 8px 10px; background: var(--topbar-bg); border-top: 1px solid var(--line);
+  padding: 8px max(10px, env(safe-area-inset-right)) max(8px, env(safe-area-inset-bottom))
+    max(10px, env(safe-area-inset-left));
+  background: var(--topbar-bg); border-top: 1px solid var(--line);
 }
 .chat-input-icon {
   width: 40px; height: 40px; flex: 0 0 40px; display: grid; place-items: center;

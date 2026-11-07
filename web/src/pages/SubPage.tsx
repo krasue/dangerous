@@ -37,11 +37,16 @@ export interface SubPageProps {
   onBack: () => void;
   right?: ReactNode;
   children: ReactNode;
+  /**
+   * 贴边铺满模式：去掉 .sub-inner 的内边距 / 限宽 / 自身滚动，把滚动权交给页面自己。
+   * 聊天页用它消除「外层 .sub-inner 与 .msg-list 各自滚动」的双层滚动。
+   */
+  flush?: boolean;
 }
 
-export default function SubPage({ title, onBack, right, children }: SubPageProps) {
+export default function SubPage({ title, onBack, right, children, flush = false }: SubPageProps) {
   return (
-    <div className="sub-page">
+    <div className={`sub-page ${flush ? 'sub-page--flush' : ''}`.trim()}>
       <header className="sub-navbar">
         <button type="button" className="sub-back" onClick={onBack} aria-label="返回" title="返回">‹</button>
         <span className="sub-title">{title}</span>

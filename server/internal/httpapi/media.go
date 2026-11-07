@@ -149,7 +149,19 @@ func (app *App) handleGetAvatar(w http.ResponseWriter, r *http.Request, _ store.
 			return
 		}
 	}
-	writeBinary(w, http.StatusOK, "image/jpeg", data)
+	writeAvatarJPEG(w, data)
+}
+
+// writeAvatarJPEG 下发头像 JPEG。
+// 头像 object_key 由 crypto.NewObjectKey 每次上传重新生成（旧对象随即删除），
+// 因此同一 URL 的内容恒定不变，可给长缓存 + immutable；头像需登录可见、用户间 URL 相同，
+// 故用 private（绝不落共享缓存）。不能用 writeBinary：那个函数固定写 private, no-store。
+func writeAvatarJPEG(w http.ResponseWriter, data []byte) {
+	w.Header().Set("Content-Type", "image/jpeg")
+	w.Header().Set("Cache-Control", "private, max-age=604800, immutable")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(data)
 }
 
 // handleUploadImage 上传聊天图片：解码 → 统一 JPEG → 用 MessageCipher 加密 → 原子写对象存储。

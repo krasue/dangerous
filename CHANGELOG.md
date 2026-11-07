@@ -34,7 +34,7 @@
 
 ### 验证
 
-- `go build ./...` / `go vet ./...` 通过；`go test -count=1 ./...` 十个包全绿（**不接受 cached**）。
+- `go build ./...` / `go vet ./...` 通过；`go test -count=1 ./...` 中 **9 个含测试的包全部 ok**（config / crypto / httpapi / limiter / media / normalize / sensitive / store / ws），另 5 个包无测试文件（cmd/dangerous-rekey、cmd/dangerous-server、internal/realtime、internal/store/seeds、internal/view）。**不接受 cached。**
 - `npm run typecheck` / `npm run build` 通过（121 modules，css 26.17 kB / js 297.02 kB）。
 - 契约测试新增防回归锚点：侧栏条件 `{(!current || wide) && (`、底栏条件 `{!current && !wide && (`、`<aside className="side-nav">`、`sub-page--flush`、`.sub-page--flush .sub-inner`，以及**只在 1024 媒体块内**查找 `.side-nav/.pane-list/.pane-detail/.tab-bar`（全文 `Contains` 会假通过，故新增 `qaMediaBlock()` 辅助函数）。已做破坏性反向验证：删掉 1024 块内的 `.side-nav` 后该断言变红并精确指向行号，恢复后变绿。
 - QA 用 headless Chrome 在 320/390/768/800/1023/1024/1199/1200/1440 九档宽度实测几何：320px 列表未被压缩、无横向溢出、聊天页 `msg-list` 单层滚动（`sub-inner` `scrollHeight == clientHeight`）、极矮 390×400 下输入框完整在视口内。

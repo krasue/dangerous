@@ -10,11 +10,12 @@ import (
 // 朋友圈（v0.10.0）的静态契约。
 //
 // 这个功能把「好友关系」第一次用作内容可见性的判据，越权风险集中在三处：
-//   1. 时间线查询 —— 可见性必须写在 SQL 的 WHERE 里，而不是查出来再在 Go 里过滤
-//      （过滤漏一处就是别人的私密动态被端出去）；
-//   2. 图片下载 —— /images/{blob_id} 原本只认会话成员，不补动态反查就会 403；
-//      补错了则任何登录用户都能拿到别人的朋友圈照片；
-//   3. 密文 —— 正文与评论必须与聊天消息同一套加密口径，落库不能有明文列。
+//  1. 时间线查询 —— 可见性必须写在 SQL 的 WHERE 里，而不是查出来再在 Go 里过滤
+//     （过滤漏一处就是别人的私密动态被端出去）；
+//  2. 图片下载 —— /images/{blob_id} 原本只认会话成员，不补动态反查就会 403；
+//     补错了则任何登录用户都能拿到别人的朋友圈照片；
+//  3. 密文 —— 正文与评论必须与聊天消息同一套加密口径，落库不能有明文列。
+//
 // 这些都没法靠单测跑一遍 SQL 来证明（测试环境无数据库），只能钉住源码形状。
 func TestMomentRoutesRegistered(t *testing.T) {
 	app, err := os.ReadFile("app.go")
@@ -97,6 +98,12 @@ func TestMomentTimelineFiltersVisibilityInSQL(t *testing.T) {
 	if !strings.Contains(s, "WITH del AS") {
 		t.Error("点赞切换应用单条 CTE（有则删/无则插），读改写会在连点时插重")
 	}
+	// 🔴 v0.10.0 首发事故：时间线 JOIN accounts 后 SELECT 列没加表前缀，
+	// moments 与 accounts 都有 id / created_at ⇒ PostgreSQL 报
+	// "column reference \"id\" is ambiguous"，GET /moments 直接 500。
+	if !strings.Contains(s, "momentColumnsQualified") {
+		t.Error("时间线查询必须用带 m. 前缀的列清单，否则 JOIN accounts 后列名歧义、接口 500")
+	}
 }
 
 // handler：先替换敏感词再加密，且只能引用自己上传的图片。
@@ -107,13 +114,13 @@ func TestMomentHandlerSealsReplacedText(t *testing.T) {
 	}
 	h := string(raw)
 	for _, want := range []string{
-		"app.requireMsgCipher(w)",        // 未配 KEK 必须 503，绝不写明文
-		"app.Replacer.Replace(text)",     // 敏感词替换
-		"crypto.MomentAAD(momentID)",     // 正文密文绑定动态 ID
-		"crypto.MomentCommentAAD(",       // 评论密文绑定评论 ID
+		"app.requireMsgCipher(w)",                         // 未配 KEK 必须 503，绝不写明文
+		"app.Replacer.Replace(text)",                      // 敏感词替换
+		"crypto.MomentAAD(momentID)",                      // 正文密文绑定动态 ID
+		"crypto.MomentCommentAAD(",                        // 评论密文绑定评论 ID
 		"blob.OwnerID == nil || *blob.OwnerID != ownerID", // 只能挂自己的图
-		"maxMomentImages",                // 九图上限
-		"app.ensureNotMuted(",            // 禁言用户不能发内容
+		"maxMomentImages",                                 // 九图上限
+		"app.ensureNotMuted(",                             // 禁言用户不能发内容
 	} {
 		if !strings.Contains(h, want) {
 			t.Errorf("moments.go 缺少 %q", want)
@@ -179,11 +186,11 @@ func TestMomentFrontendWiring(t *testing.T) {
 	}
 	p := string(page)
 	for _, want := range []string{
-		"/moments",                  // 时间线
-		"blob_ids",                  // 图片随动态一起提交
-		"/like",                     // 点赞
-		"/comments",                 // 评论
-		"告诉管理员",                  // 占位文案不应出现在这里（防复制粘贴残留）
+		"/moments",  // 时间线
+		"blob_ids",  // 图片随动态一起提交
+		"/like",     // 点赞
+		"/comments", // 评论
+		"告诉管理员",     // 占位文案不应出现在这里（防复制粘贴残留）
 	} {
 		if want == "告诉管理员" {
 			if strings.Contains(p, want) {

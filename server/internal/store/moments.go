@@ -69,6 +69,13 @@ type CreateMomentParams struct {
 const momentColumns = `id, moment_id, author_id, content_cipher, key_version, hit_count,
 	visibility, created_at, deleted_at`
 
+// momentColumnsQualified 是 momentColumns 的别名前缀版本，用于时间线那种 JOIN accounts
+// 的查询。⚠️ 必须加前缀：moments 与 accounts 都有 id / created_at，不加前缀时
+// PostgreSQL 直接报 "column reference \"id\" is ambiguous"，接口 500。
+// （v0.10.0 首发即踩，v0.10.1 修。）
+const momentColumnsQualified = `m.id, m.moment_id, m.author_id, m.content_cipher, m.key_version,
+	m.hit_count, m.visibility, m.created_at, m.deleted_at`
+
 func scanMoment(row pgx.Row, m *MomentRow) error {
 	return row.Scan(&m.ID, &m.MomentID, &m.AuthorID, &m.ContentCipher, &m.KeyVersion,
 		&m.HitCount, &m.Visibility, &m.CreatedAt, &m.DeletedAt)
@@ -147,7 +154,7 @@ func (s *Store) ListMoments(ctx context.Context, viewerID, authorID, beforeID in
 		limit = 20
 	}
 	rows, err := s.pool.Query(ctx, `
-		SELECT `+momentColumns+`
+		SELECT `+momentColumnsQualified+`
 		  FROM moments m
 		  JOIN accounts a ON a.id = m.author_id AND a.deleted_at IS NULL
 		 WHERE m.deleted_at IS NULL

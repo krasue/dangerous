@@ -42,6 +42,8 @@ type registerRequest struct {
 	Phone    string `json:"phone"`
 	Nickname string `json:"nickname"`
 	Gender   *int16 `json:"gender"`
+	// ApplyNote 是注册申请留言（v0.9.3）：管理员审批时据此判断申请人身份。
+	ApplyNote string `json:"apply_note"`
 }
 
 type registerResponse struct {
@@ -57,6 +59,9 @@ func (app *App) handleRegister(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	req.Username = strings.TrimSpace(req.Username)
+	// v0.9.3：手机号改为选填。空字符串表示「不填」，非空才做格式校验。
+	req.Phone = strings.TrimSpace(req.Phone)
+	req.ApplyNote = strings.TrimSpace(req.ApplyNote)
 
 	// 基础校验（在归一化之前先挡明显非法输入）。
 	if len(req.Username) < 1 || len([]rune(req.Username)) > 32 {
@@ -67,8 +72,13 @@ func (app *App) handleRegister(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnprocessableEntity, "weak_password", "密码至少 8 位")
 		return
 	}
-	if !validPhone(req.Phone) {
-		writeError(w, http.StatusUnprocessableEntity, "invalid_phone", "手机号格式不正确")
+	if req.Phone != "" && !validPhone(req.Phone) {
+		writeError(w, http.StatusUnprocessableEntity, "invalid_phone", "手机号格式不正确；不填请留空")
+		return
+	}
+	// 留言选填，但超长直接拒绝（与迁移 0009 的 CHECK 上限一致）。
+	if len([]rune(req.ApplyNote)) > 200 {
+		writeError(w, http.StatusUnprocessableEntity, "invalid_apply_note", "申请留言最多 200 个字符")
 		return
 	}
 	if req.Gender != nil && (*req.Gender < 0 || *req.Gender > 2) {
@@ -87,8 +97,9 @@ func (app *App) handleRegister(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "db_unavailable", "数据库未配置")
 		return
 	}
-	if app.Phone == nil {
-		writeError(w, http.StatusServiceUnavailable, "kek_missing", "手机号密钥未配置，无法注册")
+	if app.Phone == nil && req.Phone != "" {
+		// 只有「填了手机号」才需要 KEK 加密；不填手机号不阻塞注册（v0.9.3）。
+		writeError(w, http.StatusServiceUnavailable, "kek_missing", "手机号密钥未配置，请留空手机号后再试")
 		return
 	}
 
@@ -99,18 +110,21 @@ func (app *App) handleRegister(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 密码哈希 + 手机号加密/查重。
+	// 密码哈希 +（可选）手机号加密/查重。
 	hash, err := crypto.HashPassword(req.Password)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal", "服务端错误")
 		return
 	}
-	phoneCipher, err := app.Phone.Encrypt(req.Phone)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "internal", "服务端错误")
-		return
+	var phoneCipher, phoneHash []byte
+	if req.Phone != "" {
+		phoneCipher, err = app.Phone.Encrypt(req.Phone)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "internal", "服务端错误")
+			return
+		}
+		phoneHash = app.Phone.LookupHash(req.Phone)
 	}
-	phoneHash := app.Phone.LookupHash(req.Phone)
 
 	a, err := app.Store.CreateAccount(r.Context(), store.CreateAccountParams{
 		Username:     req.Username,
@@ -121,14 +135,15 @@ func (app *App) handleRegister(w http.ResponseWriter, r *http.Request) {
 		Nickname:     strings.TrimSpace(req.Nickname),
 		Gender:       req.Gender,
 		Status:       "pending",
+		ApplyNote:    req.ApplyNote,
 	})
 	if err != nil {
 		switch {
 		case errors.Is(err, store.ErrUsernameTaken):
 			writeError(w, http.StatusConflict, "username_taken", "该用户名已被占用")
 		case errors.Is(err, store.ErrPhoneTaken):
-			// R15/§4.3：手机号是否已注册不可被探测，统一模糊文案。
-			writeError(w, http.StatusConflict, "registration_failed", "注册失败，请检查提交的信息")
+			// 0009 起手机号允许重复，唯一索引已删；此分支仅在未迁移的旧库上兜底。
+			writeError(w, http.StatusConflict, "phone_taken", "该手机号已注册过，请直接登录")
 		default:
 			writeError(w, http.StatusInternalServerError, "internal", "服务端错误")
 		}

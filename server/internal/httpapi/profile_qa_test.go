@@ -575,7 +575,8 @@ func TestQAFrontendBackendFieldContract(t *testing.T) {
 		t.Fatalf("meResponse 增量标签 = %v", meTags)
 	}
 	pendingTags := qaGoJSONTags(t, adminGo, "pendingView")
-	if len(pendingTags) != 2 || pendingTags[0] != "phone" || pendingTags[1] != "created_at" {
+	// v0.9.3：手机号选填 + 新增注册申请留言，增量标签为 phone / created_at / apply_note。
+	if len(pendingTags) != 3 || pendingTags[0] != "phone" || pendingTags[1] != "created_at" || pendingTags[2] != "apply_note" {
 		t.Fatalf("pendingView 增量标签 = %v", pendingTags)
 	}
 	qaAssertSameSet(t, "loginResponse↔LoginResponse",

@@ -9,6 +9,7 @@ export default function Register() {
   const [password, setPassword] = useState('');
   const [phone, setPhone] = useState('');
   const [nickname, setNickname] = useState('');
+  const [applyNote, setApplyNote] = useState('');
   const [gender, setGender] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -23,8 +24,10 @@ export default function Register() {
         body: JSON.stringify({
           username: username.trim(),
           password,
-          phone: phone.trim(),
+          // v0.9.3：手机号选填，留空就不传，后端不会当成非法号码。
+          phone: phone.trim() || undefined,
           nickname: nickname.trim(),
+          apply_note: applyNote.trim(),
           gender: gender === '' ? undefined : Number(gender),
         }),
       });
@@ -50,8 +53,27 @@ export default function Register() {
           <label className="field">密码
             <input type="password" value={password} onChange={(e) => setPassword(e.target.value)} minLength={8} required />
           </label>
-          <label className="field">微信手机号
-            <input value={phone} onChange={(e) => setPhone(e.target.value)} inputMode="numeric" maxLength={11} required />
+          <label className="field">注册申请留言
+            <textarea
+              className="note-area"
+              value={applyNote}
+              onChange={(e) => setApplyNote(e.target.value)}
+              placeholder="告诉管理员你是谁"
+              maxLength={200}
+              rows={3}
+              required
+            />
+            <span className="field-hint">填写真实姓名或介绍人，方便管理员确认你的身份。</span>
+          </label>
+          <label className="field">微信手机号（选填）
+            <input
+              value={phone}
+              onChange={(e) => setPhone(e.target.value)}
+              inputMode="numeric"
+              maxLength={11}
+              placeholder="11 位手机号，可以不填"
+            />
+            <span className="field-hint">只用于管理员联系你；同一个手机号可以注册多个账号。</span>
           </label>
           <label className="field">昵称（选填）
             <input value={nickname} onChange={(e) => setNickname(e.target.value)} maxLength={64} />

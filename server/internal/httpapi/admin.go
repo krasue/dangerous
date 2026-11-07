@@ -11,10 +11,12 @@ import (
 )
 
 // pendingView 是管理员看到的待审批账号视图，含解密后的手机号（便于联系申请者）。
+// v0.9.3：手机号改为选填（可能为空），并新增申请留言，供管理员判断申请人身份。
 type pendingView struct {
 	accountView
 	Phone     string `json:"phone"`
 	CreatedAt string `json:"created_at"`
+	ApplyNote string `json:"apply_note"`
 }
 
 // handleAdminPending 列出待审批账号（管理员专属）。
@@ -26,8 +28,13 @@ func (app *App) handleAdminPending(w http.ResponseWriter, r *http.Request, _ sto
 	}
 	out := make([]pendingView, 0, len(pending))
 	for _, p := range pending {
-		v := pendingView{accountView: viewAccount(p), CreatedAt: p.CreatedAt.Format(time.RFC3339)}
-		if app.Phone != nil {
+		v := pendingView{
+			accountView: viewAccount(p),
+			CreatedAt:   p.CreatedAt.Format(time.RFC3339),
+			ApplyNote:   p.ApplyNote,
+		}
+		// 手机号选填：未填时密文为 NULL，直接留空，不能显示成「(解密失败)」。
+		if len(p.PhoneCipher) > 0 && app.Phone != nil {
 			if phone, err := app.Phone.Decrypt(p.PhoneCipher); err == nil {
 				v.Phone = phone
 			} else {

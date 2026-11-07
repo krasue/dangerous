@@ -48,12 +48,17 @@ type Account struct {
 	SearchableByUsername bool
 	SearchableByNickname bool
 	SearchableByPhone    bool
+
+	// ApplyNote 是注册时的申请留言（v0.9.3）：只在管理端审批列表展示，
+	// 绝不进入 accountView 等公开视图。
+	ApplyNote string
 }
 
 const accountColumns = `id, username, username_norm, password_hash, phone_cipher, phone_hash,
 	nickname, gender, avatar_object, account_status, role, must_change_password,
 	approved_at, approved_by, last_seen_at, created_at, updated_at,
-	deleted_at, searchable_by_username, searchable_by_nickname, searchable_by_phone`
+	deleted_at, searchable_by_username, searchable_by_nickname, searchable_by_phone,
+	apply_note`
 
 // IsAdmin 判断是否管理员（拥有全部权限）。
 func (a Account) IsAdmin() bool { return a.Role == "admin" }
@@ -94,6 +99,8 @@ type CreateAccountParams struct {
 	Status             string
 	Role               string // 空视为 user
 	MustChangePassword bool
+	// ApplyNote 是注册申请留言（v0.9.3），可为空。
+	ApplyNote string
 }
 
 // CreateAccount 插入账号；用户名/手机号冲突转成业务错误，其余唯一冲突原样返回。
@@ -106,11 +113,11 @@ func (s *Store) CreateAccount(ctx context.Context, p CreateAccountParams) (Accou
 	err := s.pool.QueryRow(ctx, `
 		INSERT INTO accounts
 			(username, username_norm, password_hash, phone_cipher, phone_hash,
-			 nickname, gender, account_status, role, must_change_password)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+			 nickname, gender, account_status, role, must_change_password, apply_note)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
 		RETURNING `+accountColumns,
 		p.Username, p.UsernameNorm, p.PasswordHash, p.PhoneCipher, p.PhoneHash,
-		p.Nickname, p.Gender, p.Status, role, p.MustChangePassword,
+		p.Nickname, p.Gender, p.Status, role, p.MustChangePassword, p.ApplyNote,
 	).Scan(scanAccount(&a)...)
 	if err != nil {
 		return Account{}, mapUniqueErr(err)
@@ -377,6 +384,8 @@ func mapUniqueErr(err error) error {
 		case "accounts_username_norm_uq":
 			return ErrUsernameTaken
 		case "accounts_phone_hash_uq":
+			// 0009 起该唯一索引已删除（手机号允许重复），此分支只为兼容
+			// 尚未迁移的旧库而保留，正常路径不会再触发。
 			return ErrPhoneTaken
 		}
 	}
@@ -390,5 +399,6 @@ func scanAccount(a *Account) []any {
 		&a.Nickname, &a.Gender, &a.AvatarObject, &a.Status, &a.Role, &a.MustChangePassword,
 		&a.ApprovedAt, &a.ApprovedBy, &a.LastSeenAt, &a.CreatedAt, &a.UpdatedAt,
 		&a.DeletedAt, &a.SearchableByUsername, &a.SearchableByNickname, &a.SearchableByPhone,
+		&a.ApplyNote,
 	}
 }

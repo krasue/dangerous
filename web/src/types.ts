@@ -16,8 +16,11 @@ export interface MeResponse extends AccountView {
 }
 
 export interface PendingItem extends AccountView {
+  /** 手机号选填（v0.9.3）：未填时为空字符串。 */
   phone: string;
   created_at: string;
+  /** 注册申请留言：管理员据此判断申请人身份。 */
+  apply_note: string;
 }
 
 export interface LoginResponse {

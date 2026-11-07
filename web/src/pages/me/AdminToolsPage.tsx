@@ -94,7 +94,9 @@ function ReviewPanel() {
         items.map((it) => (
           <div className="pending-li" key={it.id}>
             <div className="kv"><dt>用户名</dt><dd>{it.username}</dd></div>
-            <div className="kv"><dt>手机号</dt><dd>{it.phone || '—'}</dd></div>
+            <div className="kv"><dt>昵称</dt><dd>{it.nickname || '—'}</dd></div>
+            <div className="kv"><dt>手机号</dt><dd>{it.phone || '未填写'}</dd></div>
+            <div className="kv"><dt>申请留言</dt><dd>{it.apply_note || '（未填写）'}</dd></div>
             <div className="actions">
               <button type="button" className="approve" onClick={() => void review(it.username, 'approve')}>批准</button>
               <button type="button" className="reject" onClick={() => void review(it.username, 'reject')}>拒绝</button>

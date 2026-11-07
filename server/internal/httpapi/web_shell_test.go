@@ -26,7 +26,7 @@ func TestWebShellDeclaresHomeScreenIcon(t *testing.T) {
 		`rel="apple-touch-icon"`,
 		`href="/icons/icon-180.png"`,
 		`rel="manifest"`,
-		`href="/manifest.webmanifest"`,
+		`href="/manifest.json"`,
 		`name="apple-mobile-web-app-title"`,
 	} {
 		if !strings.Contains(shell, want) {
@@ -34,7 +34,7 @@ func TestWebShellDeclaresHomeScreenIcon(t *testing.T) {
 		}
 	}
 
-	manifest, err := os.ReadFile(filepath.Join(root, "public", "manifest.webmanifest"))
+	manifest, err := os.ReadFile(filepath.Join(root, "public", "manifest.json"))
 	if err != nil {
 		t.Fatalf("读取 manifest 失败：%v", err)
 	}

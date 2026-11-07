@@ -30,9 +30,9 @@
 ### 4. 主屏图标与 PWA 清单
 
 - 用《Dangerous》(1991) 专辑封面生成 16 / 32 / 180 / 192 / 512 五个尺寸，另做 512 maskable（中央 410 安全区，四周用同图模糊压暗铺底，圆形遮罩下不出现方框）。
-- 新增 `web/public/manifest.webmanifest`：名称「危险」、`standalone`、竖屏、深红 `#140406`。
+- 新增 `web/public/manifest.json`：名称「危险」、`standalone`、竖屏、深红 `#140406`。用 `.json` 而非 `.webmanifest`：nginx 自带 `mime.types` 里没有后者，会被当成 `application/octet-stream` 下发，而 `.json` 天生是正确类型，不必为一张清单去改系统配置。
 - `index.html` 补 `apple-touch-icon`、`apple-mobile-web-app-title`（iOS 桌面名称显示「危险」）、深浅两档 `theme-color`。
-- nginx 补两段：`location = /manifest.webmanifest`（`types {}` + `application/manifest+json`，发行版 `mime.types` 没有这一项，否则以 octet-stream 下发）与 `/icons/` 1 天缓存（换图标后不必等长期缓存过期）。
+- nginx 模板补 `/icons/` 1 天缓存（换图标后不必等长期缓存过期）；该段需要 root 改 `/etc/nginx` 并 reload 才生效，未应用时只是退回默认缓存策略，不影响图标本身。
 
 ### 5. 测试
 

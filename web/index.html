@@ -11,7 +11,10 @@
     <link rel="icon" type="image/png" sizes="32x32" href="/icons/icon-32.png" />
     <link rel="icon" type="image/png" sizes="192x192" href="/icons/icon-192.png" />
     <link rel="apple-touch-icon" sizes="180x180" href="/icons/icon-180.png" />
-    <link rel="manifest" href="/manifest.webmanifest" />
+    <!-- 清单用 .json 扩展名：nginx 自带的 mime.types 没有 webmanifest，
+         用 .webmanifest 会被当成 application/octet-stream 下发（浏览器可容忍，
+         但不是正确类型，且要在服务器上额外加配置）。.json 天生就是 application/json。 -->
+    <link rel="manifest" href="/manifest.json" />
     <meta name="theme-color" content="#140406" media="(prefers-color-scheme: dark)" />
     <meta name="theme-color" content="#f7f7f7" media="(prefers-color-scheme: light)" />
     <meta name="apple-mobile-web-app-capable" content="yes" />

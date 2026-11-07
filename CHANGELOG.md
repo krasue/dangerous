@@ -2,6 +2,48 @@
 
 > 格式：每个发布版本一节，倒序。版本号真源在 `VERSION`；打 tag 前必须先更新本文件。
 
+## v0.8.4 — 2026-11-07
+
+**性质：前端体验与三端适配改造（零数据库迁移）。** 起因是用户四条反馈：头像有些地方不显示、会话列表不能上下滑、界面不够丝滑、要适配手机/电脑/平板与不同浏览器。
+
+### 修复（用户报的问题）
+
+- **「我」页从不显示真实头像**：`MeTab.tsx` 资料头是 `avatarText` 首字母硬编码，全页未 import `Avatar`、从不读 `account.avatar_object`。改为 `<Avatar size={64}>`，与 `.me-avatar` 的 64×64 恢复一致（v0.8.4 中间一度传 56，QA 实测发现是视觉回归，已改回）。
+- **头像组件重写**（`Avatar.tsx`）：模块级 `urlCache` / `inflight` 做全站共享缓存与并发去重（会话列表 20+ 项从 20+ 并发请求降为 1），失败重试 2 次（200ms / 600ms），缓存上限 300 条按插入序淘汰并 revoke，首帧从缓存同步取值避免闪首字母，加载完成淡入 180ms。`<img>` 补 `onError={() => setUrl(null)}`——否则配 `.avatar-img{opacity:0}` 会永久只剩灰底且不回退首字母（QA 在 Chrome 148 实测复现）。
+- **聊天页双层滚动**（"不能上下滑"根因）：`.sub-inner` 自身 `overflow-y:auto` 且带 `padding:12px 0 32px`、`max-width:720px`，而 `.chat-win` 在其中用 `height:100%` ⇒ 两层各滚一次、输入框被 padding 顶出可视区。新增 `SubPage` 的 `flush` 模式（`.sub-page--flush .sub-inner` 去掉 padding/限宽/内层滚动并转 flex 列），`.chat-win` 改 `flex:1; min-height:0`，滚动权归 `.msg-list`。
+- **视口高度链**：`html/body/#root` 的 `height:100%` 在 iOS Safari 地址栏收放、Android 软键盘、微信 X5 下不等于可视高 ⇒ 底部 Tab 被裁。补 `@supports (height:100dvh)`，保留 `100%` 兜底。
+- **入场动画反造成抖动**：`subIn` 的 `translate3d(0,10px,0)` 在 `.main` 无裁剪时把文档撑高 10px（QA 在 1440×900 实测 `scrollHeight: 900 → 910`，输入框一度落到视口外）。`.main` 补 `overflow: hidden`，滚动仍归各子级。
+- **流畅度**：全站原只有 4 处 `transition`、0 处 `animation`。补二级页滑入、Tab 内容淡入、图片淡入、按压反馈统一 120ms、`touch-action: manipulation` 去除移动端点击延迟，并按 `prefers-reduced-motion` 整体降级。
+
+### 三端与跨浏览器适配
+
+- **宽屏三栏**：新增 `useWideLayout()`（`matchMedia('(min-width:1024px)')`）。≥1024px 走「左竖导航 68px + 列表 320px + 详情」，`MainLayout` 渲染 `.pane-list` / `.pane-detail`（无二级页时 `.pane-empty` 纯文本空态）；≥1200px 叠加二级页 960 阅读限宽；<1024px 保持原单栏 + 底部 Tab。
+- **修 1024–1199px 无导航死角**：该块隐藏了 `.tab-bar`，而 `.side-nav` 原本只在 ≥1200px 显示 ⇒ iPad 横屏 / iPad Pro 11" 横屏既无底栏也无侧栏、无法切 Tab。把 `.app-shell{flex-direction:row}` 与 `.side-nav{display:flex}` 上移到 1024 块。
+- **横屏手机**：`(max-height:480px) and (orientation:landscape)` 压缩 `--topbar-h` 到 40px、`--nav-h` 到 48px。
+- **安全区与滚动**：`.topbar` / `.chat-input` 补 `env(safe-area-inset-*)`；`.content` / `.sub-inner` / `.msg-list` / `.pane-*` 补 `overscroll-behavior: contain` 与 `-webkit-overflow-scrolling: touch`。
+
+### 后端
+
+- `handleGetAvatar` 改用新增的 `writeAvatarJPEG`，下发 `Cache-Control: private, max-age=604800, immutable`。不能直接在 `writeBinary` 前设头——它硬写了 `private, no-store` 会覆盖。`immutable` 的前提已核实：每次上传都经 `crypto.NewObjectKey("av_")` 生成全新 objectKey，同键内容永不改变。
+
+### 顺手修掉的既有问题
+
+- **`.sub-inner` 的 720 限宽层叠 bug**：基础规则排在 `@media (min-width:1200px)` 之后，同优先级后写生效 ⇒ 桌面端那个 `max-width:960px` 从未生效过，二级页一直是 720。720 收进 `@media (max-width:1023px)`，桌面恢复 960（原设计意图）。**这会让桌面端二级页变宽，属视觉变化。**
+- **`TestLimiterPrunesStaleBuckets` 时间炸弹**：`New()` 用真实时钟播种 `lastGC`，测试只注入了 `l.now`，真实时间越过 `2026-11-07 10:06 UTC` 后 `now.Sub(lastGC)` 变负、GC 提前 return，测试从此刻起永久失败（此前一直被 Go 测试缓存的 `ok (cached)` 掩盖）。测试侧补 `l.lastGC = now` 让注入时钟成为唯一时间源，生产代码不变。
+- **`go test` 缓存对契约测试不可信**：`profile_qa_test.go` 用 `os.ReadFile` 读 `web/` 源码做断言，而缓存只认 Go 文件哈希 ⇒ 改前端后 `go test` 仍返回过期的 `ok (cached)`。已在测试函数上方注明**改过 `web/` 必须用 `go test -count=1`**。
+
+### 验证
+
+- `go build ./...` / `go vet ./...` 通过；`go test -count=1 ./...` 十个包全绿（**不接受 cached**）。
+- `npm run typecheck` / `npm run build` 通过（121 modules，css 26.17 kB / js 297.02 kB）。
+- 契约测试新增防回归锚点：侧栏条件 `{(!current || wide) && (`、底栏条件 `{!current && !wide && (`、`<aside className="side-nav">`、`sub-page--flush`、`.sub-page--flush .sub-inner`，以及**只在 1024 媒体块内**查找 `.side-nav/.pane-list/.pane-detail/.tab-bar`（全文 `Contains` 会假通过，故新增 `qaMediaBlock()` 辅助函数）。已做破坏性反向验证：删掉 1024 块内的 `.side-nav` 后该断言变红并精确指向行号，恢复后变绿。
+- QA 用 headless Chrome 在 320/390/768/800/1023/1024/1199/1200/1440 九档宽度实测几何：320px 列表未被压缩、无横向溢出、聊天页 `msg-list` 单层滚动（`sub-inner` `scrollHeight == clientHeight`）、极矮 390×400 下输入框完整在视口内。
+- **未自动验证**（需真机）：iOS Safari / 微信 X5 的滚动惯性与 `overscroll-behavior` 手感、`100dvh` 在 iOS<15 的降级、软键盘遮挡、Safari 不支持 `scrollbar-gutter`、深色三栏对比度。
+
+### 回滚目标
+
+- `releases/PREVIOUS` → v0.8.3。零迁移，回滚 = 换二进制与 `web/dist`，不碰任何数据。
+
 ## v0.8.3 — 2026-11-07
 
 **性质：v0.8.2 权限收口的边界修复（零迁移）。**

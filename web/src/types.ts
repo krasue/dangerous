@@ -309,3 +309,13 @@ export interface MomentFeed {
   has_more: boolean;
   next_cursor: number;
 }
+
+/**
+ * GET/POST/DELETE /me/moments-cover 的响应（v0.11.0）。
+ * cover_object 为 null 表示「用默认封面」——前端画一层深色渐变，不是坏图。
+ */
+export interface MomentCover {
+  cover_object: string | null;
+  width?: number;
+  height?: number;
+}

@@ -1,28 +1,39 @@
-// 朋友圈页（v0.10.0）：好友之间互相可见的动态流 + 发布 + 点赞 + 评论。
+// 朋友圈页（v0.11.0 视觉重做）：版面逐处对照微信朋友圈。
 //
-// 三个必须守住的边界：
+// 与 v0.10.0 的差别全在「像不像」上：
+//   1. 顶部是整屏封面（可换图），封面右下压着昵称与方角头像，头像骑在封面与
+//      内容的分界线上 —— 这是朋友圈最强的识别特征，所以宁可为它加一张封面表；
+//   2. 没有导航栏。返回箭头与相机（发表）浮在封面上，白描边 + 阴影，随封面
+//      明暗都能看清；
+//   3. 动态条目：头像是 40px 方角，昵称是微信蓝 #576b95，「…」是右下角一个小
+//      灰块，点赞/评论是它弹出来的深色浮层 —— 不是三个并排的按钮；
+//   4. 点赞与评论共用一块浅灰底，顶上一个小三角指向「…」，评论最多先显示
+//      3 条，多的收成「余下 N 条」；
+//   5. 发表页是独立整屏：左上取消、右上「发表」，正文、九宫格、「谁可以看」。
+//
+// 三个必须守住的边界（沿用 v0.10.0）：
 //   1. 图片不是 <img src="/api/v1/images/..."> —— 取图要带 Bearer，统一走
 //      ImageMessage / apiBlob，浏览器缓存不到、也不会把 token 写进 URL；
-//   2. 发布是「先传图拿 blob_id，再带着 blob_ids 发动态」两步，动态本身只存引用；
-//   3. 删除是软删，动态作者的评论删除权与动态作者本人同级（朋友圈的常规语义：
-//      我发的内容，别人在我的动态下评论，我有权清理）。
+//   2. 发布是「先传图拿 blob_id，再带着 blob_ids 发动态」两步；
+//   3. 删除是软删，动态作者对自己动态下别人的评论也有清理权。
 //
-// 兼容性：不用 crypto.randomUUID / Array.prototype.at / aspect-ratio 等新 API，
+// 兼容性：不用 crypto.randomUUID / Array.prototype.at / aspect-ratio / inset 简写，
 // 老内核（微信 X5、旧安卓 WebView）上同样可用。
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { api, ApiError } from '../../api';
+import { api, apiBlob } from '../../api';
 import { useAuth } from '../../auth';
 import { Avatar } from '../../components/Avatar';
 import { ConfirmDialog } from '../../components/ConfirmDialog';
 import { ImageMessage } from '../../components/ImageMessage';
-import { CHAT_IMAGE_OPTIONS, compressImage, uploadMomentImage } from '../../upload';
-import type { MomentCommentView, MomentFeed, MomentView, PublicUser } from '../../types';
+import { CHAT_IMAGE_OPTIONS, COVER_IMAGE_OPTIONS, compressImage, uploadMomentCover, uploadMomentImage } from '../../upload';
+import type { MomentCommentView, MomentCover, MomentFeed, MomentView, PublicUser } from '../../types';
 import { useSubNav } from '../SubPage';
-import SubPage from '../SubPage';
 import { useRealtime } from '../../realtime';
 
 /** 单条动态最多 9 张图（与服务端 maxMomentImages 一致）。 */
 const MAX_IMAGES = 9;
+/** 评论默认只展开 3 条，其余收成「余下 N 条」——与微信一致。 */
+const VISIBLE_COMMENTS = 3;
 
 interface PickedImage {
   key: string;
@@ -55,131 +66,183 @@ function shortName(u: PublicUser | null, fallback = '已注销用户'): string {
   return u.nickname || u.username || fallback;
 }
 
-/** 九宫格图片区。1 张大图、2/4 张两列，其余三列。 */
+function CameraIcon() {
+  return (
+    <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M3 8.5h3.4l1.3-2h8.6l1.3 2H21v11H3z" />
+      <circle cx="12" cy="13.6" r="3.5" />
+    </svg>
+  );
+}
+
+function BackIcon() {
+  return (
+    <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M15.2 4.5L8 12l7.2 7.5" />
+    </svg>
+  );
+}
+
+function DotsIcon() {
+  return (
+    <svg width="17" height="5" viewBox="0 0 17 5" aria-hidden="true">
+      <circle cx="2.5" cy="2.5" r="1.6" fill="currentColor" />
+      <circle cx="8.5" cy="2.5" r="1.6" fill="currentColor" />
+      <circle cx="14.5" cy="2.5" r="1.6" fill="currentColor" />
+    </svg>
+  );
+}
+
+function HeartIcon({ filled }: { filled?: boolean }) {
+  return (
+    <svg width="16" height="15" viewBox="0 0 24 22" aria-hidden="true" fill={filled ? 'currentColor' : 'none'} stroke="currentColor" strokeWidth="1.7" strokeLinejoin="round">
+      <path d="M12 20S3.4 14.6 3.4 9.5A4.7 4.7 0 0 1 12 6.4a4.7 4.7 0 0 1 8.6 3.1C20.6 14.6 12 20 12 20z" />
+    </svg>
+  );
+}
+
+function CommentIcon() {
+  return (
+    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinejoin="round" aria-hidden="true">
+      <path d="M21 11.8a8.2 8.2 0 0 1-12 7.3L4.5 20.5l1.4-4.2A8.2 8.2 0 1 1 21 11.8z" />
+    </svg>
+  );
+}
+
+/** 九宫格。1 张按原比例显示，2/4 张两列，其余三列方形裁切。 */
 function MomentGrid({ images, onOpen }: { images: string[]; onOpen: (blobId: string) => void }) {
   const n = images.length;
   if (n === 0) return null;
-  const cols = n === 1 ? 1 : n === 2 || n === 4 ? 2 : 3;
+  const shape = n === 1 ? 'is-1' : n === 2 || n === 4 ? 'is-2' : 'is-3';
   const cells = [];
   for (let i = 0; i < n; i += 1) {
     const blobId = images[i];
     cells.push(
-      <div className="moment-grid-cell" key={`${blobId}_${i}`}>
+      <div className="mm-grid-cell" key={`${blobId}_${i}`}>
         <ImageMessage blobId={blobId} onClick={() => onOpen(blobId)} />
       </div>,
     );
   }
-  return <div className={`moment-grid moment-grid--${cols} moment-grid--n${n}`.trim()}>{cells}</div>;
+  return <div className={`mm-grid ${shape}`}>{cells}</div>;
 }
 
-interface MomentCardProps {
+interface MomentItemProps {
   moment: MomentView;
   myId: number;
+  popOpen: boolean;
+  expanded: boolean;
+  onTogglePop: (rect: DOMRect) => void;
+  onExpand: () => void;
   onOpenImage: (blobId: string) => void;
-  onOpenUser: (u: PublicUser | null) => void;
-  onToggleLike: (m: MomentView) => void;
-  onComment: (m: MomentView) => void;
-  onDelete: (m: MomentView) => void;
+  onOpenAuthor: (u: PublicUser | null) => void;
+  onOpenProfile: (u: PublicUser | null) => void;
   onDeleteComment: (m: MomentView, c: MomentCommentView) => void;
-  commenting: boolean;
 }
 
-function MomentCard({
+function MomentItem({
   moment,
   myId,
+  popOpen,
+  expanded,
+  onTogglePop,
+  onExpand,
   onOpenImage,
-  onOpenUser,
-  onToggleLike,
-  onComment,
-  onDelete,
+  onOpenAuthor,
+  onOpenProfile,
   onDeleteComment,
-  commenting,
-}: MomentCardProps) {
+}: MomentItemProps) {
   const author = moment.author;
   const name = moment.mine ? '我' : shortName(author);
+  const hidden = !expanded && moment.comments.length > VISIBLE_COMMENTS;
+  const shown = hidden ? moment.comments.slice(0, VISIBLE_COMMENTS) : moment.comments;
+
   return (
-    <article className="moment-card">
-      <button
-        type="button"
-        className="moment-avatar"
-        onClick={() => onOpenUser(author)}
-        aria-label={`查看 ${name} 的资料`}
-      >
-        <Avatar objectKey={author ? author.avatar_object : null} name={name} size={40} />
-      </button>
-      <div className="moment-body">
-        <div className="moment-head">
-          <button type="button" className="moment-name" onClick={() => onOpenUser(author)}>
-            {name}
-          </button>
-          {moment.visibility === 'private' && <span className="moment-tag">仅自己可见</span>}
-        </div>
-        {moment.text && <p className="moment-text">{moment.text}</p>}
-        <MomentGrid images={moment.images} onOpen={onOpenImage} />
-        <div className="moment-meta">
-          <span className="moment-time">{timeText(moment.created_at)}</span>
-          <div className="moment-acts">
+    <li className="mm-item" data-mid={moment.moment_id}>
+      <div className="mm-item-inner">
+        <button
+          type="button"
+          className="mm-ava-btn"
+          onClick={() => onOpenAuthor(author)}
+          aria-label={`查看 ${name} 的朋友圈`}
+        >
+          <Avatar objectKey={author ? author.avatar_object : null} name={name} size={40} />
+        </button>
+
+        <div className="mm-body">
+          <div className="mm-head">
+            <button type="button" className="mm-name" onClick={() => onOpenProfile(author)}>
+              {name}
+            </button>
+            {moment.visibility === 'private' && <span className="mm-lock">仅自己可见</span>}
+          </div>
+
+          {moment.text && <p className="mm-text">{moment.text}</p>}
+          <MomentGrid images={moment.images} onOpen={onOpenImage} />
+
+          <div className="mm-meta">
+            <span className="mm-time">{timeText(moment.created_at)}</span>
             <button
               type="button"
-              className={`moment-act ${moment.liked_by_me ? 'is-on' : ''}`}
-              onClick={() => onToggleLike(moment)}
-              aria-pressed={moment.liked_by_me}
+              className={`mm-dots ${popOpen ? 'is-open' : ''}`}
+              aria-label="点赞或评论"
+              aria-expanded={popOpen}
+              onClick={(e) => {
+                e.stopPropagation();
+                onTogglePop(e.currentTarget.getBoundingClientRect());
+              }}
             >
-              {moment.liked_by_me ? '取消赞' : '赞'}
+              <DotsIcon />
             </button>
-            <button type="button" className="moment-act" onClick={() => onComment(moment)}>
-              评论
-            </button>
-            {moment.mine && (
-              <button type="button" className="moment-act moment-act--danger" onClick={() => onDelete(moment)}>
-                删除
-              </button>
-            )}
           </div>
+
+          {(moment.likes.length > 0 || moment.comments.length > 0) && (
+            <div className="mm-social">
+              {moment.likes.length > 0 && (
+                <div className="mm-likes">
+                  <span className="mm-likes-icon">
+                    <HeartIcon filled />
+                  </span>
+                  <span className="mm-likes-names">
+                    {moment.likes
+                      .map((l) => (l.user && l.user.id === myId ? '我' : shortName(l.user)))
+                      .join('，')}
+                  </span>
+                </div>
+              )}
+              {moment.comments.length > 0 && (
+                <div className={`mm-comment-list ${moment.likes.length > 0 ? 'is-sep' : ''}`}>
+                  {shown.map((c) => {
+                    const who = c.author && c.author.id === myId ? '我' : shortName(c.author);
+                    const canDel = c.mine || moment.mine;
+                    return (
+                      <div className="mm-comment" key={c.comment_id}>
+                        <span className="mm-comment-who">{who}</span>
+                        <span className="mm-comment-colon">：</span>
+                        <span
+                          className={`mm-comment-text ${canDel ? 'is-delible' : ''}`}
+                          onClick={() => {
+                            if (canDel) onDeleteComment(moment, c);
+                          }}
+                        >
+                          {c.text}
+                        </span>
+                      </div>
+                    );
+                  })}
+                  {hidden && (
+                    <button type="button" className="mm-more-comments" onClick={onExpand}>
+                      余下 {moment.comments.length - VISIBLE_COMMENTS} 条
+                      <span className="mm-chev">›</span>
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+
         </div>
-
-        {(moment.likes.length > 0 || moment.comments.length > 0) && (
-          <div className="moment-social">
-            {moment.likes.length > 0 && (
-              <div className="moment-likes">
-                <span className="moment-like-icon" aria-hidden="true">
-                  ♥
-                </span>
-                <span className="moment-like-names">
-                  {moment.likes
-                    .map((l) => (l.user && l.user.id === myId ? '我' : shortName(l.user)))
-                    .join('、')}
-                </span>
-              </div>
-            )}
-            {moment.comments.map((c) => (
-              <div className="moment-comment" key={c.comment_id}>
-                <span className="moment-comment-who">
-                  {c.author && c.author.id === myId ? '我' : shortName(c.author)}
-                </span>
-                <span className="moment-comment-text">{c.text}</span>
-                {(c.mine || moment.mine) && (
-                  <button
-                    type="button"
-                    className="moment-comment-del"
-                    onClick={() => onDeleteComment(moment, c)}
-                    aria-label="删除这条评论"
-                  >
-                    ×
-                  </button>
-                )}
-              </div>
-            ))}
-          </div>
-        )}
-
-        {commenting && (
-          <div className="moment-comment-open">
-            <span className="moment-comment-hint">正在评论…</span>
-          </div>
-        )}
       </div>
-    </article>
+    </li>
   );
 }
 
@@ -188,10 +251,12 @@ export default function MomentsPage() {
   const rt = useRealtime();
   const { account } = useAuth();
   const myId = account ? account.id : 0;
+  const myName = account ? account.nickname || account.username : '';
 
   const params = nav.current ? nav.current.params ?? {} : {};
   const authorId = Number(params.author_id ?? 0) || 0;
-  const title = '朋友圈';
+  const isMine = authorId === 0 || authorId === myId;
+  const pageTitle = isMine ? '朋友圈' : `${params.name || '好友'}的朋友圈`;
 
   const [moments, setMoments] = useState<MomentView[]>([]);
   const [cursor, setCursor] = useState(0);
@@ -199,13 +264,29 @@ export default function MomentsPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [busyMoment, setBusyMoment] = useState('');
+  /**
+   * 「…」浮层。位置按点击时「…」的屏幕坐标现算，并且浮层挂在页面根节点上、
+   * 不挂在列表里 —— 列表是 overflow:auto 的，浮层放里面会被列表上边缘裁掉
+   * （实测：第一条约动态点开只剩一条黑边）。
+   */
+  const [pop, setPop] = useState<{ id: string; right: number; top: number | null; bottom: number | null } | null>(
+    null,
+  );
+  const pageRef = useRef<HTMLDivElement | null>(null);
+  const [expanded, setExpanded] = useState<string[]>([]);
 
-  // 发布器
+  // 封面（仅自己主页）
+  const [coverUrl, setCoverUrl] = useState<string | null>(null);
+  const [coverBusy, setCoverBusy] = useState(false);
+  const coverUrlRef = useRef<string | null>(null);
+  const coverInputRef = useRef<HTMLInputElement | null>(null);
+
+  // 发布页
+  const [composerOpen, setComposerOpen] = useState(false);
   const [text, setText] = useState('');
   const [visibility, setVisibility] = useState<'friends' | 'private'>('friends');
   const [picked, setPicked] = useState<PickedImage[]>([]);
   const [publishing, setPublishing] = useState(false);
-  const [composerOpen, setComposerOpen] = useState(false);
   const fileRef = useRef<HTMLInputElement | null>(null);
   const keySeq = useRef(0);
 
@@ -214,12 +295,13 @@ export default function MomentsPage() {
   const [commentDraft, setCommentDraft] = useState('');
   const [commentBusy, setCommentBusy] = useState(false);
 
+  // 底部动作面板（换封面 / 选可见范围）
+  const [sheet, setSheet] = useState<'' | 'cover' | 'visibility'>('');
+
   // 删除确认
   const [pendingDelete, setPendingDelete] = useState<
     { type: 'moment' | 'comment'; momentId: string; commentId?: string } | null
   >(null);
-
-  const canCompose = authorId === 0 || authorId === myId;
 
   const load = useCallback(
     async (reset: boolean) => {
@@ -261,6 +343,36 @@ export default function MomentsPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // 取自己的封面。封面属于「我」的主页，看别人的朋友圈时不请求。
+  useEffect(() => {
+    if (!isMine) return;
+    let alive = true;
+    api<MomentCover>('/me/moments-cover')
+      .then((res) => {
+        if (!alive || !res.cover_object) return undefined;
+        return apiBlob(`/covers/${res.cover_object}`).then((blob) => {
+          if (!alive) return;
+          const url = URL.createObjectURL(blob);
+          if (coverUrlRef.current) URL.revokeObjectURL(coverUrlRef.current);
+          coverUrlRef.current = url;
+          setCoverUrl(url);
+        });
+      })
+      .catch(() => {
+        // 封面是装饰：拉不到就用默认渐变底，不弹错。
+      });
+    return () => {
+      alive = false;
+    };
+  }, [isMine]);
+
+  useEffect(
+    () => () => {
+      if (coverUrlRef.current) URL.revokeObjectURL(coverUrlRef.current);
+    },
+    [],
+  );
+
   // 离开时释放未发布的本地预览 URL，避免泄漏。
   const pickedRef = useRef<PickedImage[]>([]);
   pickedRef.current = picked;
@@ -270,6 +382,46 @@ export default function MomentsPage() {
     },
     [],
   );
+
+  async function onPickCover(file: File | undefined) {
+    if (!file) return;
+    setCoverBusy(true);
+    setError('');
+    const prevUrl = coverUrlRef.current;
+    let localUrl: string | null = null;
+    try {
+      const compressed = await compressImage(file, COVER_IMAGE_OPTIONS);
+      localUrl = URL.createObjectURL(compressed.blob);
+      coverUrlRef.current = localUrl;
+      setCoverUrl(localUrl); // 先本地显示，不等上传
+      await uploadMomentCover(compressed.blob);
+      // 上传成功后本地预览就可以撤了：服务端那份才是下次进来看到的东西。
+      if (prevUrl) URL.revokeObjectURL(prevUrl);
+    } catch (err) {
+      // 上传失败必须把预览退回去，否则用户以为换好了、刷新一下又变回旧图。
+      if (localUrl) URL.revokeObjectURL(localUrl);
+      coverUrlRef.current = prevUrl;
+      setCoverUrl(prevUrl);
+      setError(err instanceof Error ? err.message : '封面更换失败，请重试');
+    } finally {
+      setCoverBusy(false);
+      if (coverInputRef.current) coverInputRef.current.value = '';
+    }
+  }
+
+  async function resetCover() {
+    setCoverBusy(true);
+    try {
+      await api<MomentCover>('/me/moments-cover', { method: 'DELETE' });
+      if (coverUrlRef.current) URL.revokeObjectURL(coverUrlRef.current);
+      coverUrlRef.current = null;
+      setCoverUrl(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setCoverBusy(false);
+    }
+  }
 
   async function onPickFiles(files: FileList | null) {
     if (!files || files.length === 0) return;
@@ -307,7 +459,7 @@ export default function MomentsPage() {
         const percent = p.total > 0 ? Math.round((p.loaded / p.total) * 100) : 0;
         setPicked((prev) => prev.map((x) => (x.key === item.key ? { ...x, percent } : x)));
       });
-      if (!res.blob_id) throw new ApiError('upload_failed', '图片上传失败');
+      if (!res.blob_id) throw new Error('图片上传失败');
       setPicked((prev) =>
         prev.map((x) => (x.key === item.key ? { ...x, blobId: res.blob_id as string, state: 'done' } : x)),
       );
@@ -322,6 +474,15 @@ export default function MomentsPage() {
       if (hit) URL.revokeObjectURL(hit.localUrl);
       return prev.filter((x) => x.key !== key);
     });
+  }
+
+  function closeComposer() {
+    for (const p of picked) URL.revokeObjectURL(p.localUrl);
+    setPicked([]);
+    setText('');
+    setVisibility('friends');
+    setComposerOpen(false);
+    setSheet('');
   }
 
   async function publish() {
@@ -343,11 +504,7 @@ export default function MomentsPage() {
         body: JSON.stringify({ text: body, blob_ids: blobIds, visibility }),
       });
       setMoments((prev) => [created, ...prev]);
-      setText('');
-      setVisibility('friends');
-      for (const p of picked) URL.revokeObjectURL(p.localUrl);
-      setPicked([]);
-      setComposerOpen(false);
+      closeComposer();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -356,6 +513,7 @@ export default function MomentsPage() {
   }
 
   async function toggleLike(m: MomentView) {
+    setPop(null);
     if (busyMoment === m.moment_id) return;
     setBusyMoment(m.moment_id);
     try {
@@ -382,6 +540,19 @@ export default function MomentsPage() {
     } finally {
       setBusyMoment('');
     }
+  }
+
+  function openComment(m: MomentView) {
+    setPop(null);
+    const next = commentFor === m.moment_id ? '' : m.moment_id;
+    setCommentFor(next);
+    setCommentDraft('');
+    if (!next) return;
+    // 底部输入条会盖住页面下沿，把正在评论的那条挪到中间来。
+    setTimeout(() => {
+      const el = document.querySelector('.mm-item[data-mid="' + m.moment_id + '"]');
+      if (el && el.scrollIntoView) el.scrollIntoView({ block: 'center' });
+    }, 60);
   }
 
   async function submitComment(m: MomentView) {
@@ -428,157 +599,353 @@ export default function MomentsPage() {
     }
   }
 
-  function openUser(u: PublicUser | null) {
+  function openAuthor(u: PublicUser | null) {
+    if (!u || u.id === myId) return;
+    nav.push('moments', { author_id: String(u.id), name: shortName(u) });
+  }
+
+  function openProfile(u: PublicUser | null) {
     if (!u || u.id === myId) return;
     nav.push('user_profile', { account_id: String(u.id), user: JSON.stringify(u) });
   }
 
+  // 浮层锚定：以「…」按钮的屏幕坐标换算成页面内坐标。
+  // 下面放不下一整条浮层（约 70px）就翻到按钮上方，避免顶到屏幕底看不见。
+  function togglePop(m: MomentView, rect: DOMRect) {
+    if (pop && pop.id === m.moment_id) {
+      setPop(null);
+      return;
+    }
+    const root = pageRef.current;
+    if (!root) return;
+    const rr = root.getBoundingClientRect();
+    const flip = rr.height - (rect.bottom - rr.top) < 74;
+    setPop({
+      id: m.moment_id,
+      right: Math.max(0, rr.right - rect.right),
+      top: flip ? null : rect.bottom - rr.top + 7,
+      bottom: flip ? rr.bottom - rect.top + 7 : null,
+    });
+  }
+
+  const popMoment = pop ? moments.find((m) => m.moment_id === pop.id) : undefined;
+  const commentTarget = commentFor ? moments.find((m) => m.moment_id === commentFor) : undefined;
+
   return (
-    <SubPage
-      title={title}
-      onBack={nav.pop}
-      right={
-        canCompose ? (
-          <button type="button" className="sub-action" onClick={() => setComposerOpen((v) => !v)}>
-            {composerOpen ? '收起' : '发布'}
-          </button>
-        ) : undefined
-      }
-    >
-      {error && (
-        <div className="banner sub-banner" data-kind="error">
-          {error}
-        </div>
+    <div className="sub-page mm-page" ref={pageRef} onClick={() => setPop(null)}>
+      {/* 停在页面上时好友又发了动态：红点在「发现」页看不见，这里给一个可点的提示 */}
+      {rt.momentBadge > 0 && (
+        <button
+          type="button"
+          className="mm-new"
+          onClick={(e) => {
+            e.stopPropagation();
+            rt.clearMomentBadge();
+            void load(true);
+          }}
+        >
+          有新动态
+        </button>
       )}
 
-      {canCompose && composerOpen && (
-        <section className="panel moment-composer">
-          <textarea
-            className="note-area"
-            placeholder="这一刻的想法…"
-            value={text}
-            maxLength={2000}
-            onChange={(e) => setText(e.target.value)}
-          />
-          <div className="moment-picked">
-            {picked.map((p) => (
-              <div className="moment-picked-item" key={p.key}>
-                <img src={p.localUrl} alt="" />
-                {p.state === 'uploading' && (
-                  <div className="moment-picked-mask">{p.percent > 0 ? `${p.percent}%` : '…'}</div>
-                )}
-                {p.state === 'failed' && (
-                  <button
-                    type="button"
-                    className="moment-picked-mask moment-picked-retry"
-                    onClick={() => {
-                      setPicked((prev) => prev.map((x) => (x.key === p.key ? { ...x, state: 'uploading' } : x)));
-                      void uploadOne(p);
-                    }}
-                  >
-                    重试
-                  </button>
-                )}
-                <button
-                  type="button"
-                  className="moment-picked-del"
-                  onClick={() => removePicked(p.key)}
-                  aria-label="移除这张图片"
-                >
-                  ×
-                </button>
-              </div>
-            ))}
-            {picked.length < MAX_IMAGES && (
-              <button type="button" className="moment-picked-add" onClick={() => fileRef.current?.click()}>
-                +
-              </button>
-            )}
+      <div
+        className={`mm-scroll ${commentFor ? 'has-bar' : ''}`.trim()}
+        onScroll={() => {
+          // 滚动时浮层坐标会失效，直接关掉 —— 比让它漂在半空好。
+          if (pop) setPop(null);
+        }}
+      >
+        {isMine ? (
+          <div
+            className={`mm-cover ${coverUrl ? 'has-img' : ''}`.trim()}
+            style={coverUrl ? { backgroundImage: `url(${coverUrl})` } : undefined}
+            onClick={() => {
+              if (!coverBusy) setSheet('cover');
+            }}
+          >
+            <div className="mm-cover-shade" />
+            <button
+              type="button"
+              className="mm-back"
+              aria-label="返回"
+              onClick={(e) => {
+                e.stopPropagation();
+                nav.pop();
+              }}
+            >
+              <BackIcon />
+            </button>
+            <button
+              type="button"
+              className="mm-cam"
+              aria-label="发表朋友圈"
+              onClick={(e) => {
+                e.stopPropagation();
+                setComposerOpen(true);
+              }}
+            >
+              <CameraIcon />
+            </button>
+            {/* 昵称/头像这一块不参与「点封面换封面」，否则想点头像会误触 */}
+            <div className="mm-cover-user" onClick={(e) => e.stopPropagation()}>
+              <span className="mm-cover-name">{myName}</span>
+              <span className="mm-cover-ava">
+                <Avatar objectKey={account ? account.avatar_object : null} name={myName} size={70} />
+              </span>
+            </div>
+            {coverBusy && <div className="mm-cover-busy">封面上传中…</div>}
+            <input
+              ref={coverInputRef}
+              type="file"
+              accept="image/*"
+              className="sr-only"
+              onChange={(e) => void onPickCover(e.target.files?.[0])}
+            />
           </div>
-          <input
-            ref={fileRef}
-            type="file"
-            accept="image/*"
-            multiple
-            className="sr-only"
-            onChange={(e) => void onPickFiles(e.target.files)}
-          />
-          <div className="moment-composer-acts">
-            <label className="moment-vis">
-              <span>可见范围</span>
-              <select
-                value={visibility}
-                onChange={(e) => setVisibility(e.target.value === 'private' ? 'private' : 'friends')}
-              >
-                <option value="friends">好友可见</option>
-                <option value="private">仅自己可见</option>
-              </select>
-            </label>
-            <button type="button" className="btn-primary moment-send" disabled={publishing} onClick={() => void publish()}>
-              {publishing ? '发布中…' : '发表'}
+        ) : (
+          <header className="mm-fbar">
+            <button type="button" className="mm-back mm-back--dark" aria-label="返回" onClick={nav.pop}>
+              <BackIcon />
+            </button>
+            <span className="mm-fbar-title">{pageTitle}</span>
+          </header>
+        )}
+
+        {error && (
+          <div className="banner mm-banner" data-kind="error">
+            {error}
+          </div>
+        )}
+
+        {loading && <div className="mm-empty">加载中…</div>}
+
+        {!loading && moments.length === 0 && (
+          <div className="mm-empty">
+            <div className="mm-empty-big">{isMine ? '还没有发过朋友圈' : '暂时看不到内容'}</div>
+            <div className="mm-empty-sub">
+              {isMine ? '点右上角相机，发第一条' : '对方只展示了部分内容，或者还没有发过'}
+            </div>
+          </div>
+        )}
+
+        {moments.length > 0 && (
+          <ul className="mm-list">
+            {moments.map((m) => (
+              <MomentItem
+                key={m.moment_id}
+                moment={m}
+                myId={myId}
+                popOpen={pop !== null && pop.id === m.moment_id}
+                expanded={expanded.indexOf(m.moment_id) >= 0}
+                onTogglePop={(rect) => togglePop(m, rect)}
+                onExpand={() => setExpanded((prev) => [...prev, m.moment_id])}
+                onOpenImage={(blobId) => nav.push('image_viewer', { blob_id: blobId })}
+                onOpenAuthor={openAuthor}
+                onOpenProfile={openProfile}
+                onDeleteComment={(x, c) => setPendingDelete({ type: 'comment', momentId: x.moment_id, commentId: c.comment_id })}
+              />
+            ))}
+          </ul>
+        )}
+
+        {hasMore && !loading && (
+          <div className="mm-more">
+            <button type="button" className="mini" onClick={() => void load(false)}>
+              加载更早的动态
             </button>
           </div>
-        </section>
-      )}
+        )}
+        <div className="mm-tail" />
+      </div>
 
-      {loading && <div className="empty">加载中…</div>}
-
-      {!loading && moments.length === 0 && (
-        <div className="empty">
-          <div className="big">还没有动态</div>
-          <div>好友发的朋友圈会出现在这里</div>
-        </div>
-      )}
-
-      {moments.map((m) => (
-        <div key={m.moment_id}>
-          <MomentCard
-            moment={m}
-            myId={myId}
-            commenting={commentFor === m.moment_id}
-            onOpenImage={(blobId) => nav.push('image_viewer', { blob_id: blobId })}
-            onOpenUser={openUser}
-            onToggleLike={(x) => void toggleLike(x)}
-            onComment={(x) => {
-              setCommentFor(commentFor === x.moment_id ? '' : x.moment_id);
-              setCommentDraft('');
-            }}
-            onDelete={(x) => setPendingDelete({ type: 'moment', momentId: x.moment_id })}
-            onDeleteComment={(x, c) =>
-              setPendingDelete({ type: 'comment', momentId: x.moment_id, commentId: c.comment_id })
-            }
-          />
-          {commentFor === m.moment_id && (
-            <div className="moment-comment-bar">
-              <input
-                className="moment-comment-input"
-                placeholder="评论"
-                value={commentDraft}
-                maxLength={500}
-                autoFocus
-                onChange={(e) => setCommentDraft(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') void submitComment(m);
-                }}
-              />
-              <button
-                type="button"
-                className="moment-comment-send"
-                disabled={commentBusy || !commentDraft.trim()}
-                onClick={() => void submitComment(m)}
-              >
-                发送
-              </button>
-            </div>
+      {/* 「…」浮层：挂在页面根节点上，位置由点击时的坐标算出，列表滚动即关闭 */}
+      {pop && popMoment && (
+        <div
+          className={`mm-pop mm-pop--float ${pop.bottom !== null ? 'is-above' : 'is-below'}`}
+          style={{ right: pop.right, top: pop.top === null ? undefined : pop.top, bottom: pop.bottom === null ? undefined : pop.bottom }}
+          role="menu"
+          onClick={(e) => e.stopPropagation()}
+        >
+          <button
+            type="button"
+            className={`mm-pop-btn ${popMoment.liked_by_me ? 'is-on' : ''}`}
+            onClick={() => void toggleLike(popMoment)}
+          >
+            <HeartIcon filled={popMoment.liked_by_me} />
+            <span>{popMoment.liked_by_me ? '取消' : '赞'}</span>
+          </button>
+          <button type="button" className="mm-pop-btn" onClick={() => openComment(popMoment)}>
+            <CommentIcon />
+            <span>评论</span>
+          </button>
+          {popMoment.mine && (
+            <button
+              type="button"
+              className="mm-pop-btn mm-pop-btn--danger"
+              onClick={() => {
+                setPop(null);
+                setPendingDelete({ type: 'moment', momentId: popMoment.moment_id });
+              }}
+            >
+              <span>删除</span>
+            </button>
           )}
         </div>
-      ))}
+      )}
 
-      {hasMore && !loading && (
-        <div className="moment-more">
-          <button type="button" className="mini" onClick={() => void load(false)}>
-            加载更早的动态
+      {commentTarget && (
+        <div className="mm-comment-bar">
+          <input
+            className="mm-comment-input"
+            placeholder="评论"
+            value={commentDraft}
+            maxLength={500}
+            autoFocus
+            onChange={(e) => setCommentDraft(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') void submitComment(commentTarget);
+            }}
+          />
+          <button
+            type="button"
+            className="mm-comment-send"
+            disabled={commentBusy || !commentDraft.trim()}
+            onClick={() => void submitComment(commentTarget)}
+          >
+            发送
           </button>
+        </div>
+      )}
+
+      {/* 发表页：独立整屏，左上取消、右上发表 */}
+      {composerOpen && (
+        <div className="mm-composer" onClick={(e) => e.stopPropagation()}>
+          <header className="mm-composer-nav">
+            <button type="button" className="mm-composer-cancel" onClick={closeComposer}>
+              取消
+            </button>
+            <button
+              type="button"
+              className="mm-composer-submit"
+              disabled={publishing}
+              onClick={() => void publish()}
+            >
+              {publishing ? '发表中…' : '发表'}
+            </button>
+          </header>
+          <div className="mm-composer-body">
+            <textarea
+              className="mm-composer-text"
+              placeholder="这一刻的想法…"
+              value={text}
+              maxLength={2000}
+              onChange={(e) => setText(e.target.value)}
+            />
+            <div className="mm-picked">
+              {picked.map((p) => (
+                <div className="mm-picked-item" key={p.key}>
+                  <img src={p.localUrl} alt="" />
+                  {p.state === 'uploading' && (
+                    <div className="mm-picked-mask">{p.percent > 0 ? `${p.percent}%` : '…'}</div>
+                  )}
+                  {p.state === 'failed' && (
+                    <button
+                      type="button"
+                      className="mm-picked-mask mm-picked-retry"
+                      onClick={() => {
+                        setPicked((prev) => prev.map((x) => (x.key === p.key ? { ...x, state: 'uploading' } : x)));
+                        void uploadOne(p);
+                      }}
+                    >
+                      重试
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="mm-picked-del"
+                    onClick={() => removePicked(p.key)}
+                    aria-label="移除这张图片"
+                  >
+                    ×
+                  </button>
+                </div>
+              ))}
+              {picked.length < MAX_IMAGES && (
+                <button type="button" className="mm-picked-add" onClick={() => fileRef.current?.click()}>
+                  <span className="mm-picked-plus">+</span>
+                </button>
+              )}
+            </div>
+            <input
+              ref={fileRef}
+              type="file"
+              accept="image/*"
+              multiple
+              className="sr-only"
+              onChange={(e) => void onPickFiles(e.target.files)}
+            />
+
+            <button type="button" className="mm-row" onClick={() => setSheet('visibility')}>
+              <span className="mm-row-label">谁可以看</span>
+              <span className="mm-row-value">{visibility === 'private' ? '私密' : '公开'}</span>
+              <span className="mm-chev">›</span>
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* 底部动作面板 */}
+      {sheet !== '' && (
+        <div className="mm-sheet-mask" onClick={() => setSheet('')}>
+          <div className="mm-sheet" onClick={(e) => e.stopPropagation()}>
+            {sheet === 'cover' && (
+              <>
+                <button
+                  type="button"
+                  className="mm-sheet-btn"
+                  onClick={() => {
+                    setSheet('');
+                    coverInputRef.current?.click();
+                  }}
+                >
+                  更换封面
+                </button>
+                {coverUrl && (
+                  <button
+                    type="button"
+                    className="mm-sheet-btn"
+                    onClick={() => {
+                      setSheet('');
+                      void resetCover();
+                    }}
+                  >
+                    恢复默认封面
+                  </button>
+                )}
+              </>
+            )}
+            {sheet === 'visibility' &&
+              [
+                { key: 'friends' as const, label: '公开', desc: '好友可见' },
+                { key: 'private' as const, label: '私密', desc: '仅自己可见' },
+              ].map((opt) => (
+                <button
+                  key={opt.key}
+                  type="button"
+                  className={`mm-sheet-btn ${visibility === opt.key ? 'is-on' : ''}`}
+                  onClick={() => {
+                    setVisibility(opt.key);
+                    setSheet('');
+                  }}
+                >
+                  {opt.label}
+                  <span className="mm-sheet-desc">{opt.desc}</span>
+                </button>
+              ))}
+            <button type="button" className="mm-sheet-btn mm-sheet-cancel" onClick={() => setSheet('')}>
+              取消
+            </button>
+          </div>
         </div>
       )}
 
@@ -591,6 +958,6 @@ export default function MomentsPage() {
         onConfirm={() => void doDelete()}
         onCancel={() => setPendingDelete(null)}
       />
-    </SubPage>
+    </div>
   );
 }

@@ -134,6 +134,11 @@ func NewRouter(app *App) http.Handler {
 	mux.HandleFunc("POST /api/v1/moments/{id}/like", app.withAccount(app.handleToggleMomentLike))
 	mux.HandleFunc("POST /api/v1/moments/{id}/comments", app.withAccount(app.handleAddMomentComment))
 	mux.HandleFunc("DELETE /api/v1/moments/{id}/comments/{comment_id}", app.withAccount(app.handleDeleteMomentComment))
+	// v0.11.0：朋友圈封面（本人读写；封面图按对象键下发，登录可见）。
+	mux.HandleFunc("GET /api/v1/me/moments-cover", app.withAccount(app.handleGetMyCover))
+	mux.HandleFunc("POST /api/v1/me/moments-cover", app.withAccount(app.handleUploadCover))
+	mux.HandleFunc("DELETE /api/v1/me/moments-cover", app.withAccount(app.handleDeleteCover))
+	mux.HandleFunc("GET /api/v1/covers/{object_key}", app.withAccount(app.handleGetCover))
 
 	// ── T02/B8：头像 / 图片（multipart，绕开 decodeJSON 1 MiB）──
 	mux.HandleFunc("POST /api/v1/me/avatar", app.withAccount(app.handleUploadAvatar))

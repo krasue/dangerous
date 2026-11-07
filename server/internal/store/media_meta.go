@@ -91,6 +91,52 @@ func (s *Store) DeleteAvatarRecord(ctx context.Context, objectKey string) error 
 	return err
 }
 
+// GetCoverObject 返回账号当前的朋友圈封面对象键（未设置为 nil）。
+func (s *Store) GetCoverObject(ctx context.Context, accountID int64) (*string, error) {
+	if s == nil || s.pool == nil {
+		return nil, ErrNotFound
+	}
+	var key *string
+	err := s.pool.QueryRow(ctx,
+		`SELECT cover_object FROM accounts WHERE id = $1 AND deleted_at IS NULL`, accountID).Scan(&key)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	return key, err
+}
+
+// SetCoverObject 设置 / 清空封面对象键（nil = 恢复默认封面）。
+func (s *Store) SetCoverObject(ctx context.Context, accountID int64, key *string) error {
+	if s == nil || s.pool == nil {
+		return ErrNotFound
+	}
+	_, err := s.pool.Exec(ctx,
+		`UPDATE accounts SET cover_object = $2, updated_at = now() WHERE id = $1`, accountID, key)
+	if err != nil {
+		return fmt.Errorf("set cover object: %w", err)
+	}
+	return nil
+}
+
+// FindAccountByCoverObject 由对象键反查归属账号。
+// GET /covers/{object_key} 只有键、没有账号 ID，磁盘路径却由 account_id 派生，
+// 因此必须反查；accounts_cover_object_uq 保证反查最多命中一行。
+func (s *Store) FindAccountByCoverObject(ctx context.Context, objectKey string) (int64, error) {
+	if s == nil || s.pool == nil {
+		return 0, ErrNotFound
+	}
+	var id int64
+	err := s.pool.QueryRow(ctx,
+		`SELECT id FROM accounts WHERE cover_object = $1 AND deleted_at IS NULL`, objectKey).Scan(&id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, ErrNotFound
+	}
+	if err != nil {
+		return 0, fmt.Errorf("find cover owner: %w", err)
+	}
+	return id, nil
+}
+
 // EnqueueObjectDelete 把删除失败 / 待删除对象写入 file_delete_queue（显式冲突目标）。
 func (s *Store) EnqueueObjectDelete(ctx context.Context, path string) error {
 	if s == nil || s.pool == nil {

@@ -33,7 +33,14 @@ const (
 	AvatarSize   = 256
 	avatarSizeSm = 128
 	avatarSizeXs = 64
-	jpegQuality  = 82
+
+	// CoverMaxWidth / CoverMaxSide 是朋友圈封面的落库规格（v0.11.0）：
+	// 宽度压到 1080（@2x 下足够铺满 540pt 宽屏），长边不超过 2400 挡住
+	// 「360×20000 的竖长条」这类会把解码内存放大的输入。
+	CoverMaxWidth = 1080
+	CoverMaxSide  = 2400
+
+	jpegQuality = 82
 )
 
 // ImageProc 是无状态图片编解码原语（B8）：EXIF 自动旋正 + 统一 JPEG + 缩放。
@@ -154,6 +161,36 @@ func (p *ImageProc) ToJPEG(img image.Image, quality int) ([]byte, error) {
 		return nil, fmt.Errorf("encode jpeg: %w", err)
 	}
 	return buf.Bytes(), nil
+}
+
+// FitWidthBytes 按宽度等比缩放（不裁切、不改变宽高比），用于朋友圈封面。
+//
+// 与 ResizeBytes 的区别：那个是「塞进 size×size 的方框」，宽图会被压成一张
+// 小图；封面要的是「宽度对齐、高度随原图比例」，所以单独走一条。
+// 已经不比 maxWidth 宽时原样返回，避免无意义的二次编码。
+func (p *ImageProc) FitWidthBytes(jpegData []byte, maxWidth int) ([]byte, int, int, error) {
+	if maxWidth <= 0 {
+		return nil, 0, 0, errors.New("invalid width")
+	}
+	img, err := imaging.Decode(bytes.NewReader(jpegData))
+	if err != nil {
+		return nil, 0, 0, fmt.Errorf("%w: %v", ErrInvalidImage, err)
+	}
+	b := img.Bounds()
+	w, h := b.Dx(), b.Dy()
+	if w <= 0 || h <= 0 {
+		return nil, 0, 0, ErrInvalidImage
+	}
+	if w > maxWidth {
+		img = imaging.Resize(img, maxWidth, 0, imaging.Lanczos)
+		b = img.Bounds()
+		w, h = b.Dx(), b.Dy()
+	}
+	out, err := p.ToJPEG(img, jpegQuality)
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	return out, w, h, nil
 }
 
 // AvatarSizes 返回头像三档边长（256 主图 + 128 / 64）。

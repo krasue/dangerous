@@ -164,6 +164,122 @@ func writeAvatarJPEG(w http.ResponseWriter, data []byte) {
 	_, _ = w.Write(data)
 }
 
+// ── 朋友圈封面（v0.11.0）────────────────────────────────────
+//
+// 封面与头像同属「明文 JPEG 存对象存储」，理由一致：这是主页装饰、要能被
+// 浏览器缓存、不是聊天内容。但它比头像多两件事：
+//  1. 宽高比不固定 —— 按宽度缩放到 1080，高度随原图，不裁切（裁切会把
+//     用户精心挑的全景照片切成一条）；
+//  2. 有「恢复默认」—— 删除后回到前端画的渐变底，不是回到一张灰图。
+
+// handleGetMyCover 返回本人当前封面对象键；未设置时 cover_object 为 null。
+func (app *App) handleGetMyCover(w http.ResponseWriter, r *http.Request, a store.Account) {
+	if app.Store == nil {
+		writeError(w, http.StatusServiceUnavailable, "db_unavailable", "数据库未配置")
+		return
+	}
+	key, err := app.Store.GetCoverObject(r.Context(), a.ID)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusInternalServerError, "internal", "服务端错误")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"cover_object": key})
+}
+
+// handleUploadCover 设置 / 替换本人朋友圈封面（仅本人可改，鉴权由 withAccount 保证）。
+func (app *App) handleUploadCover(w http.ResponseWriter, r *http.Request, a store.Account) {
+	if app.Images == nil || app.Objects == nil || app.Store == nil {
+		writeError(w, http.StatusServiceUnavailable, "internal", "图片服务未启用")
+		return
+	}
+	data, _, ok := readMultipartImage(w, r)
+	if !ok {
+		return
+	}
+	decoded, err := app.Images.DecodeAutoOrient(data, media.MaxAvatarSourceBytes, media.CoverMaxSide)
+	if err != nil {
+		app.writeImageError(w, err)
+		return
+	}
+	cover, width, height, err := app.Images.FitWidthBytes(decoded.Bytes, media.CoverMaxWidth)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_image", "图片处理失败")
+		return
+	}
+	objectKey, err := crypto.NewObjectKey("cv_")
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal", "服务端错误")
+		return
+	}
+	old, _ := app.Store.GetCoverObject(r.Context(), a.ID)
+	rel := coverObjectPath(a.ID, objectKey)
+	if err := app.Objects.Put(rel, cover); err != nil {
+		writeError(w, http.StatusInternalServerError, "internal", "服务端错误")
+		return
+	}
+	if err := app.Store.SetCoverObject(r.Context(), a.ID, &objectKey); err != nil {
+		// 回滚刚写进去的对象，避免留下一个永远没人引用的孤儿文件。
+		_ = app.Objects.Delete(rel)
+		writeError(w, http.StatusInternalServerError, "internal", "服务端错误")
+		return
+	}
+	// 旧封面在指针切换成功之后才删：中途失败时新封面已经生效，最坏是留一个
+	// 待清理对象，而不是「指针指向已删除的文件」导致封面 404。
+	if old != nil && *old != "" && *old != objectKey {
+		oldPath := coverObjectPath(a.ID, *old)
+		if err := app.Objects.Delete(oldPath); err != nil {
+			_ = app.Store.EnqueueObjectDelete(r.Context(), oldPath)
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"cover_object": objectKey, "width": width, "height": height,
+	})
+}
+
+// handleDeleteCover 恢复默认封面（清空指针并按队列删旧对象）。
+func (app *App) handleDeleteCover(w http.ResponseWriter, r *http.Request, a store.Account) {
+	if app.Store == nil {
+		writeError(w, http.StatusServiceUnavailable, "db_unavailable", "数据库未配置")
+		return
+	}
+	old, _ := app.Store.GetCoverObject(r.Context(), a.ID)
+	if err := app.Store.SetCoverObject(r.Context(), a.ID, nil); err != nil {
+		writeError(w, http.StatusInternalServerError, "internal", "服务端错误")
+		return
+	}
+	if old != nil && *old != "" && app.Objects != nil {
+		oldPath := coverObjectPath(a.ID, *old)
+		if err := app.Objects.Delete(oldPath); err != nil {
+			_ = app.Store.EnqueueObjectDelete(r.Context(), oldPath)
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"cover_object": nil})
+}
+
+// handleGetCover 下发封面 JPEG（明文，登录可见，可用缓存）。
+func (app *App) handleGetCover(w http.ResponseWriter, r *http.Request, _ store.Account) {
+	if app.Images == nil || app.Objects == nil || app.Store == nil {
+		writeError(w, http.StatusServiceUnavailable, "internal", "图片服务未启用")
+		return
+	}
+	objectKey := r.PathValue("object_key")
+	if _, err := media.ValidateObjectPath(objectKey); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_key", "封面键不合法")
+		return
+	}
+	ownerID, err := app.Store.FindAccountByCoverObject(r.Context(), objectKey)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "not_found", "封面不存在")
+		return
+	}
+	data, err := app.Objects.Get(coverObjectPath(ownerID, objectKey))
+	if err != nil {
+		writeError(w, http.StatusNotFound, "not_found", "封面不存在")
+		return
+	}
+	writeAvatarJPEG(w, data)
+}
+
 // handleUploadImage 上传聊天图片：解码 → 统一 JPEG → 用 MessageCipher 加密 → 原子写对象存储。
 // 落盘的是密文（ImageAAD 绑定 blob_id），服务端可解密下发；明文只存在于内存。
 func (app *App) handleUploadImage(w http.ResponseWriter, r *http.Request, a store.Account) {
@@ -371,6 +487,12 @@ func (app *App) writeImageError(w http.ResponseWriter, err error) {
 // object_key 已由 ValidateObjectPath / NewObjectKey 保证为安全的单段键。
 func avatarObjectPath(accountID int64, objectKey string) string {
 	return path.Join("avatars", fmt.Sprintf("%d", accountID), objectKey+".jpg")
+}
+
+// coverObjectPath 由单段 object_key + 归属账号派生封面磁盘路径。
+// 单独一层 covers/ 目录：便于估算朋友圈封面的占用，也避免和头像文件混在一起。
+func coverObjectPath(accountID int64, objectKey string) string {
+	return path.Join("covers", fmt.Sprintf("%d", accountID), objectKey+".jpg")
 }
 
 func hexDecode(s string) ([]byte, error) { return hex.DecodeString(s) }

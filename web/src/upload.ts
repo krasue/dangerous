@@ -11,7 +11,7 @@
 // 立刻用 URL.createObjectURL 显示在聊天里的成品。
 import { uploadXHR, toApiError } from './api';
 import type { UploadProgress } from './api';
-import type { UploadResult } from './types';
+import type { MomentCover, UploadResult } from './types';
 
 /** 单块画布的像素面积上限（Safari / iOS 约 16.7M，留一点余量）。 */
 const MAX_CANVAS_AREA = 16_000_000;
@@ -45,6 +45,17 @@ export const AVATAR_IMAGE_OPTIONS: CompressOptions = {
   maxEdge: 256,
   maxBytes: 120 * 1024,
   quality: 0.9,
+};
+
+/**
+ * 朋友圈封面（v0.11.0）：长边 1440、≤700KB。
+ * 封面是整屏顶部的横幅，糊了就整页廉价；但也没必要按原图传 —— 服务端会
+ * 统一按宽度 1080 再压一次，前端这一步只是省流量、缩短等待。
+ */
+export const COVER_IMAGE_OPTIONS: CompressOptions = {
+  maxEdge: 1440,
+  maxBytes: 700 * 1024,
+  quality: 0.86,
 };
 
 interface DecodedSource {
@@ -259,4 +270,16 @@ export async function uploadMomentImage(
   const res = await uploadXHR('/moments/images', form, onProgress);
   if (!res.ok) throw await toApiError(res);
   return (await res.json()) as UploadResult;
+}
+
+/** 朋友圈封面上传（v0.11.0）：同样收「已压好的 JPEG」，返回新的 cover_object。 */
+export async function uploadMomentCover(
+  jpeg: Blob,
+  onProgress?: (p: UploadProgress) => void,
+): Promise<MomentCover> {
+  const form = new FormData();
+  form.append('file', new File([jpeg], 'cover.jpg', { type: 'image/jpeg' }));
+  const res = await uploadXHR('/me/moments-cover', form, onProgress);
+  if (!res.ok) throw await toApiError(res);
+  return (await res.json()) as MomentCover;
 }

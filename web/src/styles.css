@@ -978,136 +978,431 @@ select.profile-input { text-align-last: right; }
 .field.checkbox { display: flex; flex-direction: row; align-items: center; gap: 8px; }
 .field.checkbox input { width: auto; min-height: auto; }
 
-/* ── 朋友圈（v0.10.0）────────────────────────────────── */
+/* ── 朋友圈（v0.11.0 · 对照微信朋友圈版面）──────────────
+   目标不是「好看」，是「像」：整屏封面 + 骑在分界线上的方角头像 + 无导航栏
+   + 蓝色昵称 + 右下角一个小灰块弹出赞/评论 + 浅灰底的赞与评论。
+   为了在深色主题下不塌，颜色全部走页面级变量，不写死。 */
+
 /* 发现页红点：只表示「有好友发了新动态」，不显示数字。 */
 .moment-dot {
   width: 9px; height: 9px; flex: 0 0 9px;
   border-radius: 50%; background: var(--red);
 }
 
-.moment-composer { display: flex; flex-direction: column; gap: 10px; }
-.moment-composer .note-area { min-height: 76px; resize: none; }
-.moment-picked { display: flex; flex-wrap: wrap; gap: 6px; }
-.moment-picked-item {
-  position: relative; width: 76px; height: 76px;
-  border-radius: 6px; overflow: hidden; background: var(--panel-2);
-}
-.moment-picked-item img { display: block; width: 100%; height: 100%; object-fit: cover; }
-.moment-picked-mask {
-  position: absolute; top: 0; right: 0; bottom: 0; left: 0; inset: 0;
-  display: grid; place-items: center;
-  background: rgba(0, 0, 0, 0.42); color: #fff; font-size: 13px;
-}
-.moment-picked-retry { border: 0; font-size: 12px; }
-.moment-picked-del {
-  position: absolute; top: 2px; right: 2px;
-  width: 20px; height: 20px; border-radius: 50%;
-  background: rgba(0, 0, 0, 0.55); color: #fff;
-  font-size: 14px; line-height: 1;
-}
-.moment-picked-add {
-  width: 76px; height: 76px; border-radius: 6px;
-  border: 1px dashed var(--line); background: var(--panel-2);
-  color: var(--text-3); font-size: 26px; line-height: 1;
-}
-.moment-picked-add:active { background: var(--line); }
-.moment-composer-acts { display: flex; align-items: center; gap: 10px; }
-.moment-vis { display: flex; align-items: center; gap: 6px; font-size: 13px; color: var(--text-2); }
-.moment-vis select {
-  font-size: 13px; color: var(--text); padding: 4px 6px;
-  background: var(--panel-2); border: 1px solid var(--line); border-radius: 6px;
-}
-.moment-send { margin-left: auto; min-height: 34px; padding: 0 18px; font-size: 14px; border-radius: 6px; }
-
-.moment-card {
-  display: flex; gap: 10px;
-  padding: 14px 16px;
+.mm-page {
+  position: relative;
+  overflow: hidden;
   background: var(--panel);
-  border-bottom: 1px solid var(--line);
+
+  --mm-line: rgba(0, 0, 0, 0.07);
+  --mm-social: #f7f7f7;
+  --mm-pop: #4c4c4c;
+  --mm-dots: #f2f2f2;
+  --mm-dots-on: #dcdcdc;
 }
-.moment-avatar { flex: 0 0 40px; padding: 0; background: transparent; }
-.moment-body { flex: 1; min-width: 0; }
-.moment-head { display: flex; align-items: center; gap: 8px; }
-.moment-name {
-  padding: 0; background: transparent;
-  font-size: 15px; font-weight: 500; color: var(--link);
+:root[data-theme="dark"] .mm-page {
+  --mm-line: rgba(255, 255, 255, 0.08);
+  --mm-social: #232323;
+  --mm-pop: #3b3b3b;
+  --mm-dots: #262626;
+  --mm-dots-on: #3a3a3a;
+}
+
+/* 「有新动态」提示：浮在封面上方，点了才刷新 —— 不打断正在看的内容。 */
+.mm-new {
+  position: absolute; left: 50%; top: 12px;
+  transform: translateX(-50%);
+  z-index: 15;
+  padding: 0 14px; height: 32px; border-radius: 16px;
+  font-size: 13px; color: var(--text);
+  background: var(--panel);
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.22);
+}
+.mm-new:active { background: var(--panel-2); }
+
+.mm-scroll {
+  flex: 1 1 auto; min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+}
+/* 评论输入条浮在底部，给它让出一条高度，否则最后一条动态被盖住。 */
+.mm-scroll.has-bar { padding-bottom: 56px; }
+.mm-tail { height: 28px; }
+
+/* ── 封面 ──────────────────────────────────────────────── */
+.mm-cover {
+  position: relative;
+  height: 38vh; min-height: 210px; max-height: 400px;
+  background-color: #2c3035;
+  /* 没设封面时的默认底：深灰斜向渐变，比纯色有质感，也不会和任何照片撞色。 */
+  background-image: linear-gradient(158deg, #454b53 0%, #2b3035 56%, #1b1e21 100%);
+  background-size: cover;
+  background-position: center 42%;
+  background-repeat: no-repeat;
+}
+.mm-cover-shade {
+  position: absolute; top: 0; right: 0; bottom: 0; left: 0;
+  background: linear-gradient(to bottom,
+    rgba(0, 0, 0, 0.22) 0%,
+    rgba(0, 0, 0, 0) 20%,
+    rgba(0, 0, 0, 0) 66%,
+    rgba(0, 0, 0, 0.34) 100%);
+  pointer-events: none;
+}
+/* 返回 / 相机：白描边 + 阴影，压在深色树冠或亮色天空上都看得见。 */
+.mm-back {
+  position: absolute; top: 6px; left: 2px;
+  width: 44px; height: 44px;
+  display: grid; place-items: center;
+  color: #fff; background: transparent;
+  filter: drop-shadow(0 1px 3px rgba(0, 0, 0, 0.45));
+  z-index: 3;
+}
+.mm-cam {
+  position: absolute; top: 8px; right: 12px;
+  width: 40px; height: 40px;
+  display: grid; place-items: center;
+  color: #fff; background: transparent;
+  filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.5));
+  z-index: 3;
+}
+/* iOS 刘海 / 灵动岛：有安全区就往下让，没有就落回 6px。 */
+@supports (top: env(safe-area-inset-top)) {
+  .mm-back { top: calc(6px + env(safe-area-inset-top)); }
+  .mm-cam { top: calc(8px + env(safe-area-inset-top)); }
+}
+
+/* 昵称 + 方角头像，压着封面与内容的分界线：头像下沿伸出封面 34px。 */
+.mm-cover-user {
+  position: absolute; right: 12px; bottom: -34px;
+  display: flex; align-items: flex-end;
+  z-index: 3;
+}
+.mm-cover-name {
+  max-width: 44vw;
+  padding: 0 10px 24px 0;
+  font-size: 17px; font-weight: 600; color: #fff;
+  text-shadow: 0 1px 4px rgba(0, 0, 0, 0.55);
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
-.moment-tag {
-  flex: 0 0 auto; padding: 1px 6px;
-  font-size: 11px; color: var(--text-3);
-  border: 1px solid var(--line); border-radius: 3px;
+.mm-cover-ava {
+  display: block; flex: 0 0 auto;
+  width: 74px; height: 74px;
+  border: 2px solid #fff; border-radius: 8px;
+  background: #d9d9d9;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.26);
 }
-.moment-text {
-  margin: 6px 0 0;
-  font-size: 15px; line-height: 1.55; color: var(--text);
+.mm-cover-ava .avatar { border-radius: 6px; }
+.mm-cover-busy {
+  position: absolute; left: 12px; bottom: 12px;
+  padding: 4px 10px; border-radius: 12px;
+  font-size: 12px; color: #fff; background: rgba(0, 0, 0, 0.42);
+  z-index: 3;
+}
+
+/* 好友主页：没有对方封面可看（封面只属于本人），改回一条普通抬头。 */
+.mm-fbar {
+  position: relative; z-index: 3;
+  display: flex; align-items: center; justify-content: center;
+  flex: 0 0 auto; height: var(--topbar-h);
+  background: var(--topbar-bg);
+  border-bottom: 1px solid var(--mm-line);
+}
+.mm-fbar-title {
+  font-size: 17px; font-weight: 500; color: var(--text);
+  max-width: 68%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.mm-back--dark {
+  top: 0; bottom: 0; height: 44px; margin: auto 0;
+  color: var(--text); filter: none;
+}
+
+/* ── 动态列表 ──────────────────────────────────────────── */
+.mm-list { list-style: none; margin: 0; padding: 0; }
+/* 自己主页：给骑在封面上的头像留出空间。 */
+.mm-cover ~ .mm-list { padding-top: 44px; }
+
+.mm-item { padding: 0 14px; border-bottom: 1px solid var(--mm-line); }
+.mm-item:last-child { border-bottom: 0; }
+.mm-item-inner { display: flex; gap: 9px; padding: 15px 0 12px; }
+.mm-ava-btn { flex: 0 0 40px; align-self: flex-start; padding: 0; background: transparent; }
+.mm-body { flex: 1; min-width: 0; position: relative; }
+
+.mm-head { display: flex; align-items: center; gap: 6px; }
+.mm-name {
+  padding: 0; background: transparent; text-align: left;
+  font-size: 15px; font-weight: 500; color: var(--link);
+  max-width: 100%;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.mm-lock {
+  flex: 0 0 auto; padding: 0 5px;
+  font-size: 11px; line-height: 15px;
+  color: var(--text-3); border: 1px solid var(--mm-line); border-radius: 3px;
+}
+.mm-text {
+  margin: 5px 0 0;
+  font-size: 15px; line-height: 1.48; color: var(--text);
   white-space: pre-wrap; word-break: break-word;
 }
 
-/* 九宫格：用 padding-top 占位而不是 aspect-ratio（后者要 Safari 15）。 */
-.moment-grid { display: grid; gap: 4px; margin-top: 8px; max-width: 100%; }
-.moment-grid--1 { grid-template-columns: minmax(0, 1fr); max-width: 62%; }
-.moment-grid--2 { grid-template-columns: repeat(2, minmax(0, 1fr)); max-width: 66%; }
-.moment-grid--3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-.moment-grid-cell {
-  position: relative; padding-top: 100%;
-  overflow: hidden; border-radius: 6px; background: var(--panel-2);
+/* 九宫格：方形栅格用 padding-top 撑高（aspect-ratio 要 Safari 15，不用）。 */
+.mm-grid { display: grid; gap: 4px; margin-top: 8px; }
+.mm-grid.is-1 { grid-template-columns: minmax(0, 1fr); max-width: 62%; }
+.mm-grid.is-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); max-width: 66%; }
+.mm-grid.is-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.mm-grid-cell { position: relative; overflow: hidden; border-radius: 3px; background: var(--panel-2); }
+.mm-grid.is-2 .mm-grid-cell,
+.mm-grid.is-3 .mm-grid-cell { padding-top: 100%; }
+.mm-grid.is-2 .mm-grid-cell > *,
+.mm-grid.is-3 .mm-grid-cell > * {
+  position: absolute; top: 0; right: 0; bottom: 0; left: 0;
 }
-.moment-grid-cell > * { position: absolute; top: 0; right: 0; bottom: 0; left: 0; }
-.moment-grid-cell .img-msg { width: 100%; height: 100%; border-radius: 0; }
-.moment-grid-cell .img-msg img {
+.mm-grid.is-2 .mm-grid-cell .img-msg,
+.mm-grid.is-3 .mm-grid-cell .img-msg { width: 100%; height: 100%; border-radius: 0; }
+.mm-grid.is-2 .mm-grid-cell .img-msg img,
+.mm-grid.is-3 .mm-grid-cell .img-msg img {
   width: 100%; height: 100%; max-height: none; object-fit: cover;
 }
-.moment-grid-cell .img-msg--loading { width: 100%; min-height: 0; height: 100%; }
-.moment-grid-cell .img-msg--expired { min-height: 0; height: 100%; padding: 4px; font-size: 11px; text-align: center; }
-.moment-grid--n1 .moment-grid-cell { padding-top: 74%; }
+.mm-grid.is-2 .mm-grid-cell .img-msg--loading,
+.mm-grid.is-3 .mm-grid-cell .img-msg--loading { width: 100%; height: 100%; min-height: 0; }
+.mm-grid.is-2 .mm-grid-cell .img-msg--expired,
+.mm-grid.is-3 .mm-grid-cell .img-msg--expired {
+  height: 100%; min-height: 0; padding: 4px; border-radius: 0;
+  font-size: 11px; line-height: 1.35; text-align: center;
+}
+/* 单图不裁切：朋友圈里一张好照片被切掉边是很讨厌的事。 */
+.mm-grid.is-1 .img-msg { border-radius: 4px; }
+.mm-grid.is-1 .img-msg img { width: auto; max-width: 100%; max-height: 250px; }
+.mm-grid.is-1 .img-msg--loading { width: 100%; min-height: 140px; }
 
-.moment-meta { display: flex; align-items: center; gap: 10px; margin-top: 8px; }
-.moment-time { font-size: 12px; color: var(--text-3); }
-.moment-acts { margin-left: auto; display: flex; gap: 4px; }
-.moment-act {
-  padding: 4px 8px; min-height: 28px;
-  font-size: 13px; color: var(--text-2);
-  background: var(--panel-2); border-radius: 4px;
+/* 时间 + 「…」 */
+.mm-meta { position: relative; display: flex; align-items: center; gap: 8px; margin-top: 7px; }
+.mm-time { font-size: 12px; color: var(--text-3); }
+.mm-dots {
+  margin-left: auto; flex: 0 0 auto;
+  width: 30px; height: 20px;
+  display: grid; place-items: center;
+  border-radius: 4px;
+  color: var(--text-2); background: var(--mm-dots);
 }
-.moment-act:active { background: var(--line); }
-.moment-act.is-on { color: var(--green); }
-.moment-act--danger { color: var(--red); }
+.mm-dots.is-open { background: var(--mm-dots-on); }
 
-.moment-social {
-  margin-top: 8px; padding: 8px 10px;
-  background: var(--panel-2); border-radius: 6px;
+/* 赞 / 评论 / 删除：微信是一块深色浮层，不是一个一个并排的按钮。
+   浮层由父组件挂在页面根节点上（不在列表里，列表 overflow 会把它裁掉），
+   left/top 由点击时的「…」坐标算出来，所以这里只负责长相与朝向。 */
+.mm-pop {
+  position: absolute;
+  display: flex; align-items: stretch;
+  background: var(--mm-pop);
+  border-radius: 5px;
+  box-shadow: 0 3px 12px rgba(0, 0, 0, 0.24);
+  z-index: 25;
 }
-.moment-likes { display: flex; gap: 6px; font-size: 13px; color: var(--text); }
-.moment-like-icon { color: var(--green); flex: 0 0 auto; }
-.moment-like-names { word-break: break-word; }
-.moment-comment {
-  display: flex; gap: 6px; align-items: flex-start;
-  margin-top: 4px; font-size: 13px; line-height: 1.5;
+.mm-pop::after {
+  content: ''; position: absolute; right: 11px;
+  width: 0; height: 0;
+  border-left: 5px solid transparent;
+  border-right: 5px solid transparent;
 }
-.moment-comment-who { flex: 0 0 auto; color: var(--link); }
-.moment-comment-text { flex: 1; min-width: 0; color: var(--text); word-break: break-word; }
-.moment-comment-del {
-  flex: 0 0 auto; width: 22px; height: 22px;
-  color: var(--text-3); font-size: 14px; line-height: 1;
+/* 浮层在「…」下方：小三角朝上 */
+.mm-pop.is-below::after { top: -5px; border-bottom: 5px solid var(--mm-pop); }
+/* 下方放不下、翻到上方：小三角朝下 */
+.mm-pop.is-above::after { bottom: -5px; border-top: 5px solid var(--mm-pop); }
+.mm-pop-btn {
+  display: flex; align-items: center; gap: 5px;
+  min-height: 36px; padding: 0 12px;
+  font-size: 13px; color: #fff; background: transparent;
+  white-space: nowrap;
+}
+.mm-pop-btn + .mm-pop-btn { border-left: 1px solid rgba(255, 255, 255, 0.14); }
+.mm-pop-btn.is-on { color: #ffcf5c; }
+.mm-pop-btn--danger { color: #ff9090; }
+.mm-pop-btn:active { background: rgba(255, 255, 255, 0.1); }
+
+/* 赞 + 评论：共用一块浅灰底，顶上一个小三角指回「…」。 */
+.mm-social {
+  position: relative;
+  margin-top: 8px; padding: 5px 8px;
+  background: var(--mm-social);
+  border-radius: 4px;
+}
+.mm-social::before {
+  content: ''; position: absolute; top: -5px; right: 12px;
+  width: 0; height: 0;
+  border-left: 5px solid transparent;
+  border-right: 5px solid transparent;
+  border-bottom: 5px solid var(--mm-social);
+}
+.mm-likes { display: flex; align-items: flex-start; gap: 5px; padding: 2px 0; }
+.mm-likes-icon { flex: 0 0 auto; display: flex; padding-top: 2px; color: var(--link); }
+.mm-likes-names {
+  font-size: 14px; line-height: 1.45; color: var(--link);
+  word-break: break-word;
+}
+.mm-comment-list.is-sep {
+  margin-top: 4px; padding-top: 4px;
+  border-top: 1px solid var(--mm-line);
+}
+.mm-comment { display: flex; align-items: flex-start; padding: 1px 0; font-size: 14px; line-height: 1.45; }
+.mm-comment-who { flex: 0 0 auto; color: var(--link); }
+.mm-comment-colon { flex: 0 0 auto; color: var(--text); }
+.mm-comment-text { flex: 1; min-width: 0; color: var(--text); word-break: break-word; }
+.mm-comment-text.is-delible { cursor: pointer; }
+.mm-more-comments {
+  display: flex; align-items: center; gap: 1px;
+  margin-top: 2px; padding: 0;
+  font-size: 14px; color: var(--link); background: transparent;
+}
+.mm-chev { font-family: system-ui, -apple-system, sans-serif; line-height: 1; }
+
+.mm-empty { padding: 60px 24px; text-align: center; color: var(--text-3); font-size: 14px; }
+.mm-empty-big { margin-bottom: 6px; font-size: 15px; color: var(--text-2); }
+.mm-empty-sub { font-size: 13px; line-height: 1.5; }
+.mm-banner { margin: 10px 12px; }
+.mm-more { display: flex; justify-content: center; padding: 16px 0 8px; }
+
+/* ── 评论输入条 ────────────────────────────────────────── */
+.mm-comment-bar {
+  position: absolute; left: 0; right: 0; bottom: 0;
+  display: flex; align-items: center; gap: 8px;
+  padding: 8px 12px;
+  padding-bottom: calc(8px + env(safe-area-inset-bottom));
+  background: var(--panel-2);
+  border-top: 1px solid var(--mm-line);
+  z-index: 20;
+}
+.mm-comment-input {
+  flex: 1; min-width: 0; height: 36px; padding: 0 10px;
+  font-size: 15px; color: var(--text);
+  background: var(--panel);
+  border: 1px solid var(--mm-line); border-radius: 5px;
+}
+.mm-comment-input:focus-visible { outline: none; border-color: var(--green); }
+.mm-comment-send {
+  flex: 0 0 auto; height: 36px; padding: 0 14px;
+  font-size: 14px; color: #fff; background: var(--green); border-radius: 5px;
+}
+.mm-comment-send:disabled { opacity: 0.45; }
+
+/* ── 发表页（整屏，左上取消 / 右上发表）────────────────── */
+.mm-composer {
+  position: absolute; top: 0; right: 0; bottom: 0; left: 0;
+  display: flex; flex-direction: column;
+  background: var(--panel);
+  z-index: 40;
+  animation: fadeUp 160ms ease-out;
+}
+.mm-composer-nav {
+  flex: 0 0 auto;
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 8px 12px;
+  padding-top: calc(8px + env(safe-area-inset-top));
+  border-bottom: 1px solid var(--mm-line);
+}
+.mm-composer-cancel {
+  height: 34px; padding: 0 8px;
+  font-size: 15px; color: var(--text-2); background: transparent;
+}
+.mm-composer-submit {
+  min-width: 62px; height: 32px; padding: 0 14px;
+  font-size: 14px; font-weight: 500; color: #fff;
+  background: var(--green); border-radius: 5px;
+}
+.mm-composer-submit:disabled { opacity: 0.55; }
+.mm-composer-body {
+  flex: 1; min-height: 0; overflow-y: auto;
+  padding: 12px 14px 24px;
+  -webkit-overflow-scrolling: touch;
+}
+/* 16px：小于它 iOS 会在聚焦时把整页放大，退不回来。 */
+.mm-composer-text {
+  display: block; width: 100%; min-height: 118px;
+  padding: 0; border: 0; resize: none;
+  font-family: inherit; font-size: 16px; line-height: 1.5; color: var(--text);
   background: transparent;
 }
+.mm-composer-text:focus-visible { outline: none; }
+.mm-composer-text::placeholder { color: var(--text-3); }
 
-.moment-comment-open { margin-top: 6px; font-size: 12px; color: var(--text-3); }
-.moment-comment-bar {
-  display: flex; gap: 8px; align-items: center;
-  padding: 8px 16px 12px; background: var(--panel);
-  border-bottom: 1px solid var(--line);
+/* 九宫格选择区：grid 的列宽 = 父宽 / 3，padding-top 100% 即同宽 → 正方形。 */
+.mm-picked { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; margin-top: 12px; }
+.mm-picked-item {
+  position: relative; padding-top: 100%;
+  border-radius: 3px; overflow: hidden; background: var(--panel-2);
 }
-.moment-comment-input {
-  flex: 1; min-width: 0; min-height: 36px; padding: 0 10px;
-  font-size: 14px; color: var(--text);
-  background: var(--panel-2); border: 1px solid var(--line); border-radius: 6px;
+.mm-picked-item img {
+  position: absolute; top: 0; right: 0; bottom: 0; left: 0;
+  width: 100%; height: 100%; object-fit: cover;
 }
-.moment-comment-input:focus-visible { outline: none; border-color: var(--green); }
-.moment-comment-send {
-  flex: 0 0 auto; min-height: 36px; padding: 0 14px;
-  font-size: 14px; color: #fff; background: var(--green); border-radius: 6px;
+.mm-picked-mask {
+  position: absolute; top: 0; right: 0; bottom: 0; left: 0;
+  display: grid; place-items: center;
+  background: rgba(0, 0, 0, 0.42); color: #fff; font-size: 13px;
 }
-.moment-comment-send:disabled { opacity: 0.5; }
-.moment-more { display: flex; justify-content: center; padding: 14px 0 24px; }
+.mm-picked-retry { border: 0; font-size: 13px; }
+.mm-picked-del {
+  position: absolute; top: 0; right: 0;
+  width: 22px; height: 22px;
+  font-size: 15px; line-height: 1; color: #fff;
+  background: rgba(0, 0, 0, 0.45);
+  border-bottom-left-radius: 6px;
+}
+.mm-picked-add {
+  position: relative; padding-top: 100%;
+  border: 1px dashed var(--mm-line); border-radius: 3px;
+  background: var(--panel-2);
+}
+.mm-picked-plus {
+  position: absolute; top: 0; right: 0; bottom: 0; left: 0;
+  display: grid; place-items: center;
+  font-size: 30px; line-height: 1; color: var(--text-3);
+}
+
+.mm-row {
+  display: flex; align-items: center; gap: 8px;
+  width: 100%; margin-top: 18px; padding: 14px 0;
+  border-top: 1px solid var(--mm-line);
+  background: transparent; text-align: left;
+}
+.mm-row-label { font-size: 15px; color: var(--text); }
+.mm-row-value { margin-left: auto; font-size: 15px; color: var(--text-2); }
+.mm-row .mm-chev { font-size: 20px; color: var(--text-3); }
+
+/* ── 底部动作面板（换封面 / 谁可以看）────────────────── */
+.mm-sheet-mask {
+  position: absolute; top: 0; right: 0; bottom: 0; left: 0;
+  display: flex; flex-direction: column; justify-content: flex-end;
+  background: var(--mask);
+  z-index: 60;
+}
+.mm-sheet {
+  display: flex; flex-direction: column;
+  padding-bottom: 8px;
+  padding-bottom: calc(8px + env(safe-area-inset-bottom));
+  border-radius: 10px 10px 0 0;
+  overflow: hidden;
+  animation: fadeUp 160ms ease-out;
+}
+.mm-sheet-btn {
+  min-height: 50px; padding: 0 16px;
+  font-size: 16px; color: var(--text);
+  background: var(--panel);
+  border-bottom: 1px solid var(--mm-line);
+  text-align: center;
+}
+.mm-sheet-btn.is-on { color: var(--green); }
+.mm-sheet-desc { margin-left: 8px; font-size: 12px; color: var(--text-3); }
+.mm-sheet-cancel { margin-top: 8px; border-bottom: 0; color: var(--text-2); }
+
+/* 宽屏（平板横屏 / 电脑右栏）：动态条目不跟着面板一起拉宽。
+   一行 800px 的文字读起来很累，且九宫格会大得离谱；限到 680 居中，
+   封面仍整幅铺满 —— 横幅铺满好看，正文要收窄才好看。
+   封面上的昵称与头像跟着同一条中线，否则它俩会飘到面板最右边。 */
+@media (min-width: 1024px) {
+  .mm-list, .mm-more, .mm-empty, .mm-banner { max-width: 680px; margin-left: auto; margin-right: auto; }
+  .mm-cover-user { right: max(12px, calc(50% - 328px)); }
+  .mm-composer-body { width: 100%; max-width: 680px; margin-left: auto; margin-right: auto; }
+  .mm-sheet { max-width: 520px; margin-left: auto; margin-right: auto; width: 100%; }
+}

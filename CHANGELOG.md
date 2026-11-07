@@ -37,6 +37,8 @@
 
 - `store/conversation_read_test.go`：迁移 0008 形状（含回填）、`ListConversations` 不得回退到 `message_deliveries`、会话键解析边界（0 / 负数 / 未知类型 / 多字段）、读标记只前进。
 - `httpapi/conversation_read_http_test.go`：两条新路由注册、空 key 400、非本人会话 403、非法房间 404，以及前端「真的调了 `/conversations/read`」「邀请对话框不再回车才搜」的源码级契约。
+- `store/search_params_test.go`：SQL 占位符必须 `$1..$N` 连续且 N 等于实参个数。
+  > 交付前真机联调抓到过一版：搜索 SQL 从 `$2` 写起、`$1` 从未出现，PostgreSQL 无法推断类型，**所有非空关键词都 500**（空输入走另一条分支，所以本地看是好的）。这类错误编译器看不见、也没有 DB 可跑，只能静态断言。
 - `go test -count=1 ./...` 9 个含测试的包全绿。
 
 ## v0.9.0 — 2026-11-07

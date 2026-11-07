@@ -136,13 +136,13 @@ func (s *Store) SearchInviteCandidates(ctx context.Context, q string, viewerID i
 		   AND a.account_status = 'active' AND a.deleted_at IS NULL
 		   AND (
 		        (fr.owner_id IS NOT NULL
-		          AND (a.nickname ILIKE $3 OR a.username_norm LIKE $4 OR fr.alias ILIKE $3))
-		     OR (a.searchable_by_username AND a.username_norm LIKE $4)
-		     OR (a.searchable_by_nickname AND a.nickname ILIKE $3)
-		     OR ($5::bytea IS NOT NULL AND a.phone_hash = $5::bytea)
+		          AND (a.nickname ILIKE $1 OR a.username_norm LIKE $3 OR fr.alias ILIKE $1))
+		     OR (a.searchable_by_username AND a.username_norm LIKE $3)
+		     OR (a.searchable_by_nickname AND a.nickname ILIKE $1)
+		     OR ($4::bytea IS NOT NULL AND a.phone_hash = $4::bytea)
 		   )
 		 ORDER BY (fr.owner_id IS NOT NULL) DESC, a.id ASC
-		 LIMIT $6`, like, viewerID, like, prefix, phoneHash, limit)
+		 LIMIT $5`, like, viewerID, prefix, phoneHash, limit)
 	if err != nil {
 		return nil, fmt.Errorf("search invite candidates: %w", err)
 	}

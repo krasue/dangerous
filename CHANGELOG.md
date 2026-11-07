@@ -22,19 +22,26 @@
 - 失败停在气泡上（图片半透明 +「发送失败，点此重试」），重试复用同一份已压缩的 blob，不重新编码。
 - 气泡尺寸改为原比例 + `max-height: 46vh`，竖图不再吃掉整屏；加载占位 168×126，图到了不会把下方消息顶走。
 
-### 3. 图片缓存
+### 3. 服务端不再把压缩成果顶回去
+
+- 旧的 `DecodeAutoOrient` 无条件「解码 → 旋正 → 重编码 q=82」。前端刚压到 900KB 的图经它一手变成 **1.19MB**（实测），存储和每次下发都白多三成。
+- 新增 `media/exif.go`：只解析 APP1/IFD0 的 Orientation。当输入是 JPEG、长边未超限、且 `Orientation == 1`（含无 EXIF）时**原样放行**，不再重编码。
+- 需要旋正的图、PNG/GIF、超长边的图仍走原路径；解析异常一律退回重编码，不赌。
+- 单测：无 EXIF / orientation=1/3/6/8 / 非 JPEG / 截断段；透传长度不变、orientation=6 必须旋正、超限必须缩、超体积必须拦。
+
+### 4. 图片缓存
 
 - `ImageMessage` 增加进程内 `blob_id → objectURL` 缓存（上限 80 张，淘汰时 revoke）+ 并发去重：同一条消息随滚动/翻页反复重渲染时不再重复请求服务端解密。
 - 点开大图优先复用缓存地址，已看过的图秒开。
 
-### 4. 主屏图标与 PWA 清单
+### 5. 主屏图标与 PWA 清单
 
 - 用《Dangerous》(1991) 专辑封面生成 16 / 32 / 180 / 192 / 512 五个尺寸，另做 512 maskable（中央 410 安全区，四周用同图模糊压暗铺底，圆形遮罩下不出现方框）。
 - 新增 `web/public/manifest.json`：名称「危险」、`standalone`、竖屏、深红 `#140406`。用 `.json` 而非 `.webmanifest`：nginx 自带 `mime.types` 里没有后者，会被当成 `application/octet-stream` 下发，而 `.json` 天生是正确类型，不必为一张清单去改系统配置。
 - `index.html` 补 `apple-touch-icon`、`apple-mobile-web-app-title`（iOS 桌面名称显示「危险」）、深浅两档 `theme-color`。
 - nginx 模板补 `/icons/` 1 天缓存（换图标后不必等长期缓存过期）；该段需要 root 改 `/etc/nginx` 并 reload 才生效，未应用时只是退回默认缓存策略，不影响图标本身。
 
-### 5. 测试
+### 6. 测试
 
 - `httpapi/web_shell_test.go`：图标三件套（index.html 声明 / manifest 字段 / 文件真实存在）；压缩顺序契约（先压 → 再预览 → 再上传）、EXIF 方向、白底填充、进度遮罩的源码级断言。
 

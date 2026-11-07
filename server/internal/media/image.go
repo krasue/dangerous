@@ -87,6 +87,17 @@ func (p *ImageProc) DecodeAutoOrient(data []byte, maxBytes, maxSide int) (*Decod
 		return nil, ErrImageTooLarge
 	}
 
+	// 已经是「能直接用的 JPEG」就原样放行：格式是 JPEG、长边没超、且不带
+	// EXIF 旋转。前端会先压到 1600/≤900KB 再传，这里再解码重编码一次会把
+	// 体积反而顶大（实测 900KB → 1.19MB），存储和每次下发都亏。
+	if format == "jpeg" && cfg.Width <= maxSide && cfg.Height <= maxSide {
+		if orientation, ok := jpegOrientation(data); ok && orientation == 1 {
+			return &DecodedImage{
+				Bytes: data, Width: cfg.Width, Height: cfg.Height, Original: data,
+			}, nil
+		}
+	}
+
 	img, err := imaging.Decode(bytes.NewReader(data), imaging.AutoOrientation(true))
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrInvalidImage, err)

@@ -284,7 +284,7 @@ func (app *App) handleRemoveRoomMember(w http.ResponseWriter, r *http.Request, a
 			return
 		}
 	}
-	if err := app.Store.RemoveRoomMember(r.Context(), roomID, a.ID, targetID); err != nil {
+	if err := app.Store.RemoveRoomMember(r.Context(), roomID, a.ID, targetID, a.IsAdmin()); err != nil {
 		writeError(w, http.StatusNotFound, "not_room_member", "成员不存在或无权移除")
 		return
 	}

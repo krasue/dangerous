@@ -414,10 +414,10 @@ func (s *Store) LeaveRoom(ctx context.Context, roomID, accountID int64) error {
 
 // RemoveRoomMember 移除成员（房主 / 房管 / 站点管理员）。
 //
-// v0.9.0 权限收口：目标角色为 admin 时，仅房主可移除（房管不得互踢）。
+// v0.9.0 权限收口：目标角色为 admin 时，仅房主或站点管理员可移除（房管不得互踢）。
 // 判定写在 SQL 的 WHERE 里，避免「接口层判过、存储层又放行」的双层不一致；
 // 房主自身（role='owner'）任何情况下都不可被移除，需先转让。
-func (s *Store) RemoveRoomMember(ctx context.Context, roomID, actorID, targetID int64) error {
+func (s *Store) RemoveRoomMember(ctx context.Context, roomID, actorID, targetID int64, siteAdmin bool) error {
 	if s == nil || s.pool == nil {
 		return ErrNotRoomMember
 	}
@@ -425,9 +425,9 @@ func (s *Store) RemoveRoomMember(ctx context.Context, roomID, actorID, targetID 
 		UPDATE room_members t SET left_at=now()
 		 WHERE t.room_id=$1 AND t.account_id=$2 AND t.left_at IS NULL
 		   AND t.role <> 'owner'
-		   AND (t.role <> 'admin' OR EXISTS (
+		   AND (t.role <> 'admin' OR $4 OR EXISTS (
 		         SELECT 1 FROM rooms r WHERE r.id=$1 AND r.owner_id=$3))`,
-		roomID, targetID, actorID)
+		roomID, targetID, actorID, siteAdmin)
 	if err != nil {
 		return err
 	}

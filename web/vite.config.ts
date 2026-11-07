@@ -1,9 +1,19 @@
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
+import { readFileSync } from 'node:fs';
+
+// 版本号唯一真源是 web/package.json；构建时注入成常量，登录页直接显示。
+// （页面里的版本号曾经写死成 v0.7.0 一路发到 v0.9.2 —— 没人会记得改它。）
+const pkg = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8')) as {
+  version: string;
+};
 
 // 开发时代理 /api 到 Go 后端；生产由 nginx 反向代理，前端只发同源请求。
 export default defineConfig({
   plugins: [react()],
+  define: {
+    __APP_VERSION__: JSON.stringify(`v${pkg.version}`),
+  },
   server: {
     host: '127.0.0.1',
     port: 5173,

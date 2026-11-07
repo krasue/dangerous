@@ -748,7 +748,9 @@ select.profile-input { text-align-last: right; }
   box-shadow: 0 1px 1px rgba(0, 0, 0, 0.04);
 }
 .msg-row.mine .bubble { background: var(--bubble-mine); }
-.bubble--img { padding: 3px; background: transparent; box-shadow: none; }
+/* 图片气泡不吃自己的绿色底：.msg-row.mine .bubble 的特异性(0,2,0)比 .bubble--img(0,1,0)
+   高，只写 .bubble--img 会被绿色背景盖出一圈描边。v0.9.2 改用同级特异性。 */
+.msg-row .bubble--img { padding: 3px; background: transparent; box-shadow: none; }
 .bubble-text { white-space: pre-wrap; }
 .chat-input {
   flex: 0 0 auto; display: flex; align-items: center; gap: 8px;

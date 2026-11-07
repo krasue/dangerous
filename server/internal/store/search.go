@@ -90,7 +90,7 @@ type InviteCandidate struct {
 //
 // 与 /users/search 的差别有三处，都是为了「输入几个字就能把人找出来」：
 //  1. 好友优先：好友通道无视 searchable_by_* 开关（本来就认识，备注名也能命中）；
-//  2. 账号 / 昵称用前缀 + 模糊，不必输入完整；
+//  2. 账号 / 昵称都用子串匹配，不必输入完整、也不必从头开始；
 //  3. 手机号通道在群邀请场景不看 searchable_by_phone —— 这是有意的产品取舍：
 //     群邀请是熟人之间拉人，且对方还要点「同意」；设置页的隐私说明已同步写明。
 //
@@ -124,7 +124,13 @@ func (s *Store) SearchInviteCandidates(ctx context.Context, q string, viewerID i
 	}
 
 	like := "%" + escapeLike(q) + "%"
-	prefix := escapeLike(normalize.Username(q)) + "%"
+	// 账号通道用子串而非前缀：用户记得住「<COMMUNITY_MEMBER>」却未必记得开头，输入中间几个字也该匹配得到。
+	// 归一化后为空（例如只输入了标点）时传 NULL 把该通道关掉——
+	// 不能用空串或控制字符兜底：`%%` 会退化成全表匹配，而 PostgreSQL 的 text 不接受 NUL。
+	var userLike any
+	if normUser := normalize.Username(q); normUser != "" {
+		userLike = "%" + escapeLike(normUser) + "%"
+	}
 	rows, err := s.pool.Query(ctx, `
 		SELECT a.id, a.username, a.nickname, a.avatar_object,
 		       (fr.owner_id IS NOT NULL) AS is_friend,
@@ -136,13 +142,15 @@ func (s *Store) SearchInviteCandidates(ctx context.Context, q string, viewerID i
 		   AND a.account_status = 'active' AND a.deleted_at IS NULL
 		   AND (
 		        (fr.owner_id IS NOT NULL
-		          AND (a.nickname ILIKE $1 OR a.username_norm LIKE $3 OR fr.alias ILIKE $1))
-		     OR (a.searchable_by_username AND a.username_norm LIKE $3)
+		          AND (a.nickname ILIKE $1
+		               OR ($3::text IS NOT NULL AND a.username_norm LIKE $3::text)
+		               OR fr.alias ILIKE $1))
+		     OR (a.searchable_by_username AND $3::text IS NOT NULL AND a.username_norm LIKE $3::text)
 		     OR (a.searchable_by_nickname AND a.nickname ILIKE $1)
 		     OR ($4::bytea IS NOT NULL AND a.phone_hash = $4::bytea)
 		   )
 		 ORDER BY (fr.owner_id IS NOT NULL) DESC, a.id ASC
-		 LIMIT $5`, like, viewerID, prefix, phoneHash, limit)
+		 LIMIT $5`, like, viewerID, userLike, phoneHash, limit)
 	if err != nil {
 		return nil, fmt.Errorf("search invite candidates: %w", err)
 	}

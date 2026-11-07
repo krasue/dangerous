@@ -1,7 +1,7 @@
 # 危险（Dangerous）· 源码仓库
 
 > **本机（Mac）此目录是唯一权威源码副本。** 树莓派与其他服务器都是工作副本 / 部署目标。
-> 建立于 2026-11-07，当前 `v0.6.0`：认证审批闭环 + 角色体系 + 仿微信四 Tab 界面（React）已落地，Go ↔ PostgreSQL 17 ↔ React 前端端到端可运行；**好友/私聊/图片等 IM 业务尚未实现**。
+> 建立于 2026-11-07，当前 `v0.7.0`：认证审批闭环 + 角色体系 + 仿微信界面（React；「我」页含资料编辑 / 二维码名片 / 设置 / 管理工具，全部接真实后端）已落地，Go ↔ PostgreSQL 17 ↔ React 前端端到端可运行；**好友/私聊/图片等 IM 业务尚未实现**。
 > 树莓派开发机的部署、升级与回滚操作见 **[deploy/PI-DEV.md](deploy/PI-DEV.md)**。
 
 ## 一句话定位
@@ -101,13 +101,13 @@ npm run typecheck && npm run build     # 产出 web/dist/
 
 1. 改代码 → `git add/commit`
 2. 更新 `VERSION` 与 `CHANGELOG.md`，再提交一次
-3. `./deploy/make-release.sh v0.6.0`
-   → 打 annotated tag、从 tag 导出纯净源码、生成 `releases/v0.6.0_时间戳/`
+3. `./deploy/make-release.sh v0.7.0`
+   → 打 annotated tag、从 tag 导出纯净源码、生成 `releases/v0.7.0_时间戳/`
    → 内含 `MANIFEST.json`（含 `latest_migration` 与依赖锁清单）/ `SHA256SUMS` / `DEPLOY.md`
    → 源码 + `go.sum` + `vendor/` + `package-lock.json` + 迁移 SQL，目标机可离线编译
    → 自动维护 `releases/CURRENT` 与 `releases/PREVIOUS`
 4. `./deploy/verify-release.sh` 校验
-5. `./deploy/sync-to-server.sh user@host /opt/dangerous/releases/v0.6.0_时间戳` 部署到目标机
+5. `./deploy/sync-to-server.sh user@host /opt/dangerous/releases/v0.7.0_时间戳` 部署到目标机
 
 回滚三条路径与具体命令见 **[ROLLBACK.md](ROLLBACK.md)**。
 `releases/` 不进 Git（避免仓库膨胀），但**任何 tag 都能用 make-release 的导出逻辑重建快照**。

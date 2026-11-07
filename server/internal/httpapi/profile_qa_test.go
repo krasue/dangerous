@@ -673,6 +673,8 @@ func TestQAThemeConsistency(t *testing.T) {
 
 // ── 9. 页面结构：假按钮 / 页面栈 / 命中区 ───────────────────────
 
+// 本测试读取 web/ 源码做契约断言，而 go test 的缓存只对 Go 文件哈希敏感，
+// 因此改过 web/ 之后必须用 go test -count=1 复核，否则会拿到过期的 ok(cached)。
 func TestQAMeTabHasNoDeadButtonsAndLayoutContract(t *testing.T) {
 	me := qaReadRepoFile(t, filepath.Join("web", "src", "pages", "tabs", "MeTab.tsx"))
 	layout := qaReadRepoFile(t, filepath.Join("web", "src", "pages", "MainLayout.tsx"))

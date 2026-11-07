@@ -52,10 +52,13 @@ func TestLimiterNilAndEmptyKey(t *testing.T) {
 	}
 }
 
+// 注意：l.now 与 l.lastGC 必须成对注入。只注入 l.now 会让 gcLocked 用真实时钟
+// 计算间隔，真实时间一过注入时刻 +5min，本测试就会永久失败。
 func TestLimiterPrunesStaleBuckets(t *testing.T) {
 	now := time.Date(2026, 11, 7, 10, 0, 0, 0, time.UTC)
 	l := New(30)
 	l.now = func() time.Time { return now }
+	l.lastGC = now // 注入时钟必须同时成为 lastGC 的时间源，否则 gcLocked 会用真实时钟算间隔
 	_ = l.Allow("acct:old")
 	if l.Size() != 1 {
 		t.Fatalf("Size = %d", l.Size())

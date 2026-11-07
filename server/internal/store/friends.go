@@ -337,3 +337,28 @@ func (s *Store) DissolveFriendship(ctx context.Context, ownerID, friendID int64)
 	}
 	return nil
 }
+
+// SetFriendAlias 设置「我给好友起的备注名」（v0.9.0）。
+//
+// 语义：
+//   - 只改自己那一侧的 friendships 行（owner_id=本人），对方看到的仍是自己的备注；
+//   - alias 为空串表示清除备注（表列 NOT NULL DEFAULT ''，无需 NULL 处理）；
+//   - 非好友 / 关系已解除 → ErrNotFriend，handler 统一映射 404，不泄露关系状态。
+//
+// 备注名不进搜索索引：搜索走 accounts 的 username/nickname，本表不参与。
+func (s *Store) SetFriendAlias(ctx context.Context, ownerID, friendID int64, alias string) error {
+	if s == nil || s.pool == nil {
+		return ErrNotFound
+	}
+	tag, err := s.pool.Exec(ctx, `
+		UPDATE friendships SET alias = $3
+		 WHERE owner_id = $1 AND friend_id = $2 AND status = 'active'`,
+		ownerID, friendID, alias)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFriend
+	}
+	return nil
+}

@@ -1,7 +1,8 @@
-// 聊天室详情页：成员列表 + 邀请 / 转让 / 退出 / 解散 / 移除成员（按角色显隐）。
+// 聊天室详情页：成员列表 + 邀请 / 改群名 / 转让 / 退出 / 解散 / 移除成员（按角色显隐）。
 import { useEffect, useState } from 'react';
 import { api } from '../../api';
 import { useAuth } from '../../auth';
+import { useRealtime } from '../../realtime';
 import { useSubNav } from '../SubPage';
 import SubPage from '../SubPage';
 import { Avatar } from '../../components/Avatar';
@@ -11,6 +12,7 @@ import type { RoomDetailView, RoomMemberView, SearchUser } from '../../types';
 
 export default function RoomDetailPage() {
   const nav = useSubNav();
+  const rt = useRealtime();
   const { account } = useAuth();
   const params = nav.current?.params ?? {};
   const roomId = Number(params.room_id);
@@ -23,6 +25,8 @@ export default function RoomDetailPage() {
   const [inviteQuery, setInviteQuery] = useState('');
   const [inviteResults, setInviteResults] = useState<SearchUser[]>([]);
   const [transferOpen, setTransferOpen] = useState(false);
+  const [renameOpen, setRenameOpen] = useState(false);
+  const [nameDraft, setNameDraft] = useState('');
   const [confirmDissolve, setConfirmDissolve] = useState(false);
   const [confirmLeave, setConfirmLeave] = useState(false);
   const [memberToRemove, setMemberToRemove] = useState<RoomMemberView | null>(null);
@@ -116,14 +120,47 @@ export default function RoomDetailPage() {
     setBusy(true);
     setError('');
     try {
+      // 后端字段是 to_account_id；此前前端发的是 account_id，
+      // 解析成 0 后一律 403「无权转让或目标不是成员」——转让功能一直是坏的。
       await api<unknown>(`/rooms/${roomId}/transfer`, {
         method: 'POST',
-        body: JSON.stringify({ account_id: targetId }),
+        body: JSON.stringify({ to_account_id: targetId }),
       });
       setTransferOpen(false);
       await load();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function rename() {
+    const next = nameDraft.trim();
+    if (!next) {
+      setError('群名不能为空');
+      return;
+    }
+    setBusy(true);
+    setError('');
+    try {
+      const updated = await api<{ id: number; name: string }>(`/rooms/${roomId}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ name: next }),
+      });
+      setRenameOpen(false);
+      if (room) {
+        const merged: RoomDetailView = { ...room, name: updated.name };
+        setRoom(merged);
+        // 同步会话列表里的房间名，避免退回去还看到旧名字。
+        const { members: _members, ...roomView } = merged;
+        rt.upsertRoomConversation(roomView);
+      }
+      await load();
+    } catch (err) {
+      const code = err instanceof Error ? (err as { code?: string }).code : undefined;
+      if (code === 'sensitive_word') setError('群名包含敏感词，请更换');
+      else setError(err instanceof Error ? err.message : String(err));
     } finally {
       setBusy(false);
     }
@@ -167,7 +204,26 @@ export default function RoomDetailPage() {
       <div className="menu-group-title">成员（{room.members.length}）</div>
       <div className="list">
         {room.members.map((m) => (
-          <div className="cell" key={m.user.id}>
+          <div
+            className="cell"
+            key={m.user.id}
+            role="button"
+            tabIndex={0}
+            onClick={() =>
+              nav.push('user_profile', {
+                account_id: String(m.user.id),
+                user: JSON.stringify(m.user),
+              })
+            }
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                nav.push('user_profile', {
+                  account_id: String(m.user.id),
+                  user: JSON.stringify(m.user),
+                });
+              }
+            }}
+          >
             <Avatar objectKey={m.user.avatar_object} name={m.user.nickname || m.user.username} />
             <div className="body">
               <div className="row1">
@@ -177,7 +233,15 @@ export default function RoomDetailPage() {
               </div>
             </div>
             {isOwner && m.role !== 'owner' && m.user.id !== account?.id && (
-              <button type="button" className="mini reject" disabled={busy} onClick={() => setMemberToRemove(m)}>
+              <button
+                type="button"
+                className="mini reject"
+                disabled={busy}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setMemberToRemove(m);
+                }}
+              >
                 移除
               </button>
             )}
@@ -189,6 +253,19 @@ export default function RoomDetailPage() {
         {isMember && (
           <button type="button" className="menu-row" onClick={() => setInviteOpen(true)}>
             <span className="label">邀请成员</span>
+            <span className="chev">›</span>
+          </button>
+        )}
+        {isOwner && (
+          <button
+            type="button"
+            className="menu-row"
+            onClick={() => {
+              setNameDraft(room.name);
+              setRenameOpen(true);
+            }}
+          >
+            <span className="label">修改群名</span>
             <span className="chev">›</span>
           </button>
         )}
@@ -227,6 +304,27 @@ export default function RoomDetailPage() {
             ))}
           </div>
         )}
+      </ConfirmDialog>
+
+      {/* 修改群名对话框 */}
+      <ConfirmDialog
+        open={renameOpen}
+        title="修改群名"
+        confirmText="保存"
+        onConfirm={() => void rename()}
+        onCancel={() => setRenameOpen(false)}
+      >
+        <label className="field">
+          群名（1–32 字）
+          <input
+            className="chat-input-text"
+            value={nameDraft}
+            maxLength={32}
+            disabled={busy}
+            onChange={(e) => setNameDraft(e.target.value)}
+            placeholder="输入新的群名"
+          />
+        </label>
       </ConfirmDialog>
 
       {/* 转让对话框 */}

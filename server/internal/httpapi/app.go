@@ -91,6 +91,8 @@ func NewRouter(app *App) http.Handler {
 	mux.HandleFunc("POST /api/v1/friend-requests/{id}/reject", app.withAccount(app.handleRejectFriendRequest))
 	mux.HandleFunc("POST /api/v1/friend-requests/{id}/cancel", app.withAccount(app.handleCancelFriendRequest))
 	mux.HandleFunc("DELETE /api/v1/friends/{id}", app.withAccount(app.handleDeleteFriend))
+	// v0.9.0：好友备注名（只改自己这一侧，alias 为空串即清除）。
+	mux.HandleFunc("PATCH /api/v1/friends/{id}", app.withAccount(app.handleSetFriendAlias))
 
 	// ── T02/B5–B6：消息 / 会话 / 历史 / ACK / 设备 ──
 	mux.HandleFunc("POST /api/v1/messages", app.withAccount(app.handleSendMessage))
@@ -104,6 +106,8 @@ func NewRouter(app *App) http.Handler {
 	mux.HandleFunc("POST /api/v1/rooms", app.withAccount(app.handleCreateRoom))
 	mux.HandleFunc("GET /api/v1/rooms", app.withAccount(app.handleListRooms))
 	mux.HandleFunc("GET /api/v1/rooms/{id}", app.withAccount(app.handleGetRoom))
+	// v0.9.0：改群名（房主 / 站点管理员）。此前建房打错字只能解散重建。
+	mux.HandleFunc("PATCH /api/v1/rooms/{id}", app.withAccount(app.handleRenameRoom))
 	mux.HandleFunc("POST /api/v1/rooms/{id}/invitations", app.withAccount(app.handleInviteRoom))
 	mux.HandleFunc("GET /api/v1/room-invitations", app.withAccount(app.handleListRoomInvitations))
 	mux.HandleFunc("POST /api/v1/room-invitations/{id}/accept", app.withAccount(app.handleAcceptRoomInvitation))

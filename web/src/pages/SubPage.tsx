@@ -17,6 +17,7 @@ export type SubPageKey =
   | 'user_profile'
   | 'rooms'
   | 'room_detail'
+  | 'room_invitations'
   | 'image_viewer'
   | 'privacy_settings'
   | 'privacy_notice'

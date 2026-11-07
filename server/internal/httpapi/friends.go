@@ -321,6 +321,48 @@ func (app *App) handleDeleteFriend(w http.ResponseWriter, r *http.Request, a sto
 	w.WriteHeader(http.StatusNoContent)
 }
 
+// maxFriendAliasRunes 备注名长度上限（与昵称同量级，够用且不撑爆列表）。
+const maxFriendAliasRunes = 32
+
+// handleSetFriendAlias 设置 / 清除「我给好友的备注名」（v0.9.0，P0-2）。
+//
+// 设计约束：
+//   - 只改自己这一侧，对方不受影响、也看不到我给他起的备注；
+//   - alias 传空串即清除；不做敏感词替换，因为只有本人可见、且要能一眼认出人；
+//   - 备注名不进搜索索引（搜索只覆盖 accounts 的 username / nickname）；
+//   - 非好友返回 404（不区分「不存在」与「已解除」，防关系探测）。
+func (app *App) handleSetFriendAlias(w http.ResponseWriter, r *http.Request, a store.Account) {
+	friendID := int64(parseQueryInt(r.PathValue("id"), 0))
+	if friendID <= 0 {
+		writeError(w, http.StatusNotFound, "not_found", "好友不存在")
+		return
+	}
+	var req struct {
+		Alias *string `json:"alias"`
+	}
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	if req.Alias == nil {
+		writeError(w, http.StatusBadRequest, "bad_request", "缺少 alias 字段")
+		return
+	}
+	alias := strings.TrimSpace(*req.Alias)
+	if utf8.RuneCountInString(alias) > maxFriendAliasRunes {
+		writeError(w, http.StatusBadRequest, "invalid_alias", "备注名最多 32 字")
+		return
+	}
+	if err := app.Store.SetFriendAlias(r.Context(), a.ID, friendID, alias); err != nil {
+		if errors.Is(err, store.ErrNotFriend) {
+			writeError(w, http.StatusNotFound, "not_found", "好友不存在")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "internal", "服务端错误")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"alias": alias})
+}
+
 func itoa64(n int64) string {
 	if n == 0 {
 		return "0"

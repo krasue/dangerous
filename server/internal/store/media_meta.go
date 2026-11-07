@@ -138,16 +138,25 @@ func (s *Store) GetImageBlob(ctx context.Context, blobID string) (ImageBlobRow, 
 	return b, err
 }
 
-// ProbeImageBlobBySHA256 幂等重传探测：返回未过期且未清理的同 SHA256 blob。
-func (s *Store) ProbeImageBlobBySHA256(ctx context.Context, hash []byte) (string, error) {
+// ProbeImageBlobBySHA256 幂等重传探测：返回「本人、同一会话」下未过期未清理的同 SHA256 blob。
+//
+// v0.9.0 修复：原实现只按 sha256 命中，会把别人会话里的 blob_id 返回给当前用户，
+// 随后 messages.go 校验 OwnerID != 我 → 400「图片不存在或已过期」，用户完全看不出原因
+// （两个成员先后发同一张图，第二个人发不出去）。现在把 owner_id 与会话键一并纳入条件：
+//   - ownerID 必填，杜绝跨账号命中；
+//   - conversationKey 为空表示不限会话（handleProbeImage 由调用方决定是否传），
+//     非空时只命中同一会话，避免同一 blob 跨会话共享 TTL。
+func (s *Store) ProbeImageBlobBySHA256(ctx context.Context, hash []byte, ownerID int64, conversationKey string) (string, error) {
 	if s == nil || s.pool == nil {
 		return "", ErrNotFound
 	}
 	var blobID string
 	err := s.pool.QueryRow(ctx, `
 		SELECT blob_id FROM image_blobs
-		 WHERE sha256 = $1 AND purged_at IS NULL AND expires_at > now()
-		 ORDER BY created_at DESC LIMIT 1`, hash).Scan(&blobID)
+		 WHERE sha256 = $1 AND owner_id = $2
+		   AND ($3 = '' OR conversation_key = $3)
+		   AND purged_at IS NULL AND expires_at > now()
+		 ORDER BY created_at DESC LIMIT 1`, hash, ownerID, conversationKey).Scan(&blobID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", ErrNotFound
 	}

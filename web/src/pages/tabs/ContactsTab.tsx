@@ -1,19 +1,25 @@
-// 通讯录页：搜索入口 + 「新的朋友」+ 好友列表（GET /friends）。点击好友进入资料页。
+// 通讯录页：搜索入口 + 「新的朋友」+「聊天室邀请」+ 好友列表（GET /friends）。
+// 「聊天室邀请」是 v0.9.0 补的入口：后端邀请收件箱一直存在，前端此前零调用，
+// 被邀请人只能看到一条 toast 而无法同意。
 import { useEffect, useState } from 'react';
 import { api } from '../../api';
 import { useSubNav } from '../SubPage';
 import { Avatar } from '../../components/Avatar';
-import type { FriendView } from '../../types';
+import type { FriendView, RoomInvitationView } from '../../types';
 
 export default function ContactsTab() {
   const nav = useSubNav();
   const [friends, setFriends] = useState<FriendView[] | null>(null);
+  const [pendingInvites, setPendingInvites] = useState(0);
   const [error, setError] = useState('');
 
   useEffect(() => {
     void api<{ friends: FriendView[] }>('/friends')
       .then((d) => setFriends(d.friends))
       .catch((err) => setError(err instanceof Error ? err.message : String(err)));
+    void api<{ invitations: RoomInvitationView[] }>('/room-invitations?box=inbox')
+      .then((d) => setPendingInvites(d.invitations.filter((i) => i.status === 'pending').length))
+      .catch(() => setPendingInvites(0));
   }, []);
 
   return (
@@ -38,6 +44,21 @@ export default function ContactsTab() {
           </div>
           <div className="body">
             <div className="name">新的朋友</div>
+          </div>
+        </button>
+
+        <button type="button" className="cell" onClick={() => nav.push('room_invitations')}>
+          <div className="avatar room-avatar" aria-hidden="true">
+            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M4 11l8-7 8 7" />
+              <path d="M6 9.5V20h12V9.5" />
+            </svg>
+          </div>
+          <div className="body">
+            <div className="row1">
+              <span className="name">聊天室邀请</span>
+              {pendingInvites > 0 && <span className="badge">{pendingInvites > 99 ? '99+' : String(pendingInvites)}</span>}
+            </div>
           </div>
         </button>
       </div>
@@ -67,8 +88,8 @@ export default function ContactsTab() {
               <Avatar objectKey={f.avatar_object} name={f.nickname || f.username} />
               <div className="body">
                 <div className="row1">
-                  <span className="name">{f.nickname || f.username}</span>
-                  {f.alias && <span className="time">{f.alias}</span>}
+                  {/* 备注优先：微信里备注就是「我认这个人」的名字。 */}
+                  <span className="name">{f.alias || f.nickname || f.username}</span>
                 </div>
               </div>
             </div>

@@ -1,5 +1,6 @@
-// 用户资料页：查看好友 / 陌生人的资料；好友可发消息 / 删除，陌生人可发起好友申请。
-// 注意：alias 由服务端下发但无更新接口，本页不做别名编辑（避免新增未定义端点）。
+// 用户资料页：查看好友 / 陌生人的资料；好友可发消息 / 设备注 / 删除，陌生人可发起好友申请。
+// v0.9.0：备注名可编辑（PATCH /friends/{id}）。此前 alias 字段与显示都已就位，
+// 唯独没有编辑入口，属于「半成品」——补完成的边际成本最低。
 import { useEffect, useState } from 'react';
 import { api } from '../../api';
 import { useSubNav } from '../SubPage';
@@ -14,8 +15,8 @@ export default function UserProfilePage() {
   const accountId = Number(params.account_id);
 
   const user: PublicUser | null = params.user ? safeParse<PublicUser>(params.user) : null;
-  const name = user ? user.nickname || user.username : `用户${params.account_id ?? ''}`;
-  const initialName = user ? user.nickname || user.username : name;
+  const baseName = user ? user.nickname || user.username : `用户${params.account_id ?? ''}`;
+  const initialName = user ? user.nickname || user.username : baseName;
 
   const [isFriend, setIsFriend] = useState(false);
   const [alias, setAlias] = useState('');
@@ -24,6 +25,11 @@ export default function UserProfilePage() {
   const [note, setNote] = useState('');
   const [applying, setApplying] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [aliasOpen, setAliasOpen] = useState(false);
+  const [aliasDraft, setAliasDraft] = useState('');
+
+  // 展示优先级：我给对方起的备注 > 对方昵称 > 用户名。
+  const name = alias || baseName;
 
   useEffect(() => {
     if (!accountId) return;
@@ -56,6 +62,25 @@ export default function UserProfilePage() {
     }
   }
 
+  async function saveAlias() {
+    if (!accountId) return;
+    const next = aliasDraft.trim();
+    setBusy(true);
+    setError('');
+    try {
+      const res = await api<{ alias: string }>(`/friends/${accountId}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ alias: next }),
+      });
+      setAlias(res.alias ?? '');
+      setAliasOpen(false);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function doDelete() {
     setBusy(true);
     setError('');
@@ -77,7 +102,7 @@ export default function UserProfilePage() {
         <Avatar objectKey={user?.avatar_object ?? null} name={initialName} size={72} />
         <div className="profile-card-name">{name}</div>
         <div className="profile-card-uname">@{user?.username ?? ''}</div>
-        {isFriend && alias && <div className="profile-card-alias">备注：{alias}</div>}
+        {isFriend && alias && <div className="profile-card-alias">昵称：{baseName}</div>}
       </div>
 
       <div className="menu">
@@ -85,6 +110,17 @@ export default function UserProfilePage() {
           <>
             <button type="button" className="menu-row" onClick={() => nav.push('chat', { conversation_type: 'direct', peer_id: String(accountId), title: name })}>
               <span className="label">发消息</span>
+              <span className="chev">›</span>
+            </button>
+            <button
+              type="button"
+              className="menu-row"
+              onClick={() => {
+                setAliasDraft(alias);
+                setAliasOpen(true);
+              }}
+            >
+              <span className="label">设置备注</span>
               <span className="chev">›</span>
             </button>
             <button type="button" className="menu-row menu-row--danger" onClick={() => setConfirmDelete(true)}>
@@ -98,6 +134,26 @@ export default function UserProfilePage() {
           </button>
         )}
       </div>
+
+      <ConfirmDialog
+        open={aliasOpen}
+        title="设置备注"
+        confirmText="保存"
+        onConfirm={() => void saveAlias()}
+        onCancel={() => setAliasOpen(false)}
+      >
+        <label className="field">
+          备注名（≤32 字，仅自己可见）
+          <input
+            className="chat-input-text"
+            value={aliasDraft}
+            maxLength={32}
+            disabled={busy}
+            onChange={(e) => setAliasDraft(e.target.value)}
+            placeholder="留空则清除备注"
+          />
+        </label>
+      </ConfirmDialog>
 
       <ConfirmDialog
         open={applying}

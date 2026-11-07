@@ -253,24 +253,39 @@ func (app *App) handleLeaveRoom(w http.ResponseWriter, r *http.Request, a store.
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// roomOperatorAllowed 判断操作者是否有房主/房管/admin 权限。
-func (app *App) roomOperatorAllowed(r *http.Request, roomID, operatorID int64) bool {
-	role, err := app.Store.RoomMemberRole(r.Context(), roomID, operatorID)
-	if err == nil && (role == "owner" || role == "admin") {
-		return true
-	}
-	return false
-}
+// 说明（v0.9.0 权限收口）：本文件原有 roomOperatorAllowed(owner||admin) 辅助函数，
+// 被「移除成员 / 解散房间」两处调用。它把房管与房主等价对待，而 role='admin' 在
+// 系统里原本没有任何赋值路径 ⇒ 形成一段「不可达但一旦可达就能解散房间」的休眠授权。
+// 现在两处各自显式判定（解散：store 层 UPDATE 带 owner_id 条件；移除：目标为房管须房主），
+// 该辅助函数已删除，避免后续新接口再次误用它放大权限。
 
 func (app *App) handleRemoveRoomMember(w http.ResponseWriter, r *http.Request, a store.Account) {
 	roomID := int64(parseQueryInt(r.PathValue("id"), 0))
 	targetID := int64(parseQueryInt(r.PathValue("account_id"), 0))
-	if !app.roomOperatorAllowed(r, roomID, a.ID) && !a.IsAdmin() {
+	if roomID <= 0 || targetID <= 0 {
+		writeError(w, http.StatusNotFound, "not_room_member", "成员不存在")
+		return
+	}
+	// v0.9.0 权限收口：房管只能移除普通成员；移除房管 / 房主须房主或站点管理员。
+	// 历史实现放行 role='admin' 且 SQL 只挡 role<>'owner' ⇒ 房管可互踢。
+	operatorRole, err := app.Store.RoomMemberRole(r.Context(), roomID, a.ID)
+	if err != nil && !a.IsAdmin() {
 		writeError(w, http.StatusForbidden, "forbidden", "无权移除成员")
 		return
 	}
-	if err := app.Store.RemoveRoomMember(r.Context(), roomID, targetID); err != nil {
-		writeError(w, http.StatusNotFound, "not_room_member", "成员不存在")
+	if !a.IsAdmin() && operatorRole != "owner" && operatorRole != "admin" {
+		writeError(w, http.StatusForbidden, "forbidden", "无权移除成员")
+		return
+	}
+	if !a.IsAdmin() && operatorRole == "admin" {
+		targetRole, err := app.Store.RoomMemberRole(r.Context(), roomID, targetID)
+		if err != nil || targetRole == "admin" || targetRole == "owner" {
+			writeError(w, http.StatusForbidden, "cannot_remove_admin", "管理员只能移除普通成员")
+			return
+		}
+	}
+	if err := app.Store.RemoveRoomMember(r.Context(), roomID, a.ID, targetID); err != nil {
+		writeError(w, http.StatusNotFound, "not_room_member", "成员不存在或无权移除")
 		return
 	}
 	_ = app.Store.RoomDissolveAudit(r.Context(), a.ID, roomID, "room_member_remove")
@@ -296,11 +311,24 @@ func (app *App) handleTransferRoom(w http.ResponseWriter, r *http.Request, a sto
 
 func (app *App) handleDissolveRoom(w http.ResponseWriter, r *http.Request, a store.Account) {
 	roomID := int64(parseQueryInt(r.PathValue("id"), 0))
-	if !app.roomOperatorAllowed(r, roomID, a.ID) && !a.IsAdmin() {
-		writeError(w, http.StatusForbidden, "forbidden", "无权解散聊天室")
+	if roomID <= 0 {
+		writeError(w, http.StatusNotFound, "room_not_found", "聊天室不存在")
 		return
 	}
-	if err := app.Store.DissolveRoom(r.Context(), roomID); err != nil {
+	// v0.9.0 权限收口：解散是不可逆操作，只允许房主与站点管理员。
+	// 历史实现走 roomOperatorAllowed（放行 role='admin'）且 store 层零校验，
+	// 等于把「解散整个房间」交给了一段没人能拿到、但一旦拿到就能用的休眠授权。
+	var err error
+	if a.IsAdmin() {
+		err = app.Store.DissolveRoom(r.Context(), roomID)
+	} else {
+		err = app.Store.DissolveRoomAsOwner(r.Context(), roomID, a.ID)
+	}
+	if err != nil {
+		if errors.Is(err, store.ErrForbidden) {
+			writeError(w, http.StatusForbidden, "forbidden", "只有群主可以解散聊天室")
+			return
+		}
 		writeError(w, http.StatusNotFound, "room_not_found", "聊天室不存在")
 		return
 	}
@@ -310,4 +338,48 @@ func (app *App) handleDissolveRoom(w http.ResponseWriter, r *http.Request, a sto
 		app.pushNotice(id, ws.NoticeRoomDissolved, marshalPayload(map[string]any{"room_id": roomID}))
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// handleRenameRoom 改群名（v0.9.0，E4）：房主 + 站点管理员。
+// 建房时打错字此前只能解散重建，是群聊里最容易踩的阻断级缺口。
+func (app *App) handleRenameRoom(w http.ResponseWriter, r *http.Request, a store.Account) {
+	roomID := int64(parseQueryInt(r.PathValue("id"), 0))
+	if roomID <= 0 {
+		writeError(w, http.StatusNotFound, "room_not_found", "聊天室不存在")
+		return
+	}
+	var req struct {
+		Name string `json:"name"`
+	}
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	name := strings.TrimSpace(req.Name)
+	if n := utf8.RuneCountInString(name); n < 1 || n > maxRoomNameRunes {
+		writeError(w, http.StatusBadRequest, "invalid_room_name", "房间名需为 1–32 字")
+		return
+	}
+	if app.roomNameReject(r, name) {
+		writeError(w, http.StatusBadRequest, "sensitive_word", "房间名包含敏感词，请更换")
+		return
+	}
+	room, err := app.Store.GetRoom(r.Context(), roomID)
+	if err != nil || room.Status != "active" {
+		writeError(w, http.StatusNotFound, "room_not_found", "聊天室不存在")
+		return
+	}
+	if !a.IsAdmin() && (room.OwnerID == nil || *room.OwnerID != a.ID) {
+		writeError(w, http.StatusForbidden, "forbidden", "只有群主可以修改群名")
+		return
+	}
+	if err := app.Store.RenameRoom(r.Context(), roomID, name); err != nil {
+		writeError(w, http.StatusConflict, "room_rename_failed", "修改群名失败，请重试")
+		return
+	}
+	updated, err := app.Store.GetRoom(r.Context(), roomID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal", "服务端错误")
+		return
+	}
+	writeJSON(w, http.StatusOK, app.viewRoom(r, updated))
 }

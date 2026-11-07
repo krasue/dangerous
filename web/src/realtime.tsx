@@ -34,6 +34,12 @@ export interface SendTextParams {
   peer_id?: number;
   room_id?: number;
   text: string;
+  /**
+   * 客户端幂等键。重试必须复用同一个值 —— 服务端以 (sender, client_msg_id) 去重。
+   * 不传则新生成；若每次重试都换新 UUID，服务端的幂等键就形同不存在，
+   * 第一次其实已经成功、重试会再发一条一模一样的消息。
+   */
+  client_msg_id?: string;
 }
 
 export interface SendImageParams {
@@ -48,6 +54,8 @@ export interface RealtimeContextValue {
   syncing: boolean;
   conversations: ConversationView[];
   messagesFor: (key: string) => MessageView[];
+  /** 该会话是否还有更早的消息可加载（由 history 接口的 has_more 驱动）。 */
+  hasMoreFor: (key: string) => boolean;
   unreadFor: (key: string) => number;
   activeKey: string | null;
   openChat: (params: OpenChatParams) => Promise<void>;
@@ -385,7 +393,7 @@ export default function RealtimeProvider({ children }: { children: ReactNode }) 
 
   async function sendText(params: SendTextParams): Promise<void> {
     const body: Record<string, unknown> = {
-      client_msg_id: crypto.randomUUID(),
+      client_msg_id: params.client_msg_id ?? crypto.randomUUID(),
       conversation_type: params.conversation_type,
       kind: 'text',
       text: params.text,
@@ -420,6 +428,13 @@ export default function RealtimeProvider({ children }: { children: ReactNode }) 
     return messagesByKey[key] ?? EMPTY;
   }
 
+  // has_more 存在 ref 里（写入是同步的、不触发重渲染），所以必须由调用方在
+  // loadMore 返回后自行 setState；这里只提供只读查询，供聊天页判断是否显示
+  // 「加载更早消息」入口。
+  function hasMoreFor(key: string): boolean {
+    return hasMoreRef.current[key] === true;
+  }
+
   function unreadFor(key: string): number {
     return conversations.find((c) => c.conversation_key === key)?.unread ?? 0;
   }
@@ -433,6 +448,7 @@ export default function RealtimeProvider({ children }: { children: ReactNode }) 
     syncing,
     conversations,
     messagesFor,
+    hasMoreFor,
     unreadFor,
     activeKey,
     openChat,

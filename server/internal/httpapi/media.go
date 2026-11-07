@@ -212,7 +212,7 @@ func (app *App) handleUploadImage(w http.ResponseWriter, r *http.Request, a stor
 		return
 	}
 	digest := media.SHA256(decoded.Original) // 明文图片 SHA256（幂等重传用）
-	if existing, err := app.Store.ProbeImageBlobBySHA256(r.Context(), digest); err == nil {
+	if existing, err := app.Store.ProbeImageBlobBySHA256(r.Context(), digest, a.ID, conversationKey); err == nil {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"blob_id": existing, "deduplicated": true,
 		})
@@ -292,7 +292,8 @@ func (app *App) handleGetImage(w http.ResponseWriter, r *http.Request, a store.A
 }
 
 // handleProbeImage SHA256 幂等重传探测（P1-09）。
-func (app *App) handleProbeImage(w http.ResponseWriter, r *http.Request, _ store.Account) {
+// 只探测「自己的」blob（v0.9.0 修复跨账号命中），不传会话键 = 不限会话。
+func (app *App) handleProbeImage(w http.ResponseWriter, r *http.Request, a store.Account) {
 	hashHex := r.URL.Query().Get("sha256")
 	if len(hashHex) != 64 {
 		writeError(w, http.StatusNotFound, "not_found", "图片不存在")
@@ -303,7 +304,7 @@ func (app *App) handleProbeImage(w http.ResponseWriter, r *http.Request, _ store
 		writeError(w, http.StatusNotFound, "not_found", "图片不存在")
 		return
 	}
-	blobID, err := app.Store.ProbeImageBlobBySHA256(r.Context(), hash)
+	blobID, err := app.Store.ProbeImageBlobBySHA256(r.Context(), hash, a.ID, "")
 	if err != nil {
 		writeError(w, http.StatusNotFound, "not_found", "图片不存在")
 		return

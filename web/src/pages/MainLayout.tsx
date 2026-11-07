@@ -15,6 +15,7 @@ import UserProfilePage from './sub/UserProfilePage';
 import ImageViewerPage from './sub/ImageViewerPage';
 import RoomsPage from './sub/RoomsPage';
 import RoomDetailPage from './sub/RoomDetailPage';
+import RoomInvitationsPage from './sub/RoomInvitationsPage';
 import PrivacySettingsPage from './sub/PrivacySettingsPage';
 import PrivacyNoticePage from './sub/PrivacyNoticePage';
 import UserListPage from './sub/admin/UserListPage';
@@ -114,6 +115,8 @@ function renderSub(key: SubPageKey, onBack: () => void): ReactNode {
       return <RoomsPage />;
     case 'room_detail':
       return <RoomDetailPage />;
+    case 'room_invitations':
+      return <RoomInvitationsPage />;
     case 'image_viewer':
       return <ImageViewerPage />;
     case 'privacy_settings':

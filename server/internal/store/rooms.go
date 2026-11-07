@@ -412,14 +412,22 @@ func (s *Store) LeaveRoom(ctx context.Context, roomID, accountID int64) error {
 	return nil
 }
 
-// RemoveRoomMember 房主 / 房管 / admin 移除成员（P1）。
-func (s *Store) RemoveRoomMember(ctx context.Context, roomID, targetID int64) error {
+// RemoveRoomMember 移除成员（房主 / 房管 / 站点管理员）。
+//
+// v0.9.0 权限收口：目标角色为 admin 时，仅房主可移除（房管不得互踢）。
+// 判定写在 SQL 的 WHERE 里，避免「接口层判过、存储层又放行」的双层不一致；
+// 房主自身（role='owner'）任何情况下都不可被移除，需先转让。
+func (s *Store) RemoveRoomMember(ctx context.Context, roomID, actorID, targetID int64) error {
 	if s == nil || s.pool == nil {
 		return ErrNotRoomMember
 	}
 	tag, err := s.pool.Exec(ctx, `
-		UPDATE room_members SET left_at=now()
-		 WHERE room_id=$1 AND account_id=$2 AND left_at IS NULL AND role <> 'owner'`, roomID, targetID)
+		UPDATE room_members t SET left_at=now()
+		 WHERE t.room_id=$1 AND t.account_id=$2 AND t.left_at IS NULL
+		   AND t.role <> 'owner'
+		   AND (t.role <> 'admin' OR EXISTS (
+		         SELECT 1 FROM rooms r WHERE r.id=$1 AND r.owner_id=$3))`,
+		roomID, targetID, actorID)
 	if err != nil {
 		return err
 	}
@@ -470,6 +478,7 @@ func (s *Store) TransferRoom(ctx context.Context, roomID, ownerID, targetID int6
 }
 
 // DissolveRoom 软解散：status='dissolved'，历史加密消息保留供管理核查。
+// 仅用于站点管理员通道；房主通道走 DissolveRoomAsOwner（带 owner 校验）。
 func (s *Store) DissolveRoom(ctx context.Context, roomID int64) error {
 	if s == nil || s.pool == nil {
 		return ErrRoomNotFound
@@ -477,6 +486,53 @@ func (s *Store) DissolveRoom(ctx context.Context, roomID int64) error {
 	tag, err := s.pool.Exec(ctx, `
 		UPDATE rooms SET status='dissolved', dissolved_at=now()
 		 WHERE id=$1 AND status='active'`, roomID)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrRoomNotFound
+	}
+	return nil
+}
+
+// DissolveRoomAsOwner 只允许房主解散（v0.9.0 权限收口）。
+//
+// 历史问题：handleDissolveRoom 走 roomOperatorAllowed，而该判定放行 role='admin'，
+// DissolveRoom 本身零校验 ⇒ 房管可解散整个房间且不可逆。收敛方式是把 owner 条件
+// 放进 UPDATE 的 WHERE，房主以外一律 0 行 → ErrForbidden。
+func (s *Store) DissolveRoomAsOwner(ctx context.Context, roomID, ownerID int64) error {
+	if s == nil || s.pool == nil {
+		return ErrRoomNotFound
+	}
+	var exists bool
+	if err := s.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM rooms WHERE id=$1)`, roomID).Scan(&exists); err != nil {
+		return err
+	}
+	if !exists {
+		return ErrRoomNotFound
+	}
+	tag, err := s.pool.Exec(ctx, `
+		UPDATE rooms SET status='dissolved', dissolved_at=now()
+		 WHERE id=$1 AND owner_id=$2 AND status='active'`, roomID, ownerID)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		// 房间存在但不是房主 / 已解散 → 一律按无权限处理，不泄露房间状态。
+		return ErrForbidden
+	}
+	return nil
+}
+
+// RenameRoom 改群名（房主 / 站点管理员）。房间名长度与敏感词在 handler 层校验，
+// 这里只兜一层非空 + 长度约束，避免绕过 handler 写入脏数据。
+func (s *Store) RenameRoom(ctx context.Context, roomID int64, name string) error {
+	if s == nil || s.pool == nil {
+		return ErrRoomNotFound
+	}
+	tag, err := s.pool.Exec(ctx, `
+		UPDATE rooms SET name=$2
+		 WHERE id=$1 AND status='active' AND char_length($2) BETWEEN 1 AND 32`, roomID, name)
 	if err != nil {
 		return err
 	}

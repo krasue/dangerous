@@ -2,6 +2,30 @@
 
 > 格式：每个发布版本一节，倒序。版本号真源在 `VERSION`；打 tag 前必须先更新本文件。
 
+## v0.8.1 — 2026-11-07
+
+**性质：v0.8.0 上线后四项体验修复 + 敏感词替换策略补全（增量补丁，数据模型仅新增可空列，向后兼容）。**
+
+### 修复（用户报告）
+- **A · 新建聊天室即时入列**：创建聊天室后，房间立即出现在「微信」消息列表（仿微信 ChatsTab），不再要求先有人发言才显示；实时层新增 `upsertRoomConversation`，建房成功即 upsert 到会话栈栈顶。
+- **B · 头像上传修复**：服务端 `readMultipartImage` 字段名由占位的 `image` 改为实际表单字段 `file`（此前报「缺少字段」的根因）；前端 `uploadAvatar` 先压缩到 256px 再上传，杜绝原图直传。
+- **C · 管理后台敏感词页**：(1) 词条列表超长可纵向滚动查看全部；(2) 新增「替换为」输入框（仅 `replace` 类型显示），`replacement` 经 `TermInput / termRequest / viewTerm` 全链路打通；(3) 确认按钮生效（表单错误内联提示 + 成功反馈 banner + 即时重载）。
+- **D · 全局滚动修复**：`styles.css` 的 `.main` / `.content` 增加 `min-height:0; overflow-y:auto`，超视口内容可滚动查看，不再被顶栏 / Tab 栏截断。
+
+### 新增能力
+- **敏感词 replace 类型「指定优先·留空随机」**：管理员可为 `replace` 词条配置 `replacement`（替换成什么词）；命中后优先用指定词原文替换（配置词非用户原文，仍满足明文零落库），`replacement` 留空则回退到原有随机掩码（长度钳制 2–8，regex 固定 4）。替换引擎 `sensitive.Term` / `compiledTerm` / `buildSnapshot` / `Replace()` 全链路消费 `replacement`；`store.LoadActiveTerms` 加载该列。
+
+### 数据层
+- 迁移 `0005_replacement.sql`：`sensitive_words` 新增 `replacement TEXT NOT NULL DEFAULT ''`（在线加列，向后兼容；v0.8.0 代码不读该列，回滚无副作用）。
+
+### 验证
+- 后端：`go build / vet / test ./...` 离线全绿（vendor 模式）；新增 2 个替换引擎单测（指定词精确替换 / 留空回退随机），原有 13 个纯逻辑用例继续通过。
+- 前端：`tsc --noEmit` 零错误；`vite build` 成功。
+- 全局一致性审查（IS_PASS: YES）。
+
+### 回滚目标
+- `releases/PREVIOUS` → v0.8.0 快照（0005 为新增可空列，向后兼容；回滚保留 DSN 与该列，v0.8.0 代码不读，无副作用）。
+
 ## v0.8.0 — 2026-11-07
 
 **性质：IM 业务全量落地（好友 / 私聊 / 聊天室 / 图片 / 头像 / 敏感词后台 / 管理后台），消息采用服务端代持密钥加密落库。**

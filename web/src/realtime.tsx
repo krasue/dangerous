@@ -19,6 +19,7 @@ import type {
   ConversationView,
   DeviceView,
   MessageView,
+  RoomView,
 } from './types';
 
 export interface OpenChatParams {
@@ -55,6 +56,8 @@ export interface RealtimeContextValue {
   sendImage: (params: SendImageParams) => Promise<void>;
   setActiveKey: (key: string | null) => void;
   refreshConversations: () => Promise<void>;
+  /** 创建房间成功后把该房间立即插入本地会话列表（不依赖 WS / 后端返回空房间）。 */
+  upsertRoomConversation: (room: RoomView) => void;
   notice: string | null;
   dismissNotice: () => void;
 }
@@ -116,6 +119,29 @@ export default function RealtimeProvider({ children }: { children: ReactNode }) 
     } catch {
       /* 网络错误忽略，下次补推 / 刷新会自愈 */
     }
+  }, []);
+
+  // 创建房间成功后立即把房间作为会话条目插入本地列表，避免「说话了才出现」。
+  // 不依赖 WS / 后端是否返回空房间（/conversations 由消息派生，无消息房间不返回）。
+  const upsertRoomConversation = useCallback((room: RoomView) => {
+    const key = `r:${room.id}`;
+    setConversations((prev) => {
+      const idx = prev.findIndex((c) => c.conversation_key === key);
+      const cv: ConversationView = {
+        conversation_key: key,
+        conversation_type: 'room',
+        room,
+        unread: 0,
+        updated_at: room.created_at,
+        last_message: undefined,
+      };
+      if (idx >= 0) {
+        const next = [...prev];
+        next[idx] = { ...next[idx], room };
+        return next;
+      }
+      return [cv, ...prev];
+    });
   }, []);
 
   async function ensureDeviceId(): Promise<number | null> {
@@ -415,6 +441,7 @@ export default function RealtimeProvider({ children }: { children: ReactNode }) 
     sendImage,
     setActiveKey,
     refreshConversations,
+    upsertRoomConversation,
     notice,
     dismissNotice,
   };

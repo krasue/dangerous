@@ -2,12 +2,14 @@
 import { useEffect, useState } from 'react';
 import { api } from '../../api';
 import { useSubNav } from '../SubPage';
+import { useRealtime } from '../../realtime';
 import SubPage from '../SubPage';
 import { ConfirmDialog } from '../../components/ConfirmDialog';
 import type { RoomView } from '../../types';
 
 export default function RoomsPage() {
   const nav = useSubNav();
+  const rt = useRealtime();
   const [rooms, setRooms] = useState<RoomView[] | null>(null);
   const [error, setError] = useState('');
   const [creating, setCreating] = useState(false);
@@ -35,7 +37,9 @@ export default function RoomsPage() {
     setBusy(true);
     setError('');
     try {
-      await api<RoomView>('/rooms', { method: 'POST', body: JSON.stringify({ name: n }) });
+      const created = await api<RoomView>('/rooms', { method: 'POST', body: JSON.stringify({ name: n }) });
+      // 立即把房间插入会话列表（ChatsTab 消费），不依赖 WS / 后端返回空房间。
+      rt.upsertRoomConversation(created);
       setCreating(false);
       setName('');
       await load();

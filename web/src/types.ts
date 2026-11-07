@@ -213,6 +213,7 @@ export interface SensitiveTerm {
   scope: string;
   category: string;
   match_mode: string;
+  replacement: string;
   source: string;
   priority: number;
   enabled: boolean;

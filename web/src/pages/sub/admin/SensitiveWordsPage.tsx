@@ -11,7 +11,8 @@ import type { SensitiveTerm } from '../../../types';
 const PAGE_SIZE = 20;
 const RULE_TYPES = ['replace', 'reject'];
 const SCOPES = ['message', 'username', 'nickname', 'room_name', 'global'];
-const MATCH_MODES = ['exact', 'contains', 'prefix', 'regex', 'fuzzy'];
+// 与后端 validateTermInput + 0004 CHECK 约束一致（substring / regex / exact）。
+const MATCH_MODES = ['exact', 'substring', 'regex'];
 
 interface TermForm {
   term: string;
@@ -19,6 +20,7 @@ interface TermForm {
   scope: string;
   category: string;
   match_mode: string;
+  replacement: string;
   priority: string;
   enabled: boolean;
 }
@@ -28,7 +30,8 @@ const EMPTY_FORM: TermForm = {
   rule_type: 'replace',
   scope: 'message',
   category: '默认',
-  match_mode: 'contains',
+  match_mode: 'substring',
+  replacement: '',
   priority: '50',
   enabled: true,
 };
@@ -57,6 +60,8 @@ export default function SensitiveWordsPage() {
   const [editing, setEditing] = useState<SensitiveTerm | null>(null);
   const [form, setForm] = useState<TermForm>(EMPTY_FORM);
   const [, setBusy] = useState(false);
+  const [formErr, setFormErr] = useState(''); // 弹窗内可见错误，避免被遮罩挡住
+  const [feedback, setFeedback] = useState(''); // 页面级成功反馈
 
   const [previewText, setPreviewText] = useState('');
   const [preview, setPreview] = useState<PreviewResult | null>(null);
@@ -99,6 +104,8 @@ export default function SensitiveWordsPage() {
   function openCreate() {
     setEditing(null);
     setForm(EMPTY_FORM);
+    setFormErr('');
+    setFeedback('');
     setFormOpen(true);
   }
   function openEdit(t: SensitiveTerm) {
@@ -109,25 +116,30 @@ export default function SensitiveWordsPage() {
       scope: t.scope,
       category: t.category,
       match_mode: t.match_mode,
+      replacement: t.replacement,
       priority: String(t.priority),
       enabled: t.enabled,
     });
+    setFormErr('');
+    setFeedback('');
     setFormOpen(true);
   }
 
   async function submitForm() {
     if (!form.term.trim()) {
-      setError('词条不能为空');
+      setFormErr('词条不能为空');
       return;
     }
     setBusy(true);
-    setError('');
+    setFormErr('');
+    setFeedback('');
     const body = {
       term: form.term.trim(),
       rule_type: form.rule_type,
       scope: form.scope,
       category: form.category.trim() || '默认',
       match_mode: form.match_mode,
+      replacement: form.rule_type === 'replace' ? form.replacement.trim() : '',
       priority: Number(form.priority) || 50,
       enabled: form.enabled,
     };
@@ -144,9 +156,11 @@ export default function SensitiveWordsPage() {
         });
       }
       setFormOpen(false);
+      setFeedback(editing ? '已保存词条' : '已添加词条');
       await load();
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      // 错误留在弹窗内可见，避免被遮罩挡住（旧实现写到页面 banner，被模态盖住）。
+      setFormErr(err instanceof Error ? err.message : String(err));
     } finally {
       setBusy(false);
     }
@@ -254,6 +268,7 @@ export default function SensitiveWordsPage() {
     <SubPage title="敏感词库" onBack={nav.pop}>
       {error && <div className="banner sub-banner" data-kind="error">{error}</div>}
       {importMsg && <div className="banner sub-banner" data-kind="info">{importMsg}</div>}
+      {feedback && <div className="banner sub-banner" data-kind="info">{feedback}</div>}
 
       <div className="filter-bar">
         <SearchBox value={q} onChange={setQ} onSubmit={() => { setPage(1); void load(); }} placeholder="搜索词条" />
@@ -309,7 +324,7 @@ export default function SensitiveWordsPage() {
             <div className="cell term-cell" key={t.id}>
               <div className="body">
                 <div className="row1"><span className="name">{t.term}</span><span className="time">{t.rule_type}</span></div>
-                <div className="row2"><span className="preview">{t.scope} · {t.category} · {t.match_mode} · 优先级 {t.priority}</span></div>
+                <div className="row2"><span className="preview">{t.scope} · {t.category} · {t.match_mode} · 优先级 {t.priority}{t.replacement ? ` · 替换：${t.replacement}` : ''}</span></div>
               </div>
               <div className="term-actions">
                 <button type="button" className={`mini ${t.enabled ? 'on' : 'off'}`} onClick={() => void toggleEnabled(t)}>{t.enabled ? '启用' : '停用'}</button>
@@ -335,7 +350,8 @@ export default function SensitiveWordsPage() {
         <input ref={csvRef} type="file" accept=".csv,text/csv" hidden onChange={(e) => void importCsv(e.target.files?.[0])} />
       </div>
 
-      <ConfirmDialog open={formOpen} title={editing ? '编辑词条' : '新建词条'} confirmText="保存" onConfirm={() => void submitForm()} onCancel={() => setFormOpen(false)}>
+      <ConfirmDialog open={formOpen} title={editing ? '编辑词条' : '新建词条'} confirmText="保存" onConfirm={() => void submitForm()} onCancel={() => { setFormOpen(false); setFormErr(''); }}>
+        {formErr && <div className="dialog-msg" style={{ color: 'var(--red)', marginBottom: 12 }}>{formErr}</div>}
         <div className="panel-form">
           <label className="field">词条<input value={form.term} onChange={(e) => setForm({ ...form, term: e.target.value })} placeholder="敏感词" /></label>
           <label className="field">类型
@@ -343,6 +359,11 @@ export default function SensitiveWordsPage() {
               {RULE_TYPES.map((r) => <option key={r} value={r}>{r}</option>)}
             </select>
           </label>
+          {form.rule_type === 'replace' && (
+            <label className="field">替换为
+              <input value={form.replacement} onChange={(e) => setForm({ ...form, replacement: e.target.value })} placeholder="命中后替换成的文本" />
+            </label>
+          )}
           <label className="field">作用域
             <select value={form.scope} onChange={(e) => setForm({ ...form, scope: e.target.value })}>
               {SCOPES.map((s) => <option key={s} value={s}>{s}</option>)}

@@ -306,20 +306,21 @@ func (app *App) handleListTerms(w http.ResponseWriter, r *http.Request, _ store.
 func viewTerm(t store.TermRow) view.TermView {
 	return view.TermView{
 		ID: t.ID, Term: t.Term, RuleType: t.RuleType, Scope: t.Scope,
-		Category: t.Category, MatchMode: t.MatchMode, Source: t.Source,
-		Priority: t.Priority, Enabled: t.Enabled,
+		Category: t.Category, MatchMode: t.MatchMode, Replacement: t.Replacement,
+		Source: t.Source, Priority: t.Priority, Enabled: t.Enabled,
 		CreatedAt: store.TimeString(t.CreatedAt), UpdatedAt: store.TimeString(t.UpdatedAt),
 	}
 }
 
 type termRequest struct {
-	Term      string `json:"term"`
-	RuleType  string `json:"rule_type"`
-	Scope     string `json:"scope"`
-	Category  string `json:"category"`
-	MatchMode string `json:"match_mode"`
-	Priority  *int   `json:"priority"`
-	Enabled   *bool  `json:"enabled"`
+	Term        string `json:"term"`
+	RuleType    string `json:"rule_type"`
+	Scope       string `json:"scope"`
+	Category    string `json:"category"`
+	MatchMode   string `json:"match_mode"`
+	Replacement string `json:"replacement"`
+	Priority    *int   `json:"priority"`
+	Enabled     *bool  `json:"enabled"`
 }
 
 // parseTermInput 用于 CREATE：缺省字段填规范默认值。
@@ -327,7 +328,7 @@ func parseTermInput(req termRequest) store.TermInput {
 	in := store.TermInput{
 		Term: strings.TrimSpace(req.Term), RuleType: req.RuleType,
 		Scope: req.Scope, Category: req.Category, MatchMode: req.MatchMode,
-		Enabled: true,
+		Replacement: req.Replacement, Enabled: true,
 	}
 	if in.RuleType == "" {
 		in.RuleType = "replace"
@@ -356,6 +357,7 @@ func mergeTermPatch(existing store.TermRow, req termRequest) store.TermInput {
 	in := store.TermInput{
 		Term: existing.Term, RuleType: existing.RuleType, Scope: existing.Scope,
 		Category: existing.Category, MatchMode: existing.MatchMode,
+		Replacement: existing.Replacement,
 		Priority: existing.Priority, Enabled: existing.Enabled,
 	}
 	if req.Term != "" {
@@ -372,6 +374,9 @@ func mergeTermPatch(existing store.TermRow, req termRequest) store.TermInput {
 	}
 	if req.MatchMode != "" {
 		in.MatchMode = req.MatchMode
+	}
+	if req.Replacement != "" {
+		in.Replacement = req.Replacement
 	}
 	if req.Priority != nil {
 		in.Priority = *req.Priority

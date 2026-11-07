@@ -20,26 +20,27 @@ var (
 
 // TermRow 是 sensitive_words 表一行（管理后台视图）。
 type TermRow struct {
-	ID        int64
-	Term      string
-	RuleType  string
-	Scope     string
-	Category  string
-	MatchMode string
-	Source    string
-	Priority  int
-	Enabled   bool
-	PresetKey *string
-	CreatedAt time.Time
-	UpdatedAt time.Time
+	ID          int64
+	Term        string
+	RuleType    string
+	Scope       string
+	Category    string
+	MatchMode   string
+	Replacement string // replace 类型的目标替换串；reject 类型留空
+	Source      string
+	Priority    int
+	Enabled     bool
+	PresetKey   *string
+	CreatedAt   time.Time
+	UpdatedAt   time.Time
 }
 
-const termColumns = `id, term, rule_type, scope, category, match_mode, source,
+const termColumns = `id, term, rule_type, scope, category, match_mode, replacement, source,
 	priority, enabled, preset_key, created_at, updated_at`
 
 func scanTerm(t *TermRow) []any {
 	return []any{&t.ID, &t.Term, &t.RuleType, &t.Scope, &t.Category,
-		&t.MatchMode, &t.Source, &t.Priority, &t.Enabled, &t.PresetKey,
+		&t.MatchMode, &t.Replacement, &t.Source, &t.Priority, &t.Enabled, &t.PresetKey,
 		&t.CreatedAt, &t.UpdatedAt}
 }
 
@@ -52,7 +53,7 @@ func (s *Store) LoadActiveTerms(ctx context.Context) ([]sensitive.Term, error) {
 		return out, nil
 	}
 	rows, err := s.pool.Query(ctx, `
-		SELECT id, term, rule_type, scope, category, match_mode, source, priority, enabled
+		SELECT id, term, rule_type, scope, category, match_mode, replacement, source, priority, enabled
 		  FROM sensitive_words WHERE enabled ORDER BY priority DESC, id ASC`)
 	if err != nil {
 		return nil, fmt.Errorf("load active terms: %w", err)
@@ -61,7 +62,7 @@ func (s *Store) LoadActiveTerms(ctx context.Context) ([]sensitive.Term, error) {
 	for rows.Next() {
 		var t sensitive.Term
 		if err := rows.Scan(&t.ID, &t.Term, &t.RuleType, &t.Scope, &t.Category,
-			&t.MatchMode, &t.Source, &t.Priority, &t.Enabled); err != nil {
+			&t.MatchMode, &t.Replacement, &t.Source, &t.Priority, &t.Enabled); err != nil {
 			return nil, fmt.Errorf("scan active term: %w", err)
 		}
 		out = append(out, t)
@@ -178,13 +179,14 @@ func (s *Store) GetTerm(ctx context.Context, id int64) (TermRow, error) {
 
 // TermInput 是新建 / 编辑词条入参。
 type TermInput struct {
-	Term      string
-	RuleType  string
-	Scope     string
-	Category  string
-	MatchMode string
-	Priority  int
-	Enabled   bool
+	Term        string
+	RuleType    string
+	Scope       string
+	Category    string
+	MatchMode   string
+	Replacement string
+	Priority    int
+	Enabled     bool
 }
 
 // validateTermInput 校验 term 非空 / ≤64、枚举合法，并强制 rule_type × scope 兼容
@@ -239,11 +241,11 @@ func (s *Store) CreateTerm(ctx context.Context, in TermInput, adminID int64) (Te
 	defer func() { _ = tx.Rollback(ctx) }()
 	err = tx.QueryRow(ctx, `
 		INSERT INTO sensitive_words
-			(term, rule_type, scope, category, match_mode, source, priority, enabled)
-		VALUES ($1,$2,$3,$4,$5,'custom',$6,$7)
+			(term, rule_type, scope, category, match_mode, replacement, source, priority, enabled)
+		VALUES ($1,$2,$3,$4,$5,$6,'custom',$7,$8)
 		ON CONFLICT (term, rule_type, scope) DO NOTHING
 		RETURNING `+termColumns,
-		in.Term, in.RuleType, in.Scope, in.Category, in.MatchMode, in.Priority, in.Enabled,
+		in.Term, in.RuleType, in.Scope, in.Category, in.MatchMode, in.Replacement, in.Priority, in.Enabled,
 	).Scan(scanTerm(&t)...)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return t, ErrTermConflict
@@ -276,9 +278,9 @@ func (s *Store) UpdateTerm(ctx context.Context, id int64, in TermInput, adminID 
 	err = tx.QueryRow(ctx, `
 		UPDATE sensitive_words SET
 			term=$2, rule_type=$3, scope=$4, category=$5, match_mode=$6,
-			priority=$7, enabled=$8, updated_at=now()
+			replacement=$9, priority=$7, enabled=$8, updated_at=now()
 		 WHERE id=$1 RETURNING `+termColumns,
-		id, in.Term, in.RuleType, in.Scope, in.Category, in.MatchMode, in.Priority, in.Enabled,
+		id, in.Term, in.RuleType, in.Scope, in.Category, in.MatchMode, in.Priority, in.Enabled, in.Replacement,
 	).Scan(scanTerm(&t)...)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return t, ErrNotFound

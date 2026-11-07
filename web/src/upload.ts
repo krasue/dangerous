@@ -31,7 +31,8 @@ export async function uploadAvatar(
   file: File,
   onProgress?: (p: UploadProgress) => void,
 ): Promise<UploadResult> {
-  const jpeg = await compressToJpeg(file, 512, 0.9);
+  // 上传前先在本地压缩到头像显示尺寸（最长边 256px），不传原图，减小上行体积。
+  const jpeg = await compressToJpeg(file, 256, 0.9);
   const form = new FormData();
   // iOS 上原始 File.type 可能为空，显式用 type='image/jpeg' 重新打包，确保 multipart 正确。
   form.append('file', new File([jpeg], 'avatar.jpg', { type: 'image/jpeg' }));

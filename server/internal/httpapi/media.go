@@ -32,9 +32,11 @@ func readMultipartImage(w http.ResponseWriter, r *http.Request) ([]byte, map[str
 		}
 		return nil, nil, false
 	}
-	file, _, err := r.FormFile("image")
+	// 前端（upload.ts）使用统一的 `file` 字段名（头像 / 聊天图片一致），
+	// 故此处读取 `file` 而非 `image`，否则会 400「缺少图片文件」。
+	file, _, err := r.FormFile("file")
 	if err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_image", "缺少图片字段")
+		writeError(w, http.StatusBadRequest, "invalid_image", "缺少图片文件")
 		return nil, nil, false
 	}
 	defer file.Close()

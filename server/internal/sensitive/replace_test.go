@@ -200,3 +200,55 @@ func TestNormalizeWithIndexMapping(t *testing.T) {
 		}
 	}
 }
+
+// customTerm 构造一条 replace 词条（可携带指定替换串），便于测试「指定优先·留空随机」策略。
+func customTerm(id int64, text, mode, replacement string) Term {
+	return Term{
+		ID: id, Term: text, RuleType: "replace", Scope: "message",
+		Category: "custom", MatchMode: mode, Source: "custom",
+		Priority: 0, Enabled: true, Replacement: replacement,
+	}
+}
+
+// TestReplaceUsesConfiguredReplacement 验证「指定优先」：
+// 词条配置了非空 replacement 时，命中处用管理员指定词原文替换（长度即该串本身），HitCount==1。
+func TestReplaceUsesConfiguredReplacement(t *testing.T) {
+	r := NewReplacer(nil)
+	r.LoadTerms([]Term{customTerm(1, "测试词", "substring", "[已屏蔽]")})
+	res := r.Replace("这是测试词内容")
+	if res.HitCount != 1 {
+		t.Fatalf("HitCount = %d, want 1", res.HitCount)
+	}
+	if !strings.Contains(res.Text, "这是[已屏蔽]内容") {
+		t.Fatalf("未精确使用指定替换串，得到 %q", res.Text)
+	}
+	if n := utf8.RuneCountInString("[已屏蔽]"); n != 5 {
+		t.Fatalf("替换串长度 = %d, want 5", n)
+	}
+}
+
+// TestReplaceEmptyReplacementFallsBackToRandom 验证「留空随机」对照：
+// 同一条词但 replacement 为空，命中处仍回退到随机掩码（长度 [2,8]，非指定串、非原词）。
+func TestReplaceEmptyReplacementFallsBackToRandom(t *testing.T) {
+	r := NewReplacer(nil)
+	r.LoadTerms([]Term{customTerm(1, "测试词", "substring", "")})
+	res := r.Replace("这是测试词内容")
+	if res.HitCount != 1 {
+		t.Fatalf("HitCount = %d, want 1", res.HitCount)
+	}
+	if strings.Contains(res.Text, "[已屏蔽]") {
+		t.Fatal("replacement 为空却使用了指定串（回退逻辑错误）")
+	}
+	if strings.Contains(res.Text, "测试词") {
+		t.Fatal("替换后文本仍含原词")
+	}
+	repl := strings.TrimSuffix(strings.TrimPrefix(res.Text, "这是"), "内容")
+	if n := utf8.RuneCountInString(repl); n < 2 || n > 8 {
+		t.Fatalf("随机串长度 = %d, 期望 [2,8]", n)
+	}
+	for _, c := range repl {
+		if !strings.ContainsRune(randomAlphabetForTest, c) {
+			t.Fatalf("随机串含非法字符 %q", c)
+		}
+	}
+}

@@ -22,6 +22,10 @@ type Term struct {
 	Source    string
 	Priority  int
 	Enabled   bool
+	// Replacement 是 replace 类型命中后使用的「指定替换串」（管理员配置词）。
+	// 非空时命中处用该原文替换；为空则回退到随机掩码（crypto.RandomString）。
+	// 该值为管理员配置，非用户消息原文，因此仍满足「用户原文明文零落盘」。
+	Replacement string
 }
 
 // ReplaceResult 只携带替换后文本与命中元数据，绝不携带任何命中词原文或原始文本。
@@ -41,11 +45,12 @@ type TermSource interface {
 var ErrNoTermSource = errors.New("sensitive term source is not configured")
 
 type compiledTerm struct {
-	id        int64
-	normRunes []rune
-	re        *regexp.Regexp
-	priority  int
-	matchMode string
+	id          int64
+	normRunes   []rune
+	re          *regexp.Regexp
+	priority    int
+	matchMode   string
+	replacement string // replace 命中后使用的指定替换串；为空则走随机掩码
 }
 
 // snapshot 是只读不可变快照；替换后整体原子替换，读路径无锁。
@@ -130,7 +135,7 @@ func buildSnapshot(terms []Term) *snapshot {
 			if t.Scope != "message" && t.Scope != "both" {
 				continue
 			}
-			ct := &compiledTerm{id: t.ID, priority: t.Priority, matchMode: t.MatchMode}
+			ct := &compiledTerm{id: t.ID, priority: t.Priority, matchMode: t.MatchMode, replacement: t.Replacement}
 			switch t.MatchMode {
 			case "regex":
 				re, err := regexp.Compile(t.Term)
@@ -259,7 +264,7 @@ func (r *Replacer) Replace(text string) ReplaceResult {
 	// 同一原串 rune，故需合并重叠区间后再替换。
 	// normLen = 命中词「归一化后」的 Unicode 字符数（AC-15 / D1），
 	// 不能用原串区间长度——零宽/分隔符绕过时原串更长，会超出命中词本身。
-	type span struct{ start, end, normLen, fixedLen, termID int }
+	type span struct{ start, end, normLen, fixedLen, termID int; replacement string }
 	spans := make([]span, 0, len(picked))
 	for _, p := range picked {
 		st, en := m.Idx[p.start], m.Idx[p.end-1]+1
@@ -275,7 +280,7 @@ func (r *Replacer) Replace(text string) ReplaceResult {
 		}
 		spans = append(spans, span{
 			start: st, end: en, normLen: normLen,
-			fixedLen: p.fixedLen, termID: int(p.term.id),
+			fixedLen: p.fixedLen, termID: int(p.term.id), replacement: p.term.replacement,
 		})
 	}
 
@@ -289,13 +294,20 @@ func (r *Replacer) Replace(text string) ReplaceResult {
 			continue
 		}
 		b.WriteString(string(orig[cursor:sp.start]))
-		n := sp.normLen // AC-15：长度 = 命中词归一化后 Unicode 字符数，钳制 [2,8]
-		if sp.fixedLen > 0 {
-			n = sp.fixedLen // privacy_pattern：固定 4 位
-		}
-		repl, err := crypto.RandomString(n) // 每次命中独立生成，同词两次不同
-		if err != nil {
-			repl = strings.Repeat("*", clampLen(n))
+		var repl string
+		if sp.replacement != "" {
+			// 指定优先：用管理员配置词原文替换（配置词非用户原文，仍满足明文零落盘）。
+			repl = sp.replacement
+		} else {
+			n := sp.normLen // AC-15：长度 = 命中词归一化后 Unicode 字符数，钳制 [2,8]
+			if sp.fixedLen > 0 {
+				n = sp.fixedLen // privacy_pattern：固定 4 位
+			}
+			r, err := crypto.RandomString(n) // 每次命中独立生成，同词两次不同
+			if err != nil {
+				r = strings.Repeat("*", clampLen(n))
+			}
+			repl = r
 		}
 		b.WriteString(repl)
 		termIDs = append(termIDs, int64(sp.termID))

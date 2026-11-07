@@ -122,17 +122,18 @@ type MuteView struct {
 
 // TermView 是词库后台视图。
 type TermView struct {
-	ID        int64  `json:"id"`
-	Term      string `json:"term"`
-	RuleType  string `json:"rule_type"`
-	Scope     string `json:"scope"`
-	Category  string `json:"category"`
-	MatchMode string `json:"match_mode"`
-	Source    string `json:"source"`
-	Priority  int    `json:"priority"`
-	Enabled   bool   `json:"enabled"`
-	CreatedAt string `json:"created_at"`
-	UpdatedAt string `json:"updated_at"`
+	ID          int64  `json:"id"`
+	Term        string `json:"term"`
+	RuleType    string `json:"rule_type"`
+	Scope       string `json:"scope"`
+	Category    string `json:"category"`
+	MatchMode   string `json:"match_mode"`
+	Replacement string `json:"replacement"`
+	Source      string `json:"source"`
+	Priority    int    `json:"priority"`
+	Enabled     bool   `json:"enabled"`
+	CreatedAt   string `json:"created_at"`
+	UpdatedAt   string `json:"updated_at"`
 }
 
 // AuditView 是操作日志视图。

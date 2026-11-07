@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -250,7 +251,9 @@ func (s *Store) GetMessageByID(ctx context.Context, id int64) (MessageRow, error
 }
 
 // ListConversations 返回私聊 + 房间统一会话列表（最后一条 + 未读数）。
-// 未读数按当前账号未 ACK 的送达行统计；排序按最后消息 id（全局单调）。
+// 未读数 = 该会话里「别人发的、且 id 大于我最后读到的位置」的消息条数（v0.9.1 起）。
+// 旧口径是「未 ACK 的送达行」，进会话只 ACK 首屏 50 条会导致超过 50 条的角标永远清不掉。
+// 排序按最后消息 id（全局单调）。
 func (s *Store) ListConversations(ctx context.Context, accountID int64) ([]ConversationRow, error) {
 	out := make([]ConversationRow, 0)
 	if s == nil || s.pool == nil {
@@ -259,15 +262,18 @@ func (s *Store) ListConversations(ctx context.Context, accountID int64) ([]Conve
 	rows, err := s.pool.Query(ctx, `
 		SELECT m.conversation_key, m.conversation_type,
 		       MAX(m.id) AS last_id,
-		       COUNT(DISTINCT d.message_id) FILTER (WHERE d.delivered_at IS NULL) AS unread
+		       COUNT(*) FILTER (
+		         WHERE m.sender_id IS DISTINCT FROM $1
+		           AND m.id > COALESCE(cr.last_read_message_id, 0)
+		       ) AS unread
 		  FROM messages m
-		  LEFT JOIN message_deliveries d
-		         ON d.message_id = m.id AND d.account_id = $1
+		  LEFT JOIN conversation_reads cr
+		         ON cr.account_id = $1 AND cr.conversation_key = m.conversation_key
 		 WHERE (m.conversation_type = 'direct' AND (m.sender_id = $1 OR m.peer_id = $1))
 		    OR (m.conversation_type = 'room' AND EXISTS (
 		           SELECT 1 FROM room_members rm
 		            WHERE rm.room_id = m.room_id AND rm.account_id = $1 AND rm.left_at IS NULL))
-		 GROUP BY m.conversation_key, m.conversation_type
+		 GROUP BY m.conversation_key, m.conversation_type, cr.last_read_message_id
 		 ORDER BY last_id DESC LIMIT 50`, accountID)
 	if err != nil {
 		return nil, fmt.Errorf("list conversations: %w", err)
@@ -289,6 +295,75 @@ type ConversationRow struct {
 	ConversationType string
 	LastMessageID    int64
 	Unread           int
+}
+
+// parseConversationKey 解析会话键，返回类型与参与者。
+//   - d:<lo>:<hi> → kind="d"，first/second 是两个账号 id（顺序无关）；
+//   - r:<room_id>  → kind="r"，first 是群 id。
+//
+// 非正数、字段数不对、类型未知一律视为非法（ok=false）。
+func parseConversationKey(key string) (kind string, first, second int64, ok bool) {
+	parts := strings.Split(key, ":")
+	switch {
+	case len(parts) == 3 && parts[0] == "d":
+		a, errA := strconv.ParseInt(parts[1], 10, 64)
+		b, errB := strconv.ParseInt(parts[2], 10, 64)
+		if errA != nil || errB != nil || a <= 0 || b <= 0 {
+			return "", 0, 0, false
+		}
+		return "d", a, b, true
+	case len(parts) == 2 && parts[0] == "r":
+		id, err := strconv.ParseInt(parts[1], 10, 64)
+		if err != nil || id <= 0 {
+			return "", 0, 0, false
+		}
+		return "r", id, 0, true
+	default:
+		return "", 0, 0, false
+	}
+}
+
+// CanAccessConversation 判断账号是否有权把 key 标记为已读。
+// 不能让任何人往别人的会话里写读标记，否则可以替对方「清掉」未读。
+func (s *Store) CanAccessConversation(ctx context.Context, accountID int64, key string) (bool, error) {
+	if s == nil || s.pool == nil {
+		return false, nil
+	}
+	kind, first, second, ok := parseConversationKey(key)
+	if !ok {
+		return false, nil
+	}
+	if kind == "d" {
+		return first == accountID || second == accountID, nil
+	}
+	return s.IsRoomMember(ctx, first, accountID)
+}
+
+// MarkConversationRead 记录「我读到哪儿了」，返回落库后的位置。
+//   - upto <= 0：取该会话当前最大消息 id，表示「这个会话我看完了」；
+//   - upto > 0：钳到当前最大 id，防止客户端伪造未来位置把后到的消息一并算成已读。
+//
+// 只前进不后退（GREATEST），这样乱序到达的上报不会把角标又顶起来。
+func (s *Store) MarkConversationRead(ctx context.Context, accountID int64, key string, upto int64) (int64, error) {
+	if s == nil || s.pool == nil {
+		return 0, nil
+	}
+	var last int64
+	err := s.pool.QueryRow(ctx, `
+		WITH mx AS (SELECT COALESCE(MAX(id), 0) AS max_id FROM messages WHERE conversation_key = $2)
+		INSERT INTO conversation_reads (account_id, conversation_key, last_read_message_id, updated_at)
+		SELECT $1, $2,
+		       CASE WHEN $3 > 0 THEN LEAST($3, mx.max_id) ELSE mx.max_id END,
+		       now()
+		  FROM mx
+		ON CONFLICT (account_id, conversation_key) DO UPDATE
+		   SET last_read_message_id = GREATEST(conversation_reads.last_read_message_id, EXCLUDED.last_read_message_id),
+		       updated_at = now()
+		RETURNING last_read_message_id`, accountID, key, upto).Scan(&last)
+	if err != nil {
+		return 0, fmt.Errorf("mark conversation read: %w", err)
+	}
+	return last, nil
 }
 
 // HistoryParams 是历史分页入参。

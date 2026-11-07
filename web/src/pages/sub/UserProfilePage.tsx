@@ -7,7 +7,7 @@ import { useSubNav } from '../SubPage';
 import SubPage from '../SubPage';
 import { Avatar } from '../../components/Avatar';
 import { ConfirmDialog } from '../../components/ConfirmDialog';
-import type { FriendView, PublicUser } from '../../types';
+import type { FriendView, PublicUser, RoomView } from '../../types';
 
 export default function UserProfilePage() {
   const nav = useSubNav();
@@ -27,6 +27,14 @@ export default function UserProfilePage() {
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [aliasOpen, setAliasOpen] = useState(false);
   const [aliasDraft, setAliasDraft] = useState('');
+
+  // 邀请进群（v0.9.1）：在好友资料页直接挑一个我所在的群把 TA 拉进去，
+  // 不必先跑进群详情、再回头搜人。
+  const [inviteOpen, setInviteOpen] = useState(false);
+  const [inviteRooms, setInviteRooms] = useState<RoomView[] | null>(null);
+  const [inviteRoomId, setInviteRoomId] = useState<number | null>(null);
+  const [inviteMsg, setInviteMsg] = useState('');
+  const [inviteNotice, setInviteNotice] = useState('');
 
   // 展示优先级：我给对方起的备注 > 对方昵称 > 用户名。
   const name = alias || baseName;
@@ -94,9 +102,52 @@ export default function UserProfilePage() {
     }
   }
 
+  async function openInvite() {
+    setInviteOpen(true);
+    setInviteMsg('');
+    setInviteRoomId(null);
+    if (inviteRooms) return;
+    try {
+      const data = await api<{ rooms: RoomView[] }>('/rooms');
+      // 只列还能加人的群：已解散 / 已满的列出来也是白点。
+      setInviteRooms(data.rooms.filter((r) => r.status === 'active' && r.member_count < r.max_members));
+    } catch (err) {
+      setInviteRooms([]);
+      setInviteMsg(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  async function doInviteToRoom() {
+    if (!inviteRoomId || !accountId) {
+      setInviteMsg('先选一个群');
+      return;
+    }
+    setBusy(true);
+    setInviteMsg('');
+    try {
+      const res = await api<{ invitations: number[]; skipped: number[] }>(
+        `/rooms/${inviteRoomId}/invitations`,
+        { method: 'POST', body: JSON.stringify({ invitee_ids: [accountId] }) },
+      );
+      const sent = res.invitations?.length ?? 0;
+      setInviteOpen(false);
+      if (sent > 0) {
+        const room = inviteRooms?.find((r) => r.id === inviteRoomId);
+        setInviteNotice(`已邀请 ${name} 加入「${room?.name ?? '聊天群'}」，等待对方同意`);
+      } else {
+        setInviteNotice(`${name} 已在群里，或已有一条待处理的邀请`);
+      }
+    } catch (err) {
+      setInviteMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
   return (
     <SubPage title="资料" onBack={nav.pop}>
       {error && <div className="banner sub-banner" data-kind="error">{error}</div>}
+      {inviteNotice && <div className="banner sub-banner" data-kind="info">{inviteNotice}</div>}
 
       <div className="profile-card">
         <Avatar objectKey={user?.avatar_object ?? null} name={initialName} size={72} />
@@ -121,6 +172,10 @@ export default function UserProfilePage() {
               }}
             >
               <span className="label">设置备注</span>
+              <span className="chev">›</span>
+            </button>
+            <button type="button" className="menu-row" onClick={() => void openInvite()}>
+              <span className="label">邀请加入聊天群</span>
               <span className="chev">›</span>
             </button>
             <button type="button" className="menu-row menu-row--danger" onClick={() => setConfirmDelete(true)}>
@@ -184,6 +239,49 @@ export default function UserProfilePage() {
         onConfirm={() => void doDelete()}
         onCancel={() => setConfirmDelete(false)}
       />
+
+      {/* 邀请加入聊天群：选群 → 邀请。只有好友才有这个入口。 */}
+      <ConfirmDialog
+        open={inviteOpen}
+        title={`邀请 ${name} 进群`}
+        confirmText={busy ? '邀请中…' : inviteRoomId ? '邀请' : '请选择群'}
+        onConfirm={() => void doInviteToRoom()}
+        onCancel={() => setInviteOpen(false)}
+      >
+        {inviteMsg && <div className="dialog-msg" style={{ color: 'var(--red)', marginBottom: 12 }}>{inviteMsg}</div>}
+        {inviteRooms == null ? (
+          <div className="dialog-hint">加载我的聊天群…</div>
+        ) : inviteRooms.length === 0 ? (
+          <div className="dialog-hint">你还没有可加入的聊天群，先去「发现 · 聊天群」创建一个</div>
+        ) : (
+          <div className="dialog-list">
+            {inviteRooms.map((r) => {
+              const picked = inviteRoomId === r.id;
+              return (
+                <button
+                  type="button"
+                  key={r.id}
+                  className={`dialog-user ${picked ? 'dialog-user--picked' : ''}`}
+                  disabled={busy}
+                  onClick={() => {
+                    setInviteMsg('');
+                    setInviteRoomId(r.id);
+                  }}
+                >
+                  <Avatar objectKey={r.avatar_object || null} name={r.name} size={36} scope="room" />
+                  <span className="dialog-user-main">
+                    <span className="dialog-user-name">{r.name}</span>
+                    <span className="dialog-user-sub">
+                      {r.member_count}/{r.max_members} 人
+                    </span>
+                  </span>
+                  <span className="dialog-pick" aria-hidden="true">{picked ? '✓' : ''}</span>
+                </button>
+              );
+            })}
+          </div>
+        )}
+      </ConfirmDialog>
     </SubPage>
   );
 }

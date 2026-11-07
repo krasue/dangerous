@@ -38,10 +38,12 @@ export default function PrivacySettingsPage() {
     }
   }
 
+  // 三条都要注明「群邀请除外」：群邀请走的是熟人场景（v0.9.1 起按昵称 / 账号 / 手机号
+  // 匹配即可邀请），如果文案写成绝对关闭，等用户被群邀请搜到时就成了隐私承诺落空。
   const rows: { key: keyof PrivacySettings; label: string; hint: string }[] = [
-    { key: 'searchable_by_username', label: '允许通过用户名找到我', hint: '关闭后他人无法用你的用户名搜索到你' },
-    { key: 'searchable_by_nickname', label: '允许通过昵称找到我', hint: '关闭后他人无法用你的昵称搜索到你' },
-    { key: 'searchable_by_phone', label: '允许通过手机号找到我', hint: '关闭后他人无法用手机号搜索到你' },
+    { key: 'searchable_by_username', label: '允许通过用户名找到我', hint: '关闭后他人无法用你的用户名找到你（好友与群邀请除外）' },
+    { key: 'searchable_by_nickname', label: '允许通过昵称找到我', hint: '关闭后他人无法用你的昵称找到你（好友与群邀请除外）' },
+    { key: 'searchable_by_phone', label: '允许通过手机号找到我', hint: '关闭后他人无法用手机号找到你（好友与群邀请除外）' },
   ];
 
   return (

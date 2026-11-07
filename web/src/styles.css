@@ -878,6 +878,23 @@ select.profile-input { text-align-last: right; }
 .dialog-user { display: flex; align-items: center; gap: 10px; width: 100%; padding: 8px 6px; font-size: 15px; color: var(--text); border-radius: 6px; text-align: left; }
 .dialog-user:active { background: var(--panel-2); }
 .dialog-user:disabled { opacity: 0.5; }
+/* 邀请候选人双行：主行是显示名 + 标签，次行是 @账号（v0.9.1）。 */
+.dialog-user-main { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1; }
+.dialog-user-name {
+  display: flex; align-items: center; gap: 6px;
+  font-size: 15px; color: var(--text);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.dialog-user-sub {
+  font-size: 12px; color: var(--text-3);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.dialog-tag {
+  flex: 0 0 auto; padding: 0 6px;
+  font-size: 10px; line-height: 16px; border-radius: 8px;
+  background: rgba(7, 193, 96, 0.12); color: var(--green);
+}
+.dialog-tag--muted { background: var(--panel-2); color: var(--text-3); }
 
 /* ── 危险态（处置 / 硬删 / 红色文本） ───────────────── */
 .danger-text { color: var(--red); }

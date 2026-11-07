@@ -248,8 +248,46 @@ export default function RealtimeProvider({ children }: { children: ReactNode }) 
     });
   }
 
+  // ── 已读（v0.9.1）──────────────────────────────────────
+  //
+  // 旧实现只把本地 unread 置 0，服务端的未读数来自「未 ACK 的送达行」：
+  // 进会话只 ACK 首屏 50 条，于是超过 50 条未读的会话角标永远清不掉；
+  // 而且 ACK 走 WS 异步，紧随其后的 /conversations 经常把旧值推回来，表现为「消了又回来」。
+  //
+  // 现在一律以服务端读标记为准：本地先清零（角标必须立刻消失，不能等网络），
+  // 再 POST /conversations/read，成功后才重拉会话列表。
+  // 同一会话的并发上报做合并：请求在飞时只记一个"待补发"，避免一屏消息打十次接口。
+  const readInFlightRef = useRef<Set<string>>(new Set());
+  const readAgainRef = useRef<Set<string>>(new Set());
+
+  const postRead = useCallback(
+    async (key: string): Promise<void> => {
+      if (readInFlightRef.current.has(key)) {
+        readAgainRef.current.add(key);
+        return;
+      }
+      readInFlightRef.current.add(key);
+      try {
+        await api<unknown>('/conversations/read', {
+          method: 'POST',
+          body: JSON.stringify({ conversation_key: key }),
+        });
+        await refreshConversations();
+      } catch {
+        // 离线 / 5xx：本地已清零，下次进会话会再上报一次，不打扰用户。
+      } finally {
+        readInFlightRef.current.delete(key);
+        if (readAgainRef.current.delete(key)) void postRead(key);
+      }
+    },
+    [refreshConversations],
+  );
+
   function markRead(key: string) {
-    setConversations((prev) => prev.map((c) => (c.conversation_key === key ? { ...c, unread: 0 } : c)));
+    setConversations((prev) =>
+      prev.map((c) => (c.conversation_key === key && c.unread !== 0 ? { ...c, unread: 0 } : c)),
+    );
+    void postRead(key);
   }
 
   function ingestMessages(msgs: MessageView[], isLive: boolean) {
@@ -414,8 +452,8 @@ export default function RealtimeProvider({ children }: { children: ReactNode }) 
     if (!loadedRef.current.has(key)) {
       await loadHistory(params, key);
     }
+    // 进入即已读：本地清零 + 落服务端读标记（markRead 内部会重拉会话列表）。
     markRead(key);
-    void refreshConversations();
   }
 
   function loadMore(params: OpenChatParams): Promise<{ has_more: boolean }> {

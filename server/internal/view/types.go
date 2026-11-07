@@ -20,6 +20,16 @@ type SearchUser struct {
 	CanApply     bool   `json:"can_apply"`
 }
 
+// InviteCandidateView 是群邀请搜索的候选项（v0.9.1）。
+// 只多带「是否好友 / 我的备注名 / 是否已在群里」——都是邀请时决定要不要勾的人所需，
+// 依旧不含 phone_* / role / status。
+type InviteCandidateView struct {
+	PublicUser
+	IsFriend      bool   `json:"is_friend"`
+	Alias         string `json:"alias"`
+	AlreadyMember bool   `json:"already_member"`
+}
+
 // AdminUser 是管理用户列表视图（无 phone 字段）。
 type AdminUser struct {
 	ID           int64   `json:"id"`

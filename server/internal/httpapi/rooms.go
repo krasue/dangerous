@@ -136,6 +136,80 @@ func (app *App) handleGetRoom(w http.ResponseWriter, r *http.Request, a store.Ac
 	writeJSON(w, http.StatusOK, detail)
 }
 
+// handleRoomInviteSearch 群邀请候选人搜索（v0.9.1）。
+//
+// 设计目标就是用户那句话：「根据输入文字匹配，不用全部输入所有文字」。
+//   - 昵称：ILIKE 子串；
+//   - 账号：归一化后前缀（不必输完整，也不必带 @）；
+//   - 手机号：完整 11 位走 HMAC 查重键等值（号码密文无法模糊匹配）；
+//   - 空输入：直接列好友，邀请的第一选择是熟人。
+//
+// 已在群里的仍然返回（前端置灰显示「已在群聊」），比默默过滤更能说明"人找到了、只是不用邀请"。
+func (app *App) handleRoomInviteSearch(w http.ResponseWriter, r *http.Request, a store.Account) {
+	roomID := int64(parseQueryInt(r.PathValue("id"), 0))
+	var req searchRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	if roomID <= 0 {
+		writeError(w, http.StatusNotFound, "room_not_found", "聊天群不存在")
+		return
+	}
+	q := strings.TrimSpace(req.Q)
+	if utf8.RuneCountInString(q) > 64 {
+		writeError(w, http.StatusBadRequest, "invalid_query", "搜索内容太长")
+		return
+	}
+	member, err := app.Store.IsRoomMember(r.Context(), roomID, a.ID)
+	if err != nil || !member {
+		writeError(w, http.StatusForbidden, "not_room_member", "你不是该聊天群成员")
+		return
+	}
+	room, err := app.Store.GetRoom(r.Context(), roomID)
+	if err != nil || room.Status != "active" {
+		writeError(w, http.StatusConflict, "room_dissolved", "聊天群已解散")
+		return
+	}
+	if app.Limiter != nil {
+		if !app.Limiter.Allow("acct:"+itoa64(a.ID)) || !app.Limiter.Allow("ip:"+r.RemoteAddr) {
+			writeError(w, http.StatusTooManyRequests, "rate_limited", "操作过于频繁，请稍后再试")
+			return
+		}
+	}
+
+	// 手机号通道：仅 11 位纯数字才派生查重键（号码是加密存的，没法模糊匹配）。
+	var phoneHash []byte
+	if ch, term := store.ClassifySearch(q); ch == store.SearchByPhone && app.Phone != nil {
+		phoneHash = app.Phone.LookupHash(term)
+	}
+	cands, err := app.Store.SearchInviteCandidates(r.Context(), q, a.ID, phoneHash, 20)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal", "服务端错误")
+		return
+	}
+
+	members, err := app.Store.ListRoomMembers(r.Context(), roomID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal", "服务端错误")
+		return
+	}
+	inside := make(map[int64]bool, len(members))
+	for _, m := range members {
+		inside[m.Account.ID] = true
+	}
+
+	out := make([]view.InviteCandidateView, 0, len(cands))
+	for _, c := range cands {
+		out = append(out, view.InviteCandidateView{
+			PublicUser:    viewPublicAccount(c.PublicAccount),
+			IsFriend:      c.IsFriend,
+			Alias:         c.Alias,
+			AlreadyMember: inside[c.ID],
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"candidates": out})
+}
+
 func (app *App) handleInviteRoom(w http.ResponseWriter, r *http.Request, a store.Account) {
 	roomID := int64(parseQueryInt(r.PathValue("id"), 0))
 	var req struct {

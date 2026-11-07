@@ -102,6 +102,13 @@ export interface SearchUser extends PublicUser {
   can_apply: boolean;
 }
 
+/** POST /rooms/{id}/invite-search 结果（v0.9.1）：候选人 + 是否好友 / 备注 / 是否已在群。 */
+export interface InviteCandidate extends PublicUser {
+  is_friend: boolean;
+  alias: string;
+  already_member: boolean;
+}
+
 /** 管理用户列表视图（无 phone 字段）。 */
 export interface AdminUser {
   id: number;

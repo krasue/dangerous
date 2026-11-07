@@ -292,6 +292,41 @@ func (app *App) handleConversations(w http.ResponseWriter, r *http.Request, a st
 	writeJSON(w, http.StatusOK, map[string]any{"conversations": out})
 }
 
+// handleMarkConversationRead 记录会话已读位置（v0.9.1）。
+//
+// 客户端在「进入会话」与「会话正打开时收到新消息」两个时机调用：
+// 本地立刻清零角标，服务端落一条读标记，下一次 /conversations 才不会把旧角标推回来。
+// last_message_id 可选：不传表示「这个会话我看到最新一条」。
+func (app *App) handleMarkConversationRead(w http.ResponseWriter, r *http.Request, a store.Account) {
+	var req struct {
+		ConversationKey string `json:"conversation_key"`
+		LastMessageID   int64  `json:"last_message_id"`
+	}
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	key := strings.TrimSpace(req.ConversationKey)
+	if key == "" || len(key) > 64 {
+		writeError(w, http.StatusBadRequest, "invalid_conversation", "会话标识不合法")
+		return
+	}
+	ok, err := app.Store.CanAccessConversation(r.Context(), a.ID, key)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal", "服务端错误")
+		return
+	}
+	if !ok {
+		writeError(w, http.StatusForbidden, "forbidden", "无权操作该会话")
+		return
+	}
+	last, err := app.Store.MarkConversationRead(r.Context(), a.ID, key, req.LastMessageID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal", "服务端错误")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"conversation_key": key, "last_read_message_id": last})
+}
+
 // handleMessageHistory 历史分页（before = messages.id 游标）。
 func (app *App) handleMessageHistory(w http.ResponseWriter, r *http.Request, a store.Account) {
 	if !app.requireMsgCipher(w) {

@@ -4,6 +4,9 @@ import (
 	"context"
 	"fmt"
 	"strings"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/qclaw/dangerous/internal/normalize"
 )
 
 // SearchChannel 是三通道自动判别结果。
@@ -75,6 +78,93 @@ func (s *Store) SearchByNickname(ctx context.Context, q string, viewerID int64, 
 		  AND `+accountActiveFilter+` AND id <> $2`,
 		[]any{"%" + escapeLike(q) + "%", viewerID}, limit)
 }
+
+// InviteCandidate 是「邀请进群」搜索的候选项：公开字段 + 是否好友 + 我给对方的备注。
+type InviteCandidate struct {
+	PublicAccount
+	IsFriend bool
+	Alias    string
+}
+
+// SearchInviteCandidates 是群邀请专用的三通道搜索（v0.9.1）。
+//
+// 与 /users/search 的差别有三处，都是为了「输入几个字就能把人找出来」：
+//  1. 好友优先：好友通道无视 searchable_by_* 开关（本来就认识，备注名也能命中）；
+//  2. 账号 / 昵称用前缀 + 模糊，不必输入完整；
+//  3. 手机号通道在群邀请场景不看 searchable_by_phone —— 这是有意的产品取舍：
+//     群邀请是熟人之间拉人，且对方还要点「同意」；设置页的隐私说明已同步写明。
+//
+// phoneHash 为 nil 表示本次查询不走手机号通道（不是 11 位数字）。
+func (s *Store) SearchInviteCandidates(ctx context.Context, q string, viewerID int64, phoneHash []byte, limit int) ([]InviteCandidate, error) {
+	out := make([]InviteCandidate, 0)
+	if s == nil || s.pool == nil {
+		return out, nil
+	}
+	if limit <= 0 {
+		limit = 20
+	}
+	if limit > 20 {
+		limit = 20
+	}
+
+	// 空查询只列好友：邀请的第一选择永远是熟人，不必先打字。
+	if q == "" {
+		rows, err := s.pool.Query(ctx, `
+			SELECT a.id, a.username, a.nickname, a.avatar_object, TRUE AS is_friend, fr.alias
+			  FROM friendships fr
+			  JOIN accounts a ON a.id = fr.friend_id
+			 WHERE fr.owner_id = $1 AND fr.status = 'active'
+			   AND a.account_status = 'active' AND a.deleted_at IS NULL
+			 ORDER BY fr.created_at DESC LIMIT $2`, viewerID, limit)
+		if err != nil {
+			return nil, fmt.Errorf("list friend candidates: %w", err)
+		}
+		defer rows.Close()
+		return scanInviteCandidates(rows, limit)
+	}
+
+	like := "%" + escapeLike(q) + "%"
+	prefix := escapeLike(normalize.Username(q)) + "%"
+	rows, err := s.pool.Query(ctx, `
+		SELECT a.id, a.username, a.nickname, a.avatar_object,
+		       (fr.owner_id IS NOT NULL) AS is_friend,
+		       COALESCE(fr.alias, '') AS alias
+		  FROM accounts a
+		  LEFT JOIN friendships fr
+		         ON fr.owner_id = $2 AND fr.friend_id = a.id AND fr.status = 'active'
+		 WHERE a.id <> $2
+		   AND a.account_status = 'active' AND a.deleted_at IS NULL
+		   AND (
+		        (fr.owner_id IS NOT NULL
+		          AND (a.nickname ILIKE $3 OR a.username_norm LIKE $4 OR fr.alias ILIKE $3))
+		     OR (a.searchable_by_username AND a.username_norm LIKE $4)
+		     OR (a.searchable_by_nickname AND a.nickname ILIKE $3)
+		     OR ($5::bytea IS NOT NULL AND a.phone_hash = $5::bytea)
+		   )
+		 ORDER BY (fr.owner_id IS NOT NULL) DESC, a.id ASC
+		 LIMIT $6`, like, viewerID, like, prefix, phoneHash, limit)
+	if err != nil {
+		return nil, fmt.Errorf("search invite candidates: %w", err)
+	}
+	defer rows.Close()
+	return scanInviteCandidates(rows, limit)
+}
+
+// scanInviteCandidates 把结果行收成 InviteCandidate 列表（两种查询共用）。
+func scanInviteCandidates(rows pgx.Rows, limit int) ([]InviteCandidate, error) {
+	out := make([]InviteCandidate, 0, limit)
+	for rows.Next() {
+		var c InviteCandidate
+		if err := rows.Scan(appendScan(scanPublicAccount(&c.PublicAccount), &c.IsFriend, &c.Alias)...); err != nil {
+			return nil, fmt.Errorf("scan invite candidate: %w", err)
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+// normalizeForPrefix 已并入 normalize.Username：账号通道必须与应用层同一套归一化，
+// 否则全角字符 / 分隔符打进去就匹配不上 username_norm。
 
 // searchWithFilter 是三通道共用的只读查询：只 SELECT 公开白名单四列，
 // LIMIT 在 SQL 内硬钳到 [1,20]，绝不返回任何 phone_* / role / status / password_hash。

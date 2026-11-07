@@ -9,7 +9,7 @@ import SubPage from '../SubPage';
 import { Avatar } from '../../components/Avatar';
 import { ConfirmDialog } from '../../components/ConfirmDialog';
 import { SearchBox } from '../../components/SearchBox';
-import type { RoomDetailView, RoomMemberView, SearchUser } from '../../types';
+import type { RoomDetailView, RoomMemberView, InviteCandidate } from '../../types';
 
 const MAX_DESC = 200;
 
@@ -25,13 +25,15 @@ export default function RoomDetailPage() {
   const [notice, setNotice] = useState('');
   const [busy, setBusy] = useState(false);
 
-  // 邀请：多选 → 点「邀请」才发出。此前点搜索结果就直接邀请，
-  // 对话框里只剩一个「关闭」，用户根本找不到邀请动作（2026-11-07 反馈）。
+  // 邀请：输入即匹配（昵称 / 账号 / 完整手机号），多选 → 点「邀请」才发出。
+  // 上一版要先按回车才搜、而且必须搜全名，用户反馈"得把所有字打全"就是这里。
   const [inviteOpen, setInviteOpen] = useState(false);
   const [inviteQuery, setInviteQuery] = useState('');
-  const [inviteResults, setInviteResults] = useState<SearchUser[]>([]);
+  const [inviteResults, setInviteResults] = useState<InviteCandidate[] | null>(null);
+  const [inviteSearching, setInviteSearching] = useState(false);
   const [inviteSelected, setInviteSelected] = useState<number[]>([]);
   const [inviteMsg, setInviteMsg] = useState('');
+  const inviteSeqRef = useRef(0);
 
   const [transferOpen, setTransferOpen] = useState(false);
   const [renameOpen, setRenameOpen] = useState(false);
@@ -59,6 +61,37 @@ export default function RoomDetailPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [roomId]);
 
+  // 输入即搜：250ms 防抖，空输入直接列好友（邀请的第一选择永远是熟人）。
+  // 用序号丢弃过期响应，避免慢的旧请求覆盖新结果。
+  useEffect(() => {
+    if (!inviteOpen || !roomId) return undefined;
+    const seq = ++inviteSeqRef.current;
+    const q = inviteQuery.trim();
+    const timer = window.setTimeout(
+      () => {
+        void (async () => {
+          setInviteSearching(true);
+          try {
+            const data = await api<{ candidates: InviteCandidate[] }>(`/rooms/${roomId}/invite-search`, {
+              method: 'POST',
+              body: JSON.stringify({ q }),
+            });
+            if (seq === inviteSeqRef.current) setInviteResults(data.candidates);
+          } catch (err) {
+            if (seq === inviteSeqRef.current) {
+              setInviteResults([]);
+              setInviteMsg(err instanceof Error ? err.message : String(err));
+            }
+          } finally {
+            if (seq === inviteSeqRef.current) setInviteSearching(false);
+          }
+        })();
+      },
+      q ? 250 : 0,
+    );
+    return () => window.clearTimeout(timer);
+  }, [inviteOpen, inviteQuery, roomId]);
+
   if (!room) {
     return (
       <SubPage title="聊天群" onBack={nav.pop}>
@@ -71,25 +104,12 @@ export default function RoomDetailPage() {
   const isOwner = room.owner?.id === account?.id;
   const isMember = isOwner || room.members.some((m) => m.user.id === account?.id);
 
-  async function doInviteSearch(q: string) {
-    const term = q.trim();
-    if (!term) return;
-    try {
-      const data = await api<{ results: SearchUser[] }>('/users/search', {
-        method: 'POST',
-        body: JSON.stringify({ q: term }),
-      });
-      // 已在群里的人不必再出现在邀请列表里。
-      const memberIds = new Set((room?.members ?? []).map((m) => m.user.id));
-      setInviteResults(data.results.filter((u) => !memberIds.has(u.id)));
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    }
-  }
-
-  function toggleInvitee(id: number) {
+  function toggleInvitee(c: InviteCandidate) {
+    if (c.already_member) return; // 已在群里：置灰，不参与勾选
     setInviteMsg('');
-    setInviteSelected((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
+    setInviteSelected((prev) =>
+      prev.includes(c.id) ? prev.filter((x) => x !== c.id) : [...prev, c.id],
+    );
   }
 
   async function submitInvites() {
@@ -108,7 +128,7 @@ export default function RoomDetailPage() {
       const skipped = res.skipped?.length ?? 0;
       setInviteOpen(false);
       setInviteQuery('');
-      setInviteResults([]);
+      setInviteResults(null);
       setInviteSelected([]);
       setNotice(
         skipped > 0
@@ -368,7 +388,7 @@ export default function RoomDetailPage() {
               setInviteMsg('');
               setInviteSelected([]);
               setInviteQuery('');
-              setInviteResults([]);
+              setInviteResults(null);
               setInviteOpen(true);
             }}
           >
@@ -407,7 +427,7 @@ export default function RoomDetailPage() {
         )}
       </div>
 
-      {/* 邀请对话框：搜索 → 多选 → 点「邀请」发出。 */}
+      {/* 邀请对话框：输入即搜 → 多选 → 点「邀请」发出。 */}
       <ConfirmDialog
         open={inviteOpen}
         title="邀请成员"
@@ -417,24 +437,48 @@ export default function RoomDetailPage() {
       >
         {inviteMsg && <div className="dialog-msg" style={{ color: 'var(--red)', marginBottom: 12 }}>{inviteMsg}</div>}
         <div className="search-wrap">
-          <SearchBox value={inviteQuery} onChange={setInviteQuery} onSubmit={doInviteSearch} placeholder="搜索用户名 / 昵称" />
+          <SearchBox
+            value={inviteQuery}
+            onChange={setInviteQuery}
+            placeholder="昵称 / 账号 / 11 位手机号"
+          />
         </div>
-        {inviteResults.length === 0 ? (
-          <div className="dialog-hint">输入关键字搜索好友，选中后点下方「邀请」</div>
-        ) : (
+        <div className="dialog-hint">
+          {inviteQuery.trim()
+            ? inviteSearching
+              ? '匹配中…'
+              : inviteResults && inviteResults.length === 0
+                ? '没有匹配到人，换个关键字试试；手机号需输入完整 11 位'
+                : '点击选中，可多选，再点下方「邀请」'
+            : inviteSearching
+              ? '加载好友…'
+              : '不输入则列出你的好友；也可以输入昵称、账号（前缀即可）或完整手机号'}
+        </div>
+        {inviteResults && inviteResults.length > 0 && (
           <div className="dialog-list">
-            {inviteResults.map((u) => {
-              const picked = inviteSelected.includes(u.id);
+            {inviteResults.map((c) => {
+              const picked = inviteSelected.includes(c.id);
+              const shownName = c.alias || c.nickname || c.username;
               return (
                 <button
                   type="button"
-                  key={u.id}
+                  key={c.id}
                   className={`dialog-user ${picked ? 'dialog-user--picked' : ''}`}
-                  disabled={busy}
-                  onClick={() => toggleInvitee(u.id)}
+                  disabled={busy || c.already_member}
+                  onClick={() => toggleInvitee(c)}
                 >
-                  <Avatar objectKey={u.avatar_object} name={u.nickname || u.username} size={36} />
-                  <span>{u.nickname || u.username}</span>
+                  <Avatar objectKey={c.avatar_object} name={shownName} size={36} />
+                  <span className="dialog-user-main">
+                    <span className="dialog-user-name">
+                      {shownName}
+                      {c.is_friend && !c.already_member && <span className="dialog-tag">好友</span>}
+                      {c.already_member && <span className="dialog-tag dialog-tag--muted">已在群聊</span>}
+                    </span>
+                    <span className="dialog-user-sub">
+                      @{c.username}
+                      {c.alias && c.nickname ? ` · 昵称 ${c.nickname}` : ''}
+                    </span>
+                  </span>
                   <span className="dialog-pick" aria-hidden="true">{picked ? '✓' : ''}</span>
                 </button>
               );

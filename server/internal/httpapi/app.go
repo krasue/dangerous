@@ -97,6 +97,8 @@ func NewRouter(app *App) http.Handler {
 	// ── T02/B5–B6：消息 / 会话 / 历史 / ACK / 设备 ──
 	mux.HandleFunc("POST /api/v1/messages", app.withAccount(app.handleSendMessage))
 	mux.HandleFunc("GET /api/v1/conversations", app.withAccount(app.handleConversations))
+	// v0.9.1：会话已读上报（进会话 / 正在看的会话收到新消息时调用）。
+	mux.HandleFunc("POST /api/v1/conversations/read", app.withAccount(app.handleMarkConversationRead))
 	mux.HandleFunc("GET /api/v1/messages/history", app.withAccount(app.handleMessageHistory))
 	mux.HandleFunc("POST /api/v1/messages/ack", app.withAccount(app.handleMessageAck))
 	mux.HandleFunc("GET /api/v1/devices", app.withAccount(app.handleListDevices))
@@ -109,6 +111,8 @@ func NewRouter(app *App) http.Handler {
 	// v0.9.0：改群名（房主 / 站点管理员）。此前建房打错字只能解散重建。
 	mux.HandleFunc("PATCH /api/v1/rooms/{id}", app.withAccount(app.handlePatchRoom))
 	mux.HandleFunc("POST /api/v1/rooms/{id}/invitations", app.withAccount(app.handleInviteRoom))
+	// v0.9.1：邀请候选人搜索（昵称模糊 / 账号前缀 / 手机号精确，好友优先）。
+	mux.HandleFunc("POST /api/v1/rooms/{id}/invite-search", app.withAccount(app.handleRoomInviteSearch))
 	mux.HandleFunc("GET /api/v1/room-invitations", app.withAccount(app.handleListRoomInvitations))
 	mux.HandleFunc("POST /api/v1/room-invitations/{id}/accept", app.withAccount(app.handleAcceptRoomInvitation))
 	mux.HandleFunc("POST /api/v1/room-invitations/{id}/reject", app.withAccount(app.handleRejectRoomInvitation))

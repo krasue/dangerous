@@ -458,6 +458,21 @@ func qaReadRepoFile(t *testing.T, rel string) string {
 	return string(b)
 }
 
+// qaMediaBlock 返回 css 中 mediaQuery 之后、到下一个 @media 之前的内容。
+// 用于「选择器必须出现在某个媒体块内」的断言：同一选择器在基础规则里也出现，
+// 直接对全文做 strings.Contains 会假通过（v0.8.4 的 1024–1199px 死角就属于这类）。
+func qaMediaBlock(css, mediaQuery string) (string, bool) {
+	i := strings.Index(css, mediaQuery)
+	if i < 0 {
+		return "", false
+	}
+	rest := css[i+len(mediaQuery):]
+	if end := strings.Index(rest, "@media"); end >= 0 {
+		rest = rest[:end]
+	}
+	return rest, true
+}
+
 var qaTagRe = regexp.MustCompile(`json:"([^",]+)`)
 
 func qaGoJSONTags(t *testing.T, src, structName string) []string {
@@ -741,6 +756,20 @@ func TestQAMeTabHasNoDeadButtonsAndLayoutContract(t *testing.T) {
 	}
 	if !strings.Contains(css, ".sub-page--flush .sub-inner") {
 		t.Error("styles.css 缺少 .sub-page--flush .sub-inner 规则，聊天页会退回双层滚动")
+	}
+	// v0.8.4 三端自适应的防回归锚点：≥1024px 的媒体块隐藏了 .tab-bar，
+	// 因此**必须**在同一块里补出 .side-nav 与双栏容器，否则就是「底栏被隐藏、侧栏没显示」
+	// = iPad 横屏 / 平板横屏无法切换 Tab 的死角（v0.8.4 第一次提交就这么错过一回）。
+	// 只在媒体块内查找：.side-nav / .pane-list 在基础规则里也存在，对全文 Contains 会假通过。
+	if block, ok := qaMediaBlock(css, "@media (min-width: 1024px)"); !ok {
+		t.Error("styles.css 缺少 @media (min-width: 1024px) 宽屏块，≥1024px 将既无底栏也无侧栏")
+	} else {
+		for _, sel := range []string{".side-nav", ".pane-list", ".pane-detail", ".tab-bar"} {
+			if !strings.Contains(block, sel) {
+				t.Errorf("styles.css 的 @media (min-width: 1024px) 块内缺少 %q"+
+					"（该块隐藏了底栏，缺侧栏即无法切 Tab）", sel)
+			}
+		}
 	}
 	// 桌面端不应塌陷
 	if !strings.Contains(css, "@media (min-width: 1200px)") || !strings.Contains(css, ".sub-inner { max-width: 960px; }") {

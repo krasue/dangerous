@@ -1,6 +1,8 @@
 // 图片查看器：放大查看聊天图片；410 过期显示占位，不静默失败。
+// 聊天里已经下载过的图直接复用气泡的缓存地址，点开即显示，不再走一次服务端解密。
 import { useEffect, useState } from 'react';
 import { apiBlob, ApiError } from '../../api';
+import { getCachedImageUrl } from '../../components/ImageMessage';
 import { useSubNav } from '../SubPage';
 import SubPage from '../SubPage';
 
@@ -9,11 +11,18 @@ export default function ImageViewerPage() {
   const params = nav.current?.params ?? {};
   const blobId = params.blob_id ?? '';
 
-  const [url, setUrl] = useState<string | null>(null);
+  const [url, setUrl] = useState<string | null>(() => (blobId ? getCachedImageUrl(blobId) : null));
   const [expired, setExpired] = useState(false);
   const [error, setError] = useState('');
 
   useEffect(() => {
+    const cached = blobId ? getCachedImageUrl(blobId) : null;
+    if (cached) {
+      setUrl(cached);
+      setExpired(false);
+      setError('');
+      return;
+    }
     let alive = true;
     let localUrl: string | null = null;
     setUrl(null);

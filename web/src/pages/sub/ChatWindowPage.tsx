@@ -14,7 +14,7 @@ import { useSubNav } from '../SubPage';
 import SubPage from '../SubPage';
 import { Avatar } from '../../components/Avatar';
 import { ImageMessage } from '../../components/ImageMessage';
-import { uploadImage } from '../../upload';
+import { CHAT_IMAGE_OPTIONS, compressImage, uploadImage } from '../../upload';
 import type { MessageView } from '../../types';
 import type { OpenChatParams } from '../../realtime';
 
@@ -24,6 +24,18 @@ const TIME_GAP_MS = 5 * 60 * 1000;
 const STICK_THRESHOLD_PX = 80;
 /** 草稿按会话键存 localStorage：切换会话再回来，打了一半的字还在。 */
 const DRAFT_PREFIX = 'dangerous.draft.';
+
+/**
+ * 正在发送的照片。压缩完成后立刻用本地 objectURL 显示，不等服务器回包：
+ * 手机照片压缩 + 公网上行要几秒，中间空着会让人以为没发出去。
+ */
+interface PendingPhoto {
+  url: string;
+  /** 0–1 的上行进度。 */
+  progress: number;
+  blob: Blob;
+  failed: boolean;
+}
 
 function pad2(n: number): string {
   return String(n).padStart(2, '0');
@@ -63,6 +75,7 @@ export default function ChatWindowPage() {
   const [error, setError] = useState('');
   const [muted, setMuted] = useState(false);
   const [uploading, setUploading] = useState(false);
+  const [pendingPhoto, setPendingPhoto] = useState<PendingPhoto | null>(null);
   const [hasMore, setHasMore] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [sendFailed, setSendFailed] = useState(false);
@@ -77,6 +90,9 @@ export default function ChatWindowPage() {
   // 首屏加载完成前不允许「滚到顶自动加载」，否则会一次把全部历史拉回来。
   const readyRef = useRef(false);
   const hasMoreRef = useRef(false);
+  // 待发送照片的本地预览地址：卸载 / 发送完成时必须 revoke，否则内存里的
+  // Blob 会一直挂着（连续发十几张就是几十 MB）。
+  const pendingUrlRef = useRef<string | null>(null);
 
   const conversationType = params.conversation_type ?? 'direct';
   const peerId = params.peer_id ? Number(params.peer_id) : undefined;
@@ -147,6 +163,13 @@ export default function ChatWindowPage() {
     }
     if (stickBottomRef.current) el.scrollTop = el.scrollHeight;
   }, [messages]);
+
+  // 本地预览插入时也要贴底，否则缩略图出现在视口外，用户以为没发出去。
+  useLayoutEffect(() => {
+    if (!pendingPhoto || !stickBottomRef.current) return;
+    const el = bodyRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [pendingPhoto?.url]);
 
   const loadEarlier = useCallback(async () => {
     if (loadingMoreRef.current || !hasMoreRef.current) return;
@@ -219,27 +242,70 @@ export default function ChatWindowPage() {
     }
   }
 
+  /** 丢弃本地预览（发送成功或彻底失败时调用），顺带释放 objectURL。 */
+  const dropPending = useCallback(() => {
+    if (pendingUrlRef.current) {
+      URL.revokeObjectURL(pendingUrlRef.current);
+      pendingUrlRef.current = null;
+    }
+    setPendingPhoto(null);
+  }, []);
+
+  // 卸载（退出会话）时把预览地址还回去。
+  useEffect(() => dropPending, [dropPending]);
+
+  /** 上传 + 落消息。失败留在气泡上，允许原样重试（blob 还在内存里）。 */
+  const uploadAndSend = useCallback(
+    async (blob: Blob) => {
+      const meta = { conversation_type: conversationType, peer_id: peerId, room_id: roomId };
+      try {
+        setPendingPhoto((cur) => (cur ? { ...cur, failed: false, progress: 0 } : cur));
+        const res = await uploadImage(blob, meta, (p) => {
+          const ratio = p.total > 0 ? p.loaded / p.total : 0;
+          setPendingPhoto((cur) =>
+            cur && !cur.failed ? { ...cur, progress: Math.min(1, ratio) } : cur,
+          );
+        });
+        if (!res.blob_id) throw new Error('上传失败：未返回 blob_id');
+        setPendingPhoto((cur) => (cur ? { ...cur, progress: 1 } : cur));
+        await rt.sendImage({ ...meta, blob_id: res.blob_id });
+        dropPending();
+        setMuted(false);
+      } catch (err) {
+        const code = err instanceof Error ? (err as { code?: string }).code : undefined;
+        if (code === 'muted') {
+          setMuted(true);
+          setError('你已被禁言，暂时无法发送消息');
+          dropPending();
+        } else if (code === 'payload_too_large') {
+          setError('图片过大，请选择更小的图片');
+          dropPending();
+        } else {
+          setError(err instanceof Error ? err.message : String(err));
+          // 网络类失败：保留预览，点一下图上的「重试」重发同一份 blob。
+          setPendingPhoto((cur) => (cur ? { ...cur, failed: true } : cur));
+        }
+      }
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [rt, conversationType, peerId, roomId, dropPending],
+  );
+
   async function onPickImage(file: File | undefined) {
     if (!file || uploading) return;
     setUploading(true);
     setError('');
     stickBottomRef.current = true;
     try {
-      const meta = { conversation_type: conversationType, peer_id: peerId, room_id: roomId };
-      const res = await uploadImage(file, meta);
-      if (!res.blob_id) throw new Error('上传失败：未返回 blob_id');
-      await rt.sendImage({ ...meta, blob_id: res.blob_id });
-      setMuted(false);
+      // 先本地压缩（长边 1600 / ≤900KB）：上行体积小一个数量级，手机流量也省。
+      const compressed = await compressImage(file, CHAT_IMAGE_OPTIONS);
+      if (pendingUrlRef.current) URL.revokeObjectURL(pendingUrlRef.current);
+      const url = URL.createObjectURL(compressed.blob);
+      pendingUrlRef.current = url;
+      setPendingPhoto({ url, progress: 0, blob: compressed.blob, failed: false });
+      await uploadAndSend(compressed.blob);
     } catch (err) {
-      const code = err instanceof Error ? (err as { code?: string }).code : undefined;
-      if (code === 'muted') {
-        setMuted(true);
-        setError('你已被禁言，暂时无法发送消息');
-      } else if (code === 'payload_too_large') {
-        setError('图片过大，请选择更小的图片');
-      } else {
-        setError(err instanceof Error ? err.message : String(err));
-      }
+      setError(err instanceof Error ? err.message : String(err));
     } finally {
       setUploading(false);
       if (fileRef.current) fileRef.current.value = '';
@@ -313,6 +379,39 @@ export default function ChatWindowPage() {
               </div>
             );
           })}
+
+          {pendingPhoto && (
+            <div className="msg-row mine">
+              <div className="msg-main">
+                <div className="bubble bubble--img">
+                  <div
+                    className={`img-msg img-msg--local${pendingPhoto.failed ? ' img-msg--failed' : ''}`}
+                  >
+                    <img src={pendingPhoto.url} alt={pendingPhoto.failed ? '发送失败' : '正在发送'} />
+                    {!pendingPhoto.failed && (
+                      <div className="img-upload-mask">
+                        <span>{Math.round(pendingPhoto.progress * 100)}%</span>
+                      </div>
+                    )}
+                    {pendingPhoto.failed && (
+                      <button
+                        type="button"
+                        className="img-retry"
+                        onClick={() => void uploadAndSend(pendingPhoto.blob)}
+                      >
+                        发送失败，点此重试
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+              <Avatar
+                objectKey={account?.avatar_object ?? null}
+                name={account?.nickname || account?.username || '我'}
+                size={34}
+              />
+            </div>
+          )}
         </div>
 
         <div className="chat-input">

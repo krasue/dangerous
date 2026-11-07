@@ -771,13 +771,31 @@ select.profile-input { text-align-last: right; }
 .mute-banner { flex: 0 0 auto; padding: 8px 12px; font-size: 13px; color: #fff; background: var(--red); text-align: center; }
 
 /* ── 图片消息气泡 / 查看器 ──────────────────────────── */
-.img-msg { display: block; width: 100%; padding: 0; border-radius: 8px; overflow: hidden; background: var(--panel-2); }
-.img-msg img { display: block; width: 100%; height: auto; }
+/* v0.9.2：宽度跟着气泡上限走，高度限在 46vh 以免一张竖图吃掉整屏；
+   用 width/height:auto 保持原比例，绝不拉伸。 */
+.img-msg { display: block; max-width: 100%; padding: 0; border-radius: 8px; overflow: hidden; background: var(--panel-2); }
+.img-msg img { display: block; max-width: 100%; max-height: 46vh; width: auto; height: auto; margin: 0 auto; }
+/* 加载中：先占住一块和缩略图相当的尺寸，图到了不会把下方消息顶走。 */
+.img-msg--loading { display: grid; place-items: center; width: 168px; min-height: 126px; }
 .img-msg--expired {
   display: grid; place-items: center; min-height: 120px; padding: 20px;
   color: var(--text-2); font-size: 13px; background: var(--panel-2); border-radius: 8px;
 }
 .img-loading { display: block; padding: 20px; font-size: 13px; color: var(--text-3); }
+/* 正在发送的本地预览：图片已可见，上面盖一层进度，失败则整块变红可重试。 */
+.img-msg--local { position: relative; }
+.img-msg--local img { opacity: 0.86; }
+.img-upload-mask {
+  position: absolute; inset: 0; display: grid; place-items: center;
+  background: rgba(0, 0, 0, 0.34); color: #fff; font-size: 15px; font-weight: 600;
+  letter-spacing: 0.5px; pointer-events: none;
+}
+.img-msg--failed img { opacity: 0.5; }
+.img-retry {
+  position: absolute; inset: 0; display: grid; place-items: center; padding: 8px;
+  background: rgba(0, 0, 0, 0.46); color: #fff; font-size: 13px; line-height: 1.4;
+  text-align: center;
+}
 .img-viewer { min-height: 100%; display: grid; place-items: center; padding: 12px; overflow: auto; }
 .img-viewer-img { max-width: 100%; max-height: 78vh; border-radius: 6px; }
 .img-expired { padding: 30px; font-size: 14px; color: var(--text-2); background: var(--panel-2); border-radius: 8px; }

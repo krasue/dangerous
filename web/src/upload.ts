@@ -245,3 +245,18 @@ export async function uploadImage(
   if (!res.ok) throw await toApiError(res);
   return (await res.json()) as UploadResult;
 }
+
+/**
+ * 朋友圈图片上传（v0.10.0）：与聊天图片同一条加密管线，只是落库归属键不同。
+ * 同样接收「已压好的 JPEG」，本地预览由调用方用同一个 blob 生成 objectURL。
+ */
+export async function uploadMomentImage(
+  jpeg: Blob,
+  onProgress?: (p: UploadProgress) => void,
+): Promise<UploadResult> {
+  const form = new FormData();
+  form.append('file', new File([jpeg], 'moment.jpg', { type: 'image/jpeg' }));
+  const res = await uploadXHR('/moments/images', form, onProgress);
+  if (!res.ok) throw await toApiError(res);
+  return (await res.json()) as UploadResult;
+}

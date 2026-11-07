@@ -21,6 +21,8 @@ export type SubPageKey =
   | 'image_viewer'
   | 'privacy_settings'
   | 'privacy_notice'
+  // v0.10.0：朋友圈
+  | 'moments'
   | 'admin_users'
   | 'admin_user_delete'
   | 'admin_mute'

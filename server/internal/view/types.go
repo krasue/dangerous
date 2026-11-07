@@ -168,3 +168,36 @@ type DeviceView struct {
 	LastSeenAt string  `json:"last_seen_at"`
 	RevokedAt  *string `json:"revoked_at"`
 }
+
+// ── 朋友圈（v0.10.0）────────────────────────────────────────
+
+// MomentLikeView 是一条点赞：谁、什么时候。
+type MomentLikeView struct {
+	User      *PublicUser `json:"user"`
+	CreatedAt string      `json:"created_at"`
+}
+
+// MomentCommentView 是一条评论。Text 为解密后的「替换后」文本，
+// 绝不携带替换前原文；Author 为 nil 表示作者已注销。
+type MomentCommentView struct {
+	CommentID string      `json:"comment_id"`
+	Author    *PublicUser `json:"author"`
+	Text      string      `json:"text"`
+	CreatedAt string      `json:"created_at"`
+	Mine      bool        `json:"mine"`
+}
+
+// MomentView 是朋友圈动态的统一下发视图（REST / WS 共用）。
+// images 是 blob_id 列表（不是访问地址），前端按 /images/{blob_id} 带 Bearer 取图。
+type MomentView struct {
+	MomentID   string              `json:"moment_id"`
+	Author     *PublicUser         `json:"author"`
+	Text       string              `json:"text"`
+	Images     []string            `json:"images"`
+	Visibility string              `json:"visibility"`
+	Likes      []MomentLikeView    `json:"likes"`
+	Comments   []MomentCommentView `json:"comments"`
+	LikedByMe  bool                `json:"liked_by_me"`
+	CreatedAt  string              `json:"created_at"`
+	Mine       bool                `json:"mine"`
+}

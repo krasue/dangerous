@@ -25,6 +25,15 @@ func RoomConversationKey(roomID int64) string {
 	return "r:" + strconv.FormatInt(roomID, 10)
 }
 
+// MomentConversationKey 是朋友圈图片 blob 的归属键：m:<author_id>。
+//
+// 图片表 image_blobs.conversation_key 原本是「会话成员校验」的锚点。朋友圈图片
+// 不属于任何会话，用作者维度的键占位，真正的访问控制由 moment_images 反查 +
+// 好友关系判定（见 CanAccessImageBlob）承担。
+func MomentConversationKey(authorID int64) string {
+	return "m:" + strconv.FormatInt(authorID, 10)
+}
+
 // MessageRow 是 messages 表一行 + JOIN 出的 sender 公开字段。
 // ContentCipher 始终是密文；Text 从不出现在此结构中（原文零落盘）。
 type MessageRow struct {

@@ -18,6 +18,7 @@ import RoomDetailPage from './sub/RoomDetailPage';
 import RoomInvitationsPage from './sub/RoomInvitationsPage';
 import PrivacySettingsPage from './sub/PrivacySettingsPage';
 import PrivacyNoticePage from './sub/PrivacyNoticePage';
+import MomentsPage from './sub/MomentsPage';
 import UserListPage from './sub/admin/UserListPage';
 import UserDeletePage from './sub/admin/UserDeletePage';
 import MutePage from './sub/admin/MutePage';
@@ -132,6 +133,8 @@ function renderSub(key: SubPageKey, onBack: () => void): ReactNode {
       return <PrivacySettingsPage />;
     case 'privacy_notice':
       return <PrivacyNoticePage />;
+    case 'moments':
+      return <MomentsPage />;
     case 'admin_users':
       return <UserListPage />;
     case 'admin_user_delete':

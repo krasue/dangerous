@@ -64,6 +64,10 @@ export interface RealtimeContextValue {
   pendingFriendRequests: number;
   /** 待处理的群邀请数（「通讯录」「发现」角标）。 */
   pendingRoomInvites: number;
+  /** 好友新发朋友圈的条数（「发现」上的红点，进朋友圈页即清零）。 */
+  momentBadge: number;
+  /** 清空朋友圈红点（进入朋友圈页时调用）。 */
+  clearMomentBadge: () => void;
   /** 重新拉取上面两个待处理计数（好友申请 / 群邀请处理完或被通知后调用）。 */
   refreshPending: () => Promise<void>;
   activeKey: string | null;
@@ -97,6 +101,9 @@ const NOTICE_TEXT: Record<string, string> = {
   soft_deleted: '你的账号已被封禁',
   room_dissolved: '聊天群已被解散',
   room_member_removed: '你已被移出聊天群',
+  moment_new: '好友发了新的朋友圈',
+  moment_like: '有人赞了你的朋友圈',
+  moment_comment: '有人评论了你的朋友圈',
 };
 
 const RealtimeContext = createContext<RealtimeContextValue | null>(null);
@@ -138,6 +145,10 @@ export default function RealtimeProvider({ children }: { children: ReactNode }) 
   const [activeKey, setActiveKeyState] = useState<string | null>(null);
   const [pendingFriendRequests, setPendingFriendRequests] = useState(0);
   const [pendingRoomInvites, setPendingRoomInvites] = useState(0);
+  // 朋友圈红点：好友发布时 +1，进页面清零。只做「有新内容」提示，不追求精确未读数
+  // ——朋友圈没有「已读」语义，数错反而让人以为漏看了。
+  const [momentBadge, setMomentBadge] = useState(0);
+  const clearMomentBadge = useCallback(() => setMomentBadge(0), []);
 
   // 待处理计数：好友申请 / 群邀请各自算 pending 条数。
   // 这两个数是 Tab 角标的唯一来源——不要在别处再拉一遍，否则两处会不同步。
@@ -388,6 +399,7 @@ export default function RealtimeProvider({ children }: { children: ReactNode }) 
         // 会改变「待处理」数量的事件：申请来了 / 被处理了 / 收到群邀请。
         // 不需要精确识别每一条，凡涉及好友或群邀请就重拉一次（两个轻量 GET）。
         if (PENDING_EVENTS.has(d.event)) void refreshPendingRef.current();
+        if (d.event === 'moment_new') setMomentBadge((n) => (n > 99 ? n : n + 1));
         break;
       }
       case 'error':
@@ -526,6 +538,8 @@ export default function RealtimeProvider({ children }: { children: ReactNode }) 
     unreadTotal: conversations.reduce((sum, c) => sum + (c.unread > 0 ? c.unread : 0), 0),
     pendingFriendRequests,
     pendingRoomInvites,
+    momentBadge,
+    clearMomentBadge,
     refreshPending,
     activeKey,
     openChat,

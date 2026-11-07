@@ -157,3 +157,16 @@ func MessageAAD(conversationKey, messageID string) []byte {
 func ImageAAD(blobID string) []byte {
 	return []byte("image:" + blobID)
 }
+
+// MomentAAD 生成朋友圈正文密文的上下文绑定串：moment:<moment_id>。
+// 与消息同一套 MessageCipher / KEK，只是 AAD 命名空间不同 —— 密文无法在
+// 「聊天消息」与「朋友圈正文」之间互相搬运。
+func MomentAAD(momentID string) []byte {
+	return []byte("moment:" + momentID)
+}
+
+// MomentCommentAAD 生成朋友圈评论密文的上下文绑定串：comment:<comment_id>。
+// 绑到评论自己的 ID 而非 moment_id：同一动态下的两条评论也不能互换密文。
+func MomentCommentAAD(commentID string) []byte {
+	return []byte("comment:" + commentID)
+}

@@ -977,3 +977,137 @@ select.profile-input { text-align-last: right; }
 /* ── 复选行（词条启用） ─────────────────────────────── */
 .field.checkbox { display: flex; flex-direction: row; align-items: center; gap: 8px; }
 .field.checkbox input { width: auto; min-height: auto; }
+
+/* ── 朋友圈（v0.10.0）────────────────────────────────── */
+/* 发现页红点：只表示「有好友发了新动态」，不显示数字。 */
+.moment-dot {
+  width: 9px; height: 9px; flex: 0 0 9px;
+  border-radius: 50%; background: var(--red);
+}
+
+.moment-composer { display: flex; flex-direction: column; gap: 10px; }
+.moment-composer .note-area { min-height: 76px; resize: none; }
+.moment-picked { display: flex; flex-wrap: wrap; gap: 6px; }
+.moment-picked-item {
+  position: relative; width: 76px; height: 76px;
+  border-radius: 6px; overflow: hidden; background: var(--panel-2);
+}
+.moment-picked-item img { display: block; width: 100%; height: 100%; object-fit: cover; }
+.moment-picked-mask {
+  position: absolute; top: 0; right: 0; bottom: 0; left: 0; inset: 0;
+  display: grid; place-items: center;
+  background: rgba(0, 0, 0, 0.42); color: #fff; font-size: 13px;
+}
+.moment-picked-retry { border: 0; font-size: 12px; }
+.moment-picked-del {
+  position: absolute; top: 2px; right: 2px;
+  width: 20px; height: 20px; border-radius: 50%;
+  background: rgba(0, 0, 0, 0.55); color: #fff;
+  font-size: 14px; line-height: 1;
+}
+.moment-picked-add {
+  width: 76px; height: 76px; border-radius: 6px;
+  border: 1px dashed var(--line); background: var(--panel-2);
+  color: var(--text-3); font-size: 26px; line-height: 1;
+}
+.moment-picked-add:active { background: var(--line); }
+.moment-composer-acts { display: flex; align-items: center; gap: 10px; }
+.moment-vis { display: flex; align-items: center; gap: 6px; font-size: 13px; color: var(--text-2); }
+.moment-vis select {
+  font-size: 13px; color: var(--text); padding: 4px 6px;
+  background: var(--panel-2); border: 1px solid var(--line); border-radius: 6px;
+}
+.moment-send { margin-left: auto; min-height: 34px; padding: 0 18px; font-size: 14px; border-radius: 6px; }
+
+.moment-card {
+  display: flex; gap: 10px;
+  padding: 14px 16px;
+  background: var(--panel);
+  border-bottom: 1px solid var(--line);
+}
+.moment-avatar { flex: 0 0 40px; padding: 0; background: transparent; }
+.moment-body { flex: 1; min-width: 0; }
+.moment-head { display: flex; align-items: center; gap: 8px; }
+.moment-name {
+  padding: 0; background: transparent;
+  font-size: 15px; font-weight: 500; color: var(--link);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.moment-tag {
+  flex: 0 0 auto; padding: 1px 6px;
+  font-size: 11px; color: var(--text-3);
+  border: 1px solid var(--line); border-radius: 3px;
+}
+.moment-text {
+  margin: 6px 0 0;
+  font-size: 15px; line-height: 1.55; color: var(--text);
+  white-space: pre-wrap; word-break: break-word;
+}
+
+/* 九宫格：用 padding-top 占位而不是 aspect-ratio（后者要 Safari 15）。 */
+.moment-grid { display: grid; gap: 4px; margin-top: 8px; max-width: 100%; }
+.moment-grid--1 { grid-template-columns: minmax(0, 1fr); max-width: 62%; }
+.moment-grid--2 { grid-template-columns: repeat(2, minmax(0, 1fr)); max-width: 66%; }
+.moment-grid--3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.moment-grid-cell {
+  position: relative; padding-top: 100%;
+  overflow: hidden; border-radius: 6px; background: var(--panel-2);
+}
+.moment-grid-cell > * { position: absolute; top: 0; right: 0; bottom: 0; left: 0; }
+.moment-grid-cell .img-msg { width: 100%; height: 100%; border-radius: 0; }
+.moment-grid-cell .img-msg img {
+  width: 100%; height: 100%; max-height: none; object-fit: cover;
+}
+.moment-grid-cell .img-msg--loading { width: 100%; min-height: 0; height: 100%; }
+.moment-grid-cell .img-msg--expired { min-height: 0; height: 100%; padding: 4px; font-size: 11px; text-align: center; }
+.moment-grid--n1 .moment-grid-cell { padding-top: 74%; }
+
+.moment-meta { display: flex; align-items: center; gap: 10px; margin-top: 8px; }
+.moment-time { font-size: 12px; color: var(--text-3); }
+.moment-acts { margin-left: auto; display: flex; gap: 4px; }
+.moment-act {
+  padding: 4px 8px; min-height: 28px;
+  font-size: 13px; color: var(--text-2);
+  background: var(--panel-2); border-radius: 4px;
+}
+.moment-act:active { background: var(--line); }
+.moment-act.is-on { color: var(--green); }
+.moment-act--danger { color: var(--red); }
+
+.moment-social {
+  margin-top: 8px; padding: 8px 10px;
+  background: var(--panel-2); border-radius: 6px;
+}
+.moment-likes { display: flex; gap: 6px; font-size: 13px; color: var(--text); }
+.moment-like-icon { color: var(--green); flex: 0 0 auto; }
+.moment-like-names { word-break: break-word; }
+.moment-comment {
+  display: flex; gap: 6px; align-items: flex-start;
+  margin-top: 4px; font-size: 13px; line-height: 1.5;
+}
+.moment-comment-who { flex: 0 0 auto; color: var(--link); }
+.moment-comment-text { flex: 1; min-width: 0; color: var(--text); word-break: break-word; }
+.moment-comment-del {
+  flex: 0 0 auto; width: 22px; height: 22px;
+  color: var(--text-3); font-size: 14px; line-height: 1;
+  background: transparent;
+}
+
+.moment-comment-open { margin-top: 6px; font-size: 12px; color: var(--text-3); }
+.moment-comment-bar {
+  display: flex; gap: 8px; align-items: center;
+  padding: 8px 16px 12px; background: var(--panel);
+  border-bottom: 1px solid var(--line);
+}
+.moment-comment-input {
+  flex: 1; min-width: 0; min-height: 36px; padding: 0 10px;
+  font-size: 14px; color: var(--text);
+  background: var(--panel-2); border: 1px solid var(--line); border-radius: 6px;
+}
+.moment-comment-input:focus-visible { outline: none; border-color: var(--green); }
+.moment-comment-send {
+  flex: 0 0 auto; min-height: 36px; padding: 0 14px;
+  font-size: 14px; color: #fff; background: var(--green); border-radius: 6px;
+}
+.moment-comment-send:disabled { opacity: 0.5; }
+.moment-more { display: flex; justify-content: center; padding: 14px 0 24px; }

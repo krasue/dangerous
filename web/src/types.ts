@@ -265,3 +265,47 @@ export interface UploadResult {
   byte_size?: number;
   deduplicated?: boolean;
 }
+
+// ─────────────────────────────────────────────────────────────
+// v0.10.0 朋友圈（与 server/internal/view/types.go 的 json tag 逐字对齐）
+// ─────────────────────────────────────────────────────────────
+
+/** 点赞：谁、什么时候。user 为 null 表示该账号已注销。 */
+export interface MomentLikeView {
+  user: PublicUser | null;
+  created_at: string;
+}
+
+/** 评论：text 已是服务端「敏感词替换后」的文本。 */
+export interface MomentCommentView {
+  comment_id: string;
+  author: PublicUser | null;
+  text: string;
+  created_at: string;
+  mine: boolean;
+}
+
+/**
+ * 一条朋友圈动态。
+ * images 是 blob_id 列表（不是 URL）—— 取图仍要带 Bearer 走 /images/{blob_id}。
+ * visibility: friends（好友可见）/ private（仅自己）。
+ */
+export interface MomentView {
+  moment_id: string;
+  author: PublicUser | null;
+  text: string;
+  images: string[];
+  visibility: string;
+  likes: MomentLikeView[];
+  comments: MomentCommentView[];
+  liked_by_me: boolean;
+  created_at: string;
+  mine: boolean;
+}
+
+/** GET /moments 响应。 */
+export interface MomentFeed {
+  moments: MomentView[];
+  has_more: boolean;
+  next_cursor: number;
+}

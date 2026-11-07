@@ -62,6 +62,8 @@ type Config struct {
 	// 图片 TTL（天）与上传体积上限（字节）。
 	ImageTTLDays  int
 	MaxImageBytes int
+	// 朋友圈图片 TTL（天）。与聊天图片分开：聊天记录会滚走，朋友圈不该一个月就变灰。
+	MomentImageTTLDays int
 	// 搜索限流：单账号每分钟请求数。
 	SearchRatePerMin int
 	// 额外放行的 WS Origin（逗号分隔的 host 模式）。生产经 nginx 同源访问留空即可；
@@ -102,6 +104,7 @@ func Load() Config {
 		SyncBatchLimit:     envInt("DANGEROUS_SYNC_BATCH_LIMIT", 500, 1, 2000),
 		ImageTTLDays:       envInt("DANGEROUS_IMAGE_TTL_DAYS", 30, 1, 365),
 		MaxImageBytes:      envInt("DANGEROUS_MAX_IMAGE_BYTES", 10<<20, 1<<20, 64<<20),
+		MomentImageTTLDays: envInt("DANGEROUS_MOMENT_IMAGE_TTL_DAYS", 365, 1, 3650),
 		SearchRatePerMin:   envInt("DANGEROUS_SEARCH_RATE_PER_MIN", 30, 1, 600),
 		WsOriginPatterns:   envList("DANGEROUS_WS_ORIGIN_PATTERNS"),
 	}
@@ -128,6 +131,15 @@ func (c Config) WsTicketTTL() time.Duration {
 // ImageTTL 返回图片对象存活期。
 func (c Config) ImageTTL() time.Duration {
 	return time.Duration(c.ImageTTLDays) * 24 * time.Hour
+}
+
+// MomentImageTTL 返回朋友圈图片对象存活期（缺省 365 天）。
+func (c Config) MomentImageTTL() time.Duration {
+	days := c.MomentImageTTLDays
+	if days <= 0 {
+		days = 365
+	}
+	return time.Duration(days) * 24 * time.Hour
 }
 
 // ValidateKeySeparation 落实 §1.2 硬约束 1：消息 KEK 与手机号 KEK 必须分离。

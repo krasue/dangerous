@@ -124,6 +124,17 @@ func NewRouter(app *App) http.Handler {
 	mux.HandleFunc("POST /api/v1/rooms/{id}/avatar", app.withAccount(app.handleUploadRoomAvatar))
 	mux.HandleFunc("GET /api/v1/room-avatars/{object_key}", app.withAccount(app.handleGetRoomAvatar))
 
+	// ── v0.10.0：朋友圈 ──
+	// 时间线：不带 author_id 是自己+好友，带 author_id 是某人主页（可见性在 SQL 层过滤）。
+	mux.HandleFunc("GET /api/v1/moments", app.withAccount(app.handleListMoments))
+	mux.HandleFunc("POST /api/v1/moments", app.withAccount(app.handleCreateMoment))
+	// 图片上传先于 /moments/{id} 注册，避免 {id} 通配吃掉 images 段。
+	mux.HandleFunc("POST /api/v1/moments/images", app.withAccount(app.handleUploadMomentImage))
+	mux.HandleFunc("DELETE /api/v1/moments/{id}", app.withAccount(app.handleDeleteMoment))
+	mux.HandleFunc("POST /api/v1/moments/{id}/like", app.withAccount(app.handleToggleMomentLike))
+	mux.HandleFunc("POST /api/v1/moments/{id}/comments", app.withAccount(app.handleAddMomentComment))
+	mux.HandleFunc("DELETE /api/v1/moments/{id}/comments/{comment_id}", app.withAccount(app.handleDeleteMomentComment))
+
 	// ── T02/B8：头像 / 图片（multipart，绕开 decodeJSON 1 MiB）──
 	mux.HandleFunc("POST /api/v1/me/avatar", app.withAccount(app.handleUploadAvatar))
 	mux.HandleFunc("GET /api/v1/avatars/{object_key}", app.withAccount(app.handleGetAvatar))

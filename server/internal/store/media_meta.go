@@ -166,6 +166,7 @@ func (s *Store) ProbeImageBlobBySHA256(ctx context.Context, hash []byte, ownerID
 // CanAccessImageBlob 判定账号是否有权下载该 blob：
 //   - 私聊：sender 或 peer；
 //   - 房间：left_at IS NULL 的房间成员；
+//   - 朋友圈（v0.10.0）：动态作者本人，或「好友可见」动态的作者的好友；
 //   - owner 本人始终可见。
 //
 // 返回 (allowed, conversationType, error)。会话成员校验全部参数化，不泄露存在性。
@@ -188,6 +189,15 @@ func (s *Store) CanAccessImageBlob(ctx context.Context, blobID string, accountID
 			            SELECT 1 FROM room_members rm
 			             WHERE rm.room_id = m.room_id AND rm.account_id = $2
 			               AND rm.left_at IS NULL)) )
+		) OR EXISTS (
+			SELECT 1 FROM moment_images mi
+			  JOIN moments mo ON mo.moment_id = mi.moment_id
+			 WHERE mi.blob_id = $1 AND mo.deleted_at IS NULL
+			   AND ( mo.author_id = $2
+			         OR ( mo.visibility = 'friends'
+			              AND EXISTS (SELECT 1 FROM friendships f
+			                           WHERE f.owner_id = $2 AND f.friend_id = mo.author_id
+			                             AND f.status = 'active') ) )
 		)`, blobID, accountID).Scan(&ok)
 	if err != nil {
 		return false, fmt.Errorf("check image access: %w", err)

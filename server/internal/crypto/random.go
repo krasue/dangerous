@@ -88,3 +88,23 @@ func NewObjectKey(prefix string) (string, error) {
 	}
 	return prefix + suffix, nil
 }
+
+// NewMomentID 生成朋友圈动态的对外 ID："mom_" + unixMilli(hex 12) + 8B 随机 hex。
+// 不用自增主键对外暴露，避免被人顺着 ID 遍历别人的时间线。
+func NewMomentID() (string, error) {
+	suffix, err := RandomHex(8)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("mom_%012x%s", time.Now().UnixMilli(), suffix), nil
+}
+
+// NewCommentID 生成朋友圈评论的对外 ID："cmt_" + unixMilli(hex 12) + 8B 随机 hex。
+// 它同时是评论密文的 AAD 绑定锚（见 crypto.MomentCommentAAD）。
+func NewCommentID() (string, error) {
+	suffix, err := RandomHex(8)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("cmt_%012x%s", time.Now().UnixMilli(), suffix), nil
+}

@@ -2,6 +2,56 @@
 
 > 格式：每个发布版本一节，倒序。版本号真源在 `VERSION`；打 tag 前必须先更新本文件。
 
+## v0.10.0 — 2026-11-08
+
+**性质：新功能「朋友圈」——好友之间可以互相看动态。** 用户在「微信 / 通讯录 / 发现 / 我」四 Tab 的骨架上补上社交内容层：发文字、发九宫格图片、点赞、评论，好友可见（可选择仅自己可见）。
+
+> 设计前提：朋友圈是「好友关系」第一次被拿来当内容可见性的判据。好友表 `friendships` 是 owner→friend 的双向两行，`status='active'` 才算好友；解除好友只是把 status 改成 dissolved，所以可见性判定必须同时校验 status，否则「删过的好友还能继续刷我的朋友圈」。
+
+### 1. 数据层（迁移 0010）
+
+- 新增四张表：`moments`（动态）、`moment_images`（图片引用，position 决定九宫格顺序）、`moment_likes`（点赞，主键去重）、`moment_comments`（评论）。
+- 正文与评论只存密文 `content_cipher`（`[ver][nonce][GCM]`），复用 messages 的 `MessageCipher` / `key_version`，落库前先做敏感词替换 —— DB dump 搜不到明文，与聊天记录同一条隐私口径。
+- AAD 命名空间独立：正文绑 `moment:<moment_id>`，评论绑 `comment:<comment_id>`。复用同一把 KEK 的代价是密文可能被搬记录，AAD 是唯一防线，所以评论绑到自己的 ID 而不是动态 ID（同一动态下的两条评论也不能互换）。
+- 可见范围只有两档 `friends` / `private`，用 CHECK 约束钉死。不做分组可见：好友关系只有「是 / 不是」，多一档就多一套越权边界。
+- `moment_images` **不加**外键指向 `image_blobs`：blob 有独立 TTL，过期清理不该连带把动态的图片引用删掉（与 `messages.blob_id` 的处理一致）。
+- 对外 ID 用 `mom_<毫秒><随机>` / `cmt_<毫秒><随机>`，不用自增主键，避免被顺着 ID 遍历别人的时间线。
+
+### 2. 服务端
+
+- 新增 `store/moments.go`：发布（事务内写动态 + 图片）、时间线、点赞切换、评论增删、软删、好友可见性判定、好友 ID 拉取。
+- 时间线的可见性写在 SQL 的 WHERE 里，不是查出来再在 Go 里过滤：
+  ```sql
+  AND ( m.author_id = $1
+        OR ( m.visibility = 'friends'
+             AND EXISTS (SELECT 1 FROM friendships f
+                          WHERE f.owner_id = $1 AND f.friend_id = m.author_id
+                            AND f.status = 'active') ) )
+  ```
+  这样 `private` 动态在数据库层面就进不了别人的结果集，不存在「过滤漏一处就泄露」的窗口。
+- 点赞用单条 CTE 完成「有则删、无则插」，避免读改写竞态：连点两下不会插出两行，也不会出现负赞。
+- 新增 `httpapi/moments.go` + 7 条路由：`GET/POST /moments`、`POST /moments/images`、`DELETE /moments/{id}`、`POST /moments/{id}/like`、`POST /moments/{id}/comments`、`DELETE /moments/{id}/comments/{comment_id}`。
+- 权限矩阵：发布/评论/传图受**全局禁言**约束（房间里被禁言不影响朋友圈，只有全局禁言才拦）；删动态限作者本人或站点管理员；删评论限「评论作者 / 动态作者 / 站点管理员」三档 —— 我发的内容下面别人的评论，我有权清理。
+- 图片上传走与聊天图片完全相同的加密管线（`MessageCipher` + `ImageAAD`），只是归属键改用 `m:<author_id>` 占位，磁盘路径分到 `images/moments/<YYYY>/<MM>/`，便于单独估算占用。
+- 朋友圈图片 TTL 独立：`DANGEROUS_MOMENT_IMAGE_TTL_DAYS` 默认 **365 天**（聊天图片仍是 30 天）。聊天记录会滚走，朋友圈不该一个月就变灰。
+- 只能引用**自己上传**且未过期的 blob（`blob.OwnerID == 我`），否则等于开了一个「任意图读取」的口子。
+- 图片下载鉴权 `CanAccessImageBlob` 补朋友圈分支：动态作者本人，或「好友可见」动态的作者的好友，且动态未软删。不补这条，好友点开图就是 403。
+- 发布 / 点赞 / 评论给相关人推 WS notice（`moment_new` / `moment_like` / `moment_comment`），离线不补推 —— 朋友圈没有「未读」语义，进页面拉一次就是最新的。
+
+### 3. 前端
+
+- 发现页新增「朋友圈」入口，好友发新动态时显示红点（只表示「有新内容」，不显示数字；进页面即清零）。
+- 新增 `pages/sub/MomentsPage.tsx`：发布器（正文 2000 字 + 最多 9 图 + 可见范围）、时间线（20 条一页，游标翻页）、点赞（乐观更新）、评论（行内输入）、删除（确认弹窗）、点作者进资料页、点图片进大图页。
+- 图片先本地压缩（复用 `CHAT_IMAGE_OPTIONS`：长边 1600 / ≤900KB）→ 立刻本地预览 + 上行百分比 → 传完拿 `blob_id` → 随正文一起发布。传失败的缩略图可原地重试，不必重选。
+- 九宫格用 `padding-top: 100%` 占位而不是 `aspect-ratio`：后者要 Safari 15 / Chrome 88，老内核上会塌成 0 高。1 张大图、2/4 张两列、其余三列。
+- 兼容性继续守 v0.9.4 的约束：不碰 `crypto.randomUUID` / `Array.prototype.at` / `structuredClone` / `Object.hasOwn` / `replaceAll`，新增样式里的 `inset: 0` 一律带四边回退（`browser_compat_test.go` 会扫）。
+
+### 4. 测试
+
+- `crypto/moment_test.go`：AAD 前缀与消息/图片命名空间不冲突；换 `moment_id` 无法解密；同一动态下两条评论的 AAD 不同；`mom_` / `cmt_` ID 形状与唯一性。
+- `httpapi/moments_test.go`：7 条路由全部注册且都走 `withAccount`；迁移里有四张表、CHECK 约束、密文列，且**没有**明文字段、没有指向 `image_blobs` 的外键；时间线 SQL 含可见性与好友 status 过滤；`WITH del AS` 的点赞切换；handler 先 Replace 再 Seal、只认自己的 blob；图片鉴权含 `moment_images` 分支；前端发现页入口 / 页面文件 / 类型声明 / 主布局挂载齐全。
+- `go test -count=1 ./...` 全绿；`tsc --noEmit && vite build` 通过（124 modules，JS 328KB / gzip 102KB）。
+
 ## v0.9.4 — 2026-11-08
 
 **性质：手机浏览器兼容性修复（发送功能全挂）。** 用户反馈：某手机浏览器能输入，但「按发送没反应，发图片也发不出去」，控制台报 `crypto.randomUUID is not a function`。

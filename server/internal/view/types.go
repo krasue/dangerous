@@ -82,6 +82,9 @@ type RoomView struct {
 	MaxMembers  int         `json:"max_members"`
 	MemberCount int         `json:"member_count"`
 	CreatedAt   string      `json:"created_at"`
+	// v0.9.0 群资料：群头像对象键（空串=没设）与群说明。
+	AvatarObject string `json:"avatar_object"`
+	Description  string `json:"description"`
 }
 
 // RoomMemberView 是房间成员项。

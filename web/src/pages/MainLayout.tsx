@@ -25,6 +25,7 @@ import SensitiveWordsPage from './sub/admin/SensitiveWordsPage';
 import AuditLogPage from './sub/admin/AuditLogPage';
 import RealtimeProvider, { useRealtime } from '../realtime';
 import { useWideLayout } from '../useViewport';
+import { PullToRefresh } from '../components/PullToRefresh';
 import type { SubPageKey, SubPageStackItem, SubNav } from './SubPage';
 import { SubNavContext } from './SubPage';
 
@@ -85,10 +86,17 @@ function AddFriendIcon() {
   );
 }
 
-function NavItem({ active, onClick, label, icon }: { active: boolean; onClick: () => void; label: string; icon: ReactNode }) {
+function NavItem({ active, onClick, label, icon, badge }: { active: boolean; onClick: () => void; label: string; icon: ReactNode; badge?: number }) {
   return (
     <button type="button" className={`nav-item ${active ? 'active' : ''}`} onClick={onClick}>
-      <span className="tab-icon">{icon}</span>
+      <span className="tab-icon">
+        {icon}
+        {badge != null && badge > 0 && (
+          <span className="tab-badge" aria-label={`${badge} 条待处理`}>
+            {badge > 99 ? '99+' : badge}
+          </span>
+        )}
+      </span>
       <span>{label}</span>
     </button>
   );
@@ -145,6 +153,8 @@ function MainShell() {
   const [stack, setStack] = useState<SubPageStackItem[]>([]);
   const [toast] = useState('');
   const [menuOpen, setMenuOpen] = useState(false);
+  // 通讯录页自己拉数据（好友 / 邀请），下拉刷新靠这个计数戳它重新拉一次。
+  const [contactsTick, setContactsTick] = useState(0);
 
   function switchTab(key: TabKey) {
     setTab(key);
@@ -164,10 +174,11 @@ function MainShell() {
   const current = stack.at(-1) ?? null;
   const nav: SubNav = { push: pushSub, pop: popSub, current };
 
+  // 「+」菜单：只保留真正不同的两件事。此前「发起群聊」和「建房」两个入口指向同一页面，
+  // 用户点哪个都一样，是纯粹的重复项（2026-11-07 用户反馈「建房要改成聊天群」）。
   const plusMenu = [
     { label: '发起群聊', fn: () => pushSub('rooms') },
     { label: '添加朋友', fn: () => pushSub('search_user') },
-    { label: '建房', fn: () => pushSub('rooms') },
   ];
 
   const shownToast = toast || rt.notice;
@@ -192,6 +203,15 @@ function MainShell() {
 
   const currentTabLabel = TABS.find((t) => t.key === tab)!.label;
   const wide = useWideLayout();
+
+  // Tab 角标：微信=未读总数，通讯录=好友申请+群邀请，发现=群邀请。
+  // 「我」不放角标——那里没有需要处理的待办。
+  const badgeFor = (key: TabKey): number | undefined => {
+    if (key === 'chats') return rt.unreadTotal;
+    if (key === 'contacts') return rt.pendingFriendRequests + rt.pendingRoomInvites;
+    if (key === 'discover') return rt.pendingRoomInvites;
+    return undefined;
+  };
 
   // 列表区（顶部导航栏 + 可滚动内容）。手机单栏时它就是整页；宽屏时它落在左侧 .pane-list。
   const listPane = (
@@ -224,10 +244,23 @@ function MainShell() {
 
       <div className="content">
         <div className="content-inner">
-          {tab === 'chats' && <ChatsTab />}
-          {tab === 'contacts' && <ContactsTab />}
-          {tab === 'discover' && <DiscoverTab />}
-          {tab === 'me' && <MeTab onOpen={pushSub} />}
+          <PullToRefresh
+            onRefresh={
+              tab === 'chats'
+                ? () => rt.refreshConversations()
+                : tab === 'contacts'
+                  ? () => {
+                      void rt.refreshPending();
+                      setContactsTick((n) => n + 1);
+                    }
+                  : undefined
+            }
+          >
+            {tab === 'chats' && <ChatsTab />}
+            {tab === 'contacts' && <ContactsTab refreshTick={contactsTick} />}
+            {tab === 'discover' && <DiscoverTab />}
+            {tab === 'me' && <MeTab onOpen={pushSub} />}
+          </PullToRefresh>
         </div>
       </div>
     </>
@@ -239,7 +272,7 @@ function MainShell() {
         {(!current || wide) && (
           <aside className="side-nav">
             {TABS.map((t) => (
-              <NavItem key={t.key} active={tab === t.key} label={t.label} icon={<TabIcon name={t.key} />} onClick={() => switchTab(t.key)} />
+              <NavItem key={t.key} active={tab === t.key} label={t.label} icon={<TabIcon name={t.key} />} badge={badgeFor(t.key)} onClick={() => switchTab(t.key)} />
             ))}
           </aside>
         )}
@@ -262,7 +295,7 @@ function MainShell() {
         {!current && !wide && (
           <nav className="tab-bar">
             {TABS.map((t) => (
-              <NavItem key={t.key} active={tab === t.key} label={t.label} icon={<TabIcon name={t.key} />} onClick={() => switchTab(t.key)} />
+              <NavItem key={t.key} active={tab === t.key} label={t.label} icon={<TabIcon name={t.key} />} badge={badgeFor(t.key)} onClick={() => switchTab(t.key)} />
             ))}
           </nav>
         )}

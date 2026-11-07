@@ -21,18 +21,21 @@ var (
 	ErrForbidden         = errors.New("forbidden")
 )
 
-const defaultMaxMembers = 200
+// defaultMaxMembers 是新建群的默认容量（v0.9.0 由 200 提到 2000，对齐微信大群）。
+const defaultMaxMembers = 2000
 
 // RoomRow 是 rooms 表一行。
 type RoomRow struct {
-	ID          int64
-	Name        string
-	OwnerID     *int64
-	Status      string
-	MaxMembers  int
-	MemberCount int
-	CreatedAt   time.Time
-	DissolvedAt *time.Time
+	ID           int64
+	Name         string
+	Description  string
+	AvatarObject string // 群头像对象键（rooms/<id>/<key>.jpg），空串表示没设
+	OwnerID      *int64
+	Status       string
+	MaxMembers   int
+	MemberCount  int
+	CreatedAt    time.Time
+	DissolvedAt  *time.Time
 }
 
 // RoomMemberRow 是房间成员一行（含公开账号）。
@@ -72,9 +75,10 @@ func (s *Store) CreateRoom(ctx context.Context, ownerID int64, name string, maxM
 	err = tx.QueryRow(ctx, `
 		INSERT INTO rooms (name, owner_id, status, max_members)
 		VALUES ($1,$2,'active',$3)
-		RETURNING id, name, owner_id, status, max_members, created_at, dissolved_at`,
+		RETURNING id, name, description, avatar_object, owner_id, status, max_members, created_at, dissolved_at`,
 		name, ownerID, maxMembers,
-	).Scan(&r.ID, &r.Name, &r.OwnerID, &r.Status, &r.MaxMembers, &r.CreatedAt, &r.DissolvedAt)
+	).Scan(&r.ID, &r.Name, &r.Description, &r.AvatarObject, &r.OwnerID, &r.Status,
+		&r.MaxMembers, &r.CreatedAt, &r.DissolvedAt)
 	if err != nil {
 		return r, err
 	}
@@ -97,11 +101,11 @@ func (s *Store) GetRoom(ctx context.Context, roomID int64) (RoomRow, error) {
 		return r, ErrRoomNotFound
 	}
 	err := s.pool.QueryRow(ctx, `
-		SELECT r.id, r.name, r.owner_id, r.status, r.max_members,
+		SELECT r.id, r.name, r.description, r.avatar_object, r.owner_id, r.status, r.max_members,
 		       (SELECT count(*) FROM room_members rm WHERE rm.room_id = r.id AND rm.left_at IS NULL),
 		       r.created_at, r.dissolved_at
 		  FROM rooms r WHERE r.id = $1`, roomID,
-	).Scan(&r.ID, &r.Name, &r.OwnerID, &r.Status, &r.MaxMembers,
+	).Scan(&r.ID, &r.Name, &r.Description, &r.AvatarObject, &r.OwnerID, &r.Status, &r.MaxMembers,
 		&r.MemberCount, &r.CreatedAt, &r.DissolvedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return r, ErrRoomNotFound
@@ -116,7 +120,7 @@ func (s *Store) ListRooms(ctx context.Context, accountID int64) ([]RoomRow, erro
 		return out, nil
 	}
 	rows, err := s.pool.Query(ctx, `
-		SELECT r.id, r.name, r.owner_id, r.status, r.max_members,
+		SELECT r.id, r.name, r.description, r.avatar_object, r.owner_id, r.status, r.max_members,
 		       (SELECT count(*) FROM room_members rm WHERE rm.room_id = r.id AND rm.left_at IS NULL),
 		       r.created_at, r.dissolved_at
 		  FROM rooms r
@@ -129,8 +133,8 @@ func (s *Store) ListRooms(ctx context.Context, accountID int64) ([]RoomRow, erro
 	defer rows.Close()
 	for rows.Next() {
 		var r RoomRow
-		if err := rows.Scan(&r.ID, &r.Name, &r.OwnerID, &r.Status, &r.MaxMembers,
-			&r.MemberCount, &r.CreatedAt, &r.DissolvedAt); err != nil {
+		if err := rows.Scan(&r.ID, &r.Name, &r.Description, &r.AvatarObject, &r.OwnerID, &r.Status,
+			&r.MaxMembers, &r.MemberCount, &r.CreatedAt, &r.DissolvedAt); err != nil {
 			return nil, fmt.Errorf("scan room: %w", err)
 		}
 		out = append(out, r)
@@ -533,6 +537,55 @@ func (s *Store) RenameRoom(ctx context.Context, roomID int64, name string) error
 	tag, err := s.pool.Exec(ctx, `
 		UPDATE rooms SET name=$2
 		 WHERE id=$1 AND status='active' AND char_length($2) BETWEEN 1 AND 32`, roomID, name)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrRoomNotFound
+	}
+	return nil
+}
+
+// RoomProfilePatch 是群资料增量修改：nil 表示「这一项不改」。
+// 用指针而不是空串判断，是为了让「把群说明清空」和「根本不传群说明」区分开。
+type RoomProfilePatch struct {
+	Name        *string
+	Description *string
+}
+
+// UpdateRoomProfile 修改群名 / 群说明（owner 或站点管理员，鉴权在接口层）。
+// 只更新 patch 里显式给出的字段，未给出的原样保留。
+func (s *Store) UpdateRoomProfile(ctx context.Context, roomID int64, p RoomProfilePatch) (RoomRow, error) {
+	var r RoomRow
+	if s == nil || s.pool == nil {
+		return r, ErrRoomNotFound
+	}
+	if p.Name == nil && p.Description == nil {
+		return s.GetRoom(ctx, roomID)
+	}
+	// COALESCE + 参数绑定：不改的字段传 NULL，SQL 里回落原值（不做字符串拼 SQL）。
+	tag, err := s.pool.Exec(ctx, `
+		UPDATE rooms SET
+			name        = COALESCE($2, name),
+			description = COALESCE($3, description)
+		 WHERE id=$1 AND status='active'`, roomID, p.Name, p.Description)
+	if err != nil {
+		return r, err
+	}
+	if tag.RowsAffected() == 0 {
+		return r, ErrRoomNotFound
+	}
+	return s.GetRoom(ctx, roomID)
+}
+
+// SetRoomAvatarObject 记录群头像对象键（传空串表示清除）。
+// 对象本身由接口层写入对象存储，这里只管 rooms.avatar_object 这一列。
+func (s *Store) SetRoomAvatarObject(ctx context.Context, roomID int64, objectKey string) error {
+	if s == nil || s.pool == nil {
+		return ErrRoomNotFound
+	}
+	tag, err := s.pool.Exec(ctx, `
+		UPDATE rooms SET avatar_object=$2 WHERE id=$1 AND status='active'`, roomID, objectKey)
 	if err != nil {
 		return err
 	}

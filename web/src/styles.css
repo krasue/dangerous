@@ -238,11 +238,34 @@ input:focus-visible, select:focus-visible {
 /* ── 内容区 ──────────────────────────────────────────── */
 .content {
   flex: 1; min-height: 0; overflow-y: auto;
-  overscroll-behavior: contain;
+  /* v0.9.0：下拉回弹改由 PullToRefresh 自己接管（含安卓 Chrome），
+     必须关掉浏览器原生 overscroll，否则会和自绘位移叠成「双倍下拉」。 */
+  overscroll-behavior-y: none;
   -webkit-overflow-scrolling: touch;
   scrollbar-gutter: stable;
 }
 .content-inner { min-height: 100%; }
+
+/* ── 下拉回弹 / 下拉刷新 ─────────────────────────────── */
+.ptr { min-height: 100%; }
+/* 指示条在正常流里：高度随下拉增长，把内容「顶」下去；同时 body 再做一次
+   translate3d，让松手回弹能走 CSS 过渡（高度过渡会有 layout 抖动）。 */
+.ptr-indicator {
+  display: flex; align-items: center; justify-content: center; gap: 6px;
+  height: 0; overflow: hidden;
+  color: var(--text-3); font-size: 12px;
+  transition: opacity 120ms ease;
+}
+.ptr-indicator[data-state='ready'] { color: var(--green); }
+.ptr-arrow { display: inline-flex; transition: transform 160ms ease; }
+.ptr-indicator[data-state='ready'] .ptr-arrow { transform: rotate(180deg); }
+.ptr-indicator[data-state='refreshing'] .ptr-arrow { animation: ptrSpin 900ms linear infinite; }
+@keyframes ptrSpin { to { transform: rotate(360deg); } }
+
+.ptr-body { will-change: transform; }
+/* 松手后由这个 transition 负责弹回；跟手阶段不加过渡，否则会「拖不动」。 */
+.ptr-body:not(.ptr-body--pulling) { transition: transform 260ms cubic-bezier(0.22, 0.61, 0.36, 1); }
+.ptr-body--pulling { transition: none; }
 
 /* ── 底部 Tab 栏 ─────────────────────────────────────── */
 .tab-bar {
@@ -299,6 +322,22 @@ input:focus-visible, select:focus-visible {
   background: var(--red); color: #ffffff;
   font-size: 11px; line-height: 18px; text-align: center;
 }
+
+/* Tab 图标上的红点（微信 / 通讯录 / 发现 三个 Tab 共用）。
+   绝对定位在图标右上角，不挤压图标本身与文字标签。 */
+.tab-icon { position: relative; display: inline-flex; }
+.tab-badge {
+  position: absolute; top: -3px; left: 55%;
+  min-width: 16px; height: 16px; padding: 0 4px;
+  border-radius: 8px;
+  background: var(--red); color: #ffffff;
+  font-size: 10px; line-height: 16px; text-align: center;
+  box-shadow: 0 0 0 2px var(--nav-bg);
+  pointer-events: none;
+}
+.side-nav .tab-badge { box-shadow: 0 0 0 2px var(--panel); }
+/* 单点提示（待处理但数量为 0 / 不计数）用纯圆点 */
+.tab-badge--dot { min-width: 9px; width: 9px; height: 9px; padding: 0; border-radius: 50%; top: 0; }
 
 /* ── 分组标题（通讯录字母） ──────────────────────────── */
 .group-label {
@@ -754,12 +793,44 @@ select.profile-input { text-align-last: right; }
 .profile-card-uname { font-size: 13px; color: var(--text-2); }
 .profile-card-alias { font-size: 13px; color: var(--text-2); margin-top: 2px; }
 
-/* ── 聊天室 ─────────────────────────────────────────── */
+/* ── 聊天群 ─────────────────────────────────────────── */
 .room-avatar { background: var(--green); color: #fff; }
 .room-summary { padding: 18px 16px; background: var(--panel); text-align: center; }
 .room-summary-name { font-size: 18px; font-weight: 600; color: var(--text); }
 .room-summary-meta { margin-top: 4px; font-size: 13px; color: var(--text-2); }
 .tag { flex: 0 0 auto; padding: 1px 8px; font-size: 11px; border-radius: 10px; background: var(--green); color: #fff; }
+
+/* 群资料头（v0.9.0）：头像可点换 + 群名 + 人数 */
+.room-hero {
+  display: flex; align-items: center; gap: 14px;
+  padding: 18px 16px; background: var(--panel);
+}
+.room-hero-avatar {
+  position: relative; flex: 0 0 auto; width: 64px; height: 64px;
+  border-radius: 8px; overflow: hidden;
+}
+.room-hero-avatar:disabled { cursor: default; }
+.room-hero-avatar-tip {
+  position: absolute; right: 0; bottom: 0;
+  padding: 1px 6px; border-radius: 6px 0 0 0;
+  background: rgba(0, 0, 0, 0.55); color: #fff; font-size: 11px;
+}
+.room-hero-body { min-width: 0; }
+.room-hero-name { font-size: 18px; font-weight: 600; color: var(--text); word-break: break-word; }
+.room-hero-meta { margin-top: 4px; font-size: 13px; color: var(--text-2); }
+
+/* 群说明卡片 */
+.room-desc {
+  display: flex; align-items: flex-start; gap: 10px;
+  margin: 0 0 8px; padding: 12px 16px;
+  background: var(--panel);
+}
+.room-desc-text { flex: 1; min-width: 0; font-size: 14px; line-height: 1.55; color: var(--text); white-space: pre-wrap; word-break: break-word; }
+.room-desc-text--empty { color: var(--text-3); }
+
+/* 邀请多选：选中项高亮 + 右侧勾 */
+.dialog-user--picked { background: var(--panel-2); }
+.dialog-pick { margin-left: auto; color: var(--green); font-size: 15px; }
 
 /* ── 文本域（验证消息 / 预览） ──────────────────────── */
 .note-area {

@@ -14,6 +14,8 @@ export interface AvatarProps {
   name: string;
   size?: number;
   className?: string;
+  /** 头像归属：user=个人头像（/avatars），room=群头像（/room-avatars）。v0.9.0 起支持群头像。 */
+  scope?: 'user' | 'room';
 }
 
 /** objectURL 缓存上限：超出一律按插入顺序淘汰最旧一条。 */
@@ -50,19 +52,22 @@ function delay(ms: number): Promise<void> {
  * 加载头像并返回 objectURL。
  * 命中 urlCache 直接返回；命中 inflight 复用同一 Promise；否则发起请求（失败重试 2 次）。
  */
-function loadAvatar(objectKey: string): Promise<string> {
-  const cached = urlCache.get(objectKey);
+function loadAvatar(objectKey: string, scope: 'user' | 'room'): Promise<string> {
+  const cacheKey = `${scope}:${objectKey}`;
+  const cached = urlCache.get(cacheKey);
   if (cached) return Promise.resolve(cached);
-  const pending = inflight.get(objectKey);
+  const pending = inflight.get(cacheKey);
   if (pending) return pending;
+
+  const url = scope === 'room' ? `/room-avatars/${objectKey}` : `/avatars/${objectKey}`;
 
   const task = (async (): Promise<string> => {
     let lastError: unknown = new Error('头像加载失败');
     for (let attempt = 0; attempt <= RETRY_DELAYS_MS.length; attempt += 1) {
       try {
-        const blob = await apiBlob(`/avatars/${objectKey}`);
+        const blob = await apiBlob(url);
         const objectUrl = URL.createObjectURL(blob);
-        urlCache.set(objectKey, objectUrl);
+        urlCache.set(cacheKey, objectUrl);
         evictOverflow();
         return objectUrl;
       } catch (err) {
@@ -74,17 +79,18 @@ function loadAvatar(objectKey: string): Promise<string> {
     }
     throw lastError;
   })().finally(() => {
-    inflight.delete(objectKey);
+    inflight.delete(cacheKey);
   });
 
-  inflight.set(objectKey, task);
+  inflight.set(cacheKey, task);
   return task;
 }
 
-export function Avatar({ objectKey, name, size, className }: AvatarProps) {
+export function Avatar({ objectKey, name, size, className, scope = 'user' }: AvatarProps) {
+  const cacheKey = objectKey ? `${scope}:${objectKey}` : '';
   // 首帧若缓存已命中则同步置入，避免每次挂载都先闪一下首字母。
   const [url, setUrl] = useState<string | null>(() =>
-    objectKey ? (urlCache.get(objectKey) ?? null) : null,
+    cacheKey ? (urlCache.get(cacheKey) ?? null) : null,
   );
   const imgRef = useRef<HTMLImageElement | null>(null);
 
@@ -93,14 +99,14 @@ export function Avatar({ objectKey, name, size, className }: AvatarProps) {
       setUrl(null);
       return;
     }
-    const cached = urlCache.get(objectKey);
+    const cached = urlCache.get(cacheKey);
     if (cached) {
       setUrl(cached);
       return;
     }
     let alive = true;
     setUrl(null);
-    loadAvatar(objectKey)
+    loadAvatar(objectKey, scope)
       .then((objectUrl) => {
         if (alive) setUrl(objectUrl);
       })
@@ -110,7 +116,7 @@ export function Avatar({ objectKey, name, size, className }: AvatarProps) {
     return () => {
       alive = false;
     };
-  }, [objectKey]);
+  }, [objectKey, scope, cacheKey]);
 
   // 命中缓存时 <img> 可能在下一次 effect 前就已 complete，这里补一次 data-loaded 触发淡入。
   useEffect(() => {

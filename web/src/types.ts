@@ -168,6 +168,10 @@ export interface RoomView {
   max_members: number;
   member_count: number;
   created_at: string;
+  /** 群头像对象键（空串=未设置）。v0.9.0 起由群主上传。 */
+  avatar_object: string;
+  /** 群说明（≤200 字）。 */
+  description: string;
 }
 
 /** 房间成员项。 */

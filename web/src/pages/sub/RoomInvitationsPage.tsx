@@ -1,4 +1,4 @@
-// 聊天室邀请收件箱（v0.9.0，E-NEW-1）。
+// 聊天群邀请收件箱（v0.9.0，E-NEW-1）。
 //
 // 为什么必须有这一页：后端 /room-invitations 的 GET / accept / reject 三条路由早已齐全，
 // 但前端此前零调用 —— 被邀请人只看到一条 2.6 秒的 toast，永远无法同意，
@@ -68,9 +68,10 @@ export default function RoomInvitationsPage() {
       if (inv.room) rt.upsertRoomConversation(inv.room);
       await rt.refreshConversations();
       await load();
+      void rt.refreshPending();
     } catch (err) {
       const code = err instanceof Error ? (err as { code?: string }).code : undefined;
-      if (code === 'room_full') setError('聊天室已满，暂时无法加入');
+      if (code === 'room_full') setError('聊天群已满，暂时无法加入');
       else if (code === 'invite_expired') setError('邀请已过期，请联系邀请人重新邀请');
       else setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -84,6 +85,7 @@ export default function RoomInvitationsPage() {
     try {
       await api<{ status: string }>(`/room-invitations/${inv.id}/reject`, { method: 'POST' });
       await load();
+      void rt.refreshPending();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -95,7 +97,7 @@ export default function RoomInvitationsPage() {
   const handled = (items ?? []).filter((i) => i.status !== 'pending');
 
   function renderItem(inv: RoomInvitationView) {
-    const roomName = inv.room?.name ?? '聊天室';
+    const roomName = inv.room?.name ?? '聊天群';
     const inviterName = inv.inviter?.nickname || inv.inviter?.username || '有人';
     const isPending = inv.status === 'pending';
     return (
@@ -151,7 +153,7 @@ export default function RoomInvitationsPage() {
   }
 
   return (
-    <SubPage title="聊天室邀请" onBack={nav.pop}>
+    <SubPage title="聊天群邀请" onBack={nav.pop}>
       {error && <div className="banner sub-banner" data-kind="error">{error}</div>}
 
       {items === null ? (
@@ -159,7 +161,7 @@ export default function RoomInvitationsPage() {
       ) : items.length === 0 ? (
         <div className="empty">
           <div className="big">暂无邀请</div>
-          <div>被邀请加入聊天室时，邀请会出现在这里</div>
+          <div>被邀请加入聊天群时，邀请会出现在这里</div>
         </div>
       ) : (
         <>

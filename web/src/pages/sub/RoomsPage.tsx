@@ -1,10 +1,11 @@
-// 聊天室列表页：GET /rooms 列表 + 创建聊天室（POST /rooms，含敏感词校验）。
+// 聊天群列表页：GET /rooms 列表 + 创建聊天群（POST /rooms，含敏感词校验）。
 import { useEffect, useState } from 'react';
 import { api } from '../../api';
 import { useSubNav } from '../SubPage';
 import { useRealtime } from '../../realtime';
 import SubPage from '../SubPage';
 import { ConfirmDialog } from '../../components/ConfirmDialog';
+import { Avatar } from '../../components/Avatar';
 import type { RoomView } from '../../types';
 
 export default function RoomsPage() {
@@ -52,11 +53,11 @@ export default function RoomsPage() {
 
   return (
     <SubPage
-      title="聊天室"
+      title="聊天群"
       onBack={nav.pop}
       right={
         <button type="button" className="sub-action" onClick={() => setCreating(true)}>
-          建房
+          新建群聊
         </button>
       }
     >
@@ -66,25 +67,24 @@ export default function RoomsPage() {
         <div className="empty">加载中…</div>
       ) : rooms.length === 0 ? (
         <div className="empty">
-          <div className="big">还没有聊天室</div>
-          <div>点击右上角「建房」创建临时聊天室</div>
+          <div className="big">还没有聊天群</div>
+          <div>点击右上角「新建群聊」创建一个聊天群，最多 2000 人</div>
         </div>
       ) : (
         <div className="list">
           {rooms.map((r) => (
             <div className="cell" key={r.id} onClick={() => nav.push('room_detail', { room_id: String(r.id) })}>
-              <span className="avatar room-avatar" aria-hidden="true">
-                <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
-                  <path d="M4 11l8-7 8 7" />
-                  <path d="M6 9.5V20h12V9.5" />
-                </svg>
-              </span>
+              <Avatar objectKey={r.avatar_object || null} name={r.name} scope="room" />
               <div className="body">
                 <div className="row1">
                   <span className="name">{r.name}</span>
                   <span className="time">{r.member_count}/{r.max_members}</span>
                 </div>
-                {r.status !== 'active' && <div className="row2"><span className="preview">已{r.status === 'dissolved' ? '解散' : r.status}</span></div>}
+                <div className="row2">
+                  <span className="preview">
+                    {r.description || (r.status !== 'active' ? `已${r.status === 'dissolved' ? '解散' : r.status}` : `${r.member_count} 人`)}
+                  </span>
+                </div>
               </div>
             </div>
           ))}
@@ -93,7 +93,7 @@ export default function RoomsPage() {
 
       <ConfirmDialog
         open={creating}
-        title="创建聊天室"
+        title="创建聊天群"
         confirmText="创建"
         onConfirm={() => void createRoom()}
         onCancel={() => { setCreating(false); setName(''); }}

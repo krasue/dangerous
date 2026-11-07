@@ -1,8 +1,10 @@
-// 发现页：建房（创建临时聊天室）。扫一扫不在本轮范围，已移除（不留死按钮 / 假 toast）。
+// 发现页：聊天群入口。扫一扫不在本轮范围，已移除（不留死按钮 / 假 toast）。
 import { useSubNav } from '../SubPage';
+import { useRealtime } from '../../realtime';
 
 export default function DiscoverTab() {
   const nav = useSubNav();
+  const rt = useRealtime();
   return (
     <div className="menu">
       <button type="button" className="menu-row" onClick={() => nav.push('rooms')}>
@@ -12,7 +14,10 @@ export default function DiscoverTab() {
             <path d="M6 9.5V20h12V9.5" />
           </svg>
         </span>
-        <span className="label">建房</span>
+        <span className="label">聊天群</span>
+        {rt.pendingRoomInvites > 0 && (
+          <span className="badge">{rt.pendingRoomInvites > 99 ? '99+' : String(rt.pendingRoomInvites)}</span>
+        )}
         <span className="chev">›</span>
       </button>
     </div>

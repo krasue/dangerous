@@ -102,12 +102,12 @@ func NewRouter(app *App) http.Handler {
 	mux.HandleFunc("GET /api/v1/devices", app.withAccount(app.handleListDevices))
 	mux.HandleFunc("DELETE /api/v1/devices/{id}", app.withAccount(app.handleDeleteDevice))
 
-	// ── T02/B7：聊天室 / 邀请 / 成员 / 解散 ──
+	// ── T02/B7：聊天群 / 邀请 / 成员 / 解散 ──
 	mux.HandleFunc("POST /api/v1/rooms", app.withAccount(app.handleCreateRoom))
 	mux.HandleFunc("GET /api/v1/rooms", app.withAccount(app.handleListRooms))
 	mux.HandleFunc("GET /api/v1/rooms/{id}", app.withAccount(app.handleGetRoom))
 	// v0.9.0：改群名（房主 / 站点管理员）。此前建房打错字只能解散重建。
-	mux.HandleFunc("PATCH /api/v1/rooms/{id}", app.withAccount(app.handleRenameRoom))
+	mux.HandleFunc("PATCH /api/v1/rooms/{id}", app.withAccount(app.handlePatchRoom))
 	mux.HandleFunc("POST /api/v1/rooms/{id}/invitations", app.withAccount(app.handleInviteRoom))
 	mux.HandleFunc("GET /api/v1/room-invitations", app.withAccount(app.handleListRoomInvitations))
 	mux.HandleFunc("POST /api/v1/room-invitations/{id}/accept", app.withAccount(app.handleAcceptRoomInvitation))
@@ -116,6 +116,9 @@ func NewRouter(app *App) http.Handler {
 	mux.HandleFunc("DELETE /api/v1/rooms/{id}/members/{account_id}", app.withAccount(app.handleRemoveRoomMember))
 	mux.HandleFunc("POST /api/v1/rooms/{id}/transfer", app.withAccount(app.handleTransferRoom))
 	mux.HandleFunc("POST /api/v1/rooms/{id}/dissolve", app.withAccount(app.handleDissolveRoom))
+	// v0.9.0：群头像（群主可改，登录可见）。
+	mux.HandleFunc("POST /api/v1/rooms/{id}/avatar", app.withAccount(app.handleUploadRoomAvatar))
+	mux.HandleFunc("GET /api/v1/room-avatars/{object_key}", app.withAccount(app.handleGetRoomAvatar))
 
 	// ── T02/B8：头像 / 图片（multipart，绕开 decodeJSON 1 MiB）──
 	mux.HandleFunc("POST /api/v1/me/avatar", app.withAccount(app.handleUploadAvatar))

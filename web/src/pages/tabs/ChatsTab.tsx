@@ -42,7 +42,7 @@ export default function ChatsTab() {
           </svg>
         </div>
         <div className="big">暂无会话</div>
-        <div>去「通讯录」添加好友，或「发现」里建房后开始聊天</div>
+        <div>去「通讯录」添加好友，或「发现 · 聊天群」建群后开始聊天</div>
       </div>
     );
   }
@@ -67,12 +67,7 @@ export default function ChatsTab() {
             }}
           >
             {c.conversation_type === 'room' ? (
-              <span className="avatar room-avatar" aria-hidden="true">
-                <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
-                  <path d="M4 11l8-7 8 7" />
-                  <path d="M6 9.5V20h12V9.5" />
-                </svg>
-              </span>
+              <Avatar objectKey={c.room?.avatar_object || null} name={titleOf(c)} scope="room" />
             ) : (
               <Avatar objectKey={c.peer?.avatar_object ?? null} name={titleOf(c)} />
             )}

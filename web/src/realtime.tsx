@@ -57,6 +57,14 @@ export interface RealtimeContextValue {
   /** 该会话是否还有更早的消息可加载（由 history 接口的 has_more 驱动）。 */
   hasMoreFor: (key: string) => boolean;
   unreadFor: (key: string) => number;
+  /** 全部会话的未读总数（Tab 栏「微信」角标）。 */
+  unreadTotal: number;
+  /** 待处理的好友申请数（「通讯录」角标）。 */
+  pendingFriendRequests: number;
+  /** 待处理的群邀请数（「通讯录」「发现」角标）。 */
+  pendingRoomInvites: number;
+  /** 重新拉取上面两个待处理计数（好友申请 / 群邀请处理完或被通知后调用）。 */
+  refreshPending: () => Promise<void>;
   activeKey: string | null;
   openChat: (params: OpenChatParams) => Promise<void>;
   loadMore: (params: OpenChatParams) => Promise<{ has_more: boolean }>;
@@ -71,16 +79,23 @@ export interface RealtimeContextValue {
 }
 
 const EMPTY: MessageView[] = [];
+/** 会让「待处理」计数变化的通知事件。 */
+const PENDING_EVENTS = new Set([
+  'friend_request',
+  'friend_accepted',
+  'room_invite',
+  'room_invite_accepted',
+]);
 const NOTICE_TEXT: Record<string, string> = {
   friend_request: '收到新的好友请求',
   friend_accepted: '对方已通过你的好友请求',
-  room_invite: '你被邀请加入聊天室',
-  room_invite_accepted: '对方已接受聊天室邀请',
+  room_invite: '你被邀请加入聊天群',
+  room_invite_accepted: '对方已接受聊天群邀请',
   muted: '你已被禁言',
   unmuted: '你的禁言已解除',
   soft_deleted: '你的账号已被封禁',
-  room_dissolved: '聊天室已被解散',
-  room_member_removed: '你已被移出聊天室',
+  room_dissolved: '聊天群已被解散',
+  room_member_removed: '你已被移出聊天群',
 };
 
 const RealtimeContext = createContext<RealtimeContextValue | null>(null);
@@ -112,6 +127,7 @@ export default function RealtimeProvider({ children }: { children: ReactNode }) 
   const deviceIdRef = useRef<number | null>(null);
   const frameRef = useRef<(f: WsFrame) => void>(() => {});
   const stateRef = useRef<(s: WsState) => void>(() => {});
+  const refreshPendingRef = useRef<() => Promise<void>>(async () => {});
 
   const [conversations, setConversations] = useState<ConversationView[]>([]);
   const [messagesByKey, setMessagesByKey] = useState<Record<string, MessageView[]>>({});
@@ -119,6 +135,20 @@ export default function RealtimeProvider({ children }: { children: ReactNode }) 
   const [syncing, setSyncing] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [activeKey, setActiveKeyState] = useState<string | null>(null);
+  const [pendingFriendRequests, setPendingFriendRequests] = useState(0);
+  const [pendingRoomInvites, setPendingRoomInvites] = useState(0);
+
+  // 待处理计数：好友申请 / 群邀请各自算 pending 条数。
+  // 这两个数是 Tab 角标的唯一来源——不要在别处再拉一遍，否则两处会不同步。
+  const refreshPending = useCallback(async () => {
+    const [fr, ri] = await Promise.all([
+      api<{ requests: { status: string }[] }>('/friend-requests?box=inbox').catch(() => null),
+      api<{ invitations: { status: string }[] }>('/room-invitations?box=inbox').catch(() => null),
+    ]);
+    if (fr) setPendingFriendRequests(fr.requests.filter((r) => r.status === 'pending').length);
+    if (ri) setPendingRoomInvites(ri.invitations.filter((i) => i.status === 'pending').length);
+  }, []);
+  refreshPendingRef.current = refreshPending;
 
   const refreshConversations = useCallback(async () => {
     try {
@@ -316,6 +346,9 @@ export default function RealtimeProvider({ children }: { children: ReactNode }) 
       case 'notice': {
         const d = frame.data as NoticeData;
         showNoticeFor(d.event);
+        // 会改变「待处理」数量的事件：申请来了 / 被处理了 / 收到群邀请。
+        // 不需要精确识别每一条，凡涉及好友或群邀请就重拉一次（两个轻量 GET）。
+        if (PENDING_EVENTS.has(d.event)) void refreshPendingRef.current();
         break;
       }
       case 'error':
@@ -336,12 +369,13 @@ export default function RealtimeProvider({ children }: { children: ReactNode }) 
     });
     wsRef.current = handle;
     void refreshConversations();
+    void refreshPending();
     return () => {
       handle.close();
       wsRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [refreshConversations]);
+  }, [refreshConversations, refreshPending]);
 
   async function loadHistory(
     params: OpenChatParams,
@@ -450,6 +484,10 @@ export default function RealtimeProvider({ children }: { children: ReactNode }) 
     messagesFor,
     hasMoreFor,
     unreadFor,
+    unreadTotal: conversations.reduce((sum, c) => sum + (c.unread > 0 ? c.unread : 0), 0),
+    pendingFriendRequests,
+    pendingRoomInvites,
+    refreshPending,
     activeKey,
     openChat,
     loadMore,

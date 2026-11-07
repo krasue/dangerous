@@ -28,9 +28,9 @@ const ACTION_LABEL: Record<string, string> = {
   term_import_preset: '导入预置词库',
   message_view: '查看消息',
   image_view: '查看图片',
-  room_dissolve: '解散聊天室',
+  room_dissolve: '解散聊天群',
   room_member_remove: '移除成员',
-  room_transfer: '转让聊天室',
+  room_transfer: '转让聊天群',
 };
 
 function who(u: PublicUser | null): string {

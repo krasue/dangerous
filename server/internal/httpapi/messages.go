@@ -122,11 +122,11 @@ func (app *App) handleSendMessage(w http.ResponseWriter, r *http.Request, a stor
 		}
 		room, err := app.Store.GetRoom(r.Context(), req.RoomID)
 		if err != nil {
-			writeError(w, http.StatusNotFound, "room_not_found", "聊天室不存在")
+			writeError(w, http.StatusNotFound, "room_not_found", "聊天群不存在")
 			return
 		}
 		if room.Status != "active" {
-			writeError(w, http.StatusConflict, "room_dissolved", "聊天室已解散")
+			writeError(w, http.StatusConflict, "room_dissolved", "聊天群已解散")
 			return
 		}
 		member, err := app.Store.IsRoomMember(r.Context(), room.ID, a.ID)

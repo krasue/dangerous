@@ -1,26 +1,31 @@
-// 通讯录页：搜索入口 + 「新的朋友」+「聊天室邀请」+ 好友列表（GET /friends）。
-// 「聊天室邀请」是 v0.9.0 补的入口：后端邀请收件箱一直存在，前端此前零调用，
-// 被邀请人只能看到一条 toast 而无法同意。
+// 通讯录页：搜索入口 + 「新的朋友」+「聊天群邀请」+ 好友列表（GET /friends）。
+// 两个入口的角标统一来自 RealtimeProvider 的待处理计数——
+// 以前只有「聊天群邀请」自己拉一次数，好友申请进来完全没有任何提示。
 import { useEffect, useState } from 'react';
 import { api } from '../../api';
 import { useSubNav } from '../SubPage';
+import { useRealtime } from '../../realtime';
 import { Avatar } from '../../components/Avatar';
-import type { FriendView, RoomInvitationView } from '../../types';
+import type { FriendView } from '../../types';
 
-export default function ContactsTab() {
+export interface ContactsTabProps {
+  /** 下拉刷新时由 MainLayout 递增，触发重新拉取。 */
+  refreshTick?: number;
+}
+
+export default function ContactsTab({ refreshTick = 0 }: ContactsTabProps) {
   const nav = useSubNav();
+  const rt = useRealtime();
   const [friends, setFriends] = useState<FriendView[] | null>(null);
-  const [pendingInvites, setPendingInvites] = useState(0);
   const [error, setError] = useState('');
 
   useEffect(() => {
     void api<{ friends: FriendView[] }>('/friends')
       .then((d) => setFriends(d.friends))
       .catch((err) => setError(err instanceof Error ? err.message : String(err)));
-    void api<{ invitations: RoomInvitationView[] }>('/room-invitations?box=inbox')
-      .then((d) => setPendingInvites(d.invitations.filter((i) => i.status === 'pending').length))
-      .catch(() => setPendingInvites(0));
-  }, []);
+    void rt.refreshPending();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [refreshTick]);
 
   return (
     <>
@@ -43,7 +48,12 @@ export default function ContactsTab() {
             </svg>
           </div>
           <div className="body">
-            <div className="name">新的朋友</div>
+            <div className="row1">
+              <span className="name">新的朋友</span>
+              {rt.pendingFriendRequests > 0 && (
+                <span className="badge">{rt.pendingFriendRequests > 99 ? '99+' : String(rt.pendingFriendRequests)}</span>
+              )}
+            </div>
           </div>
         </button>
 
@@ -56,8 +66,10 @@ export default function ContactsTab() {
           </div>
           <div className="body">
             <div className="row1">
-              <span className="name">聊天室邀请</span>
-              {pendingInvites > 0 && <span className="badge">{pendingInvites > 99 ? '99+' : String(pendingInvites)}</span>}
+              <span className="name">聊天群邀请</span>
+              {rt.pendingRoomInvites > 0 && (
+                <span className="badge">{rt.pendingRoomInvites > 99 ? '99+' : String(rt.pendingRoomInvites)}</span>
+              )}
             </div>
           </div>
         </button>

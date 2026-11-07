@@ -3,6 +3,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { api } from '../../api';
 import { useSubNav } from '../SubPage';
 import SubPage from '../SubPage';
+import { useRealtime } from '../../realtime';
 import { Avatar } from '../../components/Avatar';
 import type { FriendRequestView } from '../../types';
 
@@ -14,6 +15,7 @@ const STATUS_LABEL: Record<string, string> = {
 
 export default function FriendRequestsPage() {
   const nav = useSubNav();
+  const rt = useRealtime();
   const [box, setBox] = useState<'inbox' | 'outbox'>('inbox');
   const [items, setItems] = useState<FriendRequestView[] | null>(null);
   const [busy, setBusy] = useState<number | null>(null);
@@ -40,6 +42,8 @@ export default function FriendRequestsPage() {
     try {
       await api<unknown>(`/friend-requests/${id}/${action}`, { method: 'POST' });
       await load();
+      // 处理完立刻更新「通讯录」角标，否则要等下一次 WS 通知才变。
+      void rt.refreshPending();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {

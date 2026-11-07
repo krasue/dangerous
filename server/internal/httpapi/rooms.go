@@ -2,10 +2,14 @@ package httpapi
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
+	"path"
 	"strings"
 	"unicode/utf8"
 
+	"github.com/qclaw/dangerous/internal/crypto"
+	"github.com/qclaw/dangerous/internal/media"
 	"github.com/qclaw/dangerous/internal/normalize"
 	"github.com/qclaw/dangerous/internal/sensitive"
 	"github.com/qclaw/dangerous/internal/store"
@@ -13,14 +17,18 @@ import (
 	"github.com/qclaw/dangerous/internal/ws"
 )
 
-const maxRoomNameRunes = 32
+const (
+	maxRoomNameRunes = 32
+	maxRoomDescRunes = 200 // 群说明上限，与 0007 的 CHECK 一致
+)
 
 // viewRoom 把 RoomRow 转为视图（owner 用白名单公开账号；已注销房主显示 nil）。
 func (app *App) viewRoom(r *http.Request, room store.RoomRow) *view.RoomView {
 	rv := &view.RoomView{
 		ID: room.ID, Name: room.Name, Status: room.Status,
 		MaxMembers: room.MaxMembers, MemberCount: room.MemberCount,
-		CreatedAt: store.TimeString(room.CreatedAt),
+		CreatedAt:    store.TimeString(room.CreatedAt),
+		AvatarObject: room.AvatarObject, Description: room.Description,
 	}
 	if room.OwnerID != nil && app.Store != nil {
 		if p, err := app.Store.GetPublicAccountByID(r.Context(), *room.OwnerID); err == nil {
@@ -75,7 +83,8 @@ func (app *App) handleCreateRoom(w http.ResponseWriter, r *http.Request, a store
 		writeError(w, http.StatusBadRequest, "sensitive_word", "房间名包含敏感词，请更换")
 		return
 	}
-	room, err := app.Store.CreateRoom(r.Context(), a.ID, name, 200)
+	// maxMembers 传 0 = 用 store 层默认值（v0.9.0 起是 2000），不再在接口层写死容量。
+	room, err := app.Store.CreateRoom(r.Context(), a.ID, name, 0)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal", "服务端错误")
 		return
@@ -99,7 +108,7 @@ func (app *App) handleListRooms(w http.ResponseWriter, r *http.Request, a store.
 func (app *App) handleGetRoom(w http.ResponseWriter, r *http.Request, a store.Account) {
 	roomID := int64(parseQueryInt(r.PathValue("id"), 0))
 	if roomID <= 0 {
-		writeError(w, http.StatusNotFound, "room_not_found", "聊天室不存在")
+		writeError(w, http.StatusNotFound, "room_not_found", "聊天群不存在")
 		return
 	}
 	member, err := app.Store.IsRoomMember(r.Context(), roomID, a.ID)
@@ -109,7 +118,7 @@ func (app *App) handleGetRoom(w http.ResponseWriter, r *http.Request, a store.Ac
 	}
 	room, err := app.Store.GetRoom(r.Context(), roomID)
 	if err != nil {
-		writeError(w, http.StatusNotFound, "room_not_found", "聊天室不存在")
+		writeError(w, http.StatusNotFound, "room_not_found", "聊天群不存在")
 		return
 	}
 	members, err := app.Store.ListRoomMembers(r.Context(), roomID)
@@ -143,13 +152,13 @@ func (app *App) handleInviteRoom(w http.ResponseWriter, r *http.Request, a store
 	}
 	room, err := app.Store.GetRoom(r.Context(), roomID)
 	if err != nil || room.Status != "active" {
-		writeError(w, http.StatusConflict, "room_dissolved", "聊天室已解散")
+		writeError(w, http.StatusConflict, "room_dissolved", "聊天群已解散")
 		return
 	}
 	created, skipped, err := app.Store.CreateRoomInvitations(r.Context(), roomID, a.ID, req.InviteeIDs)
 	if err != nil {
 		if errors.Is(err, store.ErrRoomFull) {
-			writeError(w, http.StatusConflict, "room_full", "聊天室已满")
+			writeError(w, http.StatusConflict, "room_full", "聊天群已满")
 			return
 		}
 		writeError(w, http.StatusInternalServerError, "internal", "服务端错误")
@@ -216,7 +225,7 @@ func (app *App) handleAcceptRoomInvitation(w http.ResponseWriter, r *http.Reques
 	if err != nil {
 		switch {
 		case errors.Is(err, store.ErrRoomFull):
-			writeError(w, http.StatusConflict, "room_full", "聊天室已满")
+			writeError(w, http.StatusConflict, "room_full", "聊天群已满")
 		case errors.Is(err, store.ErrInviteExpired):
 			writeError(w, http.StatusConflict, "invite_expired", "邀请已过期")
 		default:
@@ -312,7 +321,7 @@ func (app *App) handleTransferRoom(w http.ResponseWriter, r *http.Request, a sto
 func (app *App) handleDissolveRoom(w http.ResponseWriter, r *http.Request, a store.Account) {
 	roomID := int64(parseQueryInt(r.PathValue("id"), 0))
 	if roomID <= 0 {
-		writeError(w, http.StatusNotFound, "room_not_found", "聊天室不存在")
+		writeError(w, http.StatusNotFound, "room_not_found", "聊天群不存在")
 		return
 	}
 	// v0.9.0 权限收口：解散是不可逆操作，只允许房主与站点管理员。
@@ -326,10 +335,10 @@ func (app *App) handleDissolveRoom(w http.ResponseWriter, r *http.Request, a sto
 	}
 	if err != nil {
 		if errors.Is(err, store.ErrForbidden) {
-			writeError(w, http.StatusForbidden, "forbidden", "只有群主可以解散聊天室")
+			writeError(w, http.StatusForbidden, "forbidden", "只有群主可以解散聊天群")
 			return
 		}
-		writeError(w, http.StatusNotFound, "room_not_found", "聊天室不存在")
+		writeError(w, http.StatusNotFound, "room_not_found", "聊天群不存在")
 		return
 	}
 	_ = app.Store.RoomDissolveAudit(r.Context(), a.ID, roomID, "room_dissolve")
@@ -340,46 +349,172 @@ func (app *App) handleDissolveRoom(w http.ResponseWriter, r *http.Request, a sto
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// handleRenameRoom 改群名（v0.9.0，E4）：房主 + 站点管理员。
-// 建房时打错字此前只能解散重建，是群聊里最容易踩的阻断级缺口。
-func (app *App) handleRenameRoom(w http.ResponseWriter, r *http.Request, a store.Account) {
+// handlePatchRoom 改群资料（v0.9.0）：群名 + 群说明，字段可只给一个。
+//
+// 权限：群主或站点管理员。成员能看到群说明但改不了——与微信「群公告只有群主/管理员能发」一致。
+func (app *App) handlePatchRoom(w http.ResponseWriter, r *http.Request, a store.Account) {
 	roomID := int64(parseQueryInt(r.PathValue("id"), 0))
 	if roomID <= 0 {
-		writeError(w, http.StatusNotFound, "room_not_found", "聊天室不存在")
+		writeError(w, http.StatusNotFound, "room_not_found", "聊天群不存在")
 		return
 	}
 	var req struct {
-		Name string `json:"name"`
+		Name        *string `json:"name"`
+		Description *string `json:"description"`
 	}
 	if !decodeJSON(w, r, &req) {
 		return
 	}
-	name := strings.TrimSpace(req.Name)
-	if n := utf8.RuneCountInString(name); n < 1 || n > maxRoomNameRunes {
-		writeError(w, http.StatusBadRequest, "invalid_room_name", "房间名需为 1–32 字")
-		return
+	var patch store.RoomProfilePatch
+	if req.Name != nil {
+		name := strings.TrimSpace(*req.Name)
+		if n := utf8.RuneCountInString(name); n < 1 || n > maxRoomNameRunes {
+			writeError(w, http.StatusBadRequest, "invalid_room_name", "群名需为 1–32 字")
+			return
+		}
+		if app.roomNameReject(r, name) {
+			writeError(w, http.StatusBadRequest, "sensitive_word", "群名包含敏感词，请更换")
+			return
+		}
+		patch.Name = &name
 	}
-	if app.roomNameReject(r, name) {
-		writeError(w, http.StatusBadRequest, "sensitive_word", "房间名包含敏感词，请更换")
+	if req.Description != nil {
+		desc := strings.TrimSpace(*req.Description)
+		if utf8.RuneCountInString(desc) > maxRoomDescRunes {
+			writeError(w, http.StatusBadRequest, "invalid_room_description", "群说明最多 200 字")
+			return
+		}
+		patch.Description = &desc
+	}
+	if patch.Name == nil && patch.Description == nil {
+		writeError(w, http.StatusBadRequest, "bad_request", "没有要修改的内容")
 		return
 	}
 	room, err := app.Store.GetRoom(r.Context(), roomID)
 	if err != nil || room.Status != "active" {
-		writeError(w, http.StatusNotFound, "room_not_found", "聊天室不存在")
+		writeError(w, http.StatusNotFound, "room_not_found", "聊天群不存在")
 		return
 	}
 	if !a.IsAdmin() && (room.OwnerID == nil || *room.OwnerID != a.ID) {
-		writeError(w, http.StatusForbidden, "forbidden", "只有群主可以修改群名")
+		writeError(w, http.StatusForbidden, "forbidden", "只有群主可以修改群资料")
 		return
 	}
-	if err := app.Store.RenameRoom(r.Context(), roomID, name); err != nil {
-		writeError(w, http.StatusConflict, "room_rename_failed", "修改群名失败，请重试")
+	updated, err := app.Store.UpdateRoomProfile(r.Context(), roomID, patch)
+	if err != nil {
+		writeError(w, http.StatusConflict, "room_update_failed", "修改群资料失败，请重试")
 		return
 	}
-	updated, err := app.Store.GetRoom(r.Context(), roomID)
+	writeJSON(w, http.StatusOK, app.viewRoom(r, updated))
+}
+
+// handleUploadRoomAvatar 设置 / 替换群头像（群主或站点管理员）。
+// 与个人头像同一条路径：明文 JPEG 存对象存储，不进 MessageCipher。
+func (app *App) handleUploadRoomAvatar(w http.ResponseWriter, r *http.Request, a store.Account) {
+	roomID := int64(parseQueryInt(r.PathValue("id"), 0))
+	if roomID <= 0 {
+		writeError(w, http.StatusNotFound, "room_not_found", "聊天群不存在")
+		return
+	}
+	room, err := app.Store.GetRoom(r.Context(), roomID)
+	if err != nil || room.Status != "active" {
+		writeError(w, http.StatusNotFound, "room_not_found", "聊天群不存在")
+		return
+	}
+	if !a.IsAdmin() && (room.OwnerID == nil || *room.OwnerID != a.ID) {
+		writeError(w, http.StatusForbidden, "forbidden", "只有群主可以修改群头像")
+		return
+	}
+	if app.Images == nil || app.Objects == nil {
+		writeError(w, http.StatusServiceUnavailable, "internal", "图片服务未启用")
+		return
+	}
+	data, _, ok := readMultipartImage(w, r)
+	if !ok {
+		return
+	}
+	decoded, err := app.Images.DecodeAutoOrient(data, media.MaxAvatarSourceBytes, media.AvatarMaxSide)
+	if err != nil {
+		app.writeImageError(w, err)
+		return
+	}
+	main, err := app.Images.ResizeBytes(decoded.Bytes, media.AvatarSize)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_image", "图片处理失败")
+		return
+	}
+	objectKey, err := crypto.NewObjectKey("rv_")
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal", "服务端错误")
 		return
 	}
-	writeJSON(w, http.StatusOK, app.viewRoom(r, updated))
+	rel := roomAvatarObjectPath(roomID, objectKey)
+	if err := app.Objects.Put(rel, main); err != nil {
+		writeError(w, http.StatusInternalServerError, "internal", "服务端错误")
+		return
+	}
+	if err := app.Store.InsertRoomAvatar(r.Context(), store.RoomAvatarRow{
+		ObjectKey: objectKey, RoomID: roomID,
+		Width: media.AvatarSize, Height: media.AvatarSize,
+		ByteSize: len(main), Mime: "image/jpeg", SHA256: media.SHA256(decoded.Original),
+	}); err != nil {
+		writeError(w, http.StatusInternalServerError, "internal", "服务端错误")
+		return
+	}
+	old := room.AvatarObject
+	if err := app.Store.SetRoomAvatarObject(r.Context(), roomID, objectKey); err != nil {
+		writeError(w, http.StatusInternalServerError, "internal", "服务端错误")
+		return
+	}
+	if old != "" && old != objectKey {
+		oldPath := roomAvatarObjectPath(roomID, old)
+		if err := app.Objects.Delete(oldPath); err != nil {
+			_ = app.Store.EnqueueObjectDelete(r.Context(), oldPath)
+		}
+		_ = app.Store.DeleteRoomAvatarRecord(r.Context(), old)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"avatar_object": objectKey, "width": media.AvatarSize, "height": media.AvatarSize,
+	})
+}
+
+// handleGetRoomAvatar 下发群头像 JPEG（登录可见，与个人头像同款长缓存）。
+func (app *App) handleGetRoomAvatar(w http.ResponseWriter, r *http.Request, _ store.Account) {
+	if app.Images == nil || app.Objects == nil || app.Store == nil {
+		writeError(w, http.StatusServiceUnavailable, "internal", "图片服务未启用")
+		return
+	}
+	objectKey := r.PathValue("object_key")
+	if _, err := media.ValidateObjectPath(objectKey); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_key", "群头像键不合法")
+		return
+	}
+	meta, err := app.Store.GetRoomAvatar(r.Context(), objectKey)
+	if err != nil || meta.ObjectKey != objectKey {
+		writeError(w, http.StatusNotFound, "not_found", "群头像不存在")
+		return
+	}
+	data, err := app.Objects.Get(roomAvatarObjectPath(meta.RoomID, objectKey))
+	if err != nil {
+		writeError(w, http.StatusNotFound, "not_found", "群头像不存在")
+		return
+	}
+	size := parseQueryInt(r.URL.Query().Get("size"), media.AvatarSize)
+	size = media.NormalizeAvatarSize(size)
+	if size == 0 {
+		writeError(w, http.StatusBadRequest, "invalid_key", "头像尺寸不合法")
+		return
+	}
+	if size != media.AvatarSize {
+		data, err = app.Images.ResizeBytes(data, size)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "internal", "服务端错误")
+			return
+		}
+	}
+	writeAvatarJPEG(w, data)
+}
+
+// roomAvatarObjectPath 由群 ID + 单段 object_key 派生对象存储相对路径。
+func roomAvatarObjectPath(roomID int64, objectKey string) string {
+	return path.Join("rooms", fmt.Sprintf("%d", roomID), objectKey+".jpg")
 }

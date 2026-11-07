@@ -303,6 +303,21 @@ func (app *App) handleListTerms(w http.ResponseWriter, r *http.Request, _ store.
 	writeJSON(w, http.StatusOK, map[string]any{"terms": out, "total": total})
 }
 
+// handleListTermCategories 返回库里真实存在的分类，供后台筛选下拉动态生成。
+// 分类自 0006 起是自由标签，写死一份枚举必然和实际数据对不上。
+func (app *App) handleListTermCategories(w http.ResponseWriter, r *http.Request, _ store.Account) {
+	rows, err := app.Store.ListTermCategories(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal", "服务端错误")
+		return
+	}
+	out := make([]map[string]any, 0, len(rows))
+	for _, c := range rows {
+		out = append(out, map[string]any{"category": c.Category, "count": c.Count})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"categories": out})
+}
+
 func viewTerm(t store.TermRow) view.TermView {
 	return view.TermView{
 		ID: t.ID, Term: t.Term, RuleType: t.RuleType, Scope: t.Scope,
@@ -336,9 +351,7 @@ func parseTermInput(req termRequest) store.TermInput {
 	if in.Scope == "" {
 		in.Scope = "message"
 	}
-	if in.Category == "" {
-		in.Category = "custom"
-	}
+	// Category 不在这里补默认值：分类是自由标签，空值由 store 层统一补「默认」。
 	if in.MatchMode == "" {
 		in.MatchMode = "substring"
 	}
@@ -358,7 +371,7 @@ func mergeTermPatch(existing store.TermRow, req termRequest) store.TermInput {
 		Term: existing.Term, RuleType: existing.RuleType, Scope: existing.Scope,
 		Category: existing.Category, MatchMode: existing.MatchMode,
 		Replacement: existing.Replacement,
-		Priority: existing.Priority, Enabled: existing.Enabled,
+		Priority:    existing.Priority, Enabled: existing.Enabled,
 	}
 	if req.Term != "" {
 		in.Term = strings.TrimSpace(req.Term)
@@ -383,6 +396,10 @@ func mergeTermPatch(existing store.TermRow, req termRequest) store.TermInput {
 	}
 	if req.Enabled != nil {
 		in.Enabled = *req.Enabled
+	}
+	// reject 不做替换，替换串留着只会在列表里造成误解（「替换：xxx」挂在拒绝规则上）。
+	if in.RuleType == "reject" {
+		in.Replacement = ""
 	}
 	return in
 }
@@ -461,11 +478,18 @@ func (app *App) handleDeleteTerm(w http.ResponseWriter, r *http.Request, admin s
 func writeTermError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, store.ErrTermConflict):
-		writeError(w, http.StatusConflict, "term_conflict", "词条已存在")
+		writeError(w, http.StatusConflict, "term_conflict", "词条已存在（同词条 + 同类型 + 同作用域）")
 	case errors.Is(err, store.ErrInvalidTerm):
-		writeError(w, http.StatusBadRequest, "invalid_term", "词条不合法")
+		// 字段级错误直接透出中文原因，前端原样展示即可，
+		// 不再统一回「词条不合法」这种让人无从下手的黑盒文案。
+		var fe *store.TermFieldError
+		if errors.As(err, &fe) {
+			writeError(w, http.StatusBadRequest, "invalid_term", fe.Msg)
+			return
+		}
+		writeError(w, http.StatusBadRequest, "invalid_term", "词条参数不合法")
 	case errors.Is(err, store.ErrRuleScopeConflict):
-		writeError(w, http.StatusBadRequest, "rule_scope_conflict", "规则与作用范围不兼容")
+		writeError(w, http.StatusBadRequest, "rule_scope_conflict", "规则类型与作用范围不兼容")
 	default:
 		writeError(w, http.StatusNotFound, "not_found", "词条不存在")
 	}
@@ -529,7 +553,7 @@ func (app *App) handleImportTerms(w http.ResponseWriter, r *http.Request, admin 
 		}
 		in := store.TermInput{
 			Term: strings.TrimSpace(rec[0]), RuleType: rec[1], Scope: rec[2],
-			Category: "custom", MatchMode: "substring", Enabled: true,
+			MatchMode: "substring", Enabled: true, // Category 留空 → store 层补「默认」
 		}
 		if len(rec) > 3 && rec[3] != "" {
 			in.Category = rec[3]

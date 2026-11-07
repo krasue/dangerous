@@ -2,6 +2,33 @@
 
 > 格式：每个发布版本一节，倒序。版本号真源在 `VERSION`；打 tag 前必须先更新本文件。
 
+## v0.8.5 — 2026-11-07
+
+**性质：词库可用性修复（含一条放宽约束的迁移 `0006`）。** 用户反馈：在后台添加敏感词，提交就提示「我添加的不合法」，而敏感词库本来应该任何词条都能加。
+
+### 根因：分类枚举把词条卡死了
+
+- `0004` 把 `sensitive_words.category` 锁成 7 个英文枚举（`abuse` / `ad_solicit` / … / `custom`），而后台表单的默认分类是中文 **「默认」** ⇒ 新建词条 100% 撞 CHECK，被后端翻译成 `invalid_term`「词条不合法」。**跟词条内容毫无关系**，是分类字段在拦人。
+- 前端作用域下拉还多列了 `nickname` / `room_name` / `global` 三个后端不认识的值，选中同样必失败；`reject` + `message`、`replace` + `username` 这类交叉组合也不拦，直接丢给后端报「规则与作用范围不兼容」。
+
+### 修复
+
+- **迁移 `0006_term_category_free.sql`**：删除 `sensitive_words_category_check`，改为「`btrim` 后非空 + ≤32 字符」的弱约束。分类只是分组标签，不承担内容合法性判定，任何分类都应当能存下。
+- **`store.validateTermInput` 重写**：词条正文只校验非空与 ≤64 字符，**不再做任何内容判定**；空分类由 `normalizeTermInput` 补「默认」；`reject` 缺省作用域推断为 `username`（否则一提交就撞冲突）；`match_mode=regex` 时提前编译正则，非法表达式当场拒绝而不是入库后永远不命中。
+- **字段级错误**：新增 `TermFieldError{Field, Msg}`，`Unwrap` 仍指向 `ErrInvalidTerm`，既有调用点零改动。`writeTermError` 把中文原因原样透出（如「『替换』只作用于消息内容，请把作用范围改成 message 或 both」），不再统一回「词条不合法」这种让人无从下手的黑盒文案。错误文案只含固定短语，**不回显词条正文**。
+- **新增 `GET /api/v1/admin/sensitive-words/categories`**（`store.ListTermCategories`）：返回库里真实存在的分类及计数。分类既然是自由标签，筛选下拉就只能由真实数据生成，写死枚举必然和实际数据对不上。
+- **前端 `SensitiveWordsPage`**：作用域收敛为 `message` / `username` / `both` 三值并加中文标签；类型与作用域联动——切换类型时把作用域自动收敛到合法集合，下拉里不再出现必失败的组合；分类改自由输入 + `datalist` 建议（中英文、emoji 都行）；筛选下拉改用上面那个接口；列表行显示中文标签而非原始枚举键。
+- **CSV 导入**不再写死 `category='custom'`，交给 store 层补默认值；`PATCH` 把规则改成 `reject` 时自动清空替换串（避免列表里「替换：xxx」挂在拒绝规则上）。
+
+### 迁移
+
+- `0006` 只放宽约束，不改写任何数据；预设词库的英文分类键保持不变，界面映射为中文显示。
+
+### 测试（`go test -count=1 ./...` 全绿）
+
+- `store/terms_validate_test.go`：中文 / 英文 / emoji / 带空格分类全部放行；词条正文（脏词、正则、全角、URL）一律放行；只拦空、超长、规则×作用域冲突、分类超长、非法正则；并断言错误文案不回显词条正文。
+- `httpapi/terms_error_test.go`：字段原因透出、`ErrInvalidTerm` 兜底中文、`errors.Is` 不落到 `not_found`、重复词条 409。
+
 ## v0.8.4 — 2026-11-07
 
 **性质：前端体验与三端适配改造（零数据库迁移）。** 起因是用户四条反馈：头像有些地方不显示、会话列表不能上下滑、界面不够丝滑、要适配手机/电脑/平板与不同浏览器。

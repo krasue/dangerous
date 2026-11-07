@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 	"time"
 
@@ -16,6 +17,24 @@ var (
 	ErrTermConflict      = errors.New("term conflict")
 	ErrInvalidTerm       = errors.New("invalid term")
 	ErrRuleScopeConflict = errors.New("rule scope conflict")
+)
+
+// TermFieldError 是字段级校验错误：Field 指出哪个字段不对，Msg 是可直接展示给
+// 管理员的中文原因。Msg 只用固定文案，绝不回显词条正文（避免用户输入进日志）。
+type TermFieldError struct {
+	Field string
+	Msg   string
+}
+
+func (e *TermFieldError) Error() string { return e.Field + ": " + e.Msg }
+
+// Unwrap 让 errors.Is(err, ErrInvalidTerm) 仍然成立，既有调用点零改动。
+func (e *TermFieldError) Unwrap() error { return ErrInvalidTerm }
+
+const (
+	maxTermRunes     = 64   // 单条词条最大字符数
+	maxCategoryRunes = 32   // 分类标签最大字符数（与 0006 CHECK 一致）
+	defaultCategory  = "默认" // 未填分类时的落库值
 )
 
 // TermRow 是 sensitive_words 表一行（管理后台视图）。
@@ -163,6 +182,36 @@ func (s *Store) ListTerms(ctx context.Context, f TermFilter) ([]TermRow, int, er
 	return out, total, rows.Err()
 }
 
+// TermCategoryStat 是词库分类分组项（后台筛选下拉用）。
+type TermCategoryStat struct {
+	Category string
+	Count    int
+}
+
+// ListTermCategories 返回库里实际存在的分类及词条数，供后台筛选下拉。
+// 分类是自由标签，只能用真实数据生成选项，不能写死一份枚举。
+func (s *Store) ListTermCategories(ctx context.Context) ([]TermCategoryStat, error) {
+	out := make([]TermCategoryStat, 0, 8)
+	if s == nil || s.pool == nil {
+		return out, nil
+	}
+	rows, err := s.pool.Query(ctx, `
+		SELECT category, count(*) FROM sensitive_words
+		 GROUP BY category ORDER BY count(*) DESC, category ASC`)
+	if err != nil {
+		return nil, fmt.Errorf("list term categories: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var c TermCategoryStat
+		if err := rows.Scan(&c.Category, &c.Count); err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
 // GetTerm 按 ID 取词条。
 func (s *Store) GetTerm(ctx context.Context, id int64) (TermRow, error) {
 	var t TermRow
@@ -189,38 +238,78 @@ type TermInput struct {
 	Enabled     bool
 }
 
-// validateTermInput 校验 term 非空 / ≤64、枚举合法，并强制 rule_type × scope 兼容
-// （与 0004 的四个 CHECK 约束一致，保存时先拒绝，避免把非法值丢给 DB 再映射错错误码）。
+// normalizeTermInput 只做「结构规范化」：去首尾空白、补缺省值。
+//
+// 🔴 绝不对词条正文做任何内容判定。词库是管理员自己维护的清单，
+// 服务端不判断某个词「该不该被禁」——只要字段结构可用就让它入库。
+// 真正会拦人的只有三件事：空词条、超长、以及类型与作用范围互相矛盾。
+func normalizeTermInput(in TermInput) TermInput {
+	in.Term = strings.TrimSpace(in.Term)
+	in.RuleType = strings.TrimSpace(in.RuleType)
+	in.Scope = strings.TrimSpace(in.Scope)
+	in.Category = strings.TrimSpace(in.Category)
+	in.MatchMode = strings.TrimSpace(in.MatchMode)
+	if in.RuleType == "" {
+		in.RuleType = "replace"
+	}
+	if in.Scope == "" {
+		// 缺省作用域按规则类型推断，避免一提交就撞 rule × scope 不兼容。
+		if in.RuleType == "reject" {
+			in.Scope = "username"
+		} else {
+			in.Scope = "message"
+		}
+	}
+	if in.MatchMode == "" {
+		in.MatchMode = "substring"
+	}
+	if in.Category == "" {
+		in.Category = defaultCategory
+	}
+	return in
+}
+
+// validateTermInput 校验结构合法性并返回字段级错误。
+// 分类（category）自 0006 起是自由文本标签，只校验非空与长度，不再锁枚举。
 func validateTermInput(in TermInput) error {
-	if strings.TrimSpace(in.Term) == "" || len([]rune(in.Term)) > 64 {
-		return ErrInvalidTerm
+	if n := len([]rune(in.Term)); n == 0 {
+		return &TermFieldError{Field: "term", Msg: "词条不能为空"}
+	} else if n > maxTermRunes {
+		return &TermFieldError{Field: "term",
+			Msg: fmt.Sprintf("词条最多 %d 个字符，当前 %d 个", maxTermRunes, n)}
 	}
 	switch in.RuleType {
 	case "reject", "replace":
 	default:
-		return ErrInvalidTerm
+		return &TermFieldError{Field: "rule_type", Msg: "规则类型只能是 replace（替换）或 reject（拒绝）"}
 	}
 	switch in.Scope {
 	case "username", "message", "both":
 	default:
-		return ErrInvalidTerm
+		return &TermFieldError{Field: "scope", Msg: "作用范围只能是 username / message / both"}
 	}
 	switch in.MatchMode {
-	case "substring", "regex", "exact":
+	case "substring", "exact":
+	case "regex":
+		// 正则匹配的「词条」本身就是表达式，编译不过等于永远不命中，提前拦下。
+		if in.RuleType == "replace" {
+			if _, err := regexp.Compile(in.Term); err != nil {
+				return &TermFieldError{Field: "match_mode",
+					Msg: "匹配模式选了「正则」，但词条不是合法的正则表达式"}
+			}
+		}
 	default:
-		return ErrInvalidTerm
+		return &TermFieldError{Field: "match_mode", Msg: "匹配模式只能是 substring / exact / regex"}
 	}
-	switch in.Category {
-	case "abuse", "ad_solicit", "gambling_scam", "spam_link",
-		"privacy_pattern", "illegal_goods", "custom":
-	default:
-		return ErrInvalidTerm
+	if n := len([]rune(in.Category)); n > maxCategoryRunes {
+		return &TermFieldError{Field: "category",
+			Msg: fmt.Sprintf("分类最多 %d 个字符，当前 %d 个", maxCategoryRunes, n)}
 	}
 	if in.RuleType == "reject" && in.Scope == "message" {
-		return ErrRuleScopeConflict
+		return &TermFieldError{Field: "scope", Msg: "「拒绝」只作用于用户名 / 昵称，请把作用范围改成 username 或 both"}
 	}
 	if in.RuleType == "replace" && in.Scope == "username" {
-		return ErrRuleScopeConflict
+		return &TermFieldError{Field: "scope", Msg: "「替换」只作用于消息内容，请把作用范围改成 message 或 both"}
 	}
 	return nil
 }
@@ -228,6 +317,7 @@ func validateTermInput(in TermInput) error {
 // CreateTerm 新建词条并写审计（同一事务），返回新建行。
 func (s *Store) CreateTerm(ctx context.Context, in TermInput, adminID int64) (TermRow, error) {
 	var t TermRow
+	in = normalizeTermInput(in)
 	if err := validateTermInput(in); err != nil {
 		return t, err
 	}
@@ -264,6 +354,7 @@ func (s *Store) CreateTerm(ctx context.Context, in TermInput, adminID int64) (Te
 // UpdateTerm 编辑词条（白名单列 + 参数绑定），写审计。
 func (s *Store) UpdateTerm(ctx context.Context, id int64, in TermInput, adminID int64) (TermRow, error) {
 	var t TermRow
+	in = normalizeTermInput(in)
 	if err := validateTermInput(in); err != nil {
 		return t, err
 	}

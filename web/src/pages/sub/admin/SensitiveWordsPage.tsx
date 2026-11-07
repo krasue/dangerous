@@ -9,10 +9,49 @@ import { SearchBox } from '../../../components/SearchBox';
 import type { SensitiveTerm } from '../../../types';
 
 const PAGE_SIZE = 20;
-const RULE_TYPES = ['replace', 'reject'];
-const SCOPES = ['message', 'username', 'nickname', 'room_name', 'global'];
-// 与后端 validateTermInput + 0004 CHECK 约束一致（substring / regex / exact）。
-const MATCH_MODES = ['exact', 'substring', 'regex'];
+
+// 选项与后端 validateTermInput 严格对齐：只给真正能存下来的值，
+// 旧版这里列了 nickname / room_name / global 三个后端不认识的作用域，选中即失败。
+const RULE_TYPES = [
+  { value: 'replace', label: '替换（命中后改写）' },
+  { value: 'reject', label: '拒绝（注册/改名直接拦下）' },
+];
+const SCOPES = [
+  { value: 'message', label: '消息内容', rules: ['replace'] },
+  { value: 'username', label: '用户名 / 昵称', rules: ['reject'] },
+  { value: 'both', label: '两者都管', rules: ['replace', 'reject'] },
+];
+const MATCH_MODES = [
+  { value: 'substring', label: '包含即命中' },
+  { value: 'exact', label: '整段完全相同' },
+  { value: 'regex', label: '正则表达式' },
+];
+
+// 预设词库的分类是英文键，界面上映射成中文；管理员自建的分类原样显示。
+const CATEGORY_LABELS: Record<string, string> = {
+  abuse: '辱骂',
+  ad_solicit: '广告拉客',
+  gambling_scam: '赌博诈骗',
+  spam_link: '垃圾链接',
+  privacy_pattern: '隐私信息',
+  illegal_goods: '违禁品',
+  custom: '自定义',
+};
+const CATEGORY_SUGGESTIONS = ['默认', '辱骂', '广告拉客', '赌博诈骗', '垃圾链接', '隐私信息', '违禁品'];
+const catLabel = (c: string) => CATEGORY_LABELS[c] ?? c;
+const scopeLabel = (s: string) => SCOPES.find((x) => x.value === s)?.label ?? s;
+const modeLabel = (m: string) => MATCH_MODES.find((x) => x.value === m)?.label ?? m;
+const ruleLabel = (r: string) => RULE_TYPES.find((x) => x.value === r)?.label ?? r;
+
+// 当前规则类型下允许的作用域。替换只改消息、拒绝只拦名字，交叉组合后端必拒。
+function scopesFor(ruleType: string) {
+  return SCOPES.filter((s) => s.rules.includes(ruleType));
+}
+
+interface CatStat {
+  category: string;
+  count: number;
+}
 
 interface TermForm {
   term: string;
@@ -46,6 +85,7 @@ export default function SensitiveWordsPage() {
   const nav = useSubNav();
   const [terms, setTerms] = useState<SensitiveTerm[]>([]);
   const [total, setTotal] = useState(0);
+  const [cats, setCats] = useState<CatStat[]>([]);
   const [page, setPage] = useState(1);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
@@ -83,11 +123,16 @@ export default function SensitiveWordsPage() {
       if (category) qs.set('category', category);
       if (source) qs.set('source', source);
       if (enabled) qs.set('enabled', enabled);
-      const data = await api<{ terms: SensitiveTerm[]; total: number }>(
-        `/admin/sensitive-words?${qs.toString()}`,
-      );
+      const [data, catData] = await Promise.all([
+        api<{ terms: SensitiveTerm[]; total: number }>(`/admin/sensitive-words?${qs.toString()}`),
+        // 分类选项只能来自真实数据：分类是自由标签，写死枚举必然与库里的值对不上。
+        api<{ categories: CatStat[] }>('/admin/sensitive-words/categories').catch(() => ({
+          categories: [] as CatStat[],
+        })),
+      ]);
       setTerms(data.terms);
       setTotal(data.total);
+      setCats(catData.categories ?? []);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -123,6 +168,13 @@ export default function SensitiveWordsPage() {
     setFormErr('');
     setFeedback('');
     setFormOpen(true);
+  }
+
+  // 切换规则类型时把作用范围收敛到合法集合：
+  // 「替换」只能作用消息、「拒绝」只能作用用户名，交叉组合后端必拒。
+  function changeRuleType(next: string) {
+    const allowed = scopesFor(next).map((s) => s.value);
+    setForm((f) => ({ ...f, rule_type: next, scope: allowed.includes(f.scope) ? f.scope : allowed[0] }));
   }
 
   async function submitForm() {
@@ -275,16 +327,13 @@ export default function SensitiveWordsPage() {
         <div className="filter-selects">
           <select value={ruleType} onChange={(e) => { setRuleType(e.target.value); setPage(1); }}>
             <option value="">全部类型</option>
-            {RULE_TYPES.map((r) => <option key={r} value={r}>{r}</option>)}
+            {RULE_TYPES.map((r) => <option key={r.value} value={r.value}>{r.label}</option>)}
           </select>
           <select value={category} onChange={(e) => { setCategory(e.target.value); setPage(1); }}>
             <option value="">全部分类</option>
-            <option value="默认">默认</option>
-            <option value="政治">政治</option>
-            <option value="色情">色情</option>
-            <option value="暴恐">暴恐</option>
-            <option value="广告">广告</option>
-            <option value="辱骂">辱骂</option>
+            {cats.map((c) => (
+              <option key={c.category} value={c.category}>{catLabel(c.category)}（{c.count}）</option>
+            ))}
           </select>
           <select value={enabled} onChange={(e) => { setEnabled(e.target.value); setPage(1); }}>
             <option value="">全部状态</option>
@@ -323,8 +372,8 @@ export default function SensitiveWordsPage() {
           {terms.map((t) => (
             <div className="cell term-cell" key={t.id}>
               <div className="body">
-                <div className="row1"><span className="name">{t.term}</span><span className="time">{t.rule_type}</span></div>
-                <div className="row2"><span className="preview">{t.scope} · {t.category} · {t.match_mode} · 优先级 {t.priority}{t.replacement ? ` · 替换：${t.replacement}` : ''}</span></div>
+                <div className="row1"><span className="name">{t.term}</span><span className="time">{ruleLabel(t.rule_type)}</span></div>
+                <div className="row2"><span className="preview">{scopeLabel(t.scope)} · {catLabel(t.category)} · {modeLabel(t.match_mode)} · 优先级 {t.priority}{t.replacement ? ` · 替换：${t.replacement}` : ''}</span></div>
               </div>
               <div className="term-actions">
                 <button type="button" className={`mini ${t.enabled ? 'on' : 'off'}`} onClick={() => void toggleEnabled(t)}>{t.enabled ? '启用' : '停用'}</button>
@@ -353,30 +402,43 @@ export default function SensitiveWordsPage() {
       <ConfirmDialog open={formOpen} title={editing ? '编辑词条' : '新建词条'} confirmText="保存" onConfirm={() => void submitForm()} onCancel={() => { setFormOpen(false); setFormErr(''); }}>
         {formErr && <div className="dialog-msg" style={{ color: 'var(--red)', marginBottom: 12 }}>{formErr}</div>}
         <div className="panel-form">
-          <label className="field">词条<input value={form.term} onChange={(e) => setForm({ ...form, term: e.target.value })} placeholder="敏感词" /></label>
+          <label className="field">词条<input value={form.term} onChange={(e) => setForm({ ...form, term: e.target.value })} placeholder="要拦的词，填什么都可以" /></label>
           <label className="field">类型
-            <select value={form.rule_type} onChange={(e) => setForm({ ...form, rule_type: e.target.value })}>
-              {RULE_TYPES.map((r) => <option key={r} value={r}>{r}</option>)}
+            <select value={form.rule_type} onChange={(e) => changeRuleType(e.target.value)}>
+              {RULE_TYPES.map((r) => <option key={r.value} value={r.value}>{r.label}</option>)}
             </select>
           </label>
           {form.rule_type === 'replace' && (
             <label className="field">替换为
-              <input value={form.replacement} onChange={(e) => setForm({ ...form, replacement: e.target.value })} placeholder="命中后替换成的文本" />
+              <input value={form.replacement} onChange={(e) => setForm({ ...form, replacement: e.target.value })} placeholder="留空则用同等长度的随机字符" />
             </label>
           )}
-          <label className="field">作用域
+          <label className="field">作用范围
             <select value={form.scope} onChange={(e) => setForm({ ...form, scope: e.target.value })}>
-              {SCOPES.map((s) => <option key={s} value={s}>{s}</option>)}
+              {scopesFor(form.rule_type).map((s) => <option key={s.value} value={s.value}>{s.label}</option>)}
             </select>
           </label>
-          <label className="field">分类<input value={form.category} onChange={(e) => setForm({ ...form, category: e.target.value })} placeholder="默认" /></label>
-          <label className="field">匹配模式
+          <label className="field">分类
+            <input
+              value={form.category}
+              onChange={(e) => setForm({ ...form, category: e.target.value })}
+              placeholder="随便填，只用于分组"
+              list="term-category-options"
+            />
+            <datalist id="term-category-options">
+              {Array.from(new Set([...CATEGORY_SUGGESTIONS, ...cats.map((c) => c.category)])).map((c) => (
+                <option key={c} value={c}>{catLabel(c)}</option>
+              ))}
+            </datalist>
+          </label>
+          <label className="field">匹配方式
             <select value={form.match_mode} onChange={(e) => setForm({ ...form, match_mode: e.target.value })}>
-              {MATCH_MODES.map((m) => <option key={m} value={m}>{m}</option>)}
+              {MATCH_MODES.map((m) => <option key={m.value} value={m.value}>{m.label}</option>)}
             </select>
           </label>
           <label className="field">优先级<input value={form.priority} inputMode="numeric" onChange={(e) => setForm({ ...form, priority: e.target.value })} /></label>
           <label className="field checkbox"><input type="checkbox" checked={form.enabled} onChange={(e) => setForm({ ...form, enabled: e.target.checked })} /> 启用</label>
+          <div className="field-hint">分类只是给你自己分组用，填中文、英文、emoji 都行；只有词条本身不能为空。</div>
         </div>
       </ConfirmDialog>
 

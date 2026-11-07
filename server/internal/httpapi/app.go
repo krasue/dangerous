@@ -140,6 +140,7 @@ func NewRouter(app *App) http.Handler {
 	mux.HandleFunc("POST /api/v1/admin/sensitive-words/import-preset", app.withAdmin(app.handleImportPreset))
 	mux.HandleFunc("POST /api/v1/admin/sensitive-words/import", app.withAdmin(app.handleImportTerms))
 	mux.HandleFunc("GET /api/v1/admin/sensitive-words/export", app.withAdmin(app.handleExportTerms))
+	mux.HandleFunc("GET /api/v1/admin/sensitive-words/categories", app.withAdmin(app.handleListTermCategories))
 	mux.HandleFunc("PATCH /api/v1/admin/sensitive-words/{id}", app.withAdmin(app.handleUpdateTerm))
 	mux.HandleFunc("DELETE /api/v1/admin/sensitive-words/{id}", app.withAdmin(app.handleDeleteTerm))
 	mux.HandleFunc("POST /api/v1/admin/sensitive-words/{id}/toggle", app.withAdmin(app.handleToggleTerm))

@@ -437,9 +437,13 @@ input:focus-visible, select:focus-visible {
   .content-inner { max-width: 720px; margin: 0 auto; }
 }
 
-/* 宽屏（平板横屏 / 电脑）：列表 + 详情双栏；≥1200px 再叠加左侧竖导航成三栏。
-   注意：本块必须排在下面的 1200px 块之前，让 1200px 的 side-nav / 限宽规则覆盖它。 */
+/* 宽屏（平板横屏 / 电脑）：左竖导航（68px）+ 列表（320px）+ 详情，统一三栏。
+   导航与三栏从 1024px 起就生效：1024–1199 若沿用 1200px 才给侧栏，会出现
+   「双栏但底部 Tab 已被隐藏、左侧导航也没显示」= 完全无法切 Tab 的死角（iPad 横屏 / iPad Pro 11"）。
+   注意：本块必须排在下面的 1200px 块之前，让 1200px 的限宽规则覆盖它。 */
 @media (min-width: 1024px) {
+  .app-shell { flex-direction: row; }
+  .side-nav { display: flex; }
   .main { flex-direction: row; }
   .pane-list {
     flex: 0 0 320px; min-width: 0; min-height: 0;
@@ -459,7 +463,7 @@ input:focus-visible, select:focus-visible {
 }
 
 @media (min-width: 1200px) {
-  /* 电脑：左侧竖条导航，隐藏底部 Tab */
+  /* 电脑：限宽；导航与双栏由上面的 1024px 块提供（下面几行是同义显式声明，保留以防单独回退该块） */
   .app-shell { flex-direction: row; }
   .side-nav { display: flex; }
   .tab-bar { display: none; }

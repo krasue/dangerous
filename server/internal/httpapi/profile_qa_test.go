@@ -664,19 +664,19 @@ func TestQAMeTabHasNoDeadButtonsAndLayoutContract(t *testing.T) {
 	css := qaReadRepoFile(t, filepath.Join("web", "src", "styles.css"))
 
 	// 「我」页所有 onClick 都必须映射到真实的 SubPageKey。
-	onClickRe := regexp.MustCompile(`onClick=\{\(\) => onOpen\('([a-z-]+)'\)\}`)
+	onClickRe := regexp.MustCompile(`onClick=\{\(\) => onOpen\('([a-z_-]+)'\)\}`)
 	found := map[string]int{}
 	for _, m := range onClickRe.FindAllStringSubmatch(me, -1) {
 		found[m[1]]++
 	}
-	for _, key := range []string{"profile", "qrcode", "settings", "admin-tools"} {
+	for _, key := range []string{"profile", "qrcode", "settings", "privacy_settings", "privacy_notice", "admin-tools"} {
 		if found[key] == 0 {
 			t.Errorf("MeTab 缺少指向 %q 的真实入口", key)
 		}
 	}
 	for key := range found {
 		switch key {
-		case "profile", "qrcode", "settings", "admin-tools":
+		case "profile", "qrcode", "settings", "privacy_settings", "privacy_notice", "admin-tools":
 		default:
 			t.Errorf("MeTab 出现未定义的 SubPageKey %q", key)
 		}
@@ -715,19 +715,16 @@ func TestQAMeTabHasNoDeadButtonsAndLayoutContract(t *testing.T) {
 
 	// 页面栈：二级页时隐藏侧栏/底栏，切 Tab 清空栈，返回闭合。
 	for _, need := range []string{
-		"const [subPage, setSubPage] = useState<SubPageKey | null>(null)",
-		"setSubPage(null);",
-		"setSubPage(page);",
-		"onBack={closeSub}",
-		"{!subPage && (",
+		"const [stack, setStack] = useState<SubPageStackItem[]>([])",
+		"function pushSub(key: SubPageKey, params?: Record<string, string>)",
+		"function popSub()",
+		"const current = stack.at(-1) ?? null;",
+		"renderSub(current.key, popSub)",
+		"{!current && (",
 	} {
 		if !strings.Contains(layout, need) {
 			t.Errorf("MainLayout 缺少页面栈契约 %q", need)
 		}
-	}
-	closeIdx := strings.Index(layout, "function closeSub()")
-	if closeIdx < 0 || !strings.Contains(layout[closeIdx:closeIdx+80], "setSubPage(null)") {
-		t.Error("closeSub 未把页面栈置空，返回箭头不闭合")
 	}
 	// 桌面端不应塌陷
 	if !strings.Contains(css, "@media (min-width: 1200px)") || !strings.Contains(css, ".sub-inner { max-width: 960px; }") {

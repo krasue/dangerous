@@ -2,6 +2,43 @@
 
 > 格式：每个发布版本一节，倒序。版本号真源在 `VERSION`；打 tag 前必须先更新本文件。
 
+## v0.8.0 — 2026-11-07
+
+**性质：IM 业务全量落地（好友 / 私聊 / 聊天室 / 图片 / 头像 / 敏感词后台 / 管理后台），消息采用服务端代持密钥加密落库。**
+
+### 新增能力（对应 14 项用户需求）
+- **加好友与搜索**：三通道搜索（账号 / 昵称 / 手机号，手机号走 AES-GCM 查重键等值查询，统一「未找到」文案防枚举）；好友申请 / 接受 / 拒绝 / 取消；好友列表（服务端存 relationships，跨设备同步）。
+- **私聊 + 离线消息**：好友之间发消息；消息加密落库，对方离线时由 `message_deliveries` 按 (账号 × 设备) 记录送达状态，上线后服务端主动补推（同事务写入、`messages.id` 单调排序、客户端 `message_id` 幂等去重、ACK 幂等），不丢不重不乱序。
+- **聊天室**：创建 / 列表 / 详情；邀请好友（需对方同意、任意成员可邀请）；房间消息补推只推成员 `joined_at` 之后、`left_at IS NULL` 的部分；房主可转让 / 解散、移除成员；退群后新消息不补推。
+- **好友上线推送聊天室内容**：WebSocket 服务端→客户端推送消息 / 通知（friend_request / friend_accepted / room_invite / room_invite_accepted / muted / unmuted / soft_deleted / room_dissolved / room_member_removed），断线指数退避重连 + `sync_request` 续拉增量。
+- **头像**：头像上传（前端压缩 → 服务端 EXIF 纠正 + 256 JPEG），三档尺寸复用组件；头像经 `fetch+Bearer→Blob→objectURL` 展示，卸载 `revokeObjectURL` 防泄漏。
+- **图片消息**：图片上传（前端压缩 + XHR 进度 + iOS File 兼容 + SHA256 服务端幂等去重），服务端 AES-GCM 密文存对象存储 + 30 天 TTL（TTL 过期 / 清理 → 前端「图片已过期」占位）；二进制经 Blob 展示。
+- **管理后台（按角色显隐）**：用户列表（approver 只读）；软删（`deleted_at` 标记、可恢复、会话吊销、搜索 / 列表不可见、关系历史保留）/ 恢复；彻底清除（硬删单事务：先删 `admin_audit` 相关行 → 再删账号 → 最后写 `admin_id=target_id=操作管理员` 的审计行；不能删自己 / 最后一个 admin；二次确认输入账号名）；禁言（全局 / 单房间，判定式到期自动解禁，无定时任务）；敏感词后台（CRUD + 实时预览 + 一键导入预置词库 280 条 6 类 + CSV 导入导出 + 词库改后热更新免重启 + 分类筛选）；操作日志（含合规解密查看历史消息 / 图片留痕）。
+- **敏感词自动填充 + 随机替换**：预置 280 条通用运营治理词（6 类：辱骂 / 揽客导流 / 赌博诈骗 / 垃圾链接 / 隐私泄露样式 / 违禁品），**明确排除政治敏感词**；命中 `replace` 类后生成与归一化词长等长（钳制 2–8）的随机串替换，**原文零落库 / 日志 / 审计 / 预览**；`reject` 类仅用于用户名 / 昵称 / 房间名拒绝。
+
+### 架构决策（用户拍板）
+- **服务端代持密钥**：放弃私聊真 E2EE；消息 / 图片加密落库但服务端持 `DANGEROUS_MESSAGE_KEK`，可解密 → 替换敏感词 → 重加密，落库永远为密文、DB dump 搜不到明文。与 `DANGEROUS_PHONE_KEK` 不相等（相等即启动失败，错误不打印密钥）。
+- **删除语义**：软删（可恢复）+ 硬删（级联不可恢复）都要。
+- **隐私性质变更（v1.2 §9，逐字采用）**：服务器现在知道账号、手机号、好友图谱、头像、图片密文；**不再能宣称「服务器不知道我是谁、我和谁有关」**。这是产品定位决定的 trade-off，不是技术妥协。
+
+### 数据层
+- 迁移 `0004_im.sql`：扩展 `accounts`（`deleted_at` / `searchable_by_*`）、`admin_audit`（`target_id` 可空 + `detail` + action 扩展）、`sensitive_words`（`category` / `source` / `match_mode` / `priority` / `preset_key` / `created_by`）；新增 `devices` / `friendships` / `friend_requests` / `rooms` / `room_members` / `room_invitations` / `mutes` / `messages` / `message_deliveries` / `avatars` / `image_blobs` / `file_delete_queue`。全幂等，不改写 0001–0003。
+
+### 前端
+- React 18 + HashRouter（仅 5 顶层路由）+ Vite + 手写 CSS；「我」页二级页升级为 **useState 数组栈**（支持多级返回，仍非嵌套路由）；15 个二级页全部可达且无假按钮；三端响应式（手机单栏 / 平板双栏 / 电脑三栏）；微信绿 `#07C160` 保持；浅 / 深 / 跟随系统三档；危险态斜条纹（硬删确认）；隐私说明页逐字含新隐私性质表述。
+- 零新增 npm 依赖；TS 类型与后端 `view` 包 json tag 逐字 snake_case 对齐；WS 帧 / notice 常量与后端 `ws` 包一致。
+
+### 依赖
+- 新增 `coder/websocket v1.8.15` + `disintegration/imaging v1.6.2` + `golang.org/x/image`，vendor 入库，Pi 离线 `go build -mod=vendor` 通过；无 stdlib 降级。
+
+### 验证
+- 后端：`go test ./...` + `go vet ./...` 离线全绿（vendor 模式）；QA 独立验证敏感词不落库、硬删事务顺序、KEK 分离校验均符合设计。
+- 前端：`tsc --noEmit` 零错误；`vite build` 成功。
+- 全局一致性审查（IS_PASS: YES）。
+
+### 回滚目标
+- `releases/PREVIOUS` → v0.7.0 快照（数据模型新增 0004 全为新增 / 扩展列，向后兼容；回滚保留 DSN 与 0004 表，v0.7.0 代码不读新列 / 表，无副作用）。
+
 ## v0.7.0 — 2026-11-07
 
 **性质：「我」页完全微信化 + 后端资料能力对接（增量功能）。**

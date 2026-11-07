@@ -45,6 +45,19 @@ export interface QrcodeResponse {
 /** 外观偏好：跟随系统（默认）/ 强制浅色 / 强制深色。 */
 export type ThemePreference = 'auto' | 'light' | 'dark';
 
+/** GET /me/privacy 响应 / PATCH /me/privacy 请求体（部分字段）。 */
+export interface PrivacySettings {
+  searchable_by_username: boolean;
+  searchable_by_nickname: boolean;
+  searchable_by_phone: boolean;
+}
+
+export interface UpdatePrivacyRequest {
+  searchable_by_username?: boolean;
+  searchable_by_nickname?: boolean;
+  searchable_by_phone?: boolean;
+}
+
 export const statusLabel: Record<string, string> = {
   active: '已通过',
   pending: '待审批',
@@ -68,4 +81,172 @@ export const genderLabel: Record<string, string> = {
 export function genderText(gender: number | null): string {
   if (gender === null) return '未设置';
   return genderLabel[String(gender)] ?? '未知';
+}
+
+// ─────────────────────────────────────────────────────────────
+// v0.8.0 新增类型（与 server/internal/view/types.go 的 json tag 逐字对齐，snake_case）。
+// 绝不出现 camelCase 转换。
+// ─────────────────────────────────────────────────────────────
+
+/** 好友项、房间成员、消息 sender、邀请人的最小白名单。 */
+export interface PublicUser {
+  id: number;
+  username: string;
+  nickname: string;
+  avatar_object: string | null;
+}
+
+/** POST /users/search 结果：PublicUser + 关系 + 是否可申请。 */
+export interface SearchUser extends PublicUser {
+  relationship: 'none' | 'pending' | 'friend' | 'self';
+  can_apply: boolean;
+}
+
+/** 管理用户列表视图（无 phone 字段）。 */
+export interface AdminUser {
+  id: number;
+  username: string;
+  nickname: string;
+  gender: number | null;
+  avatar_object: string | null;
+  status: string;
+  role: string;
+  is_admin: boolean;
+  deleted_at: string | null;
+  muted: boolean;
+  mute_until: string | null;
+  created_at: string;
+}
+
+/** REST / WS 统一下发的消息视图（已解密、已替换后的文本）。 */
+export interface MessageView {
+  message_id: string;
+  client_msg_id: string | null;
+  conversation_type: string;
+  conversation_key: string;
+  sender: PublicUser | null;
+  sender_deleted: boolean;
+  kind: string;
+  text: string;
+  blob_id: string | null;
+  created_at: string;
+}
+
+/** 会话列表项（私聊 + 房间统一）。 */
+export interface ConversationView {
+  conversation_key: string;
+  conversation_type: string;
+  peer?: PublicUser | null;
+  room?: RoomView | null;
+  last_message?: MessageView | null;
+  unread: number;
+  updated_at: string;
+}
+
+/** GET /friends 的每一项。 */
+export interface FriendView extends PublicUser {
+  alias: string;
+}
+
+/** 好友申请视图。 */
+export interface FriendRequestView {
+  id: number;
+  from_user: PublicUser;
+  to_user: PublicUser;
+  note: string;
+  status: string;
+  created_at: string;
+  handled_at: string | null;
+}
+
+/** 房间列表 / 详情基础视图。 */
+export interface RoomView {
+  id: number;
+  name: string;
+  owner: PublicUser | null;
+  status: string;
+  max_members: number;
+  member_count: number;
+  created_at: string;
+}
+
+/** 房间成员项。 */
+export interface RoomMemberView {
+  user: PublicUser;
+  role: string;
+  joined_at: string;
+}
+
+/** 房间详情（含成员列表）。 */
+export interface RoomDetailView extends RoomView {
+  members: RoomMemberView[];
+}
+
+/** 房间邀请视图。 */
+export interface RoomInvitationView {
+  id: number;
+  room: RoomView | null;
+  inviter: PublicUser;
+  invitee: PublicUser;
+  status: string;
+  expires_at: string;
+  created_at: string;
+}
+
+/** 禁言视图。 */
+export interface MuteView {
+  id: number;
+  account_id: number;
+  scope: string;
+  room_id: number | null;
+  mute_until: string | null;
+  reason: string;
+  created_by: number;
+  created_at: string;
+}
+
+/** 词库后台视图。 */
+export interface SensitiveTerm {
+  id: number;
+  term: string;
+  rule_type: string;
+  scope: string;
+  category: string;
+  match_mode: string;
+  source: string;
+  priority: number;
+  enabled: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+/** 操作日志视图。 */
+export interface AuditRecord {
+  id: number;
+  admin: PublicUser | null;
+  target: PublicUser | null;
+  action: string;
+  note: string;
+  detail: string;
+  created_at: string;
+}
+
+/** 设备视图。 */
+export interface DeviceView {
+  id: number;
+  device_key: string;
+  name: string;
+  last_seen_at: string;
+  revoked_at: string | null;
+}
+
+/** 上传结果（头像 / 图片）通用形状。 */
+export interface UploadResult {
+  avatar_object?: string;
+  width?: number;
+  height?: number;
+  blob_id?: string;
+  expires_at?: string;
+  byte_size?: number;
+  deduplicated?: boolean;
 }

@@ -1,10 +1,11 @@
 // Package httpapi · 个人资料与二维码名片接口。
 //
 // 约束：
-//   -昵称不加密（v1.2 D22），但复用注册同款「归一化 + reject 敏感词」校验；
-//   - 请求体用 json.RawMessage 区分「未提供 / 显式清空（null）/ 有值」，
-//     PATCH 语义下允许只提交其中一个字段；
-//   - 响应统一走 viewAccount 脱敏，绝不返回 phone_cipher / phone_hash / password_hash。
+//
+//	-昵称不加密（v1.2 D22），但复用注册同款「归一化 + reject 敏感词」校验；
+//	- 请求体用 json.RawMessage 区分「未提供 / 显式清空（null）/ 有值」，
+//	  PATCH 语义下允许只提交其中一个字段；
+//	- 响应统一走 viewAccount 脱敏，绝不返回 phone_cipher / phone_hash / password_hash。
 package httpapi
 
 import (
@@ -96,6 +97,11 @@ func (app *App) nicknameContainsReject(ctx context.Context, nickname string) (bo
 	if norm == "" {
 		// 纯符号/空白的昵称归一化后为空，没有可匹配内容。
 		return false, nil
+	}
+	// 优先用统一词库原子快照（B2 热更新），未装配时回落 DB。
+	if app.Replacer != nil {
+		hit, _ := app.Replacer.RejectHit(norm)
+		return hit, nil
 	}
 	terms, err := app.Store.ListRejectTerms(ctx)
 	if err != nil {

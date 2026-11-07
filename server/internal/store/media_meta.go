@@ -1,0 +1,187 @@
+package store
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+)
+
+// AvatarRow 是 avatars 表一行（明文 JPEG 元数据）。
+type AvatarRow struct {
+	ObjectKey string
+	AccountID int64
+	Width     int
+	Height    int
+	ByteSize  int
+	Mime      string
+	SHA256    []byte
+	CreatedAt time.Time
+}
+
+// ImageBlobRow 是 image_blobs 表一行（密文 blob 元数据）。
+type ImageBlobRow struct {
+	BlobID          string
+	OwnerID         *int64
+	ConversationKey string
+	StoragePath     string
+	ByteSize        int
+	Width           int
+	Height          int
+	Mime            string
+	SHA256          []byte
+	KeyVersion      int
+	ExpiresAt       time.Time
+	CreatedAt       time.Time
+	PurgedAt        *time.Time
+}
+
+// InsertAvatar 写入头像元数据；同一账号旧头像由 handler 在返回后删除对象。
+func (s *Store) InsertAvatar(ctx context.Context, a AvatarRow) error {
+	if s == nil || s.pool == nil {
+		return ErrNotFound
+	}
+	_, err := s.pool.Exec(ctx, `
+		INSERT INTO avatars (object_key, account_id, width, height, byte_size, mime, sha256)
+		VALUES ($1,$2,$3,$4,$5,$6,$7)
+		ON CONFLICT (object_key) DO NOTHING`,
+		a.ObjectKey, a.AccountID, a.Width, a.Height, a.ByteSize, a.Mime, a.SHA256)
+	return err
+}
+
+// GetAvatar 按对象键查头像元数据（含账号 ID，用于对象路径与归属校验）。
+func (s *Store) GetAvatar(ctx context.Context, objectKey string) (AvatarRow, error) {
+	var a AvatarRow
+	if s == nil || s.pool == nil {
+		return a, ErrNotFound
+	}
+	err := s.pool.QueryRow(ctx, `
+		SELECT object_key, account_id, width, height, byte_size, mime, sha256, created_at
+		  FROM avatars WHERE object_key = $1`, objectKey,
+	).Scan(&a.ObjectKey, &a.AccountID, &a.Width, &a.Height, &a.ByteSize,
+		&a.Mime, &a.SHA256, &a.CreatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return a, ErrNotFound
+	}
+	return a, err
+}
+
+// GetCurrentAvatarObject 返回账号当前头像对象键（accounts.avatar_object）。
+func (s *Store) GetCurrentAvatarObject(ctx context.Context, accountID int64) (*string, error) {
+	if s == nil || s.pool == nil {
+		return nil, ErrNotFound
+	}
+	var key *string
+	err := s.pool.QueryRow(ctx,
+		`SELECT avatar_object FROM accounts WHERE id = $1`, accountID).Scan(&key)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	return key, err
+}
+
+// DeleteAvatarRecord 删除头像元数据（对象文件删除由 Cleaner 队列负责）。
+func (s *Store) DeleteAvatarRecord(ctx context.Context, objectKey string) error {
+	if s == nil || s.pool == nil {
+		return nil
+	}
+	_, err := s.pool.Exec(ctx, `DELETE FROM avatars WHERE object_key = $1`, objectKey)
+	return err
+}
+
+// EnqueueObjectDelete 把删除失败 / 待删除对象写入 file_delete_queue（显式冲突目标）。
+func (s *Store) EnqueueObjectDelete(ctx context.Context, path string) error {
+	if s == nil || s.pool == nil {
+		return nil
+	}
+	_, err := s.pool.Exec(ctx, `
+		INSERT INTO file_delete_queue (path, attempts, last_error)
+		VALUES ($1, 0, '')
+		ON CONFLICT (path) DO NOTHING`, path)
+	return err
+}
+
+// InsertImageBlob 写入图片密文 blob 元数据。
+func (s *Store) InsertImageBlob(ctx context.Context, b ImageBlobRow) error {
+	if s == nil || s.pool == nil {
+		return ErrNotFound
+	}
+	_, err := s.pool.Exec(ctx, `
+		INSERT INTO image_blobs
+			(blob_id, owner_id, conversation_key, storage_path, byte_size,
+			 width, height, mime, sha256, key_version, expires_at)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+		ON CONFLICT (blob_id) DO NOTHING`,
+		b.BlobID, b.OwnerID, b.ConversationKey, b.StoragePath, b.ByteSize,
+		b.Width, b.Height, b.Mime, b.SHA256, b.KeyVersion, b.ExpiresAt)
+	return err
+}
+
+// GetImageBlob 按 blob_id 查元数据（含过期 / 清理标记，由 handler 判定 410）。
+func (s *Store) GetImageBlob(ctx context.Context, blobID string) (ImageBlobRow, error) {
+	var b ImageBlobRow
+	if s == nil || s.pool == nil {
+		return b, ErrNotFound
+	}
+	err := s.pool.QueryRow(ctx, `
+		SELECT blob_id, owner_id, conversation_key, storage_path, byte_size,
+		       width, height, mime, sha256, key_version, expires_at, created_at, purged_at
+		  FROM image_blobs WHERE blob_id = $1`, blobID,
+	).Scan(&b.BlobID, &b.OwnerID, &b.ConversationKey, &b.StoragePath, &b.ByteSize,
+		&b.Width, &b.Height, &b.Mime, &b.SHA256, &b.KeyVersion,
+		&b.ExpiresAt, &b.CreatedAt, &b.PurgedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return b, ErrNotFound
+	}
+	return b, err
+}
+
+// ProbeImageBlobBySHA256 幂等重传探测：返回未过期且未清理的同 SHA256 blob。
+func (s *Store) ProbeImageBlobBySHA256(ctx context.Context, hash []byte) (string, error) {
+	if s == nil || s.pool == nil {
+		return "", ErrNotFound
+	}
+	var blobID string
+	err := s.pool.QueryRow(ctx, `
+		SELECT blob_id FROM image_blobs
+		 WHERE sha256 = $1 AND purged_at IS NULL AND expires_at > now()
+		 ORDER BY created_at DESC LIMIT 1`, hash).Scan(&blobID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", ErrNotFound
+	}
+	return blobID, err
+}
+
+// CanAccessImageBlob 判定账号是否有权下载该 blob：
+//   - 私聊：sender 或 peer；
+//   - 房间：left_at IS NULL 的房间成员；
+//   - owner 本人始终可见。
+//
+// 返回 (allowed, conversationType, error)。会话成员校验全部参数化，不泄露存在性。
+func (s *Store) CanAccessImageBlob(ctx context.Context, blobID string, accountID int64) (bool, error) {
+	b, err := s.GetImageBlob(ctx, blobID)
+	if err != nil {
+		return false, err
+	}
+	if b.OwnerID != nil && *b.OwnerID == accountID {
+		return true, nil
+	}
+	var ok bool
+	err = s.pool.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM messages m
+			 WHERE m.blob_id = $1
+			   AND ( (m.conversation_type = 'direct'
+			          AND (m.sender_id = $2 OR m.peer_id = $2))
+			      OR (m.conversation_type = 'room' AND EXISTS (
+			            SELECT 1 FROM room_members rm
+			             WHERE rm.room_id = m.room_id AND rm.account_id = $2
+			               AND rm.left_at IS NULL)) )
+		)`, blobID, accountID).Scan(&ok)
+	if err != nil {
+		return false, fmt.Errorf("check image access: %w", err)
+	}
+	return ok, nil
+}

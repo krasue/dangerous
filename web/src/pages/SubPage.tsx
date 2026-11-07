@@ -1,9 +1,35 @@
 // 二级页面外壳：微信式导航栏（左返回箭头 + 居中标题 + 右侧按需放操作）+ 可滚动内容。
-// 页面栈由 MainLayout 管理，二级页自身不持有路由，切换 Tab 时会被卸载并回到「我」页。
+// 页面栈由 MainLayout 管理（useState 数组栈），二级页自身不持有路由，切换 Tab 时会被卸载。
 import type { ReactNode } from 'react';
+import { createContext, useContext } from 'react';
 
-/** 「我」页可进入的二级页面。 */
-export type SubPageKey = 'profile' | 'qrcode' | 'settings' | 'admin-tools';
+/** 「我」页可进入的二级页面 + v0.8.0 新增的业务二级页（共 19 键，详见 DESIGN §8.7）。 */
+export type SubPageKey =
+  // 既有 4 键
+  | 'profile'
+  | 'qrcode'
+  | 'settings'
+  | 'admin-tools'
+  // v0.8.0 新增 15 键
+  | 'chat'
+  | 'friend_requests'
+  | 'search_user'
+  | 'user_profile'
+  | 'rooms'
+  | 'room_detail'
+  | 'image_viewer'
+  | 'privacy_settings'
+  | 'privacy_notice'
+  | 'admin_users'
+  | 'admin_user_delete'
+  | 'admin_mute'
+  | 'admin_terms'
+  | 'admin_audit';
+
+export interface SubPageStackItem {
+  key: SubPageKey;
+  params?: Record<string, string>;
+}
 
 export interface SubPageProps {
   title: string;
@@ -25,4 +51,19 @@ export default function SubPage({ title, onBack, right, children }: SubPageProps
       </div>
     </div>
   );
+}
+
+/** 次级页面导航上下文：由 MainLayout 提供 push/pop，以及当前栈顶项（含 params）。 */
+export interface SubNav {
+  push: (key: SubPageKey, params?: Record<string, string>) => void;
+  pop: () => void;
+  current: SubPageStackItem | null;
+}
+
+export const SubNavContext = createContext<SubNav | null>(null);
+
+export function useSubNav(): SubNav {
+  const ctx = useContext(SubNavContext);
+  if (!ctx) throw new Error('useSubNav 必须在 SubNavContext 内使用');
+  return ctx;
 }

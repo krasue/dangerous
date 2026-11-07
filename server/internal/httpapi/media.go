@@ -1,0 +1,373 @@
+package httpapi
+
+import (
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"path"
+	"strings"
+	"time"
+
+	"github.com/qclaw/dangerous/internal/crypto"
+	"github.com/qclaw/dangerous/internal/media"
+	"github.com/qclaw/dangerous/internal/store"
+)
+
+// uploadMaxBytes 是 multipart 请求体硬上限（10 MiB + 表单开销余量）。
+// 上传必须绕开 decodeJSON 的 1 MiB 限制（§8.8 #2 / D7）。
+const uploadMaxBytes = (10 << 20) + (1 << 20)
+
+// readMultipartImage 解析 multipart，返回图片字节与表单字段；超限返回 413 已写响应。
+// 用 http.MaxBytesReader 而非 decodeJSON，避免把 10MB 图片塞进 JSON 解码器。
+func readMultipartImage(w http.ResponseWriter, r *http.Request) ([]byte, map[string]string, bool) {
+	r.Body = http.MaxBytesReader(w, r.Body, uploadMaxBytes)
+	if err := r.ParseMultipartForm(10 << 20); err != nil {
+		if strings.Contains(err.Error(), "request body too large") ||
+			errors.Is(err, http.ErrBodyReadAfterClose) {
+			writeError(w, http.StatusRequestEntityTooLarge, "payload_too_large", "图片超过 10MB 限制")
+		} else {
+			writeError(w, http.StatusBadRequest, "invalid_image", "图片上传格式错误")
+		}
+		return nil, nil, false
+	}
+	file, _, err := r.FormFile("image")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_image", "缺少图片字段")
+		return nil, nil, false
+	}
+	defer file.Close()
+	data, err := io.ReadAll(io.LimitReader(file, media.MaxImageSourceBytes+1))
+	if err != nil || len(data) > media.MaxImageSourceBytes {
+		writeError(w, http.StatusRequestEntityTooLarge, "payload_too_large", "图片超过 10MB 限制")
+		return nil, nil, false
+	}
+	fields := make(map[string]string, 4)
+	for _, k := range []string{"conversation_type", "peer_id", "room_id"} {
+		fields[k] = r.FormValue(k)
+	}
+	return data, fields, true
+}
+
+// handleUploadAvatar 设置 / 替换本人头像（仅本人可改，鉴权由 withAccount 保证）。
+// 头像按 B8 定义为「明文 JPEG 存对象存储」，全流程不经过 MessageCipher，
+// 因此不纳入 msg_kek_missing 闸门（否则会破坏明文头像展示路径）。
+// 所有「消息正文 + 聊天图片」接口（POST /messages、conversations、history、
+// admin/messages、POST/GET /images、admin/images、buildMessageViews）均已强制闸门。
+func (app *App) handleUploadAvatar(w http.ResponseWriter, r *http.Request, a store.Account) {
+	if app.Images == nil || app.Objects == nil {
+		writeError(w, http.StatusServiceUnavailable, "internal", "图片服务未启用")
+		return
+	}
+	data, _, ok := readMultipartImage(w, r)
+	if !ok {
+		return
+	}
+	decoded, err := app.Images.DecodeAutoOrient(data, media.MaxAvatarSourceBytes, media.AvatarMaxSide)
+	if err != nil {
+		app.writeImageError(w, err)
+		return
+	}
+	// 主图 256：等比缩放到 256×256，统一 JPEG 明文。
+	main, err := app.Images.ResizeBytes(decoded.Bytes, media.AvatarSize)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_image", "图片处理失败")
+		return
+	}
+	// object_key 是单段键（DDL：avatars/<account_id>/<object_key>），
+	// 磁盘路径由 account_id + object_key 派生；URL 的 {object_key} 才能命中单段通配。
+	objectKey, err := crypto.NewObjectKey("av_")
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal", "服务端错误")
+		return
+	}
+	rel := avatarObjectPath(a.ID, objectKey)
+	if err := app.Objects.Put(rel, main); err != nil {
+		writeError(w, http.StatusInternalServerError, "internal", "服务端错误")
+		return
+	}
+	if err := app.Store.InsertAvatar(r.Context(), store.AvatarRow{
+		ObjectKey: objectKey, AccountID: a.ID,
+		Width: media.AvatarSize, Height: media.AvatarSize,
+		ByteSize: len(main), Mime: "image/jpeg", SHA256: media.SHA256(decoded.Original),
+	}); err != nil {
+		writeError(w, http.StatusInternalServerError, "internal", "服务端错误")
+		return
+	}
+	// 替换成功删旧对象（失败入 file_delete_queue 重试）。
+	old, _ := app.Store.GetCurrentAvatarObject(r.Context(), a.ID)
+	if err := app.Store.SetAvatarObject(r.Context(), a.ID, &objectKey); err != nil {
+		writeError(w, http.StatusInternalServerError, "internal", "服务端错误")
+		return
+	}
+	if old != nil && *old != "" && *old != objectKey {
+		oldPath := avatarObjectPath(a.ID, *old)
+		if err := app.Objects.Delete(oldPath); err != nil {
+			_ = app.Store.EnqueueObjectDelete(r.Context(), oldPath)
+		}
+		_ = app.Store.DeleteAvatarRecord(r.Context(), *old)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"avatar_object": objectKey, "width": media.AvatarSize, "height": media.AvatarSize,
+	})
+}
+
+// handleGetAvatar 下发头像 JPEG（明文，登录可见；128/64 档实时缩放）。
+func (app *App) handleGetAvatar(w http.ResponseWriter, r *http.Request, _ store.Account) {
+	if app.Images == nil || app.Objects == nil || app.Store == nil {
+		writeError(w, http.StatusServiceUnavailable, "internal", "图片服务未启用")
+		return
+	}
+	objectKey := r.PathValue("object_key")
+	if _, err := media.ValidateObjectPath(objectKey); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_key", "头像键不合法")
+		return
+	}
+	meta, err := app.Store.GetAvatar(r.Context(), objectKey)
+	if err != nil || meta.ObjectKey != objectKey {
+		writeError(w, http.StatusNotFound, "not_found", "头像不存在")
+		return
+	}
+	data, err := app.Objects.Get(avatarObjectPath(meta.AccountID, objectKey))
+	if err != nil {
+		writeError(w, http.StatusNotFound, "not_found", "头像不存在")
+		return
+	}
+	size := parseQueryInt(r.URL.Query().Get("size"), media.AvatarSize)
+	size = media.NormalizeAvatarSize(size)
+	if size == 0 {
+		writeError(w, http.StatusBadRequest, "invalid_key", "头像尺寸不合法")
+		return
+	}
+	if size != media.AvatarSize {
+		data, err = app.Images.ResizeBytes(data, size)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "internal", "服务端错误")
+			return
+		}
+	}
+	writeBinary(w, http.StatusOK, "image/jpeg", data)
+}
+
+// handleUploadImage 上传聊天图片：解码 → 统一 JPEG → 用 MessageCipher 加密 → 原子写对象存储。
+// 落盘的是密文（ImageAAD 绑定 blob_id），服务端可解密下发；明文只存在于内存。
+func (app *App) handleUploadImage(w http.ResponseWriter, r *http.Request, a store.Account) {
+	if !app.requireMsgCipher(w) {
+		return
+	}
+	if app.Images == nil || app.Objects == nil {
+		writeError(w, http.StatusServiceUnavailable, "internal", "图片服务未启用")
+		return
+	}
+	data, fields, ok := readMultipartImage(w, r)
+	if !ok {
+		return
+	}
+
+	var conversationKey string
+	var roomID *int64
+	switch fields["conversation_type"] {
+	case "direct":
+		peerID := int64(parseQueryInt(fields["peer_id"], 0))
+		if peerID <= 0 {
+			writeError(w, http.StatusBadRequest, "bad_request", "缺少 peer_id")
+			return
+		}
+		friend, err := app.Store.AreFriends(r.Context(), a.ID, peerID)
+		if err != nil || !friend {
+			writeError(w, http.StatusForbidden, "not_friend", "对方不是你的好友")
+			return
+		}
+		conversationKey = store.DirectConversationKey(a.ID, peerID)
+	case "room":
+		rid := int64(parseQueryInt(fields["room_id"], 0))
+		member, err := app.Store.IsRoomMember(r.Context(), rid, a.ID)
+		if err != nil || !member {
+			writeError(w, http.StatusForbidden, "not_room_member", "你不是该房间成员")
+			return
+		}
+		roomID = &rid
+		conversationKey = store.RoomConversationKey(rid)
+	default:
+		writeError(w, http.StatusBadRequest, "invalid_message", "会话类型不合法")
+		return
+	}
+	mute, err := app.Store.EffectiveMute(r.Context(), a.ID, roomID)
+	if err == nil && mute != nil {
+		writeJSON(w, http.StatusForbidden, map[string]any{
+			"error": map[string]any{
+				"code": "muted", "message": "你已被禁言，暂时无法发送图片",
+				"scope": mute.Scope, "mute_until": store.RFC3339(mute.MuteUntil),
+			},
+		})
+		return
+	}
+
+	decoded, err := app.Images.DecodeAutoOrient(data, media.MaxImageSourceBytes, media.ImageMaxSide)
+	if err != nil {
+		app.writeImageError(w, err)
+		return
+	}
+	digest := media.SHA256(decoded.Original) // 明文图片 SHA256（幂等重传用）
+	if existing, err := app.Store.ProbeImageBlobBySHA256(r.Context(), digest); err == nil {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"blob_id": existing, "deduplicated": true,
+		})
+		return
+	}
+
+	blobID, err := crypto.NewBlobID()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal", "服务端错误")
+		return
+	}
+	cipher, err := app.MsgCipher.Seal(decoded.Bytes, crypto.ImageAAD(blobID))
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal", "服务端错误")
+		return
+	}
+	now := time.Now().UTC()
+	rel := path.Join("images", fmt.Sprintf("%04d", now.Year()),
+		fmt.Sprintf("%02d", int(now.Month())), blobID+".bin")
+	if err := app.Objects.Put(rel, cipher); err != nil {
+		writeError(w, http.StatusInternalServerError, "internal", "服务端错误")
+		return
+	}
+	expiresAt := now.Add(app.Config.ImageTTL())
+	if err := app.Store.InsertImageBlob(r.Context(), store.ImageBlobRow{
+		BlobID: blobID, OwnerID: &a.ID, ConversationKey: conversationKey,
+		StoragePath: rel, ByteSize: len(cipher),
+		Width: decoded.Width, Height: decoded.Height,
+		Mime: "image/jpeg", SHA256: digest,
+		KeyVersion: app.MsgCipher.KeyVersion(), ExpiresAt: expiresAt,
+	}); err != nil {
+		_ = app.Store.EnqueueObjectDelete(r.Context(), rel)
+		writeError(w, http.StatusInternalServerError, "internal", "服务端错误")
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"blob_id": blobID, "expires_at": store.TimeString(expiresAt),
+		"width": decoded.Width, "height": decoded.Height, "byte_size": len(cipher),
+	})
+}
+
+// handleGetImage 服务端解密并下发图片。仅会话成员可下载；过期 410 image_expired。
+func (app *App) handleGetImage(w http.ResponseWriter, r *http.Request, a store.Account) {
+	if !app.requireMsgCipher(w) {
+		return
+	}
+	blobID := r.PathValue("blob_id")
+	if !validBlobID(blobID) {
+		writeError(w, http.StatusNotFound, "not_found", "图片不存在")
+		return
+	}
+	b, err := app.Store.GetImageBlob(r.Context(), blobID)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "not_found", "图片不存在")
+		return
+	}
+	if b.PurgedAt != nil || !b.ExpiresAt.After(time.Now().UTC()) {
+		writeError(w, http.StatusGone, "image_expired", "图片已过期")
+		return
+	}
+	allowed, err := app.Store.CanAccessImageBlob(r.Context(), blobID, a.ID)
+	if err != nil || !allowed {
+		writeError(w, http.StatusForbidden, "blob_forbidden", "无权查看该图片")
+		return
+	}
+	cipher, err := app.Objects.Get(b.StoragePath)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "not_found", "图片不存在")
+		return
+	}
+	plain, err := app.MsgCipher.Open(cipher, crypto.ImageAAD(blobID))
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal", "图片解密失败")
+		return
+	}
+	writeBinary(w, http.StatusOK, "image/jpeg", plain)
+}
+
+// handleProbeImage SHA256 幂等重传探测（P1-09）。
+func (app *App) handleProbeImage(w http.ResponseWriter, r *http.Request, _ store.Account) {
+	hashHex := r.URL.Query().Get("sha256")
+	if len(hashHex) != 64 {
+		writeError(w, http.StatusNotFound, "not_found", "图片不存在")
+		return
+	}
+	hash, err := hexDecode(hashHex)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "not_found", "图片不存在")
+		return
+	}
+	blobID, err := app.Store.ProbeImageBlobBySHA256(r.Context(), hash)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "not_found", "图片不存在")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"blob_id": blobID})
+}
+
+// handleAdminGetImage 管理端合规查看图片，写 image_view 审计。
+func (app *App) handleAdminGetImage(w http.ResponseWriter, r *http.Request, operator store.Account) {
+	if !app.requireMsgCipher(w) {
+		return
+	}
+	blobID := r.PathValue("blob_id")
+	if !validBlobID(blobID) {
+		writeError(w, http.StatusNotFound, "not_found", "图片不存在")
+		return
+	}
+	b, err := app.Store.GetImageBlob(r.Context(), blobID)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "not_found", "图片不存在")
+		return
+	}
+	if b.PurgedAt != nil || !b.ExpiresAt.After(time.Now().UTC()) {
+		writeError(w, http.StatusGone, "image_expired", "图片已过期")
+		return
+	}
+	_ = app.Store.InsertAudit(r.Context(), operator.ID, nil, "image_view", "",
+		fmt.Sprintf(`{"blob_id_len":%d}`, len(blobID)))
+	cipher, err := app.Objects.Get(b.StoragePath)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "not_found", "图片不存在")
+		return
+	}
+	plain, err := app.MsgCipher.Open(cipher, crypto.ImageAAD(blobID))
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal", "图片解密失败")
+		return
+	}
+	writeBinary(w, http.StatusOK, "image/jpeg", plain)
+}
+
+// writeImageError 把图片处理错误映射到 400 invalid_image / 413 payload_too_large。
+func (app *App) writeImageError(w http.ResponseWriter, err error) {
+	if errors.Is(err, media.ErrImageTooLarge) {
+		writeError(w, http.StatusRequestEntityTooLarge, "payload_too_large", "图片超过限制")
+		return
+	}
+	writeError(w, http.StatusBadRequest, "invalid_image", "图片格式不支持或已损坏")
+}
+
+// avatarObjectPath 由单段 object_key 派生磁盘相对路径（DDL 约定）。
+// object_key 已由 ValidateObjectPath / NewObjectKey 保证为安全的单段键。
+func avatarObjectPath(accountID int64, objectKey string) string {
+	return path.Join("avatars", fmt.Sprintf("%d", accountID), objectKey+".jpg")
+}
+
+func hexDecode(s string) ([]byte, error) { return hex.DecodeString(s) }
+
+func validBlobID(s string) bool {
+	if !strings.HasPrefix(s, "blob_") || len(s) > 64 || len(s) < 6 {
+		return false
+	}
+	for _, c := range s {
+		if !(c >= 'a' && c <= 'f' || c >= '0' && c <= '9' || c == '_') {
+			return false
+		}
+	}
+	return true
+}

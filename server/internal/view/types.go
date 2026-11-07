@@ -1,0 +1,156 @@
+// Package view 定义 REST / WS 统一下发的脱敏 DTO（§4.2 / §8.5）。
+// 放在中立包，使 httpapi 与 realtime 都可引用而不会形成 import cycle。
+// 所有字段 snake_case，与前端 TS 类型逐字对齐；绝不出现手机号字段 / 掩码 /
+// password_hash / session token / 原始消息密文。
+package view
+
+// PublicUser 是好友项、房间成员、消息 sender、邀请人的最小白名单。
+type PublicUser struct {
+	ID           int64   `json:"id"`
+	Username     string  `json:"username"`
+	Nickname     string  `json:"nickname"`
+	AvatarObject *string `json:"avatar_object"`
+}
+
+// SearchUser 仅用于 POST /users/search 结果：PublicUser + relationship + can_apply。
+// 绝不嵌入 accountView，因后者含 role / status（PRD §4.7 禁止）。
+type SearchUser struct {
+	PublicUser
+	Relationship string `json:"relationship"` // none / pending / friend / self
+	CanApply     bool   `json:"can_apply"`
+}
+
+// AdminUser 是管理用户列表视图（无 phone 字段）。
+type AdminUser struct {
+	ID           int64   `json:"id"`
+	Username     string  `json:"username"`
+	Nickname     string  `json:"nickname"`
+	Gender       *int16  `json:"gender"`
+	AvatarObject *string `json:"avatar_object"`
+	Status       string  `json:"status"`
+	Role         string  `json:"role"`
+	IsAdmin      bool    `json:"is_admin"`
+	DeletedAt    *string `json:"deleted_at"`
+	Muted        bool    `json:"muted"`
+	MuteUntil    *string `json:"mute_until"`
+	CreatedAt    string  `json:"created_at"`
+}
+
+// MessageView 是 REST / WS 统一下发的消息视图。Text 为解密后的「替换后」文本，
+// 绝不携带替换前原文；sender 为 nil 且 SenderDeleted=true 表示「已注销用户」。
+type MessageView struct {
+	MessageID        string      `json:"message_id"`
+	ClientMsgID      *string     `json:"client_msg_id"`
+	ConversationType string      `json:"conversation_type"`
+	ConversationKey  string      `json:"conversation_key"`
+	Sender           *PublicUser `json:"sender"`
+	SenderDeleted    bool        `json:"sender_deleted"`
+	Kind             string      `json:"kind"`
+	Text             string      `json:"text"`
+	BlobID           *string     `json:"blob_id"`
+	CreatedAt        string      `json:"created_at"`
+}
+
+// ConversationView 是会话列表项（私聊 + 房间统一）。
+type ConversationView struct {
+	ConversationKey  string       `json:"conversation_key"`
+	ConversationType string       `json:"conversation_type"`
+	Peer             *PublicUser  `json:"peer,omitempty"`
+	Room             *RoomView    `json:"room,omitempty"`
+	LastMessage      *MessageView `json:"last_message"`
+	Unread           int          `json:"unread"`
+	UpdatedAt        string       `json:"updated_at"`
+}
+
+// FriendRequestView 是好友申请视图。
+type FriendRequestView struct {
+	ID        int64      `json:"id"`
+	FromUser  PublicUser `json:"from_user"`
+	ToUser    PublicUser `json:"to_user"`
+	Note      string     `json:"note"`
+	Status    string     `json:"status"`
+	CreatedAt string     `json:"created_at"`
+	HandledAt *string    `json:"handled_at"`
+}
+
+// RoomView 是房间列表 / 详情基础视图。
+type RoomView struct {
+	ID          int64       `json:"id"`
+	Name        string      `json:"name"`
+	Owner       *PublicUser `json:"owner"`
+	Status      string      `json:"status"`
+	MaxMembers  int         `json:"max_members"`
+	MemberCount int         `json:"member_count"`
+	CreatedAt   string      `json:"created_at"`
+}
+
+// RoomMemberView 是房间成员项。
+type RoomMemberView struct {
+	User     PublicUser `json:"user"`
+	Role     string     `json:"role"`
+	JoinedAt string     `json:"joined_at"`
+}
+
+// RoomDetailView 是房间详情（含成员列表）。
+type RoomDetailView struct {
+	RoomView
+	Members []RoomMemberView `json:"members"`
+}
+
+// RoomInvitationView 是房间邀请视图。
+type RoomInvitationView struct {
+	ID        int64      `json:"id"`
+	Room      *RoomView  `json:"room"`
+	Inviter   PublicUser `json:"inviter"`
+	Invitee   PublicUser `json:"invitee"`
+	Status    string     `json:"status"`
+	ExpiresAt string     `json:"expires_at"`
+	CreatedAt string     `json:"created_at"`
+}
+
+// MuteView 是禁言视图。
+type MuteView struct {
+	ID        int64   `json:"id"`
+	AccountID int64   `json:"account_id"`
+	Scope     string  `json:"scope"`
+	RoomID    *int64  `json:"room_id"`
+	MuteUntil *string `json:"mute_until"`
+	Reason    string  `json:"reason"`
+	CreatedBy int64   `json:"created_by"`
+	CreatedAt string  `json:"created_at"`
+}
+
+// TermView 是词库后台视图。
+type TermView struct {
+	ID        int64  `json:"id"`
+	Term      string `json:"term"`
+	RuleType  string `json:"rule_type"`
+	Scope     string `json:"scope"`
+	Category  string `json:"category"`
+	MatchMode string `json:"match_mode"`
+	Source    string `json:"source"`
+	Priority  int    `json:"priority"`
+	Enabled   bool   `json:"enabled"`
+	CreatedAt string `json:"created_at"`
+	UpdatedAt string `json:"updated_at"`
+}
+
+// AuditView 是操作日志视图。
+type AuditView struct {
+	ID        int64       `json:"id"`
+	Admin     *PublicUser `json:"admin"`
+	Target    *PublicUser `json:"target"`
+	Action    string      `json:"action"`
+	Note      string      `json:"note"`
+	Detail    string      `json:"detail"`
+	CreatedAt string      `json:"created_at"`
+}
+
+// DeviceView 是设备视图。
+type DeviceView struct {
+	ID         int64   `json:"id"`
+	DeviceKey  string  `json:"device_key"`
+	Name       string  `json:"name"`
+	LastSeenAt string  `json:"last_seen_at"`
+	RevokedAt  *string `json:"revoked_at"`
+}

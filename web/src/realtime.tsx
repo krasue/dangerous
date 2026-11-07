@@ -1,0 +1,423 @@
+// RealtimeProvider：持有唯一 WS 连接，把服务端帧转成会话 / 消息状态，
+// 供各 Tab 与二级页通过 useRealtime() 消费（详见 DESIGN §4.4 / §8.4）。
+// - 消息按 message_id 幂等去重；activeKey 内的会话不累计未读并即时 ack。
+// - 断线由 ws.ts 负责指数退避重连；组件卸载关闭 WS。图片 URL 的 revoke 由各自组件负责。
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useRef,
+  useState,
+} from 'react';
+import type { ReactNode } from 'react';
+import { api, getDeviceKey } from './api';
+import { useAuth } from './auth';
+import { connectWs } from './ws';
+import type { WsFrame, WsHandle, WsState, SyncBatchData, NoticeData } from './ws';
+import type {
+  ConversationView,
+  DeviceView,
+  MessageView,
+} from './types';
+
+export interface OpenChatParams {
+  conversation_type: string;
+  conversation_key?: string;
+  peer_id?: number;
+  room_id?: number;
+}
+
+export interface SendTextParams {
+  conversation_type: string;
+  peer_id?: number;
+  room_id?: number;
+  text: string;
+}
+
+export interface SendImageParams {
+  conversation_type: string;
+  peer_id?: number;
+  room_id?: number;
+  blob_id: string;
+}
+
+export interface RealtimeContextValue {
+  connection: WsState;
+  syncing: boolean;
+  conversations: ConversationView[];
+  messagesFor: (key: string) => MessageView[];
+  unreadFor: (key: string) => number;
+  activeKey: string | null;
+  openChat: (params: OpenChatParams) => Promise<void>;
+  loadMore: (params: OpenChatParams) => Promise<{ has_more: boolean }>;
+  sendText: (params: SendTextParams) => Promise<void>;
+  sendImage: (params: SendImageParams) => Promise<void>;
+  setActiveKey: (key: string | null) => void;
+  refreshConversations: () => Promise<void>;
+  notice: string | null;
+  dismissNotice: () => void;
+}
+
+const EMPTY: MessageView[] = [];
+const NOTICE_TEXT: Record<string, string> = {
+  friend_request: '收到新的好友请求',
+  friend_accepted: '对方已通过你的好友请求',
+  room_invite: '你被邀请加入聊天室',
+  room_invite_accepted: '对方已接受聊天室邀请',
+  muted: '你已被禁言',
+  unmuted: '你的禁言已解除',
+  soft_deleted: '你的账号已被封禁',
+  room_dissolved: '聊天室已被解散',
+  room_member_removed: '你已被移出聊天室',
+};
+
+const RealtimeContext = createContext<RealtimeContextValue | null>(null);
+
+export function useRealtime(): RealtimeContextValue {
+  const ctx = useContext(RealtimeContext);
+  if (!ctx) throw new Error('useRealtime 必须在 RealtimeProvider 内使用');
+  return ctx;
+}
+
+function sortByTime(arr: MessageView[]): MessageView[] {
+  return [...arr].sort((a, b) => (a.created_at < b.created_at ? -1 : a.created_at > b.created_at ? 1 : 0));
+}
+
+export default function RealtimeProvider({ children }: { children: ReactNode }) {
+  const { account } = useAuth();
+
+  const myIdRef = useRef<number>(account?.id ?? 0);
+  useEffect(() => {
+    myIdRef.current = account?.id ?? 0;
+  }, [account]);
+
+  const seenRef = useRef<Set<string>>(new Set());
+  const activeKeyRef = useRef<string | null>(null);
+  const loadedRef = useRef<Set<string>>(new Set());
+  const cursorRef = useRef<Record<string, number>>({});
+  const hasMoreRef = useRef<Record<string, boolean>>({});
+  const wsRef = useRef<WsHandle | null>(null);
+  const deviceIdRef = useRef<number | null>(null);
+  const frameRef = useRef<(f: WsFrame) => void>(() => {});
+  const stateRef = useRef<(s: WsState) => void>(() => {});
+
+  const [conversations, setConversations] = useState<ConversationView[]>([]);
+  const [messagesByKey, setMessagesByKey] = useState<Record<string, MessageView[]>>({});
+  const [connection, setConnection] = useState<WsState>('connecting');
+  const [syncing, setSyncing] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [activeKey, setActiveKeyState] = useState<string | null>(null);
+
+  const refreshConversations = useCallback(async () => {
+    try {
+      const data = await api<{ conversations: ConversationView[] }>('/conversations');
+      setConversations(data.conversations);
+    } catch {
+      /* 网络错误忽略，下次补推 / 刷新会自愈 */
+    }
+  }, []);
+
+  async function ensureDeviceId(): Promise<number | null> {
+    if (deviceIdRef.current != null) return deviceIdRef.current;
+    try {
+      const data = await api<{ devices: DeviceView[] }>('/devices');
+      const mine = data.devices.find((d) => d.device_key === getDeviceKey());
+      if (mine) {
+        deviceIdRef.current = mine.id;
+        return mine.id;
+      }
+    } catch {
+      /* ignore */
+    }
+    return null;
+  }
+
+  const ack = useCallback(async (ids: string[]) => {
+    if (ids.length === 0) return;
+    const ws = wsRef.current;
+    if (ws) {
+      ws.send('ack', { message_ids: ids });
+      return;
+    }
+    // WS 不可用时的 REST 兜底（需数字 device_id）。
+    try {
+      const id = deviceIdRef.current ?? (await ensureDeviceId());
+      if (id != null) {
+        await api<{ acked: number }>('/messages/ack', {
+          method: 'POST',
+          body: JSON.stringify({ device_id: id, message_ids: ids }),
+        });
+      }
+    } catch {
+      /* 兜底失败忽略：下次补推会重发 */
+    }
+  }, []);
+
+  function conversationKeyOf(params: {
+    conversation_type?: string;
+    conversation_key?: string;
+    peer_id?: number;
+    room_id?: number;
+  }): string {
+    if (params.conversation_key) return params.conversation_key;
+    if (params.conversation_type === 'room' && params.room_id != null) return `r:${params.room_id}`;
+    if (params.conversation_type === 'direct' && params.peer_id != null) {
+      const me = myIdRef.current;
+      const a = Math.min(me, params.peer_id);
+      const b = Math.max(me, params.peer_id);
+      return `d:${a}:${b}`;
+    }
+    return '';
+  }
+
+  function bumpUnread(key: string) {
+    setConversations((prev) => {
+      const idx = prev.findIndex((c) => c.conversation_key === key);
+      if (idx < 0) {
+        void refreshConversations();
+        return prev;
+      }
+      const next = [...prev];
+      next[idx] = { ...next[idx], unread: next[idx].unread + 1 };
+      return next;
+    });
+  }
+
+  function markRead(key: string) {
+    setConversations((prev) => prev.map((c) => (c.conversation_key === key ? { ...c, unread: 0 } : c)));
+  }
+
+  function ingestMessages(msgs: MessageView[], isLive: boolean) {
+    if (msgs.length === 0) return;
+    const fresh = msgs.filter((m) => !seenRef.current.has(m.message_id));
+    if (fresh.length === 0) return;
+
+    setMessagesByKey((prev) => {
+      const next: Record<string, MessageView[]> = { ...prev };
+      for (const m of fresh) {
+        const key = m.conversation_key;
+        const arr = next[key] ? [...next[key]] : [];
+        if (!arr.some((x) => x.message_id === m.message_id)) arr.push(m);
+        next[key] = arr;
+      }
+      for (const k of Object.keys(next)) next[k] = sortByTime(next[k]);
+      return next;
+    });
+
+    setConversations((prev) => {
+      const next = prev.map((c) => {
+        const hit = fresh.find((m) => m.conversation_key === c.conversation_key);
+        if (hit) {
+          return { ...c, last_message: hit, updated_at: hit.created_at };
+        }
+        return c;
+      });
+      return next;
+    });
+
+    for (const m of fresh) seenRef.current.add(m.message_id);
+
+    if (isLive) {
+      for (const m of fresh) {
+        if (m.conversation_key !== activeKeyRef.current) bumpUnread(m.conversation_key);
+        else markRead(m.conversation_key);
+      }
+    }
+
+    const unknown = fresh.some(
+      (m) => !conversations.some((c) => c.conversation_key === m.conversation_key),
+    );
+    if (unknown) void refreshConversations();
+
+    void ack(fresh.map((m) => m.message_id));
+  }
+
+  function ingestLocal(m: MessageView) {
+    if (seenRef.current.has(m.message_id)) return;
+    seenRef.current.add(m.message_id);
+    setMessagesByKey((prev) => {
+      const key = m.conversation_key;
+      const arr = prev[key] ? [...prev[key]] : [];
+      if (!arr.some((x) => x.message_id === m.message_id)) arr.push(m);
+      return { ...prev, [key]: sortByTime(arr) };
+    });
+    setConversations((prev) => {
+      const idx = prev.findIndex((c) => c.conversation_key === m.conversation_key);
+      if (idx >= 0) {
+        const next = [...prev];
+        next[idx] = { ...next[idx], last_message: m, updated_at: m.created_at };
+        return next;
+      }
+      return prev;
+    });
+    void refreshConversations();
+  }
+
+  function showNoticeFor(event: string) {
+    const msg = NOTICE_TEXT[event] ?? '收到一条新通知';
+    setNotice(msg);
+    window.setTimeout(() => setNotice((n) => (n === msg ? null : n)), 2600);
+  }
+
+  function onFrame(frame: WsFrame) {
+    switch (frame.type) {
+      case 'sync_start':
+        setSyncing(true);
+        break;
+      case 'sync_batch': {
+        const d = frame.data as SyncBatchData;
+        ingestMessages(d.messages ?? [], false);
+        break;
+      }
+      case 'sync_end':
+        setSyncing(false);
+        void refreshConversations();
+        break;
+      case 'message': {
+        const m = frame.data as MessageView;
+        ingestMessages([m], true);
+        break;
+      }
+      case 'notice': {
+        const d = frame.data as NoticeData;
+        showNoticeFor(d.event);
+        break;
+      }
+      case 'error':
+        // 非致命帧级错误：不关连接，忽略（可在此记日志）。
+        break;
+      default:
+        break;
+    }
+  }
+
+  frameRef.current = onFrame;
+  stateRef.current = setConnection;
+
+  useEffect(() => {
+    const handle = connectWs({
+      onFrame: (f) => frameRef.current(f),
+      onState: (s) => stateRef.current(s),
+    });
+    wsRef.current = handle;
+    void refreshConversations();
+    return () => {
+      handle.close();
+      wsRef.current = null;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [refreshConversations]);
+
+  async function loadHistory(
+    params: OpenChatParams,
+    key: string,
+    prepend = false,
+  ): Promise<{ has_more: boolean }> {
+    const qs = new URLSearchParams();
+    qs.set('conversation_type', params.conversation_type);
+    if (params.peer_id != null) qs.set('peer_id', String(params.peer_id));
+    if (params.room_id != null) qs.set('room_id', String(params.room_id));
+    if (prepend && cursorRef.current[key] != null) qs.set('before', String(cursorRef.current[key]));
+    qs.set('limit', '50');
+    const data = await api<{ messages: MessageView[]; has_more: boolean; next_cursor: number }>(
+      `/messages/history?${qs.toString()}`,
+    );
+    setMessagesByKey((prev) => {
+      const existing = prev[key] ?? [];
+      const merged = prepend ? [...data.messages, ...existing] : [...existing, ...data.messages];
+      const map = new Map<string, MessageView>();
+      for (const m of merged) map.set(m.message_id, m);
+      return { ...prev, [key]: sortByTime(Array.from(map.values())) };
+    });
+    for (const m of data.messages) seenRef.current.add(m.message_id);
+    cursorRef.current[key] = data.next_cursor;
+    hasMoreRef.current[key] = data.has_more;
+    loadedRef.current.add(key);
+    void ack(data.messages.map((m) => m.message_id));
+    return { has_more: data.has_more };
+  }
+
+  async function openChat(params: OpenChatParams): Promise<void> {
+    const key = conversationKeyOf(params);
+    if (!key) return;
+    activeKeyRef.current = key;
+    setActiveKeyState(key);
+    if (!loadedRef.current.has(key)) {
+      await loadHistory(params, key);
+    }
+    markRead(key);
+    void refreshConversations();
+  }
+
+  function loadMore(params: OpenChatParams): Promise<{ has_more: boolean }> {
+    const key = conversationKeyOf(params);
+    if (!key) return Promise.resolve({ has_more: false });
+    if (!hasMoreRef.current[key]) return Promise.resolve({ has_more: false });
+    return loadHistory(params, key, true);
+  }
+
+  async function sendText(params: SendTextParams): Promise<void> {
+    const body: Record<string, unknown> = {
+      client_msg_id: crypto.randomUUID(),
+      conversation_type: params.conversation_type,
+      kind: 'text',
+      text: params.text,
+      device_key: getDeviceKey(),
+    };
+    if (params.conversation_type === 'direct' && params.peer_id != null) body.peer_id = params.peer_id;
+    if (params.conversation_type === 'room' && params.room_id != null) body.room_id = params.room_id;
+    const m = await api<MessageView>('/messages', { method: 'POST', body: JSON.stringify(body) });
+    ingestLocal(m);
+  }
+
+  async function sendImage(params: SendImageParams): Promise<void> {
+    const body: Record<string, unknown> = {
+      client_msg_id: crypto.randomUUID(),
+      conversation_type: params.conversation_type,
+      kind: 'image',
+      blob_id: params.blob_id,
+      device_key: getDeviceKey(),
+    };
+    if (params.conversation_type === 'direct' && params.peer_id != null) body.peer_id = params.peer_id;
+    if (params.conversation_type === 'room' && params.room_id != null) body.room_id = params.room_id;
+    const m = await api<MessageView>('/messages', { method: 'POST', body: JSON.stringify(body) });
+    ingestLocal(m);
+  }
+
+  function setActiveKey(key: string | null): void {
+    activeKeyRef.current = key;
+    setActiveKeyState(key);
+  }
+
+  function messagesFor(key: string): MessageView[] {
+    return messagesByKey[key] ?? EMPTY;
+  }
+
+  function unreadFor(key: string): number {
+    return conversations.find((c) => c.conversation_key === key)?.unread ?? 0;
+  }
+
+  function dismissNotice(): void {
+    setNotice(null);
+  }
+
+  const value: RealtimeContextValue = {
+    connection,
+    syncing,
+    conversations,
+    messagesFor,
+    unreadFor,
+    activeKey,
+    openChat,
+    loadMore,
+    sendText,
+    sendImage,
+    setActiveKey,
+    refreshConversations,
+    notice,
+    dismissNotice,
+  };
+
+  return <RealtimeContext.Provider value={value}>{children}</RealtimeContext.Provider>;
+}

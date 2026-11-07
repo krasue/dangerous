@@ -1,0 +1,339 @@
+package store
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+)
+
+// 好友域业务错误（统一「用户不存在」文案由 handler 映射，防枚举）。
+var (
+	ErrSelfFriend     = errors.New("cannot add self")
+	ErrUserNotFound   = errors.New("user not found")
+	ErrAlreadyFriends = errors.New("already friends")
+	ErrRequestPending = errors.New("request pending")
+	ErrRequestLimit   = errors.New("too many pending requests")
+	ErrNotRecipient   = errors.New("not recipient")
+	ErrAlreadyHandled = errors.New("request already handled")
+	ErrNotFriend      = errors.New("not friend")
+)
+
+const maxPendingRequests = 100
+
+// FriendItem 是好友列表项（公开账号 + 自己的备注名）。
+type FriendItem struct {
+	Account PublicAccount
+	Alias   string
+}
+
+// FriendRequestItem 是好友申请列表项。
+type FriendRequestItem struct {
+	ID        int64
+	FromID    int64
+	ToID      int64
+	Note      string
+	Status    string
+	CreatedAt time.Time
+	HandledAt *time.Time
+}
+
+// AreFriends 判断双向好友关系（任一侧 active 即视为好友；关系由两行表达）。
+func (s *Store) AreFriends(ctx context.Context, a, b int64) (bool, error) {
+	if s == nil || s.pool == nil || a == b {
+		return false, nil
+	}
+	var ok bool
+	err := s.pool.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM friendships
+			 WHERE owner_id = $1 AND friend_id = $2 AND status = 'active'
+		)`, a, b).Scan(&ok)
+	return ok, err
+}
+
+// ListFriends 返回好友列表；JOIN 侧也过滤软删 / 非 active（关系保留、恢复后重现）。
+func (s *Store) ListFriends(ctx context.Context, accountID int64) ([]FriendItem, error) {
+	out := make([]FriendItem, 0)
+	if s == nil || s.pool == nil {
+		return out, nil
+	}
+	rows, err := s.pool.Query(ctx, `
+		SELECT `+publicAccountColumnsAliased("f")+`, fr.alias
+		  FROM friendships fr
+		  JOIN accounts f ON f.id = fr.friend_id
+		 WHERE fr.owner_id = $1 AND fr.status = 'active'
+		   AND f.account_status = 'active' AND f.deleted_at IS NULL
+		 ORDER BY fr.created_at ASC`, accountID)
+	if err != nil {
+		return nil, fmt.Errorf("list friends: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var it FriendItem
+		if err := rows.Scan(appendScan(scanPublicAccount(&it.Account), &it.Alias)...); err != nil {
+			return nil, fmt.Errorf("scan friend: %w", err)
+		}
+		out = append(out, it)
+	}
+	return out, rows.Err()
+}
+
+// Relationship 给出 viewer 对 target 的关系：self / friend / pending / none。
+func (s *Store) Relationship(ctx context.Context, viewerID, targetID int64) (string, error) {
+	if viewerID == targetID {
+		return "self", nil
+	}
+	friend, err := s.AreFriends(ctx, viewerID, targetID)
+	if err != nil {
+		return "", err
+	}
+	if friend {
+		return "friend", nil
+	}
+	if s == nil || s.pool == nil {
+		return "none", nil
+	}
+	var pending bool
+	err = s.pool.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM friend_requests
+			 WHERE status = 'pending' AND from_id = $1 AND to_id = $2
+		)`, viewerID, targetID).Scan(&pending)
+	if err != nil {
+		return "", err
+	}
+	if pending {
+		return "pending", nil
+	}
+	return "none", nil
+}
+
+// CreateFriendRequest 提交好友申请。
+//   - 不能加自己；目标必须 active 且未软删（否则 ErrUserNotFound，防枚举）；
+//   - 已是好友 → ErrAlreadyFriends；
+//   - 「A→B 待处理时 B→A 直接视为同意」（AC-02 / B4）：反向 pending 时自动建立双向好友；
+//   - 待处理上限 100 → ErrRequestLimit；重复申请幂等返回当前状态。
+func (s *Store) CreateFriendRequest(ctx context.Context, fromID, toID int64, note string) (int64, string, error) {
+	if fromID == toID {
+		return 0, "", ErrSelfFriend
+	}
+	if s == nil || s.pool == nil {
+		return 0, "", ErrUserNotFound
+	}
+	if _, err := s.GetActiveAccountByID(ctx, toID); err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return 0, "", ErrUserNotFound // 统一「用户不存在」
+		}
+		return 0, "", err
+	}
+	friend, err := s.AreFriends(ctx, fromID, toID)
+	if err != nil {
+		return 0, "", err
+	}
+	if friend {
+		return 0, "", ErrAlreadyFriends
+	}
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return 0, "", err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	// 反向申请待处理 → 直接互相加为好友（双向两行），两条申请都置 accepted。
+	var reverseID int64
+	err = tx.QueryRow(ctx, `
+		SELECT id FROM friend_requests
+		 WHERE status = 'pending' AND from_id = $1 AND to_id = $2`, toID, fromID,
+	).Scan(&reverseID)
+	if err == nil {
+		if _, err := tx.Exec(ctx, `
+			UPDATE friend_requests SET status = 'accepted', handled_at = now()
+			 WHERE id = $1`, reverseID); err != nil {
+			return 0, "", err
+		}
+		if err := insertFriendshipPair(ctx, tx, fromID, toID); err != nil {
+			return 0, "", err
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return 0, "", err
+		}
+		return reverseID, "accepted", nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return 0, "", err
+	}
+
+	// 同向重复申请：幂等返回已存在的 pending 状态。
+	var existingID int64
+	err = tx.QueryRow(ctx, `
+		SELECT id FROM friend_requests
+		 WHERE status = 'pending' AND from_id = $1 AND to_id = $2`, fromID, toID,
+	).Scan(&existingID)
+	if err == nil {
+		if err := tx.Commit(ctx); err != nil {
+			return 0, "", err
+		}
+		return existingID, "pending", nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return 0, "", err
+	}
+
+	var count int
+	if err := tx.QueryRow(ctx, `
+		SELECT count(*) FROM friend_requests
+		 WHERE from_id = $1 AND status = 'pending'`, fromID).Scan(&count); err != nil {
+		return 0, "", err
+	}
+	if count >= maxPendingRequests {
+		return 0, "", ErrRequestLimit
+	}
+
+	var id int64
+	err = tx.QueryRow(ctx, `
+		INSERT INTO friend_requests (from_id, to_id, note, status)
+		VALUES ($1, $2, $3, 'pending') RETURNING id`, fromID, toID, note).Scan(&id)
+	if err != nil {
+		return 0, "", err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return 0, "", err
+	}
+	return id, "pending", nil
+}
+
+// insertFriendshipPair 在同一事务内写双向两行（ON CONFLICT 恢复 dissolved 关系）。
+func insertFriendshipPair(ctx context.Context, tx pgx.Tx, a, b int64) error {
+	const q = `
+		INSERT INTO friendships (owner_id, friend_id, status) VALUES ($1, $2, 'active')
+		ON CONFLICT (owner_id, friend_id) DO UPDATE
+		   SET status = 'active', created_at = now()`
+	if _, err := tx.Exec(ctx, q, a, b); err != nil {
+		return fmt.Errorf("insert friendship a->b: %w", err)
+	}
+	if _, err := tx.Exec(ctx, q, b, a); err != nil {
+		return fmt.Errorf("insert friendship b->a: %w", err)
+	}
+	return nil
+}
+
+// ListFriendRequests 列出收到 / 发出的申请；JOIN 侧过滤软删账号（关系保留）。
+func (s *Store) ListFriendRequests(ctx context.Context, accountID int64, box string) ([]FriendRequestItem, error) {
+	out := make([]FriendRequestItem, 0)
+	if s == nil || s.pool == nil {
+		return out, nil
+	}
+	column := "to_id"
+	if box == "outbox" {
+		column = "from_id"
+	}
+	rows, err := s.pool.Query(ctx, `
+		SELECT fr.id, fr.from_id, fr.to_id, fr.note, fr.status, fr.created_at, fr.handled_at
+		  FROM friend_requests fr
+		  JOIN accounts a ON a.id = fr.from_id AND a.deleted_at IS NULL
+		  JOIN accounts b ON b.id = fr.to_id   AND b.deleted_at IS NULL
+		 WHERE fr.`+column+` = $1
+		 ORDER BY fr.created_at DESC LIMIT 200`, accountID)
+	if err != nil {
+		return nil, fmt.Errorf("list friend requests: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var it FriendRequestItem
+		if err := rows.Scan(&it.ID, &it.FromID, &it.ToID, &it.Note, &it.Status,
+			&it.CreatedAt, &it.HandledAt); err != nil {
+			return nil, fmt.Errorf("scan friend request: %w", err)
+		}
+		out = append(out, it)
+	}
+	return out, rows.Err()
+}
+
+// handleFriendRequest 是 accept / reject / cancel 的公共事务体。
+// action: accepted / rejected / cancelled；operator 必须分别是 to_id / to_id / from_id。
+// 返回申请双方 ID 供 handler 推 WS notice。
+func (s *Store) handleFriendRequest(ctx context.Context, reqID, operatorID int64, action string) (int64, int64, error) {
+	if s == nil || s.pool == nil {
+		return 0, 0, ErrAlreadyHandled
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var fromID, toID int64
+	var status string
+	err = tx.QueryRow(ctx, `
+		SELECT from_id, to_id, status FROM friend_requests WHERE id = $1 FOR UPDATE`, reqID,
+	).Scan(&fromID, &toID, &status)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, 0, ErrAlreadyHandled
+	}
+	if err != nil {
+		return 0, 0, err
+	}
+	if status != "pending" {
+		return 0, 0, ErrAlreadyHandled
+	}
+	wantRecipient := action != "cancelled"
+	if (wantRecipient && operatorID != toID) || (!wantRecipient && operatorID != fromID) {
+		return 0, 0, ErrNotRecipient
+	}
+
+	tag, err := tx.Exec(ctx, `
+		UPDATE friend_requests SET status = $1, handled_at = now()
+		 WHERE id = $2 AND status = 'pending'`, action, reqID)
+	if err != nil {
+		return 0, 0, err
+	}
+	if tag.RowsAffected() == 0 {
+		return 0, 0, ErrAlreadyHandled
+	}
+	if action == "accepted" {
+		if err := insertFriendshipPair(ctx, tx, fromID, toID); err != nil {
+			return 0, 0, err
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return 0, 0, err
+	}
+	return fromID, toID, nil
+}
+
+// AcceptFriendRequest 同意申请：置 accepted + 写双向两行，返回双方 ID。
+func (s *Store) AcceptFriendRequest(ctx context.Context, reqID, operatorID int64) (int64, int64, error) {
+	return s.handleFriendRequest(ctx, reqID, operatorID, "accepted")
+}
+
+// RejectFriendRequest 拒绝申请。
+func (s *Store) RejectFriendRequest(ctx context.Context, reqID, operatorID int64) (int64, int64, error) {
+	return s.handleFriendRequest(ctx, reqID, operatorID, "rejected")
+}
+
+// CancelFriendRequest 撤回申请（P1）。
+func (s *Store) CancelFriendRequest(ctx context.Context, reqID, operatorID int64) (int64, int64, error) {
+	return s.handleFriendRequest(ctx, reqID, operatorID, "cancelled")
+}
+
+// DissolveFriendship 删除好友（P2，置 status='dissolved' 保留历史）。
+func (s *Store) DissolveFriendship(ctx context.Context, ownerID, friendID int64) error {
+	if s == nil || s.pool == nil {
+		return ErrNotFound
+	}
+	tag, err := s.pool.Exec(ctx, `
+		UPDATE friendships SET status = 'dissolved'
+		 WHERE owner_id IN ($1,$2) AND friend_id IN ($1,$2) AND owner_id <> friend_id`,
+		ownerID, friendID)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}

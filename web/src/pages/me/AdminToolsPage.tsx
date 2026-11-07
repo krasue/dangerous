@@ -1,14 +1,15 @@
-// 管理工具页：把原先裸露在「我」页下方的审批 / 设置角色面板收进二级页，
-// 功能与接口调用完全不变，仅对有相应权限的账号展示。
+// 管理工具页：审批 / 设置角色面板保留，并作为后台入口，跳转各管理二级页（按角色显隐）。
 import { useEffect, useState } from 'react';
 import type { FormEvent } from 'react';
 import { api } from '../../api';
 import { useAuth } from '../../auth';
 import type { PendingItem } from '../../types';
+import { useSubNav } from '../SubPage';
 import SubPage from '../SubPage';
 
 export default function AdminToolsPage({ onBack }: { onBack: () => void }) {
   const { account } = useAuth();
+  const nav = useSubNav();
   const canApprove = !!account && (account.is_admin || account.role === 'approver');
   const isAdmin = !!account && account.is_admin;
 
@@ -17,6 +18,38 @@ export default function AdminToolsPage({ onBack }: { onBack: () => void }) {
       {!canApprove && !isAdmin && <div className="empty">当前账号没有管理权限</div>}
       {canApprove && <ReviewPanel />}
       {isAdmin && <RolePanel />}
+
+      {canApprove && (
+        <div className="menu-group-title">用户</div>
+      )}
+      {canApprove && (
+        <div className="menu">
+          <button type="button" className="menu-row" onClick={() => nav.push('admin_users')}>
+            <span className="label">用户管理</span>
+            <span className="chev">›</span>
+          </button>
+        </div>
+      )}
+
+      {isAdmin && (
+        <>
+          <div className="menu-group-title">内容治理</div>
+          <div className="menu">
+            <button type="button" className="menu-row" onClick={() => nav.push('admin_mute')}>
+              <span className="label">禁言管理</span>
+              <span className="chev">›</span>
+            </button>
+            <button type="button" className="menu-row" onClick={() => nav.push('admin_terms')}>
+              <span className="label">敏感词库</span>
+              <span className="chev">›</span>
+            </button>
+            <button type="button" className="menu-row" onClick={() => nav.push('admin_audit')}>
+              <span className="label">操作日志</span>
+              <span className="chev">›</span>
+            </button>
+          </div>
+        </>
+      )}
     </SubPage>
   );
 }

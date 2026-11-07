@@ -1,0 +1,45 @@
+sequenceDiagram
+    autonumber
+    actor A as 发送方 A
+    participant FE as ChatWindowPage
+    participant API as httpapi/messages.go
+    participant MW as withAccount
+    participant MU as store/mutes.go
+    participant RP as sensitive.Replacer
+    participant CR as crypto.MessageCipher
+    participant ST as store/messages.go
+    participant PG as PostgreSQL
+    participant HUB as ws.Hub
+
+    A->>FE: 输入文字 / 选图后发送
+    FE->>API: POST /api/v1/messages {client_msg_id, type, peer/room, kind, text}
+    API->>MW: 鉴权（含 deleted_at）
+    API->>MU: EffectiveMute(account_id, scope, room_id)
+    MU->>PG: SELECT … WHERE (mute_until IS NULL OR mute_until > now())
+    alt 命中禁言
+        MU-->>API: muted
+        API-->>FE: 403 muted + {scope, mute_until, 可读文案}
+    else 未禁言
+        API->>API: 校验好友/成员关系、kind、长度(≤5000)、client_msg_id 幂等
+        API->>RP: Replace(text) 【全内存，原文不落任何持久化介质】
+        RP->>RP: MapNormalized → 匹配 enabled+replace+scope∈{message,both} → crypto/rand 等长随机串 → 原串区间替换
+        RP-->>API: {replacedText, hitCount, termIds}（只回传元数据，不回传原文）
+        API->>CR: Seal(replacedText, aad="message:<conv_key>:<msg_id>")
+        CR-->>API: [0x01][nonce12][GCM(ct)]
+        API->>ST: StoreMessage(...) 单事务
+        ST->>PG: INSERT messages(content_cipher=密文, hit_count, key_version=1)
+        ST->>PG: 计算 recipients（私聊:对方+sender其它设备；房间:全体成员×设备，除发送设备）
+        ST->>PG: INSERT message_deliveries(每 recipient×device 一行 delivered_at=NULL)
+        PG-->>ST: COMMIT（消息与送达标记同事务，落库失败同步返回发送失败）
+        ST-->>API: MessageView（解密后的替换后文本）
+        API->>HUB: 按 recipient×device 查在线连接
+        alt 接收方在线
+            HUB->>FE: WS frame: message(MessageView)
+            FE->>API: WS frame: ack {message_ids}
+            API->>ST: UPDATE message_deliveries SET delivered_at=now() WHERE device_id=? AND delivered_at IS NULL
+        else 接收方离线
+            Note over ST,PG: delivered_at 保持 NULL，等待上线补推（§5.4）
+        end
+        API-->>FE: 200 MessageView（发送方立即渲染替换后内容）
+    end
+    Note over API,PG: 图片消息：先 POST /images 拿 blob_id，再发 kind=image 消息；text 为空串密文，图片密文 blob 30 天 TTL

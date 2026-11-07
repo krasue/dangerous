@@ -1,0 +1,487 @@
+package store
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+)
+
+// 房间域业务错误。
+var (
+	ErrInvalidRoomName   = errors.New("invalid room name")
+	ErrRoomNotFound      = errors.New("room not found")
+	ErrNotRoomMember     = errors.New("not room member")
+	ErrRoomFull          = errors.New("room full")
+	ErrRoomDissolved     = errors.New("room dissolved")
+	ErrOwnerMustTransfer = errors.New("owner must transfer")
+	ErrInviteExpired     = errors.New("invitation expired")
+	ErrForbidden         = errors.New("forbidden")
+)
+
+const defaultMaxMembers = 200
+
+// RoomRow 是 rooms 表一行。
+type RoomRow struct {
+	ID          int64
+	Name        string
+	OwnerID     *int64
+	Status      string
+	MaxMembers  int
+	MemberCount int
+	CreatedAt   time.Time
+	DissolvedAt *time.Time
+}
+
+// RoomMemberRow 是房间成员一行（含公开账号）。
+type RoomMemberRow struct {
+	Account  PublicAccount
+	Role     string
+	JoinedAt time.Time
+}
+
+// RoomInvitationRow 是房间邀请一行。
+type RoomInvitationRow struct {
+	ID        int64
+	RoomID    int64
+	InviterID int64
+	InviteeID int64
+	Status    string
+	CreatedAt time.Time
+	ExpiresAt time.Time
+	HandledAt *time.Time
+}
+
+// CreateRoom 创建持久房间（无 60s 回收），房主自动成为 owner 成员。
+func (s *Store) CreateRoom(ctx context.Context, ownerID int64, name string, maxMembers int) (RoomRow, error) {
+	var r RoomRow
+	if s == nil || s.pool == nil {
+		return r, ErrRoomNotFound
+	}
+	if maxMembers <= 0 {
+		maxMembers = defaultMaxMembers
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return r, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	err = tx.QueryRow(ctx, `
+		INSERT INTO rooms (name, owner_id, status, max_members)
+		VALUES ($1,$2,'active',$3)
+		RETURNING id, name, owner_id, status, max_members, created_at, dissolved_at`,
+		name, ownerID, maxMembers,
+	).Scan(&r.ID, &r.Name, &r.OwnerID, &r.Status, &r.MaxMembers, &r.CreatedAt, &r.DissolvedAt)
+	if err != nil {
+		return r, err
+	}
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO room_members (room_id, account_id, role) VALUES ($1,$2,'owner')`,
+		r.ID, ownerID); err != nil {
+		return r, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return r, err
+	}
+	r.MemberCount = 1
+	return r, nil
+}
+
+// GetRoom 按 ID 查房间（含已解散，供成员校验）。
+func (s *Store) GetRoom(ctx context.Context, roomID int64) (RoomRow, error) {
+	var r RoomRow
+	if s == nil || s.pool == nil {
+		return r, ErrRoomNotFound
+	}
+	err := s.pool.QueryRow(ctx, `
+		SELECT r.id, r.name, r.owner_id, r.status, r.max_members,
+		       (SELECT count(*) FROM room_members rm WHERE rm.room_id = r.id AND rm.left_at IS NULL),
+		       r.created_at, r.dissolved_at
+		  FROM rooms r WHERE r.id = $1`, roomID,
+	).Scan(&r.ID, &r.Name, &r.OwnerID, &r.Status, &r.MaxMembers,
+		&r.MemberCount, &r.CreatedAt, &r.DissolvedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return r, ErrRoomNotFound
+	}
+	return r, err
+}
+
+// ListRooms 列出账号加入的未解散房间。
+func (s *Store) ListRooms(ctx context.Context, accountID int64) ([]RoomRow, error) {
+	out := make([]RoomRow, 0)
+	if s == nil || s.pool == nil {
+		return out, nil
+	}
+	rows, err := s.pool.Query(ctx, `
+		SELECT r.id, r.name, r.owner_id, r.status, r.max_members,
+		       (SELECT count(*) FROM room_members rm WHERE rm.room_id = r.id AND rm.left_at IS NULL),
+		       r.created_at, r.dissolved_at
+		  FROM rooms r
+		  JOIN room_members me ON me.room_id = r.id AND me.account_id = $1 AND me.left_at IS NULL
+		 WHERE r.status = 'active'
+		 ORDER BY r.created_at DESC LIMIT 100`, accountID)
+	if err != nil {
+		return nil, fmt.Errorf("list rooms: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var r RoomRow
+		if err := rows.Scan(&r.ID, &r.Name, &r.OwnerID, &r.Status, &r.MaxMembers,
+			&r.MemberCount, &r.CreatedAt, &r.DissolvedAt); err != nil {
+			return nil, fmt.Errorf("scan room: %w", err)
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// IsRoomMember 判断账号是否房间活跃成员（left_at IS NULL）。
+func (s *Store) IsRoomMember(ctx context.Context, roomID, accountID int64) (bool, error) {
+	if s == nil || s.pool == nil {
+		return false, nil
+	}
+	var ok bool
+	err := s.pool.QueryRow(ctx, `
+		SELECT EXISTS (SELECT 1 FROM room_members
+		 WHERE room_id = $1 AND account_id = $2 AND left_at IS NULL)`,
+		roomID, accountID).Scan(&ok)
+	return ok, err
+}
+
+// RoomMemberRole 返回成员角色；非成员返回空串。
+func (s *Store) RoomMemberRole(ctx context.Context, roomID, accountID int64) (string, error) {
+	if s == nil || s.pool == nil {
+		return "", nil
+	}
+	var role string
+	err := s.pool.QueryRow(ctx, `
+		SELECT role FROM room_members
+		 WHERE room_id = $1 AND account_id = $2 AND left_at IS NULL`,
+		roomID, accountID).Scan(&role)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", nil
+	}
+	return role, err
+}
+
+// ListRoomMembers 列出房间活跃成员（JOIN 过滤软删账号，关系保留）。
+func (s *Store) ListRoomMembers(ctx context.Context, roomID int64) ([]RoomMemberRow, error) {
+	out := make([]RoomMemberRow, 0)
+	if s == nil || s.pool == nil {
+		return out, nil
+	}
+	rows, err := s.pool.Query(ctx, `
+		SELECT `+publicAccountColumnsAliased("a")+`, rm.role, rm.joined_at
+		  FROM room_members rm
+		  JOIN accounts a ON a.id = rm.account_id
+		 WHERE rm.room_id = $1 AND rm.left_at IS NULL
+		   AND a.account_status = 'active' AND a.deleted_at IS NULL
+		 ORDER BY rm.joined_at ASC`, roomID)
+	if err != nil {
+		return nil, fmt.Errorf("list room members: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var m RoomMemberRow
+		if err := rows.Scan(appendScan(scanPublicAccount(&m.Account), &m.Role, &m.JoinedAt)...); err != nil {
+			return nil, fmt.Errorf("scan room member: %w", err)
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+// ListRoomMemberIDs 返回房间活跃成员 ID（消息送达行用）。
+func (s *Store) ListRoomMemberIDs(ctx context.Context, roomID int64) ([]int64, error) {
+	out := make([]int64, 0)
+	if s == nil || s.pool == nil {
+		return out, nil
+	}
+	rows, err := s.pool.Query(ctx, `
+		SELECT rm.account_id FROM room_members rm
+		  JOIN accounts a ON a.id = rm.account_id
+		 WHERE rm.room_id = $1 AND rm.left_at IS NULL
+		   AND a.account_status = 'active' AND a.deleted_at IS NULL`, roomID)
+	if err != nil {
+		return nil, fmt.Errorf("list room member ids: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out = append(out, id)
+	}
+	return out, rows.Err()
+}
+
+// CreateRoomInvitations 批量邀请自己的好友；返回成功创建的邀请 ID 与跳过的目标 ID。
+// 非好友 / 软删 / 已是成员 / 已有 pending / 满员一律跳过，不泄露原因。
+func (s *Store) CreateRoomInvitations(ctx context.Context, roomID, inviterID int64, inviteeIDs []int64) ([]int64, []int64, error) {
+	created := make([]int64, 0)
+	skipped := make([]int64, 0)
+	if s == nil || s.pool == nil || len(inviteeIDs) == 0 {
+		return created, skipped, nil
+	}
+	room, err := s.GetRoom(ctx, roomID)
+	if err != nil {
+		return created, skipped, err
+	}
+	if room.Status != "active" {
+		return created, skipped, ErrRoomDissolved
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return created, skipped, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	for _, inviteeID := range inviteeIDs {
+		if inviteeID == inviterID {
+			skipped = append(skipped, inviteeID)
+			continue
+		}
+		friend, err := s.AreFriends(ctx, inviterID, inviteeID)
+		if err != nil {
+			return created, skipped, err
+		}
+		if _, err := s.GetActiveAccountByID(ctx, inviteeID); err != nil || !friend {
+			// 非好友 / 软删 / 待审批 / 禁用一律跳过，不泄露原因（防枚举）。
+			skipped = append(skipped, inviteeID)
+			continue
+		}
+		var id int64
+		err = tx.QueryRow(ctx, `
+			INSERT INTO room_invitations (room_id, inviter_id, invitee_id, status)
+			VALUES ($1,$2,$3,'pending')
+			ON CONFLICT (room_id, invitee_id) WHERE status = 'pending' DO NOTHING
+			RETURNING id`, roomID, inviterID, inviteeID).Scan(&id)
+		if errors.Is(err, pgx.ErrNoRows) {
+			skipped = append(skipped, inviteeID)
+			continue
+		}
+		if err != nil {
+			return created, skipped, err
+		}
+		created = append(created, id)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return created, skipped, err
+	}
+	return created, skipped, nil
+}
+
+// ListRoomInvitations 列出收到 / 发出的邀请（过滤软删账号）。
+func (s *Store) ListRoomInvitations(ctx context.Context, accountID int64, box string) ([]RoomInvitationRow, error) {
+	out := make([]RoomInvitationRow, 0)
+	if s == nil || s.pool == nil {
+		return out, nil
+	}
+	column := "invitee_id"
+	if box == "outbox" {
+		column = "inviter_id"
+	}
+	rows, err := s.pool.Query(ctx, `
+		SELECT ri.id, ri.room_id, ri.inviter_id, ri.invitee_id, ri.status,
+		       ri.created_at, ri.expires_at, ri.handled_at
+		  FROM room_invitations ri
+		  JOIN accounts a ON a.id = ri.inviter_id AND a.deleted_at IS NULL
+		  JOIN accounts b ON b.id = ri.invitee_id AND b.deleted_at IS NULL
+		 WHERE ri.`+column+` = $1
+		 ORDER BY ri.created_at DESC LIMIT 200`, accountID)
+	if err != nil {
+		return nil, fmt.Errorf("list room invitations: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var it RoomInvitationRow
+		if err := rows.Scan(&it.ID, &it.RoomID, &it.InviterID, &it.InviteeID,
+			&it.Status, &it.CreatedAt, &it.ExpiresAt, &it.HandledAt); err != nil {
+			return nil, fmt.Errorf("scan room invitation: %w", err)
+		}
+		out = append(out, it)
+	}
+	return out, rows.Err()
+}
+
+// AcceptRoomInvitation 同意邀请：校验 7 天过期 / 满员，加入成员（joined_at=now 为补推下界）。
+func (s *Store) AcceptRoomInvitation(ctx context.Context, invitationID, accountID int64) (time.Time, error) {
+	if s == nil || s.pool == nil {
+		return time.Time{}, ErrInviteExpired
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return time.Time{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var roomID int64
+	var status string
+	var expiresAt time.Time
+	err = tx.QueryRow(ctx, `
+		SELECT room_id, status, expires_at FROM room_invitations
+		 WHERE id = $1 AND invitee_id = $2 FOR UPDATE`, invitationID, accountID,
+	).Scan(&roomID, &status, &expiresAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return time.Time{}, ErrAlreadyHandled
+	}
+	if err != nil {
+		return time.Time{}, err
+	}
+	if status != "pending" {
+		return time.Time{}, ErrAlreadyHandled
+	}
+	if !expiresAt.After(time.Now()) {
+		_, _ = tx.Exec(ctx, `UPDATE room_invitations SET status='expired' WHERE id=$1`, invitationID)
+		_ = tx.Commit(ctx)
+		return time.Time{}, ErrInviteExpired
+	}
+	room, err := s.GetRoom(ctx, roomID)
+	if err != nil || room.Status != "active" {
+		return time.Time{}, ErrRoomDissolved
+	}
+	var count int
+	if err := tx.QueryRow(ctx, `SELECT count(*) FROM room_members WHERE room_id=$1 AND left_at IS NULL`, roomID).Scan(&count); err != nil {
+		return time.Time{}, err
+	}
+	if count >= room.MaxMembers {
+		return time.Time{}, ErrRoomFull
+	}
+	var joinedAt time.Time
+	err = tx.QueryRow(ctx, `
+		INSERT INTO room_members (room_id, account_id, role, joined_at)
+		VALUES ($1,$2,'member',now())
+		ON CONFLICT (room_id, account_id) DO UPDATE
+		   SET left_at = NULL, joined_at = now(), role = 'member'
+		RETURNING joined_at`, roomID, accountID).Scan(&joinedAt)
+	if err != nil {
+		return time.Time{}, err
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE room_invitations SET status='accepted', handled_at=now() WHERE id=$1`, invitationID); err != nil {
+		return time.Time{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return time.Time{}, err
+	}
+	return joinedAt, nil
+}
+
+// RejectRoomInvitation 拒绝邀请。
+func (s *Store) RejectRoomInvitation(ctx context.Context, invitationID, accountID int64) error {
+	if s == nil || s.pool == nil {
+		return ErrAlreadyHandled
+	}
+	tag, err := s.pool.Exec(ctx, `
+		UPDATE room_invitations SET status='rejected', handled_at=now()
+		 WHERE id=$1 AND invitee_id=$2 AND status='pending'`, invitationID, accountID)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrAlreadyHandled
+	}
+	return nil
+}
+
+// LeaveRoom 退出房间；房主必须先转让，否则 ErrOwnerMustTransfer。
+func (s *Store) LeaveRoom(ctx context.Context, roomID, accountID int64) error {
+	if s == nil || s.pool == nil {
+		return ErrNotRoomMember
+	}
+	room, err := s.GetRoom(ctx, roomID)
+	if err != nil {
+		return err
+	}
+	if room.OwnerID != nil && *room.OwnerID == accountID {
+		return ErrOwnerMustTransfer
+	}
+	tag, err := s.pool.Exec(ctx, `
+		UPDATE room_members SET left_at=now()
+		 WHERE room_id=$1 AND account_id=$2 AND left_at IS NULL`, roomID, accountID)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotRoomMember
+	}
+	return nil
+}
+
+// RemoveRoomMember 房主 / 房管 / admin 移除成员（P1）。
+func (s *Store) RemoveRoomMember(ctx context.Context, roomID, targetID int64) error {
+	if s == nil || s.pool == nil {
+		return ErrNotRoomMember
+	}
+	tag, err := s.pool.Exec(ctx, `
+		UPDATE room_members SET left_at=now()
+		 WHERE room_id=$1 AND account_id=$2 AND left_at IS NULL AND role <> 'owner'`, roomID, targetID)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotRoomMember
+	}
+	return nil
+}
+
+// TransferRoom 转让房主（P1，单事务改 rooms.owner_id 与两名成员角色）。
+func (s *Store) TransferRoom(ctx context.Context, roomID, ownerID, targetID int64) error {
+	if s == nil || s.pool == nil {
+		return ErrForbidden
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	var current *int64
+	if err := tx.QueryRow(ctx, `SELECT owner_id FROM rooms WHERE id=$1 FOR UPDATE`, roomID).Scan(&current); err != nil {
+		return err
+	}
+	if current == nil || *current != ownerID {
+		return ErrForbidden
+	}
+	var member bool
+	if err := tx.QueryRow(ctx, `
+		SELECT EXISTS (SELECT 1 FROM room_members
+		 WHERE room_id=$1 AND account_id=$2 AND left_at IS NULL)`, roomID, targetID).Scan(&member); err != nil {
+		return err
+	}
+	if !member {
+		return ErrNotRoomMember
+	}
+	if _, err := tx.Exec(ctx, `UPDATE rooms SET owner_id=$1 WHERE id=$2`, targetID, roomID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE room_members SET role='member' WHERE room_id=$1 AND account_id=$2`, roomID, ownerID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE room_members SET role='owner' WHERE room_id=$1 AND account_id=$2`, roomID, targetID); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+// DissolveRoom 软解散：status='dissolved'，历史加密消息保留供管理核查。
+func (s *Store) DissolveRoom(ctx context.Context, roomID int64) error {
+	if s == nil || s.pool == nil {
+		return ErrRoomNotFound
+	}
+	tag, err := s.pool.Exec(ctx, `
+		UPDATE rooms SET status='dissolved', dissolved_at=now()
+		 WHERE id=$1 AND status='active'`, roomID)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrRoomNotFound
+	}
+	return nil
+}

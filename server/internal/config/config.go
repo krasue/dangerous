@@ -5,11 +5,23 @@
 package config
 
 import (
+	"errors"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
+)
+
+// v0.8.0 密钥分离相关的哨兵错误。错误信息只描述冲突类型，绝不携带密钥内容。
+var (
+	// ErrMessageKEKMissing 表示未配置 DANGEROUS_MESSAGE_KEK，IM 消息加密功能降级。
+	ErrMessageKEKMissing = errors.New("message KEK is not configured")
+	// ErrPhoneKEKMissing 表示未配置 DANGEROUS_PHONE_KEK（沿用既有手机号功能降级语义）。
+	ErrPhoneKEKMissing = errors.New("phone KEK is not configured")
+	// ErrMessageKEKConflict 表示消息 KEK 与手机号 KEK 相同，必须终止启动。
+	ErrMessageKEKConflict = errors.New("message KEK must differ from phone KEK")
 )
 
 // Config 是后端进程当前所需的全部配置。
@@ -29,6 +41,32 @@ type Config struct {
 	AdminPassword string
 	// 会话有效期。
 	SessionTTL time.Duration
+
+	// ── v0.8.0 即时通讯基础设施 ──────────────────────────────
+	// 消息加密 master KEK（32 字节 hex），与 PhoneKEK 严格分离；相等则启动失败。
+	MessageKEK string
+	// 轮换期的只读旧 KEK（可为空）。非空时 MessageCipher 用它解密历史密文。
+	MessageKEKOld string
+	// 本地对象存储根目录（头像明文 / 图片密文 blob）。
+	ObjectDir string
+	// ObjectDirDefaulted 为 true 表示未显式配置 DANGEROUS_OBJECT_DIR，
+	// 当前落在临时目录；生产必须显式设置，否则重启后对象可能丢失。
+	ObjectDirDefaulted bool
+	// WS 心跳间隔（秒），与 nginx proxy_read_timeout 3600s 配合。
+	WsHeartbeatSeconds int
+	// WS 一次性 ticket 有效期（秒）。
+	WsTicketTTLSeconds int
+	// 上线补推窗口（天）与单批上限。
+	SyncWindowDays int
+	SyncBatchLimit int
+	// 图片 TTL（天）与上传体积上限（字节）。
+	ImageTTLDays  int
+	MaxImageBytes int
+	// 搜索限流：单账号每分钟请求数。
+	SearchRatePerMin int
+	// 额外放行的 WS Origin（逗号分隔的 host 模式）。生产经 nginx 同源访问留空即可；
+	// Vite 开发代理会改写 Host，需显式放行 127.0.0.1:5173 之类的本地来源。
+	WsOriginPatterns []string
 }
 
 // Load 从环境变量读取配置，缺省值适用于本机开发。
@@ -38,6 +76,8 @@ func Load() Config {
 	if minConns > maxConns {
 		minConns = maxConns
 	}
+	objectDir := env("DANGEROUS_OBJECT_DIR", defaultObjectDir())
+	objectDirDefaulted := strings.TrimSpace(os.Getenv("DANGEROUS_OBJECT_DIR")) == ""
 	return Config{
 		Addr:       env("DANGEROUS_ADDR", "127.0.0.1:8081"),
 		Version:    env("DANGEROUS_VERSION", "dev"),
@@ -51,11 +91,65 @@ func Load() Config {
 		AdminUsername: env("DANGEROUS_ADMIN_USERNAME", ""),
 		AdminPassword: env("DANGEROUS_ADMIN_PASSWORD", ""),
 		SessionTTL:    time.Duration(envInt("DANGEROUS_SESSION_TTL_HOURS", 8760, 1, 8760)) * time.Hour,
+
+		MessageKEK:         env("DANGEROUS_MESSAGE_KEK", ""),
+		MessageKEKOld:      env("DANGEROUS_MESSAGE_KEK_OLD", ""),
+		ObjectDir:          objectDir,
+		ObjectDirDefaulted: objectDirDefaulted,
+		WsHeartbeatSeconds: envInt("DANGEROUS_WS_HEARTBEAT_SECONDS", 25, 5, 300),
+		WsTicketTTLSeconds: envInt("DANGEROUS_WS_TICKET_TTL_SECONDS", 30, 5, 300),
+		SyncWindowDays:     envInt("DANGEROUS_SYNC_WINDOW_DAYS", 30, 1, 365),
+		SyncBatchLimit:     envInt("DANGEROUS_SYNC_BATCH_LIMIT", 500, 1, 2000),
+		ImageTTLDays:       envInt("DANGEROUS_IMAGE_TTL_DAYS", 30, 1, 365),
+		MaxImageBytes:      envInt("DANGEROUS_MAX_IMAGE_BYTES", 10<<20, 1<<20, 64<<20),
+		SearchRatePerMin:   envInt("DANGEROUS_SEARCH_RATE_PER_MIN", 30, 1, 600),
+		WsOriginPatterns:   envList("DANGEROUS_WS_ORIGIN_PATTERNS"),
 	}
+}
+
+// defaultObjectDir 给出开发用的缺省对象目录；生产由 DANGEROUS_OBJECT_DIR 显式注入。
+func defaultObjectDir() string {
+	return filepath.Join(os.TempDir(), "dangerous-objects")
 }
 
 // DatabaseEnabled 区分「未配置数据库」与「配置了但连不上」。
 func (c Config) DatabaseEnabled() bool { return c.DBDSN != "" }
+
+// WsHeartbeat 返回 WS 心跳间隔。
+func (c Config) WsHeartbeat() time.Duration {
+	return time.Duration(c.WsHeartbeatSeconds) * time.Second
+}
+
+// WsTicketTTL 返回 WS 一次性 ticket 的有效期。
+func (c Config) WsTicketTTL() time.Duration {
+	return time.Duration(c.WsTicketTTLSeconds) * time.Second
+}
+
+// ImageTTL 返回图片对象存活期。
+func (c Config) ImageTTL() time.Duration {
+	return time.Duration(c.ImageTTLDays) * 24 * time.Hour
+}
+
+// ValidateKeySeparation 落实 §1.2 硬约束 1：消息 KEK 与手机号 KEK 必须分离。
+//
+// 返回值的语义（main 依此决定启动行为）：
+//   - ErrMessageKEKConflict：两者相等（且非空）→ 必须 os.Exit(1)，属配置错误；
+//   - ErrMessageKEKMissing / ErrPhoneKEKMissing：任一未配置 → 相应功能降级，
+//     不阻断进程启动（与既有 PHONE_KEK 缺省降级语义一致，便于无 DB 开发模式）。
+//
+// 错误只描述冲突类型，绝不拼接或打印任何密钥内容。
+func (c Config) ValidateKeySeparation() error {
+	if c.MessageKEK == "" {
+		return ErrMessageKEKMissing
+	}
+	if c.PhoneKEK == "" {
+		return ErrPhoneKEKMissing
+	}
+	if c.MessageKEK == c.PhoneKEK {
+		return ErrMessageKEKConflict
+	}
+	return nil
+}
 
 func env(key, fallback string) string {
 	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
@@ -75,6 +169,28 @@ func envInt(key string, fallback, min, max int) int {
 		return fallback
 	}
 	return n
+}
+
+// envList 解析逗号分隔的列表，去空白、丢空项。单项长度上限 253（DNS host 上限），
+// 整表上限 32 项，避免误配置把 Origin 校验放大成通配符列表。
+func envList(key string) []string {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return nil
+	}
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		v := strings.TrimSpace(p)
+		if v == "" || len(v) > 253 {
+			continue
+		}
+		out = append(out, v)
+		if len(out) == 32 {
+			break
+		}
+	}
+	return out
 }
 
 func parseLevel(s string) slog.Level {

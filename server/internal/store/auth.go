@@ -20,6 +20,11 @@ var (
 )
 
 // Account 对应 accounts 表一行。密码哈希与手机号密文仅存于此结构，绝不进日志。
+//
+// v0.8.0 / B1：新增 DeletedAt 与三个可搜索开关（0004 A 段）。
+// ⚠️ accountColumns 与 scanAccount 的字段顺序必须严格一一对应（D9），
+// 且 JOIN 查询一律用 accountColumnsAliased("a")，杜绝 SELECT * 引发的
+// accounts/sessions 同名 id、created_at 列歧义。
 type Account struct {
 	ID                 int64
 	Username           string
@@ -38,11 +43,17 @@ type Account struct {
 	LastSeenAt         *time.Time
 	CreatedAt          time.Time
 	UpdatedAt          time.Time
+
+	DeletedAt            *time.Time
+	SearchableByUsername bool
+	SearchableByNickname bool
+	SearchableByPhone    bool
 }
 
 const accountColumns = `id, username, username_norm, password_hash, phone_cipher, phone_hash,
 	nickname, gender, avatar_object, account_status, role, must_change_password,
-	approved_at, approved_by, last_seen_at, created_at, updated_at`
+	approved_at, approved_by, last_seen_at, created_at, updated_at,
+	deleted_at, searchable_by_username, searchable_by_nickname, searchable_by_phone`
 
 // IsAdmin 判断是否管理员（拥有全部权限）。
 func (a Account) IsAdmin() bool { return a.Role == "admin" }
@@ -289,14 +300,19 @@ func (s *Store) CreateSession(ctx context.Context, accountID int64, tokenHash []
 	return err
 }
 
-// GetAccountBySession 按 token 摘要取账号；过期视为未找到。同时刷新最近活跃时间。
+// GetAccountBySession 按 token 摘要取账号；过期或已软删视为未找到。同时刷新最近活跃时间。
+//
+// B1：新增 a.deleted_at IS NULL 过滤（软删后旧会话已在 SoftDelete 事务内全部吊销，
+// 这里再兜底一层，防止任何残留会话继续鉴权通过）。
+// accountColumnsAliased("a") 显式带别名前缀，避免 accounts 与 sessions 同名的
+// id / created_at 触发「列引用歧义」——本项目踩过的真 bug，绝不使用 SELECT *。
 func (s *Store) GetAccountBySession(ctx context.Context, tokenHash []byte) (Account, error) {
 	var a Account
 	err := s.pool.QueryRow(ctx, `
 		SELECT `+accountColumnsAliased("a")+`
 		  FROM accounts a
 		  JOIN sessions se ON se.account_id = a.id
-		 WHERE se.token_hash = $1 AND se.expires_at > now()`,
+		 WHERE se.token_hash = $1 AND se.expires_at > now() AND a.deleted_at IS NULL`,
 		tokenHash,
 	).Scan(scanAccount(&a)...)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -373,5 +389,6 @@ func scanAccount(a *Account) []any {
 		&a.ID, &a.Username, &a.UsernameNorm, &a.PasswordHash, &a.PhoneCipher, &a.PhoneHash,
 		&a.Nickname, &a.Gender, &a.AvatarObject, &a.Status, &a.Role, &a.MustChangePassword,
 		&a.ApprovedAt, &a.ApprovedBy, &a.LastSeenAt, &a.CreatedAt, &a.UpdatedAt,
+		&a.DeletedAt, &a.SearchableByUsername, &a.SearchableByNickname, &a.SearchableByPhone,
 	}
 }

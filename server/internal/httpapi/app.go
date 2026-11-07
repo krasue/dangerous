@@ -9,20 +9,45 @@ import (
 	"strings"
 	"time"
 
+	"github.com/qclaw/dangerous/internal/config"
 	"github.com/qclaw/dangerous/internal/crypto"
+	"github.com/qclaw/dangerous/internal/limiter"
+	"github.com/qclaw/dangerous/internal/media"
+	"github.com/qclaw/dangerous/internal/realtime"
+	"github.com/qclaw/dangerous/internal/sensitive"
 	"github.com/qclaw/dangerous/internal/store"
+	"github.com/qclaw/dangerous/internal/ws"
 )
 
 // DBStateFunc 返回 "up" / "down"；nil 表示未配置数据库。
 type DBStateFunc func(context.Context) string
 
 // App 持有路由所需的全部依赖。
+//
+// v0.8.0 T01 新增字段均为「基础设施依赖」，全部可为 nil（无 DB / 单测 / 未配 KEK
+// 的降级模式），NewRouter 与既有 12 条路由行为不受影响。T02/T03 会在此结构
+// 继续追加 Replacer / Sync / 业务 handler 依赖，不改动本批已冻结的字段签名。
 type App struct {
 	Version    string
 	Store      *store.Store        // 可能为 nil（无数据库模式）
 	Phone      *crypto.PhoneCipher // 可能为 nil（未配 KEK 时注册/审批不可用）
 	SessionTTL time.Duration
 	DBState    DBStateFunc
+
+	// 消息加密（独立 KEK）；本地对象存储；WS 连接池 / 票据 / 服务端；TTL 清理器。
+	MsgCipher *crypto.MessageCipher
+	Objects   *media.ObjectStore
+	Hub       *ws.Hub
+	Tickets   *ws.TicketBroker
+	WsServer  *ws.WsServer
+	Cleaner   *media.Cleaner
+
+	// ── v0.8.0 T02/T03 追加字段（扩展，不改动 T01 已冻结的字段名 / 类型）──
+	Replacer *sensitive.Replacer // 敏感词替换器（原子快照热更新）
+	Limiter  *limiter.Limiter    // 搜索限流
+	Images   *media.ImageProc    // 图片编解码 / EXIF / 缩放
+	Sync     *realtime.Sync      // 上线补推 + 在线推送
+	Config   config.Config       // 图片 TTL / 体积上限等只读参数
 }
 
 // NewRouter 组装全部路由。
@@ -50,6 +75,73 @@ func NewRouter(app *App) http.Handler {
 	mux.HandleFunc("POST /api/v1/admin/review", app.withApprover(app.handleAdminReview))
 	// 角色管理（仅管理员）。
 	mux.HandleFunc("POST /api/v1/admin/set-role", app.withAdmin(app.handleSetRole))
+
+	// v0.8.0 实时通道：票据签发走 Bearer 鉴权；Upgrade 走一次性 ticket。
+	mux.HandleFunc("POST /api/v1/ws/ticket", app.withAccount(app.handleWsTicket))
+	mux.HandleFunc("GET /api/v1/ws", app.handleWsUpgrade)
+
+	// ── T02/B1–B8：搜索 / 隐私 / 好友 ──
+	mux.HandleFunc("POST /api/v1/users/search", app.withAccount(app.handleUsersSearch))
+	mux.HandleFunc("GET /api/v1/me/privacy", app.withAccount(app.handleGetPrivacy))
+	mux.HandleFunc("PATCH /api/v1/me/privacy", app.withAccount(app.handlePatchPrivacy))
+	mux.HandleFunc("GET /api/v1/friends", app.withAccount(app.handleListFriends))
+	mux.HandleFunc("GET /api/v1/friend-requests", app.withAccount(app.handleListFriendRequests))
+	mux.HandleFunc("POST /api/v1/friend-requests", app.withAccount(app.handleCreateFriendRequest))
+	mux.HandleFunc("POST /api/v1/friend-requests/{id}/accept", app.withAccount(app.handleAcceptFriendRequest))
+	mux.HandleFunc("POST /api/v1/friend-requests/{id}/reject", app.withAccount(app.handleRejectFriendRequest))
+	mux.HandleFunc("POST /api/v1/friend-requests/{id}/cancel", app.withAccount(app.handleCancelFriendRequest))
+	mux.HandleFunc("DELETE /api/v1/friends/{id}", app.withAccount(app.handleDeleteFriend))
+
+	// ── T02/B5–B6：消息 / 会话 / 历史 / ACK / 设备 ──
+	mux.HandleFunc("POST /api/v1/messages", app.withAccount(app.handleSendMessage))
+	mux.HandleFunc("GET /api/v1/conversations", app.withAccount(app.handleConversations))
+	mux.HandleFunc("GET /api/v1/messages/history", app.withAccount(app.handleMessageHistory))
+	mux.HandleFunc("POST /api/v1/messages/ack", app.withAccount(app.handleMessageAck))
+	mux.HandleFunc("GET /api/v1/devices", app.withAccount(app.handleListDevices))
+	mux.HandleFunc("DELETE /api/v1/devices/{id}", app.withAccount(app.handleDeleteDevice))
+
+	// ── T02/B7：聊天室 / 邀请 / 成员 / 解散 ──
+	mux.HandleFunc("POST /api/v1/rooms", app.withAccount(app.handleCreateRoom))
+	mux.HandleFunc("GET /api/v1/rooms", app.withAccount(app.handleListRooms))
+	mux.HandleFunc("GET /api/v1/rooms/{id}", app.withAccount(app.handleGetRoom))
+	mux.HandleFunc("POST /api/v1/rooms/{id}/invitations", app.withAccount(app.handleInviteRoom))
+	mux.HandleFunc("GET /api/v1/room-invitations", app.withAccount(app.handleListRoomInvitations))
+	mux.HandleFunc("POST /api/v1/room-invitations/{id}/accept", app.withAccount(app.handleAcceptRoomInvitation))
+	mux.HandleFunc("POST /api/v1/room-invitations/{id}/reject", app.withAccount(app.handleRejectRoomInvitation))
+	mux.HandleFunc("POST /api/v1/rooms/{id}/leave", app.withAccount(app.handleLeaveRoom))
+	mux.HandleFunc("DELETE /api/v1/rooms/{id}/members/{account_id}", app.withAccount(app.handleRemoveRoomMember))
+	mux.HandleFunc("POST /api/v1/rooms/{id}/transfer", app.withAccount(app.handleTransferRoom))
+	mux.HandleFunc("POST /api/v1/rooms/{id}/dissolve", app.withAccount(app.handleDissolveRoom))
+
+	// ── T02/B8：头像 / 图片（multipart，绕开 decodeJSON 1 MiB）──
+	mux.HandleFunc("POST /api/v1/me/avatar", app.withAccount(app.handleUploadAvatar))
+	mux.HandleFunc("GET /api/v1/avatars/{object_key}", app.withAccount(app.handleGetAvatar))
+	mux.HandleFunc("POST /api/v1/images", app.withAccount(app.handleUploadImage))
+	mux.HandleFunc("GET /api/v1/images/probe", app.withAccount(app.handleProbeImage))
+	mux.HandleFunc("GET /api/v1/images/{blob_id}", app.withAccount(app.handleGetImage))
+
+	// ── T03/C2–C6：管理后台 ──
+	mux.HandleFunc("GET /api/v1/admin/users", app.withApprover(app.handleAdminListUsers))
+	mux.HandleFunc("POST /api/v1/admin/users/{id}/soft-delete", app.withAdmin(app.handleSoftDeleteUser))
+	mux.HandleFunc("POST /api/v1/admin/users/{id}/restore", app.withAdmin(app.handleRestoreUser))
+	mux.HandleFunc("POST /api/v1/admin/users/{id}/hard-delete", app.withAdmin(app.handleHardDeleteUser))
+	// 单房间禁言允许 admin / 房主 / 房管（非全局 admin 亦可），故用 withAccount +
+	// handler 内显式鉴权；approver 一律 403（C5）。
+	mux.HandleFunc("POST /api/v1/admin/mutes", app.withAccount(app.handleCreateMute))
+	mux.HandleFunc("DELETE /api/v1/admin/mutes/{id}", app.withAdmin(app.handleDeleteMute))
+	mux.HandleFunc("GET /api/v1/admin/mutes", app.withAdmin(app.handleListMutes))
+	mux.HandleFunc("GET /api/v1/admin/sensitive-words", app.withAdmin(app.handleListTerms))
+	mux.HandleFunc("POST /api/v1/admin/sensitive-words", app.withAdmin(app.handleCreateTerm))
+	mux.HandleFunc("POST /api/v1/admin/sensitive-words/preview", app.withAdmin(app.handlePreviewTerms))
+	mux.HandleFunc("POST /api/v1/admin/sensitive-words/import-preset", app.withAdmin(app.handleImportPreset))
+	mux.HandleFunc("POST /api/v1/admin/sensitive-words/import", app.withAdmin(app.handleImportTerms))
+	mux.HandleFunc("GET /api/v1/admin/sensitive-words/export", app.withAdmin(app.handleExportTerms))
+	mux.HandleFunc("PATCH /api/v1/admin/sensitive-words/{id}", app.withAdmin(app.handleUpdateTerm))
+	mux.HandleFunc("DELETE /api/v1/admin/sensitive-words/{id}", app.withAdmin(app.handleDeleteTerm))
+	mux.HandleFunc("POST /api/v1/admin/sensitive-words/{id}/toggle", app.withAdmin(app.handleToggleTerm))
+	mux.HandleFunc("GET /api/v1/admin/audit", app.withAdmin(app.handleListAudit))
+	mux.HandleFunc("GET /api/v1/admin/messages", app.withAdmin(app.handleAdminMessages))
+	mux.HandleFunc("GET /api/v1/admin/images/{blob_id}", app.withAdmin(app.handleAdminGetImage))
 
 	return mux
 }
@@ -105,6 +197,12 @@ func (app *App) withAccount(next accountHandler) http.HandlerFunc {
 		}
 		if a.Status == "disabled" {
 			writeError(w, http.StatusForbidden, "disabled", "账号已被封禁")
+			return
+		}
+		// B1：软删账号一律视为认证无效（GetAccountBySession 已在 SQL 层过滤，
+		// 这里再兜底一层，防止任何残留会话 / 缓存绕过）。
+		if a.DeletedAt != nil {
+			writeError(w, http.StatusUnauthorized, "unauthorized", "认证无效或已过期")
 			return
 		}
 		next(w, r, a)

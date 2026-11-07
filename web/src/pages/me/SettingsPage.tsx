@@ -6,6 +6,7 @@ import { useAuth } from '../../auth';
 import { getThemePreference, setThemePreference } from '../../theme';
 import { genderText } from '../../types';
 import type { ThemePreference } from '../../types';
+import { useSubNav } from '../SubPage';
 import SubPage from '../SubPage';
 
 const THEME_OPTIONS: { value: ThemePreference; label: string }[] = [
@@ -17,6 +18,7 @@ const THEME_OPTIONS: { value: ThemePreference; label: string }[] = [
 export default function SettingsPage({ onBack }: { onBack: () => void }) {
   const { account, logout } = useAuth();
   const navigate = useNavigate();
+  const nav = useSubNav();
   const [theme, setTheme] = useState<ThemePreference>(getThemePreference);
   const [loggingOut, setLoggingOut] = useState(false);
 
@@ -46,6 +48,14 @@ export default function SettingsPage({ onBack }: { onBack: () => void }) {
         </div>
         <button type="button" className="menu-row" onClick={() => navigate('/change-password')}>
           <span className="label">修改密码</span>
+          <span className="chev">›</span>
+        </button>
+        <button type="button" className="menu-row" onClick={() => nav.push('privacy_settings')}>
+          <span className="label">隐私设置</span>
+          <span className="chev">›</span>
+        </button>
+        <button type="button" className="menu-row" onClick={() => nav.push('privacy_notice')}>
+          <span className="label">隐私说明</span>
           <span className="chev">›</span>
         </button>
       </div>

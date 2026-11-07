@@ -1,0 +1,159 @@
+package crypto
+
+import (
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+)
+
+// 消息密文封装（§8.3）：
+//
+//	ciphertext = 0x01|0x02 版本号(1B) ‖ nonce(12B, crypto/rand) ‖ AES-256-GCM(plaintext, aad)
+//	encKey     = HKDF-SHA256(master, salt=nil, info="dangerous/message-enc/v1", 32B)
+//	context    = "message:<conversation_key>:<message_id>" | "image:<blob_id>"
+//
+// 与 PhoneCipher 用不同 HKDF info 做命名空间隔离，且强制由 config 保证两把
+// master KEK 不相等。每次 Seal 生成全新随机 nonce，绝不复用。落库只存密文；
+// 服务端可解密用于敏感词替换 / 补推 / 合规查看（本版本不提供 E2EE 承诺）。
+const (
+	// MessageKeyVersion1 是初始 KEK 的密文版本号。
+	MessageKeyVersion1 byte = 0x01
+	// MessageKeyVersion2 是轮换后新 KEK 的密文版本号（旧 KEK 仍为版本 1，可回退解密）。
+	MessageKeyVersion2 byte = 0x02
+
+	messageHKDFInfo = "dangerous/message-enc/v1"
+	messageKeyLen   = 32
+	messageNonceLen = 12
+	messageHeader   = 1 + messageNonceLen
+)
+
+var (
+	// ErrMessageKEKInvalid 表示 hex KEK 非法或长度不是 32 字节。
+	ErrMessageKEKInvalid = errors.New("message KEK must be 32-byte hex")
+	// ErrMessageCipherShort 表示密文短于版本前缀 + nonce。
+	ErrMessageCipherShort = errors.New("message ciphertext too short")
+	// ErrMessageKeyVersion 表示密文版本号在当前 keyring 中不存在。
+	ErrMessageKeyVersion = errors.New("unknown message key version")
+	// ErrMessageAuth 表示 AES-GCM 认证失败（密文或 AAD 被篡改 / 密钥不匹配）。
+	ErrMessageAuth = errors.New("message authentication failed")
+)
+
+// MessageCipher 提供消息 / 图片密文的加解密，支持新旧双密钥回退。
+// 所有方法并发安全（只读 keyring 与 AEAD 实例；AEAD.Seal/Open 本身并发安全）。
+type MessageCipher struct {
+	keyring       map[byte]cipher.AEAD
+	activeVersion byte
+}
+
+// NewMessageCipher 从 hex 编码的 32 字节 master KEK 构造密码器。
+//   - hexKEK       当前 active KEK，必填；Seal 一律用它加密。
+//   - hexOldKEK    轮换期旧 KEK，可为空；非空时 keyring 同时装载 {1: old, 2: new}，
+//     新密文写版本 2，历史版本 1 密文仍可用旧 KEK 解开。hexKEK == hexOldKEK 时
+//     视为配置错误，直接返回错误（避免轮换名存实亡）。
+func NewMessageCipher(hexKEK, hexOldKEK string) (*MessageCipher, error) {
+	if hexKEK == "" {
+		return nil, fmt.Errorf("%w: active KEK is empty", ErrMessageKEKInvalid)
+	}
+	activeAEAD, err := messageAEAD(hexKEK)
+	if err != nil {
+		return nil, fmt.Errorf("active KEK: %w", err)
+	}
+
+	mc := &MessageCipher{
+		keyring:       make(map[byte]cipher.AEAD, 2),
+		activeVersion: MessageKeyVersion1,
+	}
+	if hexOldKEK == "" {
+		mc.keyring[MessageKeyVersion1] = activeAEAD
+		return mc, nil
+	}
+	if hexOldKEK == hexKEK {
+		return nil, fmt.Errorf("%w: old KEK equals active KEK", ErrMessageKEKInvalid)
+	}
+	oldAEAD, err := messageAEAD(hexOldKEK)
+	if err != nil {
+		return nil, fmt.Errorf("old KEK: %w", err)
+	}
+	mc.keyring[MessageKeyVersion1] = oldAEAD
+	mc.keyring[MessageKeyVersion2] = activeAEAD
+	mc.activeVersion = MessageKeyVersion2
+	return mc, nil
+}
+
+// KeyVersion 返回当前 Seal 写入的版本号，用于落 messages.key_version /
+// image_blobs.key_version（SMALLINT）。
+func (c *MessageCipher) KeyVersion() int { return int(c.activeVersion) }
+
+// Seal 用 active 密钥加密 plaintext，密文首字节写入版本号并以 aad 作附加认证数据。
+// 同一 (plaintext, aad) 两次调用产生不同密文（每次全新 12B 随机 nonce）。
+func (c *MessageCipher) Seal(plaintext, aad []byte) ([]byte, error) {
+	if c == nil {
+		return nil, fmt.Errorf("%w: nil cipher", ErrMessageAuth)
+	}
+	aead, ok := c.keyring[c.activeVersion]
+	if !ok {
+		return nil, fmt.Errorf("%w: active version %d", ErrMessageKeyVersion, c.activeVersion)
+	}
+	nonce := make([]byte, messageNonceLen)
+	if _, err := rand.Read(nonce); err != nil {
+		return nil, fmt.Errorf("generate message nonce: %w", err)
+	}
+	out := make([]byte, messageHeader, messageHeader+len(plaintext)+aead.Overhead())
+	out[0] = c.activeVersion
+	copy(out[1:], nonce)
+	return aead.Seal(out, nonce, plaintext, aad), nil
+}
+
+// Open 先读密文首字节选密钥（支持 old/new 双密钥回退），再以 aad 认证解密。
+// aad 必须与 Seal 时完全一致，否则返回 ErrMessageAuth，杜绝密文跨记录调换。
+func (c *MessageCipher) Open(ciphertext, aad []byte) ([]byte, error) {
+	if c == nil {
+		return nil, fmt.Errorf("%w: nil cipher", ErrMessageAuth)
+	}
+	if len(ciphertext) < messageHeader {
+		return nil, ErrMessageCipherShort
+	}
+	version := ciphertext[0]
+	aead, ok := c.keyring[version]
+	if !ok {
+		return nil, fmt.Errorf("%w: %d", ErrMessageKeyVersion, version)
+	}
+	nonce := ciphertext[1:messageHeader]
+	body := ciphertext[messageHeader:]
+	plaintext, err := aead.Open(nil, nonce, body, aad)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrMessageAuth, err)
+	}
+	return plaintext, nil
+}
+
+// messageAEAD 把 hex master KEK 解码后经 HKDF 派生 32B 子密钥并构造 AES-256-GCM。
+func messageAEAD(hexKEK string) (cipher.AEAD, error) {
+	master, err := hex.DecodeString(hexKEK)
+	if err != nil {
+		return nil, fmt.Errorf("%w: not hex", ErrMessageKEKInvalid)
+	}
+	if len(master) != messageKeyLen {
+		return nil, fmt.Errorf("%w: got %d bytes", ErrMessageKEKInvalid, len(master))
+	}
+	key := deriveKey(master, []byte(messageHKDFInfo), messageKeyLen)
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, fmt.Errorf("new AES cipher: %w", err)
+	}
+	return cipher.NewGCM(block)
+}
+
+// MessageAAD 生成消息密文的上下文绑定串：message:<conversation_key>:<message_id>。
+// AAD 不加密、不落库，仅参与 GCM 认证，防止同一密文被搬到别的会话/消息。
+func MessageAAD(conversationKey, messageID string) []byte {
+	return []byte("message:" + conversationKey + ":" + messageID)
+}
+
+// ImageAAD 生成图片 blob 密文的上下文绑定串：image:<blob_id>。
+func ImageAAD(blobID string) []byte {
+	return []byte("image:" + blobID)
+}

@@ -127,6 +127,16 @@ export default function MeTab({ onOpen }: MeTabProps) {
           <span className="label">设置</span>
           <span className="chev">›</span>
         </button>
+        <button type="button" className="menu-row" onClick={() => onOpen('privacy_settings')}>
+          <MenuIcon tone="gray"><StatusIcon /></MenuIcon>
+          <span className="label">隐私设置</span>
+          <span className="chev">›</span>
+        </button>
+        <button type="button" className="menu-row" onClick={() => onOpen('privacy_notice')}>
+          <MenuIcon tone="gray"><StatusIcon /></MenuIcon>
+          <span className="label">隐私说明</span>
+          <span className="chev">›</span>
+        </button>
         {hasTools && (
           <button type="button" className="menu-row" onClick={() => onOpen('admin-tools')}>
             <MenuIcon tone="orange"><AdminIcon /></MenuIcon>

@@ -29,6 +29,12 @@ ProtectHome=true
 ProtectKernelTunables=true
 ProtectControlGroups=true
 RestrictSUIDSGID=true
+# v0.8.0：本地对象存储目录（头像明文 / 图片密文 blob）。
+#   DANGEROUS_OBJECT_DIR=/var/lib/dangerous/objects 落在 ReadWritePaths 之下，
+#   启动时进程会校验该目录可写；需先 mkdir -p 并 chown dangerous:dangerous。
+#   若改用 --user 单元：把 DANGEROUS_OBJECT_DIR 指向
+#   ~/.local/share/dangerous/objects，并去掉 ProtectSystem=strict / ReadWritePaths，
+#   改由家目录权限保证可写（见 deploy/PI-DEV.md）。
 ReadWritePaths=/var/lib/dangerous
 
 # 日志走 journald，不在磁盘另存可能含敏感信息的明文日志

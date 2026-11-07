@@ -1,12 +1,24 @@
-import { useState } from 'react';
+// 通讯录页：搜索入口 + 「新的朋友」+ 好友列表（GET /friends）。点击好友进入资料页。
+import { useEffect, useState } from 'react';
+import { api } from '../../api';
+import { useSubNav } from '../SubPage';
+import { Avatar } from '../../components/Avatar';
+import type { FriendView } from '../../types';
 
-// 通讯录页：搜索框 + 「新的朋友」入口 + 好友列表（后端未接，先空态）。
 export default function ContactsTab() {
-  const [msg, setMsg] = useState('');
+  const nav = useSubNav();
+  const [friends, setFriends] = useState<FriendView[] | null>(null);
+  const [error, setError] = useState('');
+
+  useEffect(() => {
+    void api<{ friends: FriendView[] }>('/friends')
+      .then((d) => setFriends(d.friends))
+      .catch((err) => setError(err instanceof Error ? err.message : String(err)));
+  }, []);
 
   return (
     <>
-      <div className="search-bar">
+      <div className="search-bar" role="button" tabIndex={0} onClick={() => nav.push('search_user')} onKeyDown={(e) => e.key === 'Enter' && nav.push('search_user')}>
         <span className="search-icon" aria-hidden="true">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round">
             <circle cx="11" cy="11" r="7" />
@@ -17,7 +29,7 @@ export default function ContactsTab() {
       </div>
 
       <div className="list">
-        <button type="button" className="cell" onClick={() => setMsg('新的朋友（好友请求）即将上线')}>
+        <button type="button" className="cell" onClick={() => nav.push('friend_requests')}>
           <div className="avatar add-friend" aria-hidden="true">
             <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round">
               <circle cx="10" cy="8" r="3.5" />
@@ -30,18 +42,39 @@ export default function ContactsTab() {
         </button>
       </div>
 
-      <div className="empty">
-        <div className="empty-icon" aria-hidden="true">
-          <svg width="46" height="46" viewBox="0 0 24 24" fill="currentColor">
-            <circle cx="12" cy="8" r="4" />
-            <path d="M4 21c0-4.4 3.6-7 8-7s8 2.6 8 7H4z" />
-          </svg>
-        </div>
-        <div className="big">暂无好友</div>
-        <div>通过「添加朋友」搜索用户名，添加好友</div>
-      </div>
+      {error && <div className="banner" data-kind="error">{error}</div>}
 
-      {msg && <div className="toast" role="status">{msg}</div>}
+      {friends === null ? (
+        <div className="empty">加载中…</div>
+      ) : friends.length === 0 ? (
+        <div className="empty">
+          <div className="big">暂无好友</div>
+          <div>通过「添加朋友」搜索用户名，添加好友</div>
+        </div>
+      ) : (
+        <div className="list">
+          {friends.map((f) => (
+            <div
+              className="cell"
+              key={f.id}
+              onClick={() =>
+                nav.push('user_profile', {
+                  account_id: String(f.id),
+                  user: JSON.stringify(f as unknown as Record<string, unknown>),
+                })
+              }
+            >
+              <Avatar objectKey={f.avatar_object} name={f.nickname || f.username} />
+              <div className="body">
+                <div className="row1">
+                  <span className="name">{f.nickname || f.username}</span>
+                  {f.alias && <span className="time">{f.alias}</span>}
+                </div>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
     </>
   );
 }

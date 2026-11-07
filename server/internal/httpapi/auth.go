@@ -15,6 +15,27 @@ import (
 	"github.com/qclaw/dangerous/internal/store"
 )
 
+// containsRejectTerm 用统一词库快照判断归一化用户名/昵称是否命中 reject 词。
+// 命中词本身绝不进入日志 / 错误详情。
+func (app *App) containsRejectTerm(r *http.Request, norm string) bool {
+	if app.Replacer != nil {
+		hit, _ := app.Replacer.RejectHit(norm)
+		return hit
+	}
+	terms, err := app.Store.ListRejectTerms(r.Context())
+	if err != nil {
+		return false
+	}
+	normalizedTerms := make([]string, 0, len(terms))
+	for _, t := range terms {
+		if n := normalize.Username(t); n != "" {
+			normalizedTerms = append(normalizedTerms, n)
+		}
+	}
+	hit, _ := sensitive.New(normalizedTerms).Hit(norm)
+	return hit
+}
+
 type registerRequest struct {
 	Username string `json:"username"`
 	Password string `json:"password"`
@@ -72,18 +93,8 @@ func (app *App) handleRegister(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 敏感词 reject（服务端权威校验，第二道关口；客户端提示为第一道）。
-	terms, err := app.Store.ListRejectTerms(r.Context())
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "internal", "服务端错误")
-		return
-	}
-	normalizedTerms := make([]string, 0, len(terms))
-	for _, t := range terms {
-		if n := normalize.Username(t); n != "" {
-			normalizedTerms = append(normalizedTerms, n)
-		}
-	}
-	if hit, _ := sensitive.New(normalizedTerms).Hit(norm); hit {
+	// 优先用 Replacer 的原子快照（词库热更新免重启）；未装配时回落 DB 查询，语义不回归。
+	if app.containsRejectTerm(r, norm) {
 		writeError(w, http.StatusUnprocessableEntity, "sensitive_word", "用户名包含敏感词，请更换")
 		return
 	}
@@ -158,6 +169,11 @@ func (app *App) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	ok, err := crypto.VerifyPassword(req.Password, a.PasswordHash)
 	if err != nil || !ok {
+		writeError(w, http.StatusUnauthorized, "bad_credentials", "用户名或密码错误")
+		return
+	}
+	// B1/C3：软删账号一律用统一的 bad_credentials 拒绝（防枚举，与「密码错误」完全一致）。
+	if a.DeletedAt != nil {
 		writeError(w, http.StatusUnauthorized, "bad_credentials", "用户名或密码错误")
 		return
 	}

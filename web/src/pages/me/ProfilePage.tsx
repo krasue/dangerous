@@ -1,11 +1,14 @@
-// 个人信息页：头像（占位，诚实标注后续开放）、只读用户名/角色/账号状态，
+// 个人信息页：头像（真实上传 POST /me/avatar）、只读用户名/角色/账号状态，
 // 可编辑昵称与性别；保存走真实的 PATCH /api/v1/me/profile，成功后 refresh() 同步全局账号。
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import type { FormEvent } from 'react';
-import { api } from '../../api';
+import { api, ApiError } from '../../api';
 import { useAuth } from '../../auth';
 import { roleLabel, statusLabel } from '../../types';
 import type { UpdateProfileRequest, UpdateProfileResponse } from '../../types';
+import { Avatar } from '../../components/Avatar';
+import { uploadAvatar } from '../../upload';
+import type { UploadProgress } from '../../api';
 import SubPage from '../SubPage';
 
 export default function ProfilePage({ onBack }: { onBack: () => void }) {
@@ -20,10 +23,35 @@ export default function ProfilePage({ onBack }: { onBack: () => void }) {
   const [error, setError] = useState('');
   const [success, setSuccess] = useState('');
 
+  // 头像上传状态
+  const [uploading, setUploading] = useState(false);
+  const [progress, setProgress] = useState(0);
+  const fileRef = useRef<HTMLInputElement | null>(null);
+
   if (!account) return null; // RequireAuth 保证非空，此处仅作类型收窄。
 
   const displayName = account.nickname || account.username;
-  const avatarText = displayName.charAt(0).toUpperCase();
+
+  async function onUpload(file: File | undefined) {
+    if (!file || uploading) return;
+    setUploading(true);
+    setError('');
+    setProgress(0);
+    try {
+      const res = await uploadAvatar(file, (p: UploadProgress) => {
+        setProgress(p.total ? Math.round((p.loaded / p.total) * 100) : 0);
+      });
+      if (!res.avatar_object) throw new Error('上传失败：未返回 avatar_object');
+      await refresh();
+      setSuccess('头像已更新');
+    } catch (err) {
+      const code = err instanceof ApiError ? err.code : undefined;
+      setError(code === 'payload_too_large' ? '图片过大' : err instanceof Error ? err.message : String(err));
+    } finally {
+      setUploading(false);
+      if (fileRef.current) fileRef.current.value = '';
+    }
+  }
 
   async function onSubmit(e: FormEvent) {
     e.preventDefault();
@@ -74,8 +102,23 @@ export default function ProfilePage({ onBack }: { onBack: () => void }) {
         <div className="profile-group">
           <div className="profile-row profile-row--avatar">
             <span className="profile-label">头像</span>
-            <span className="profile-hint">头像上传将在后续版本开放</span>
-            <span className="avatar profile-avatar" aria-hidden="true">{avatarText}</span>
+            <button
+              type="button"
+              className="avatar-btn"
+              onClick={() => fileRef.current?.click()}
+              disabled={uploading}
+              aria-label="更换头像"
+            >
+              <Avatar objectKey={account.avatar_object} name={displayName} size={56} />
+            </button>
+            <input
+              ref={fileRef}
+              type="file"
+              accept="image/*"
+              hidden
+              onChange={(e) => void onUpload(e.target.files?.[0])}
+            />
+            <span className="profile-hint">{uploading ? `上传中… ${progress}%` : '点击更换'}</span>
           </div>
           <div className="profile-row">
             <span className="profile-label">用户名</span>

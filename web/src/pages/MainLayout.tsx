@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useState } from 'react';
 import type { ReactNode } from 'react';
 import ChatsTab from './tabs/ChatsTab';
 import ContactsTab from './tabs/ContactsTab';
@@ -8,7 +8,23 @@ import ProfilePage from './me/ProfilePage';
 import QrcodePage from './me/QrcodePage';
 import SettingsPage from './me/SettingsPage';
 import AdminToolsPage from './me/AdminToolsPage';
-import type { SubPageKey } from './SubPage';
+import ChatWindowPage from './sub/ChatWindowPage';
+import FriendRequestsPage from './sub/FriendRequestsPage';
+import SearchUserPage from './sub/SearchUserPage';
+import UserProfilePage from './sub/UserProfilePage';
+import ImageViewerPage from './sub/ImageViewerPage';
+import RoomsPage from './sub/RoomsPage';
+import RoomDetailPage from './sub/RoomDetailPage';
+import PrivacySettingsPage from './sub/PrivacySettingsPage';
+import PrivacyNoticePage from './sub/PrivacyNoticePage';
+import UserListPage from './sub/admin/UserListPage';
+import UserDeletePage from './sub/admin/UserDeletePage';
+import MutePage from './sub/admin/MutePage';
+import SensitiveWordsPage from './sub/admin/SensitiveWordsPage';
+import AuditLogPage from './sub/admin/AuditLogPage';
+import RealtimeProvider, { useRealtime } from '../realtime';
+import type { SubPageKey, SubPageStackItem, SubNav } from './SubPage';
+import { SubNavContext } from './SubPage';
 
 type TabKey = 'chats' | 'contacts' | 'discover' | 'me';
 
@@ -19,7 +35,6 @@ const TABS: { key: TabKey; label: string }[] = [
   { key: 'me', label: '我' },
 ];
 
-// 微信风格图标（实心）
 function TabIcon({ name }: { name: TabKey }) {
   switch (name) {
     case 'chats':
@@ -77,45 +92,81 @@ function NavItem({ active, onClick, label, icon }: { active: boolean; onClick: (
   );
 }
 
-// 全局 toast：MainLayout 内部用，各 Tab 通过回调触发
-export type ToastFn = (msg: string) => void;
-
-export default function MainLayout() {
-  const [tab, setTab] = useState<TabKey>('chats');
-  // 「我」页的二级页面栈：非空时隐藏顶部栏 / 侧栏 / 底部 Tab，由二级页自带微信式导航栏。
-  const [subPage, setSubPage] = useState<SubPageKey | null>(null);
-  const [toast, setToast] = useState('');
-  const [menuOpen, setMenuOpen] = useState(false);
-  const timer = useRef<number | undefined>(undefined);
-
-  function showToast(msg: string) {
-    setToast(msg);
-    window.clearTimeout(timer.current);
-    timer.current = window.setTimeout(() => setToast(''), 1800);
+function renderSub(key: SubPageKey, onBack: () => void): ReactNode {
+  switch (key) {
+    case 'profile':
+      return <ProfilePage onBack={onBack} />;
+    case 'qrcode':
+      return <QrcodePage onBack={onBack} />;
+    case 'settings':
+      return <SettingsPage onBack={onBack} />;
+    case 'admin-tools':
+      return <AdminToolsPage onBack={onBack} />;
+    case 'chat':
+      return <ChatWindowPage />;
+    case 'friend_requests':
+      return <FriendRequestsPage />;
+    case 'search_user':
+      return <SearchUserPage />;
+    case 'user_profile':
+      return <UserProfilePage />;
+    case 'rooms':
+      return <RoomsPage />;
+    case 'room_detail':
+      return <RoomDetailPage />;
+    case 'image_viewer':
+      return <ImageViewerPage />;
+    case 'privacy_settings':
+      return <PrivacySettingsPage />;
+    case 'privacy_notice':
+      return <PrivacyNoticePage />;
+    case 'admin_users':
+      return <UserListPage />;
+    case 'admin_user_delete':
+      return <UserDeletePage />;
+    case 'admin_mute':
+      return <MutePage />;
+    case 'admin_terms':
+      return <SensitiveWordsPage />;
+    case 'admin_audit':
+      return <AuditLogPage />;
+    default:
+      return null;
   }
+}
+
+function MainShell() {
+  const rt = useRealtime();
+  const [tab, setTab] = useState<TabKey>('chats');
+  const [stack, setStack] = useState<SubPageStackItem[]>([]);
+  const [toast] = useState('');
+  const [menuOpen, setMenuOpen] = useState(false);
 
   function switchTab(key: TabKey) {
     setTab(key);
-    setSubPage(null);
+    setStack([]);
     setMenuOpen(false);
   }
 
-  function openSub(page: SubPageKey) {
-    setSubPage(page);
+  function pushSub(key: SubPageKey, params?: Record<string, string>) {
+    setStack((s) => [...s, { key, params }]);
     setMenuOpen(false);
   }
 
-  function closeSub() {
-    setSubPage(null);
+  function popSub() {
+    setStack((s) => s.slice(0, -1));
   }
 
-  const current = TABS.find((t) => t.key === tab)!;
+  const current = stack.at(-1) ?? null;
+  const nav: SubNav = { push: pushSub, pop: popSub, current };
+
   const plusMenu = [
-    { label: '发起群聊', fn: () => showToast('发起群聊功能即将上线') },
-    { label: '添加朋友', fn: () => showToast('添加朋友功能即将上线') },
-    { label: '扫一扫', fn: () => showToast('扫一扫（扫码进临时聊天室）即将上线') },
-    { label: '建房', fn: () => showToast('建房（创建临时聊天室）即将上线') },
+    { label: '发起群聊', fn: () => pushSub('rooms') },
+    { label: '添加朋友', fn: () => pushSub('search_user') },
+    { label: '建房', fn: () => pushSub('rooms') },
   ];
+
+  const shownToast = toast || rt.notice;
 
   function topActions() {
     if (tab === 'chats') {
@@ -127,7 +178,7 @@ export default function MainLayout() {
     }
     if (tab === 'contacts') {
       return (
-        <button type="button" className="top-icon" aria-label="添加朋友" onClick={() => showToast('添加朋友功能即将上线')}>
+        <button type="button" className="top-icon" aria-label="新的朋友" onClick={() => pushSub('friend_requests')}>
           <AddFriendIcon />
         </button>
       );
@@ -135,73 +186,80 @@ export default function MainLayout() {
     return null;
   }
 
+  const currentTabLabel = TABS.find((t) => t.key === tab)!.label;
+
   return (
-    <div className="app-shell">
-      {!subPage && (
-        <aside className="side-nav">
-          {TABS.map((t) => (
-            <NavItem key={t.key} active={tab === t.key} label={t.label} icon={<TabIcon name={t.key} />} onClick={() => switchTab(t.key)} />
-          ))}
-        </aside>
-      )}
-
-      <div className="main">
-        {subPage ? (
-          <>
-            {subPage === 'profile' && <ProfilePage onBack={closeSub} />}
-            {subPage === 'qrcode' && <QrcodePage onBack={closeSub} />}
-            {subPage === 'settings' && <SettingsPage onBack={closeSub} />}
-            {subPage === 'admin-tools' && <AdminToolsPage onBack={closeSub} />}
-          </>
-        ) : (
-          <>
-            {tab !== 'me' && (
-              <header className="topbar">
-                <span className="title">{current.label}</span>
-                <div className="top-actions">{topActions()}</div>
-                {menuOpen && tab === 'chats' && (
-                  <>
-                    <div className="mask" onClick={() => setMenuOpen(false)} />
-                    <div className="dropdown">
-                      {plusMenu.map((m) => (
-                        <button
-                          key={m.label}
-                          type="button"
-                          onClick={() => {
-                            setMenuOpen(false);
-                            m.fn();
-                          }}
-                        >
-                          {m.label}
-                        </button>
-                      ))}
-                    </div>
-                  </>
-                )}
-              </header>
-            )}
-
-            <div className="content">
-              <div className="content-inner">
-                {tab === 'chats' && <ChatsTab />}
-                {tab === 'contacts' && <ContactsTab />}
-                {tab === 'discover' && <DiscoverTab onToast={showToast} />}
-                {tab === 'me' && <MeTab onOpen={openSub} />}
-              </div>
-            </div>
-          </>
+    <SubNavContext.Provider value={nav}>
+      <div className="app-shell">
+        {!current && (
+          <aside className="side-nav">
+            {TABS.map((t) => (
+              <NavItem key={t.key} active={tab === t.key} label={t.label} icon={<TabIcon name={t.key} />} onClick={() => switchTab(t.key)} />
+            ))}
+          </aside>
         )}
+
+        <div className="main">
+          {current ? (
+            renderSub(current.key, popSub)
+          ) : (
+            <>
+              {tab !== 'me' && (
+                <header className="topbar">
+                  <span className="title">{currentTabLabel}</span>
+                  <div className="top-actions">{topActions()}</div>
+                  {menuOpen && tab === 'chats' && (
+                    <>
+                      <div className="mask" onClick={() => setMenuOpen(false)} />
+                      <div className="dropdown">
+                        {plusMenu.map((m) => (
+                          <button
+                            key={m.label}
+                            type="button"
+                            onClick={() => {
+                              setMenuOpen(false);
+                              m.fn();
+                            }}
+                          >
+                            {m.label}
+                          </button>
+                        ))}
+                      </div>
+                    </>
+                  )}
+                </header>
+              )}
+
+              <div className="content">
+                <div className="content-inner">
+                  {tab === 'chats' && <ChatsTab />}
+                  {tab === 'contacts' && <ContactsTab />}
+                  {tab === 'discover' && <DiscoverTab />}
+                  {tab === 'me' && <MeTab onOpen={pushSub} />}
+                </div>
+              </div>
+            </>
+          )}
+        </div>
+
+        {!current && (
+          <nav className="tab-bar">
+            {TABS.map((t) => (
+              <NavItem key={t.key} active={tab === t.key} label={t.label} icon={<TabIcon name={t.key} />} onClick={() => switchTab(t.key)} />
+            ))}
+          </nav>
+        )}
+
+        {shownToast && <div className="toast" role="status">{shownToast}</div>}
       </div>
+    </SubNavContext.Provider>
+  );
+}
 
-      {!subPage && (
-        <nav className="tab-bar">
-          {TABS.map((t) => (
-            <NavItem key={t.key} active={tab === t.key} label={t.label} icon={<TabIcon name={t.key} />} onClick={() => switchTab(t.key)} />
-          ))}
-        </nav>
-      )}
-
-      {toast && <div className="toast" role="status">{toast}</div>}
-    </div>
+export default function MainLayout() {
+  return (
+    <RealtimeProvider>
+      <MainShell />
+    </RealtimeProvider>
   );
 }

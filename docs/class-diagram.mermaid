@@ -1,0 +1,345 @@
+classDiagram
+    direction LR
+
+    %% ── 配置与连接层 ──
+    class Config {
+        +string MessageKEK
+        +string MessageKEKOld
+        +string PhoneKEK
+        +string ObjectDir
+        +int WsHeartbeatSeconds
+        +int SyncWindowDays
+        +int SyncBatchLimit
+        +int ImageTTLDays
+        +Load() Config
+        +ValidateKeySeparation() error
+    }
+    class Store {
+        +pgxpool.Pool pool
+        +Migrate(ctx) []string
+        +Ping(ctx) error
+        +Close()
+    }
+
+    %% ── 加密层 ──
+    class PhoneCipher {
+        +[]byte encKey
+        +[]byte hmacKey
+        +Encrypt(s) []byte
+        +Decrypt(b) string
+        +LookupHash(phone) []byte
+    }
+    class MessageCipher {
+        +bytesByVersion keyring
+        +int activeVersion
+        +Seal(plain, aad) []byte
+        +Open(cipher, aad) []byte
+        +NewMessageCipher(hex, hexOld) MessageCipher
+    }
+    class RandomString {
+        +Next(normLen int) string
+    }
+
+    %% ── 敏感词层 ──
+    class Checker {
+        +[]string terms
+        +Hit(norm) HitResult
+    }
+    class Replacer {
+        +snapshotPtr snap
+        +Replace(text) ReplaceResult
+        +Reload(ctx) error
+    }
+    class ReplaceResult {
+        +string Text
+        +int HitCount
+        +intArray TermIDs
+    }
+    class MapNormalized {
+        +NormalizeWithIndex(s) NormWithIndex
+    }
+
+    %% ── 实时层 ──
+    class TicketBroker {
+        +Issue(accountID) string
+        +Consume(ticket) int64
+    }
+    class Hub {
+        +connMap conns
+        +Register(accountID, deviceID, conn)
+        +Unregister(deviceID)
+        +PushToDevice(deviceID, frame)
+        +PushToAccount(accountID, frame)
+        +DisconnectAccount(accountID)
+        +Close()
+    }
+    class WsServer {
+        +Hub hub
+        +TicketBroker tickets
+        +ServeWS(w, r)
+        +onFrame(conn, frame)
+    }
+    class Sync {
+        +Hub hub
+        +OnConnect(accountID, deviceID)
+        +BatchPending(deviceID, limit) []Message
+        +MarkDelivered(deviceID, ids)
+    }
+    class Frame {
+        +int V
+        +string Type
+        +string Ts
+        +any Data
+    }
+
+    %% ── 媒体层 ──
+    class ObjectStore {
+        +string root
+        +Put(path, bytes) error
+        +Get(path) []byte
+        +Delete(path) error
+    }
+    class ImageProc {
+        +DecodeAutoOrient(b) image.Image
+        +Resize(img, size) image.Image
+        +ToJPEG(img) []byte
+    }
+    class Cleaner {
+        +Start(ctx)
+        +Stop()
+        +PurgeExpired()
+        +RetryDeleteQueue()
+    }
+
+    %% ── HTTP 层 ──
+    class App {
+        +string Version
+        +Store Store
+        +PhoneCipher Phone
+        +MessageCipher MsgCipher
+        +Replacer Replacer
+        +ObjectStore Objects
+        +Hub Hub
+        +Sync Sync
+        +Cleaner Cleaner
+        +NewRouter() http.Handler
+        +withAccount(next) HandlerFunc
+        +withAdmin(next) HandlerFunc
+        +withApprover(next) HandlerFunc
+    }
+    class FriendsHandler
+    class MessagesHandler
+    class RoomsHandler
+    class MediaHandler
+    class AdminExtHandler
+    class WsTicketHandler
+
+    %% ── 视图族 ──
+    class accountView {
+        +int64 id
+        +string username
+        +string nickname
+        +int16 gender
+        +string avatar_object
+        +string status
+        +string role
+        +bool is_admin
+    }
+    class publicUserView {
+        +int64 id
+        +string username
+        +string nickname
+        +string avatar_object
+    }
+    class searchUserView {
+        +string relationship
+        +bool can_apply
+    }
+    class MessageView {
+        +string message_id
+        +string conversation_key
+        +publicUserView sender
+        +bool sender_deleted
+        +string kind
+        +string text
+        +string blob_id
+        +string created_at
+    }
+
+    %% ── 数据模型（对应 0004 表）──
+    class Account {
+        +int64 ID
+        +string UsernameNorm
+        +[]byte PhoneHash
+        +string Role
+        +string Status
+        +time.Time DeletedAt
+        +bool SearchableByPhone
+    }
+    class Friendship {
+        +int64 OwnerID
+        +int64 FriendID
+        +string Alias
+        +string Status
+    }
+    class FriendRequest {
+        +int64 ID
+        +int64 FromID
+        +int64 ToID
+        +string Note
+        +string Status
+    }
+    class Device {
+        +int64 ID
+        +int64 AccountID
+        +string DeviceKey
+    }
+    class Room {
+        +int64 ID
+        +string Name
+        +int64 OwnerID
+        +string Status
+        +int MaxMembers
+    }
+    class RoomMember {
+        +int64 RoomID
+        +int64 AccountID
+        +string Role
+        +time.Time JoinedAt
+        +time.Time LeftAt
+    }
+    class RoomInvitation {
+        +int64 ID
+        +int64 InviteeID
+        +string Status
+        +time.Time ExpiresAt
+    }
+    class Message {
+        +int64 ID
+        +string MessageID
+        +string ClientMsgID
+        +string ConversationType
+        +string ConversationKey
+        +int64 SenderID
+        +int64 PeerID
+        +int64 RoomID
+        +string Kind
+        +[]byte ContentCipher
+        +string BlobID
+        +int KeyVersion
+        +int HitCount
+    }
+    class MessageDelivery {
+        +int64 MessageID
+        +int64 AccountID
+        +int64 DeviceID
+        +time.Time DeliveredAt
+    }
+    class Mute {
+        +int64 AccountID
+        +string Scope
+        +int64 RoomID
+        +time.Time MuteUntil
+    }
+    class SensitiveTerm {
+        +int64 ID
+        +string Term
+        +string RuleType
+        +string Scope
+        +string Category
+        +string Source
+        +string MatchMode
+        +bool Enabled
+    }
+    class Avatar {
+        +string ObjectKey
+        +int64 AccountID
+        +int Width
+        +int Height
+    }
+    class ImageBlob {
+        +string BlobID
+        +int64 OwnerID
+        +string ConversationKey
+        +string StoragePath
+        +time.Time ExpiresAt
+    }
+    class AdminAudit {
+        +int64 AdminID
+        +int64 TargetID
+        +string Action
+        +string Note
+        +string Detail
+    }
+    class FileDeleteQueue {
+        +string Path
+        +int Attempts
+    }
+
+    %% ── 关系 ──
+    Config --> MessageCipher : 注入 KEK
+    Config --> PhoneCipher : 注入 KEK
+    App --> Store
+    App --> PhoneCipher
+    App --> MessageCipher
+    App --> Replacer
+    App --> ObjectStore
+    App --> Hub
+    App --> Sync
+    App --> Cleaner
+    App --> FriendsHandler
+    App --> MessagesHandler
+    App --> RoomsHandler
+    App --> MediaHandler
+    App --> AdminExtHandler
+    App --> WsTicketHandler
+
+    FriendsHandler --> Store
+    MessagesHandler --> Store
+    RoomsHandler --> Store
+    AdminExtHandler --> Store
+    MediaHandler --> ObjectStore
+    MediaHandler --> ImageProc
+    MediaHandler --> MessageCipher
+    MessagesHandler --> MessageCipher
+    MessagesHandler --> Replacer
+    MessagesHandler --> Hub
+    WsTicketHandler --> TicketBroker
+
+    Replacer --> Checker : reject 快照
+    Replacer --> MapNormalized : 索引映射
+    Replacer --> RandomString : 随机串
+    Replacer --> ReplaceResult : 产出
+    WsServer --> Hub
+    WsServer --> TicketBroker
+    WsServer --> Frame
+    Sync --> Hub
+    Sync --> Store
+    Hub --> Frame : 推送
+
+    FriendsHandler ..> accountView
+    FriendsHandler ..> publicUserView
+    FriendsHandler ..> searchUserView
+    searchUserView --|> publicUserView : 扩展白名单
+    publicUserView --|> accountView : 子集(脱敏)
+    MessagesHandler ..> MessageView
+    MessageView --> publicUserView : sender
+
+    Store "1" --> "*" Account : 持久化
+    Account "1" --> "*" Friendship
+    Account "1" --> "*" FriendRequest
+    Account "1" --> "*" Device
+    Account "1" --> "*" RoomMember
+    Account "1" --> "*" Mute
+    Account "1" --> "*" Avatar
+    Account "1" --> "*" ImageBlob
+    Room "1" --> "*" RoomMember
+    Room "1" --> "*" RoomInvitation
+    Room "1" --> "*" Message
+    Message "1" --> "*" MessageDelivery
+    Device "1" --> "*" MessageDelivery
+    Store "1" --> "*" SensitiveTerm
+    Store "1" --> "*" AdminAudit
+    Store "1" --> "*" FileDeleteQueue
+    Cleaner --> ImageBlob : TTL 清理
+    Cleaner --> FileDeleteQueue : 重试

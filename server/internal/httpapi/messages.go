@@ -1,0 +1,469 @@
+package httpapi
+
+import (
+	"errors"
+	"net/http"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/qclaw/dangerous/internal/crypto"
+	"github.com/qclaw/dangerous/internal/store"
+	"github.com/qclaw/dangerous/internal/view"
+	"github.com/qclaw/dangerous/internal/ws"
+)
+
+const maxMessageRunes = 5000
+
+type sendMessageRequest struct {
+	ClientMsgID      string `json:"client_msg_id"`
+	ConversationType string `json:"conversation_type"`
+	PeerID           int64  `json:"peer_id"`
+	RoomID           int64  `json:"room_id"`
+	Kind             string `json:"kind"`
+	Text             string `json:"text"`
+	BlobID           string `json:"blob_id"`
+	DeviceKey        string `json:"device_key"` // 可选：发起 REST 的设备标识
+}
+
+// handleSendMessage 是 B5 主链路：
+// 鉴权 → 禁言 → 关系校验 → 敏感词替换(内存) → 加密 → 消息+送达行同事务落库
+// → 在线 Hub 推送。落库的永远是「替换后文本」的密文，DB dump 搜不到明文（AC-07/16）。
+//
+// 🔴 MsgCipher 为 nil 时第一道闸门即返回 503 msg_kek_missing，绝不写任何明文落库。
+func (app *App) handleSendMessage(w http.ResponseWriter, r *http.Request, a store.Account) {
+	if !app.requireMsgCipher(w) {
+		return
+	}
+	var req sendMessageRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	req.ClientMsgID = strings.TrimSpace(req.ClientMsgID)
+	if req.ClientMsgID == "" || utf8.RuneCountInString(req.ClientMsgID) > 128 {
+		writeError(w, http.StatusBadRequest, "invalid_message", "缺少或非法的 client_msg_id")
+		return
+	}
+	if req.ConversationType != "direct" && req.ConversationType != "room" {
+		writeError(w, http.StatusBadRequest, "invalid_message", "会话类型不合法")
+		return
+	}
+	if req.Kind != "text" && req.Kind != "image" {
+		writeError(w, http.StatusBadRequest, "invalid_message", "消息类型不合法")
+		return
+	}
+	if req.Kind == "text" {
+		if req.BlobID != "" {
+			writeError(w, http.StatusBadRequest, "invalid_message", "文字消息不能带 blob_id")
+			return
+		}
+		if utf8.RuneCountInString(req.Text) > maxMessageRunes {
+			writeError(w, http.StatusBadRequest, "message_too_long", "消息最多 5000 字")
+			return
+		}
+	} else {
+		if req.Text != "" {
+			writeError(w, http.StatusBadRequest, "invalid_message", "图片消息不能带正文")
+			return
+		}
+		req.BlobID = strings.TrimSpace(req.BlobID)
+		if req.BlobID == "" {
+			writeError(w, http.StatusBadRequest, "invalid_message", "图片消息缺少 blob_id")
+			return
+		}
+		// 只能引用自己上传且未过期 / 未清理的 blob，杜绝挂别人的图片。
+		blob, berr := app.Store.GetImageBlob(r.Context(), req.BlobID)
+		if berr != nil || blob.OwnerID == nil || *blob.OwnerID != a.ID ||
+			blob.PurgedAt != nil || !blob.ExpiresAt.After(time.Now().UTC()) {
+			writeError(w, http.StatusBadRequest, "invalid_message", "图片不存在或已过期")
+			return
+		}
+	}
+
+	// client_msg_id 幂等：重复请求直接返回既有消息的视图（不重复落库）。
+	if existing, err := app.Store.MessageByClientID(r.Context(), a.ID, req.ClientMsgID); err == nil {
+		views, verr := app.buildMessageViews(r.Context(), []store.MessageRow{existing})
+		if verr != nil {
+			writeError(w, http.StatusInternalServerError, "internal", "服务端错误")
+			return
+		}
+		writeJSON(w, http.StatusOK, views[0])
+		return
+	}
+
+	var conversationKey string
+	var recipients []int64
+	var peerID, roomID *int64
+
+	if req.ConversationType == "direct" {
+		if req.PeerID <= 0 {
+			writeError(w, http.StatusBadRequest, "invalid_message", "缺少 peer_id")
+			return
+		}
+		peer, err := app.Store.GetActiveAccountByID(r.Context(), req.PeerID)
+		if err != nil {
+			writeError(w, http.StatusNotFound, "user_not_found", "用户不存在")
+			return
+		}
+		friend, err := app.Store.AreFriends(r.Context(), a.ID, peer.ID)
+		if err != nil || !friend {
+			writeError(w, http.StatusForbidden, "not_friend", "对方不是你的好友")
+			return
+		}
+		pid := peer.ID
+		peerID = &pid
+		conversationKey = store.DirectConversationKey(a.ID, pid)
+		// 接收方 + 发送方其它设备（发送设备本身由 REST 响应直接渲染）。
+		recipients = []int64{pid, a.ID}
+	} else {
+		if req.RoomID <= 0 {
+			writeError(w, http.StatusBadRequest, "invalid_message", "缺少 room_id")
+			return
+		}
+		room, err := app.Store.GetRoom(r.Context(), req.RoomID)
+		if err != nil {
+			writeError(w, http.StatusNotFound, "room_not_found", "聊天室不存在")
+			return
+		}
+		if room.Status != "active" {
+			writeError(w, http.StatusConflict, "room_dissolved", "聊天室已解散")
+			return
+		}
+		member, err := app.Store.IsRoomMember(r.Context(), room.ID, a.ID)
+		if err != nil || !member {
+			writeError(w, http.StatusForbidden, "not_room_member", "你不是该房间成员")
+			return
+		}
+		rid := room.ID
+		roomID = &rid
+		conversationKey = store.RoomConversationKey(rid)
+		recipients, err = app.Store.ListRoomMemberIDs(r.Context(), rid)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "internal", "服务端错误")
+			return
+		}
+	}
+
+	// 禁言判定式：全局禁言禁任何私聊 + 任何房间；房间禁言只作用该房间。
+	mute, err := app.Store.EffectiveMute(r.Context(), a.ID, roomID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal", "服务端错误")
+		return
+	}
+	if mute != nil {
+		resp := map[string]any{
+			"error": map[string]any{
+				"code": "muted", "message": "你已被禁言，暂时无法发送消息",
+				"scope": mute.Scope, "mute_until": store.RFC3339(mute.MuteUntil),
+			},
+		}
+		writeJSON(w, http.StatusForbidden, resp)
+		return
+	}
+
+	// 敏感词替换：全内存，只把「替换后文本」交给 Seal。
+	// 原文（req.Text）在此之后不再被引用，绝不进入日志 / 错误 / 审计 / 预览持久化。
+	hitCount := 0
+	textToSeal := ""
+	if req.Kind == "text" {
+		textToSeal = req.Text
+		if app.Replacer != nil {
+			res := app.Replacer.Replace(req.Text)
+			textToSeal = res.Text
+			hitCount = res.HitCount
+		}
+	}
+
+	messageID, err := crypto.NewMessageID()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal", "服务端错误")
+		return
+	}
+	cipher, err := app.MsgCipher.Seal([]byte(textToSeal),
+		crypto.MessageAAD(conversationKey, messageID))
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal", "服务端错误")
+		return
+	}
+
+	var clientMsgID *string
+	if req.ClientMsgID != "" {
+		clientMsgID = &req.ClientMsgID
+	}
+	var blobID *string
+	if req.BlobID != "" {
+		blobID = &req.BlobID
+	}
+
+	result, err := app.Store.CreateMessage(r.Context(), store.CreateMessageParams{
+		MessageID: messageID, ClientMsgID: clientMsgID,
+		ConversationType: req.ConversationType, ConversationKey: conversationKey,
+		SenderID: a.ID, PeerID: peerID, RoomID: roomID,
+		Kind: req.Kind, ContentCipher: cipher, BlobID: blobID,
+		KeyVersion: app.MsgCipher.KeyVersion(), HitCount: hitCount,
+		RecipientAccountIDs: recipients,
+		ExcludeDeviceKey:    strings.TrimSpace(req.DeviceKey),
+	})
+	if err != nil {
+		if errors.Is(err, store.ErrDuplicateMessage) {
+			// 并发重复：回查既有消息返回同一 message_id（幂等，不产生第二条）。
+			if existing, qerr := app.Store.MessageByClientID(r.Context(), a.ID, req.ClientMsgID); qerr == nil {
+				views, verr := app.buildMessageViews(r.Context(), []store.MessageRow{existing})
+				if verr == nil && len(views) > 0 {
+					writeJSON(w, http.StatusOK, views[0])
+					return
+				}
+			}
+			writeError(w, http.StatusConflict, "duplicate", "消息重复")
+			return
+		}
+		// 落库失败同步返回发送失败（§8.8 #3），不吞错。
+		writeError(w, http.StatusServiceUnavailable, "db_unavailable", "消息发送失败，请重试")
+		return
+	}
+
+	// 下发视图：sender 是当前账号，text 是内存中的替换后文本（不重新解密）。
+	senderView := publicUserFromAccount(a)
+	mv := view.MessageView{
+		MessageID: messageID, ClientMsgID: clientMsgID,
+		ConversationType: req.ConversationType, ConversationKey: conversationKey,
+		Sender: &senderView, Kind: req.Kind, Text: textToSeal, BlobID: blobID,
+		CreatedAt: store.TimeString(result.Message.CreatedAt),
+	}
+
+	// 在线实时推送（接收方 + 发送方其它设备）；syncing 期间新消息也走实时帧，
+	// 客户端按 message_id 去重，不重复计入补推批次。
+	if app.Sync != nil {
+		app.Sync.NotifyNewMessage(r.Context(), recipients, mv)
+		app.Sync.NotifySendAck(a.ID, ws.SendAckData{
+			ClientMsgID: req.ClientMsgID, MessageID: messageID, CreatedAt: mv.CreatedAt,
+		})
+	}
+	writeJSON(w, http.StatusOK, mv)
+}
+
+// handleConversations 会话列表（私聊 + 房间统一、最后一条、未读数）。
+func (app *App) handleConversations(w http.ResponseWriter, r *http.Request, a store.Account) {
+	if !app.requireMsgCipher(w) {
+		return
+	}
+	rows, err := app.Store.ListConversations(r.Context(), a.ID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal", "服务端错误")
+		return
+	}
+	out := make([]view.ConversationView, 0, len(rows))
+	for _, c := range rows {
+		cv := view.ConversationView{
+			ConversationKey: c.ConversationKey, ConversationType: c.ConversationType,
+			Unread: c.Unread,
+		}
+		last, err := app.Store.GetMessageByID(r.Context(), c.LastMessageID)
+		if err == nil {
+			views, verr := app.buildMessageViews(r.Context(), []store.MessageRow{last})
+			if verr == nil && len(views) > 0 {
+				v := views[0]
+				cv.LastMessage = &v
+				cv.UpdatedAt = v.CreatedAt
+			}
+		}
+		if cv.UpdatedAt == "" {
+			cv.UpdatedAt = jsonTime()
+		}
+		if c.ConversationType == "direct" {
+			if last.SenderID != nil && *last.SenderID != a.ID {
+				if p, e := app.Store.GetPublicAccountByID(r.Context(), *last.SenderID); e == nil {
+					u := viewPublicAccount(p)
+					cv.Peer = &u
+				}
+			} else if last.PeerID != nil {
+				if p, e := app.Store.GetPublicAccountByID(r.Context(), *last.PeerID); e == nil {
+					u := viewPublicAccount(p)
+					cv.Peer = &u
+				}
+			}
+		} else if last.RoomID != nil {
+			if room, e := app.Store.GetRoom(r.Context(), *last.RoomID); e == nil {
+				cv.Room = app.viewRoom(r, room)
+			}
+		}
+		out = append(out, cv)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"conversations": out})
+}
+
+// handleMessageHistory 历史分页（before = messages.id 游标）。
+func (app *App) handleMessageHistory(w http.ResponseWriter, r *http.Request, a store.Account) {
+	if !app.requireMsgCipher(w) {
+		return
+	}
+	q := r.URL.Query()
+	convKey := q.Get("conversation_key")
+	// 🔴 无论从 conversation_type 还是直接给 conversation_key 进入，都必须校验
+	// 当前账号是会话参与者，杜绝越权读取他人会话历史（IDOR）。
+	if convKey == "" {
+		convType := q.Get("conversation_type")
+		switch convType {
+		case "direct":
+			peerID := int64(parseQueryInt(q.Get("peer_id"), 0))
+			if peerID <= 0 {
+				writeError(w, http.StatusBadRequest, "bad_request", "缺少 peer_id")
+				return
+			}
+			friend, err := app.Store.AreFriends(r.Context(), a.ID, peerID)
+			if err != nil || !friend {
+				writeError(w, http.StatusForbidden, "not_friend", "对方不是你的好友")
+				return
+			}
+			convKey = store.DirectConversationKey(a.ID, peerID)
+		case "room":
+			roomID := int64(parseQueryInt(q.Get("room_id"), 0))
+			if roomID <= 0 {
+				writeError(w, http.StatusBadRequest, "bad_request", "缺少 room_id")
+				return
+			}
+			member, err := app.Store.IsRoomMember(r.Context(), roomID, a.ID)
+			if err != nil || !member {
+				writeError(w, http.StatusForbidden, "not_room_member", "你不是该房间成员")
+				return
+			}
+			convKey = store.RoomConversationKey(roomID)
+		default:
+			writeError(w, http.StatusBadRequest, "bad_request", "缺少会话标识")
+			return
+		}
+	} else if !app.canAccessConversation(r, a.ID, convKey) {
+		writeError(w, http.StatusForbidden, "not_room_member", "无权查看该会话")
+		return
+	}
+	before := int64(parseQueryInt(q.Get("before"), 0))
+	limit := parseQueryInt(q.Get("limit"), 20)
+	if limit > 50 {
+		limit = 50
+	}
+	rows, err := app.Store.ListHistory(r.Context(), store.HistoryParams{
+		ConversationKey: convKey, Before: before, Limit: limit,
+	})
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal", "服务端错误")
+		return
+	}
+	views, err := app.buildMessageViews(r.Context(), rows)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal", "服务端错误")
+		return
+	}
+	hasMore := len(rows) == limit
+	var nextCursor int64
+	if len(rows) > 0 {
+		nextCursor = rows[0].ID
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"messages": views, "has_more": hasMore, "next_cursor": nextCursor,
+	})
+}
+
+// canAccessConversation 校验账号是否为会话参与者：
+//   - "d:<lo>:<hi>"：必须是 lo 或 hi 之一且为好友；
+//   - "r:<room_id>"：必须是 left_at IS NULL 的房间成员。
+func (app *App) canAccessConversation(r *http.Request, accountID int64, convKey string) bool {
+	if strings.HasPrefix(convKey, "r:") {
+		roomID := int64(parseQueryInt(strings.TrimPrefix(convKey, "r:"), 0))
+		if roomID <= 0 {
+			return false
+		}
+		member, err := app.Store.IsRoomMember(r.Context(), roomID, accountID)
+		return err == nil && member
+	}
+	if strings.HasPrefix(convKey, "d:") {
+		parts := strings.Split(strings.TrimPrefix(convKey, "d:"), ":")
+		if len(parts) != 2 {
+			return false
+		}
+		lo := int64(parseQueryInt(parts[0], 0))
+		hi := int64(parseQueryInt(parts[1], 0))
+		if lo <= 0 || hi <= 0 || (accountID != lo && accountID != hi) {
+			return false
+		}
+		peerID := lo
+		if accountID == lo {
+			peerID = hi
+		}
+		friend, err := app.Store.AreFriends(r.Context(), accountID, peerID)
+		return err == nil && friend
+	}
+	return false
+}
+
+// handleMessageAck 是 WS 不可用时的 REST 兜底（ACK 幂等）。
+func (app *App) handleMessageAck(w http.ResponseWriter, r *http.Request, a store.Account) {
+	var req struct {
+		DeviceID   int64    `json:"device_id"`
+		MessageIDs []string `json:"message_ids"`
+	}
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	deviceID := req.DeviceID
+	acked := 0
+	if app.Store != nil && deviceID > 0 {
+		n, err := app.Store.MarkDeliveredByPublicIDs(r.Context(), deviceID, req.MessageIDs)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "internal", "服务端错误")
+			return
+		}
+		acked = n
+	}
+	writeJSON(w, http.StatusOK, map[string]int{"acked": acked})
+}
+
+// ── 设备 ────────────────────────────────────────────────────
+
+func (app *App) handleListDevices(w http.ResponseWriter, r *http.Request, a store.Account) {
+	devices, err := app.Store.ListDevices(r.Context(), a.ID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal", "服务端错误")
+		return
+	}
+	out := make([]view.DeviceView, 0, len(devices))
+	for _, d := range devices {
+		out = append(out, view.DeviceView{
+			ID: d.ID, DeviceKey: d.DeviceKey, Name: d.Name,
+			LastSeenAt: store.TimeString(d.LastSeenAt), RevokedAt: store.RFC3339(d.RevokedAt),
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"devices": out})
+}
+
+func (app *App) handleDeleteDevice(w http.ResponseWriter, r *http.Request, a store.Account) {
+	deviceID := int64(parseQueryInt(r.PathValue("id"), 0))
+	if deviceID <= 0 {
+		writeError(w, http.StatusNotFound, "not_found", "设备不存在")
+		return
+	}
+	devices, err := app.Store.ListDevices(r.Context(), a.ID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal", "服务端错误")
+		return
+	}
+	var deviceKey string
+	for _, d := range devices {
+		if d.ID == deviceID {
+			deviceKey = d.DeviceKey
+			break
+		}
+	}
+	if deviceKey == "" {
+		writeError(w, http.StatusNotFound, "not_found", "设备不存在")
+		return
+	}
+	if err := app.Store.RevokeDevice(r.Context(), a.ID, deviceID); err != nil {
+		writeError(w, http.StatusNotFound, "not_found", "设备不存在")
+		return
+	}
+	// 断开该设备的 WS 连接（真正关闭，不只是从连接池摘除）。
+	if app.Hub != nil {
+		app.Hub.DisconnectDevice(deviceKey)
+	}
+	w.WriteHeader(http.StatusNoContent)
+}

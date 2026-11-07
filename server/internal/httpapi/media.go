@@ -375,12 +375,22 @@ func avatarObjectPath(accountID int64, objectKey string) string {
 
 func hexDecode(s string) ([]byte, error) { return hex.DecodeString(s) }
 
+// validBlobID 校验 blob_id 形状：`blob_` + 纯小写 hex。
+//
+// ⚠️ 只校验前缀之后的部分。v0.9.2 修：旧实现把整个字符串（含前缀）逐个字符
+// 限制在 a-f/0-9/_ 里，而前缀本身含 'l' 和 'o' —— 于是**所有真实 blob_id 都被
+// 判为非法**，`GET /images/{blob_id}` 一律 404，图片发得出去、永远显示不出来。
 func validBlobID(s string) bool {
-	if !strings.HasPrefix(s, "blob_") || len(s) > 64 || len(s) < 6 {
+	const prefix = "blob_"
+	if !strings.HasPrefix(s, prefix) {
 		return false
 	}
-	for _, c := range s {
-		if !(c >= 'a' && c <= 'f' || c >= '0' && c <= '9' || c == '_') {
+	body := s[len(prefix):]
+	if len(body) == 0 || len(s) > 64 {
+		return false
+	}
+	for _, c := range body {
+		if !(c >= 'a' && c <= 'f' || c >= '0' && c <= '9') {
 			return false
 		}
 	}

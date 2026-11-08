@@ -193,7 +193,12 @@ export default function SettingsPage({ onBack }: { onBack: () => void }) {
           type="button"
           className="menu-row"
           onClick={() => void togglePush()}
-          disabled={pushBusy || pushState === 'loading'}
+          disabled={
+            pushBusy ||
+            pushState === 'loading' ||
+            pushState === 'unsupported' ||
+            pushState === 'server_disabled'
+          }
         >
           <span className="label">新消息推送</span>
           <span className="val">

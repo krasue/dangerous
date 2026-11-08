@@ -2,6 +2,50 @@
 
 > 格式：每个发布版本一节，倒序。版本号真源在 `VERSION`；打 tag 前必须先更新本文件。
 
+## v0.14.1 — 2026-11-08
+
+**性质：修「第一次点开启推送必然失败」。**
+
+### 现象
+
+首次点「新消息推送」立刻报错，提示永远是
+`Subscription failed - no active Service Worker`；刷新页面后再点就正常了。
+也就是说：**每个新用户、每台新设备的第一下必然是失败的**。
+
+### 根因
+
+`navigator.serviceWorker.register()` 在「已经开始安装」时就 resolve，
+此时 `registration.active` 还是 `null`（正在 installing）。而
+`pushManager.subscribe()` 要求有 active worker —— 于是第一次调用必抛。
+
+这个坑只出现在「首次安装」，本地开发时 SW 早就装好了，所以怎么点都是好的；
+只有干净 profile 才复现。与 v0.13.2 的 portal 问题同一类：**编译、单测、
+二次点击都正常，只有第一次真用才暴露**。
+
+### 修复
+
+`register()` 之后 `await navigator.serviceWorker.ready`（它等到有 worker
+处于 active 并接管本页），并用 ready 返回的 registration 去 subscribe。
+
+顺带把浏览器英文报错翻成人话：
+- `permission denied` → 提示检查系统通知权限与浏览器站点设置；
+- `push service` → 说明部分精简系统没有推送服务；
+- `applicationServerKey` / `InvalidAccess` → 提示联系管理员（这是服务端公钥问题）；
+- 其余兜底「请刷新后重试」。原文只进 console。
+
+另外把「浏览器不支持」「服务端未启用」两态的菜单行置灰（`:disabled` + opacity），
+之前点了没有任何反馈，容易被当成卡住。
+
+### 验收
+
+- `deploy/qa-v014.py`：36 项接口断言全过（含假推送服务真收到请求、
+  记录头 86 字节、410 自动清理、免打扰不推、双设备各推一次）。
+- 界面走查 5 张图（未开启 / 点击失败提示 / 权限被拒 / 不支持 / 深色待补）。
+- **SW 行为用 CDP `ServiceWorker.deliverPushMessage` 实测**：投一条
+  `{"title":"张三","body":"晚上一起吃饭？","tag":"d:1:2","conv":{...}}`，
+  `getNotifications()` 返回的标题 / 正文 / tag / 落点全部正确；
+  页面在前台时投递则**不产生通知**（前台抑制生效）。
+
 ## v0.14.0 — 2026-11-08
 
 **性质：新增 Web Push —— 关掉页面、锁屏，也能收到新消息提醒。**

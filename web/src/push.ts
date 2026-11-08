@@ -95,15 +95,52 @@ export async function enablePush(): Promise<void> {
     throw new Error(perm === 'denied' ? '通知权限被拒绝，请在浏览器设置里允许本站通知' : '未获得通知权限');
   }
   const reg = await registerWorker();
+  // 首次安装时 register() 会立刻 resolve，但 worker 可能还在 installing ——
+  // 此时 pushManager.subscribe 直接抛
+  // "Subscription failed - no active Service Worker"。
+  // `ready` 会等到「有 worker 处于 active 并接管本页」，这才是能订阅的时机。
+  // 这个坑只在「第一次开启」时出现，也就是绝大多数用户的第一次点击。
+  const ready = await navigator.serviceWorker.ready;
   const key = decodeBase64URL(cfg.public_key);
-  let sub = await reg.pushManager.getSubscription();
+  let sub = await ready.pushManager.getSubscription();
   if (!sub) {
-    sub = await reg.pushManager.subscribe({
-      userVisibleOnly: true,
-      applicationServerKey: key as unknown as BufferSource,
-    });
+    try {
+      sub = await ready.pushManager.subscribe({
+        userVisibleOnly: true,
+        applicationServerKey: key as unknown as BufferSource,
+      });
+    } catch (e) {
+      // 浏览器的内部错误是英文长句，直接给用户看等于没给信息。
+      // 这里按关键字翻成人话，原文留在 console 里供排查。
+      const detail = e instanceof Error ? e.message : String(e);
+      if (typeof console !== 'undefined' && console.warn) {
+        console.warn('push subscribe failed:', detail);
+      }
+      throw new Error(friendlySubscribeError(detail));
+    }
   }
   await postSubscription(sub);
+  void reg;
+}
+
+/** 把浏览器的英文报错翻成一句用户能照着做的话。 */
+function friendlySubscribeError(detail: string): string {
+  const lower = detail.toLowerCase();
+  if (lower.indexOf('permission denied') >= 0) {
+    // Chrome 系在没有推送服务授权 / 系统关了通知时会这么报。
+    return '浏览器拒绝了推送订阅：请检查系统的通知权限，以及浏览器的「站点设置 → 通知」。';
+  }
+  if (lower.indexOf('push service') >= 0) {
+    return '浏览器的推送服务不可用（部分精简版 / 无谷歌服务的系统没有）。';
+  }
+  if (lower.indexOf('no active service worker') >= 0) {
+    return '页面还没准备好，请刷新后重试。';
+  }
+  if (lower.indexOf('applicationServerKey') >= 0 || lower.indexOf('invalidaccess') >= 0) {
+    // 只可能是服务端下发的公钥有问题，用户端无解，提示联系管理员。
+    return '推送公钥无效，请联系管理员检查服务端配置。';
+  }
+  return '订阅失败，请刷新页面后重试。';
 }
 
 /** 关闭推送：先通知服务端摘掉订阅，再本地退订。 */

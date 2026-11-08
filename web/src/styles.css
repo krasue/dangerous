@@ -678,6 +678,10 @@ select.profile-input { text-align-last: right; }
 /* ── 设置页 ──────────────────────────────────────────── */
 .menu-group-title { padding: 6px 16px 8px; font-size: 13px; color: var(--text-2); }
 .settings-hint { margin: 0 16px 12px; font-size: 12px; line-height: 1.6; color: var(--text-3); }
+/* 不可用的菜单行（例如浏览器不支持推送）：压暗并去掉点按高亮，
+   否则「点了没反应」会被当成卡住。 */
+.menu-row:disabled { opacity: 0.5; cursor: default; }
+.menu-row:disabled:active { background: transparent; }
 .theme-check { width: 22px; text-align: center; font-size: 16px; color: var(--green); }
 .menu-row--danger .label { color: var(--red); text-align: center; }
 .menu-row--danger { justify-content: center; }

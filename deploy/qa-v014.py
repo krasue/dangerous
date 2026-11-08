@@ -286,7 +286,7 @@ def main():
         check("推送正文是密文（不含明文 'qa14'）", False, "没收到请求")
 
     sql("INSERT INTO conversation_prefs (account_id, conversation_key, muted) "
-        "VALUES (%d,'room:%d',TRUE) ON CONFLICT (account_id, conversation_key) "
+        "VALUES (%d,'r:%d',TRUE) ON CONFLICT (account_id, conversation_key) "
         "DO UPDATE SET muted=TRUE" % (IDB, room_id))
     received.clear()
     st, msg = call("POST", "/messages", TA, {
@@ -298,7 +298,7 @@ def main():
     threading.Event().wait(1.5)
     check("免打扰会话不推送（0 次）", len(received) == 0, len(received))
 
-    sql("UPDATE conversation_prefs SET muted=FALSE WHERE account_id=%d AND conversation_key='room:%d'"
+    sql("UPDATE conversation_prefs SET muted=FALSE WHERE account_id=%d AND conversation_key='r:%d'"
         % (IDB, room_id))
     received.clear()
     st, msg = call("POST", "/messages", TA, {

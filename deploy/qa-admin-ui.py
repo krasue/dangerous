@@ -151,6 +151,14 @@ def main():
         for rid in rooms:
             icons += sql("SELECT avatar_object FROM rooms WHERE id=%s AND avatar_object IS NOT NULL" % rid).split()
             sql("DELETE FROM rooms WHERE id=%s" % rid)
+        # admin_audit 的 admin_id / target_id 是裸外键（0002_auth.sql，没有 ON DELETE），
+        # 不先清掉就会卡在 "update or delete on table accounts violates foreign key
+        # constraint admin_audit_target_id_fkey"。其余表都是 CASCADE / SET NULL，无需处理。
+        sql(
+            "DELETE FROM admin_audit WHERE "
+            "admin_id IN (SELECT id FROM accounts WHERE username LIKE 'qa_%') "
+            "OR target_id IN (SELECT id FROM accounts WHERE username LIKE 'qa_%')"
+        )
         sql("DELETE FROM accounts WHERE username LIKE 'qa_%'")
         for p in paths + icons:
             f = os.path.expanduser("~/dangerous/data") + "/" + p if not p.startswith("/") else p

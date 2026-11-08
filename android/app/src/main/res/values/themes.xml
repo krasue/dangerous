@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 主题沿用 Material3 动态取色，深浅色自适应 -->
+    <style name="Theme.Dangerous" parent="Theme.Material3.DayNight.NoActionBar">
+        <item name="colorPrimary">#07C160</item>
+    </style>
+</resources>

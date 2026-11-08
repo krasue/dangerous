@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 与 web/public/manifest.json 的 background_color 保持一致 -->
+    <color name="ic_launcher_background">#140406</color>
+</resources>

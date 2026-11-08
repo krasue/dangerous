@@ -2,6 +2,59 @@
 
 > 格式：每个发布版本一节，倒序。版本号真源在 `VERSION`；打 tag 前必须先更新本文件。
 
+## v0.12.2 — 2026-11-08
+
+**性质：修一个会让实时消息通道彻底失效的严重 bug —— 同一个浏览器换账号登录后，后登录的账号永远连不上 WebSocket。**
+
+### 现象
+
+服务日志每 2 秒刷一条：
+
+```
+on connect hook failed: upsert device: duplicate key value violates
+unique constraint "devices_key_uq" (SQLSTATE 23505)
+```
+
+`Sync.OnConnect` 返回 error，而 `ws/server.go:190` 拿到错误直接 `return` → 连接关闭 → 客户端 2 秒后重连 → 再被踢。该账号的实时消息、送达回执、断线补推全部不可用，而页面上看起来「登录是正常的」，只表现为消息要手动刷新才出现。
+
+### 根因
+
+两处对 `device_key` 的假设不一致：
+
+- `0004_im.sql` 建了 `devices_key_uq UNIQUE(device_key)` —— **全表唯一**；
+- `store.UpsertDevice` 写的是 `ON CONFLICT (account_id, device_key)`。
+
+`device_key` 是客户端存在 localStorage 里的稳定 UUID，**同一个浏览器换账号时它不变**。于是后登录的账号去插同一 `device_key` 时撞 `devices_key_uq`，而 `ON CONFLICT` 只接管它自己声明的 `(account_id, device_key)` 那组列，撞到另一个唯一索引不会被接管，直接 23505。
+
+已用一条回滚事务复现：用 account 3 去 upsert 属于 account 8 的 `device_key`，立刻报同一错误。
+
+### 修复
+
+1. **迁移 `0012_device_key_per_account.sql`**：`DROP INDEX IF EXISTS devices_key_uq`。
+   正确语义是「device_key 标识一个浏览器实例，同一实例在不同账号下各占一行」，
+   表上已有 `devices_account_key_uq UNIQUE(account_id, device_key)` 保证幂等，前者多余且有害。
+   这是纯放松约束，不改列不改数据；回滚只需重建索引（重建前须确认没有跨账号重复的 key）。
+
+2. **`realtime.Sync` 的连接级内存索引改用 `deviceMapKey(accountID, deviceKey)`**。
+   放开约束后同一 `device_key` 会同时存在于多个账号下，而 `devices` / `syncing` 两张 map
+   原来用裸 `device_key` 作键：切账号的瞬间两个连接短暂共存，旧连接若后断开，
+   它的 `OnDisconnect` 会把新连接刚写入的 binding 删掉，此后该连接的 ACK 与
+   `sync_request` 全部查不到 `deviceID` —— 补推和已读回执静默失效，比报错更难查。
+
+`ws.Hub` **不需要改**：它本就以「一个浏览器同时只有一条活跃连接」为语义，
+`Register` 里已处理「旧连接属于另一个账号」的置换与清理。
+
+### 回归
+
+- `internal/realtime/sync_devicekey_test.go`：同 key 两账号绑定互不覆盖；一个账号断开后另一个账号的绑定仍在。
+- `internal/store/devices_schema_test.go`：迁移 0012 必须删 `devices_key_uq` 且不得误删 `devices_account_key_uq`；`UpsertDevice` 的冲突目标必须仍是复合列。
+
+### 回滚
+
+`releases/PREVIOUS` → `v0.12.1_20261108_084740`。
+⚠️ 数据层回滚需先重建索引：`CREATE UNIQUE INDEX devices_key_uq ON devices (device_key);`
+若已产生跨账号重复的 `device_key`，重建会失败 —— 需要先按账号清理重复行，否则不要回滚本迁移。
+
 ## v0.12.1 — 2026-11-08
 
 **性质：修 v0.12.0 的一处真 bug，外加两处「后端原料直接上屏」的收尾。**

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"strconv"
 	"sync"
 	"time"
 
@@ -36,13 +37,24 @@ type Sync struct {
 	logger *slog.Logger
 
 	mu      sync.Mutex
-	devices map[string]*deviceBinding // deviceKey -> 数值 deviceID / accountID
-	syncing map[string]bool           // deviceKey -> 是否正在补推（竞态去重）
+	devices map[string]*deviceBinding // deviceMapKey(accountID, deviceKey) -> 绑定
+	syncing map[string]bool           // 同上键 -> 是否正在补推（竞态去重）
 }
 
 type deviceBinding struct {
 	deviceID  int64
 	accountID int64
+}
+
+// deviceMapKey 是连接级内存索引的键。
+//
+// 不能只用裸 device_key（v0.12.2 修正）：迁移 0012 之后，同一个 device_key
+// 允许在不同账号下各占一行 —— 平台就是「同一个浏览器换账号登录」。
+// 若仍用裸 key，两个账号的绑定会互相覆盖：切账号时旧连接若还没断开，
+// 它的 OnDisconnect 会把新连接刚写进去的 binding 删掉，此后该连接的
+// ACK 与 sync_request 全部查不到 deviceID，补推与已读回执静默失效。
+func deviceMapKey(accountID int64, deviceKey string) string {
+	return strconv.FormatInt(accountID, 10) + ":" + deviceKey
 }
 
 // NewSync 构造补推器。build 为 nil 时补推批次下发空数组（降级不 panic）。
@@ -85,7 +97,7 @@ func (s *Sync) OnConnect(ctx context.Context, c ws.Conn) error {
 		s.store.TouchLastSeen(ctx, accountID)
 	}
 	s.mu.Lock()
-	s.devices[deviceKey] = &deviceBinding{deviceID: deviceID, accountID: accountID}
+	s.devices[deviceMapKey(accountID, deviceKey)] = &deviceBinding{deviceID: deviceID, accountID: accountID}
 	s.mu.Unlock()
 
 	// MsgCipher 未配置（MESSAGE_KEK 缺失）时降级：握手 / 心跳 / hello 仍可用，
@@ -103,8 +115,9 @@ func (s *Sync) OnDisconnect(_ context.Context, c ws.Conn) {
 		return
 	}
 	s.mu.Lock()
-	delete(s.devices, c.DeviceID())
-	delete(s.syncing, c.DeviceID())
+	key := deviceMapKey(c.AccountID(), c.DeviceID())
+	delete(s.devices, key)
+	delete(s.syncing, key)
 	s.mu.Unlock()
 }
 
@@ -128,17 +141,17 @@ func (s *Sync) OnFrame(ctx context.Context, c ws.Conn, f ws.Frame) error {
 		if req.Cursor != nil {
 			cursor = *req.Cursor
 		}
-		binding := s.binding(c.DeviceID())
+		binding := s.binding(c.AccountID(), c.DeviceID())
 		return s.pushPending(ctx, c, binding.deviceID, binding.accountID, cursor)
 	default:
 		return nil
 	}
 }
 
-func (s *Sync) binding(deviceKey string) deviceBinding {
+func (s *Sync) binding(accountID int64, deviceKey string) deviceBinding {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if b, ok := s.devices[deviceKey]; ok {
+	if b, ok := s.devices[deviceMapKey(accountID, deviceKey)]; ok {
 		return *b
 	}
 	return deviceBinding{}
@@ -158,7 +171,7 @@ func (s *Sync) handleAck(ctx context.Context, c ws.Conn, f ws.Frame) error {
 	if len(data.MessageIDs) == 0 || s.store == nil {
 		return nil
 	}
-	binding := s.binding(c.DeviceID())
+	binding := s.binding(c.AccountID(), c.DeviceID())
 	if binding.deviceID == 0 {
 		return nil
 	}
@@ -177,16 +190,17 @@ func (s *Sync) pushPending(ctx context.Context, c ws.Conn, deviceID, accountID i
 	if s.store == nil || deviceID == 0 {
 		return nil
 	}
+	syncKey := deviceMapKey(c.AccountID(), c.DeviceID())
 	s.mu.Lock()
-	if s.syncing[c.DeviceID()] {
+	if s.syncing[syncKey] {
 		s.mu.Unlock()
 		return nil // 正在补推，避免同连接并发批次
 	}
-	s.syncing[c.DeviceID()] = true
+	s.syncing[syncKey] = true
 	s.mu.Unlock()
 	defer func() {
 		s.mu.Lock()
-		delete(s.syncing, c.DeviceID())
+		delete(s.syncing, syncKey)
 		s.mu.Unlock()
 	}()
 

@@ -1,0 +1,22 @@
+-- 0012：devices.device_key 从「全表唯一」改为「账号内唯一」
+--
+-- 问题（2026-11-08 线上实测）：
+--   0004_im.sql 建了 devices_key_uq UNIQUE(device_key)，即 device_key 全表唯一；
+--   而 store.UpsertDevice 写的是 ON CONFLICT (account_id, device_key)。
+--   device_key 是客户端存在 localStorage 里的稳定 UUID，**同一个浏览器换账号登录时它不变**。
+--   于是后登录的账号去 INSERT 同一 device_key 时撞 devices_key_uq，
+--   而 ON CONFLICT 只接管它自己声明的 (account_id, device_key) 那组列，
+--   撞到另一个唯一索引不会被接管 → 23505 duplicate key。
+--
+-- 后果：Sync.OnConnect 返回 error → ws.Server 直接断开连接（server.go:190）→
+--   客户端 2 秒后重连、再被踢，该账号的实时消息通道彻底不可用，
+--   并且每 2 秒往 journal 写一条 WARN。
+--
+-- 正确语义：device_key 标识「一个浏览器实例」，同一实例在不同账号下各占一行。
+--   表上已有 devices_account_key_uq UNIQUE(account_id, device_key)，
+--   幂等性由它保证；devices_key_uq 多余且有害，删除。
+--
+-- 兼容性：这是纯「放松约束」，不改列、不改数据，回滚只需重建该索引
+--   （重建前需确认没有跨账号重复的 device_key，否则会失败）。
+
+DROP INDEX IF EXISTS devices_key_uq;

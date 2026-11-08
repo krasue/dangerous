@@ -14,6 +14,9 @@ deploy/config/server.env
 *.pem
 *.key
 *.p12
+*.jks
+*.keystore
+keystore.properties
 !deploy/config/*.example
 
 # ── 版本快照（由 git tag 可重建，不进仓库）──────────────────────

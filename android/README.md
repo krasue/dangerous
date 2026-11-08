@@ -3,7 +3,8 @@
 方案 A 安卓客户端：WebView 同源加载线上 Web 端 + 原生 WebSocket 前台服务推送。
 对接 `dangerous-src` 的 Go 后端，**服务端业务代码零改动**。
 
-> 当前状态：**v0.16.1 可构建、可安装，推送端到端已真机验证**（设置页 → 登录 → 原生 WS → 系统通知 → 点击深链进聊天）。
+> 当前状态：**v0.16.2 可构建、可安装、可签名发布，推送端到端已真机验证**（设置页 → 登录 → 原生 WS → 系统通知 → 点击深链进聊天）。
+> 正式签名密钥已在本机生成，release 包已签出并验签通过，详见 §五。
 > 首启填写服务器地址，网页端全部功能原样可用；原生设置页可开关消息通知、更换服务器、检查后台运行权限。
 > 评估、实施规格与验收清单见 `/Users/qclaw/workspace/其他文档/聊天软件项目/` 下两份 v0.16.0 文档。
 > v0.16.1 修了两个只在真机跑才暴露的问题，详见根 `CHANGELOG.md`。
@@ -152,19 +153,100 @@ appcompat 也没有对应属性。**⇒ 直接不用这个属性。**
 
 ---
 
-## 五、发布签名
+## 五、发布签名（v0.16.2 起已具备，可签出正式包）
+
+### 先说原理：Android 签名是「本地自签名」，不需要申请
+
+这是最容易误解的一点。Android **不像 iOS** 需要开发者账号、证书申请、描述文件，
+也**不需要**向 CA 买证书、不需要 Google / 应用商店审批、不需要联网、不花钱。
+
+APK 签名用的是一把**你自己生成的 RSA 私钥 + 自签名 X.509 证书**。
+Android 系统安装时**不验证证书是否由可信 CA 签发**，只比对证书的公钥/指纹是否
+与已装版本**逐字节一致**——一致才允许覆盖安装，不一致直接拒绝
+（`INSTALL_PARSE_FAILED_INCONSISTENT_CERTIFICATES`）。
+
+所以这把密钥就是「应用身份」本身：
+
+- 🔴 **丢了 = 永远无法给已装机用户发更新**。用户只能卸载重装，本地登录态与数据全丢。
+- 🔴 **泄露 = 别人可以冒充你签发更新**。
+- ✅ **可以公开的是证书指纹**（下记 SHA-256），用来让用户核验手里的 APK 是不是官方包。
+- ✅ 私钥本身不需要任何第三方背书，纯本地一条 `keytool` 命令即可生成。
+
+### 已在本机完成的步骤（v0.16.2，2026-11-08）
 
 ```bash
-# 1. 生成密钥库（口令不要用示例值，丢了就无法给已装机用户发更新）
-keytool -genkeypair -v -keystore dangerous-release.jks \
-        -keyalg RSA -keysize 4096 -validity 10000 -alias dangerous
+cd android
 
-# 2. 复制配置模板并填入真实值
-cp keystore.properties.example keystore.properties
+# 1) 生成密钥库：PKCS12 / RSA 4096 / SHA384withRSA / 10000 天 / alias=dangerous
+#    口令用 openssl rand -hex 24 强随机生成，只在运行时出现，不落任何文档/日志
+PWD=$(openssl rand -hex 24)
+keytool -genkeypair -v \
+  -keystore dangerous-release.jks -storetype PKCS12 \
+  -keyalg RSA -keysize 4096 -validity 10000 -alias dangerous \
+  -dname "CN=Dangerous, OU=Dangerous IM, O=Dangerous, L=Shanghai, ST=Shanghai, C=CN" \
+  -storepass "$PWD" -keypass "$PWD"
+
+# 2) 写配置（四个值），权限 600
+cat > keystore.properties <<EOF
+storeFile=dangerous-release.jks
+storePassword=$PWD
+keyAlias=dangerous
+keyPassword=$PWD
+EOF
+chmod 600 keystore.properties dangerous-release.jks
+
+# 3) 构建 —— build.gradle.kts 检测到 keystore.properties 即自动签名
+./gradlew assembleRelease
+#    产物：app/build/outputs/apk/release/app-release.apk
+
+# 4) 验签 + 对齐检查
+BT=~/Library/Android/sdk/build-tools/36.0.0
+"$BT/apksigner" verify --verbose --print-certs app/build/outputs/apk/release/app-release.apk
+"$BT/zipalign" -c -v 4 app/build/outputs/apk/release/app-release.apk
 ```
 
-`keystore.properties` 与 `*.jks` 已列入 `.gitignore`，**严禁入库**。
-文件不存在时 release 走 unsigned，本地能构建，发布前必须补齐。
+**本机证书（公钥指纹，非凭据，可公开，供分发时核验）**
+
+| 项 | 值 |
+|---|---|
+| Signer DN | `CN=Dangerous, OU=Dangerous IM, O=Dangerous, L=Shanghai, ST=Shanghai, C=CN` |
+| 证书 SHA-256 | `13139c358304ccd79c8a2a6534da028e2b0a4e9b01e312ff8b3f0a925e062319` |
+| 证书 SHA-1 | `3b2c32f58c0b5dfdbdecaa02ffd261c516eec242` |
+| 密钥 | RSA 4096 |
+| 有效期 | 10000 天（约 27 年，自 2026-11-08 起） |
+| 签名方案 | v2（minSdk 24 已足够；v1/v3 未启用不影响 Android 7+ 安装） |
+
+### 🔴 密钥保管铁律（与「部署到其他服务器」直接相关）
+
+`keystore.properties` 与 `*.jks` **严禁入库**（根 `.gitignore` 与 `android/.gitignore`
+都已排除，`git check-ignore` 已验证）。release 快照由 `git archive` 生成，
+**不含密钥**——这符合工程铁律，但也意味着：
+
+> 换 Mac / 部署到新构建机时，密钥与口令必须**单独走安全通道传输**，
+> 快照本身不足以签出可覆盖安装的更新包。
+
+建议：密钥库与口令离线备份（加密 U 盘 / 密码管理器），与快照分开存放；
+对外分发 APK 时附上证书 SHA-256 指纹供核验。**口令绝不写入文档、日志、记忆。**
+
+### 三个实测踩出来的坑（都已修）
+
+1. **静默产出 unsigned 包**：`keystore.properties.example` 原写
+   `storeFile=../dangerous-release.jks`，而 README 的 `keytool` 命令在 `android/` 下生成，
+   路径对不上 → `hasReleaseKeystore=false` → `assembleRelease` **不报错**、产物却是
+   `app-release-unsigned.apk`。已改为 `storeFile=dangerous-release.jks`（基准是根项目 `android/`）。
+2. **根 `.gitignore` 漏 `*.jks`**：按旧模板把密钥放仓库根会直接被 Git 追踪。
+   已在根 `.gitignore` 补 `*.jks` / `*.keystore` / `keystore.properties`。
+3. **R8 可能破坏 JS Bridge**：release 开了 `isMinifyEnabled=true`，`NativeBridge` 的
+   `@JavascriptInterface` 方法一旦被重命名，网页调 `setToken()` 会静默失败，
+   表现为「登录了却收不到推送」。已在 `proguard-rules.pro` 显式 keep。
+
+### 分发注意
+
+- debug 包用 Android 自带 `debug.keystore` 签名，与发布密钥**不同**，且 `applicationId`
+  带 `.debug` 后缀。已装 debug 包的用户**不能**直接覆盖装 release 包（需先卸载，
+  本地登录态会丢）。正式分发请统一用 `app-release.apk`。
+- 回滚到旧版本没问题（同一把密钥签的即可）；但**换一把密钥重建**后，旧版与新包
+  互不认，只能卸载重装。所以密钥必须长期固定，不要每版重新生成。
 
 ---
 

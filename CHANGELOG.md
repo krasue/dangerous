@@ -2,6 +2,68 @@
 
 > 格式：每个发布版本一节，倒序。版本号真源在 `VERSION`；打 tag 前必须先更新本文件。
 
+## v0.16.2 — 2026-11-08
+
+**性质：补齐正式发布签名能力，产出可对外分发的签名 APK。服务端业务代码仍为零改动。**
+
+v0.15.0 起挂着的待办「release 包缺正式签名密钥」本版关闭。核心事实：
+**Android 签名是本地自签名**，不需要 CA、开发者账号、应用商店或联网申请，
+一条 `keytool` 生成 RSA 私钥 + 自签 X.509 证书即可；系统只比对证书是否与已装版本
+逐字节一致，不验证证书链。因此这把密钥就是应用身份，丢了无法给已装机用户发更新。
+
+### 已完成的签名链
+
+- 本机生成 `android/dangerous-release.jks`（PKCS12 / RSA 4096 / SHA384withRSA /
+  10000 天 / alias `dangerous`），口令用 `openssl rand -hex 24` 运行时强随机生成。
+- `android/keystore.properties` 四个值配好，两文件均 `chmod 600`；
+  `git check-ignore` 验证根 `.gitignore` 与 `android/.gitignore` 双重排除，
+  release 快照由 `git archive` 生成，**不含密钥**。
+- `./gradlew assembleRelease` 产出 `app-release.apk`（1.8M，R8 混淆 + 资源压缩）。
+- `apksigner verify --verbose --print-certs`：**Verifies**、v2 签名、单签名者、
+  RSA 4096、证书 DN 与指纹符合预期；`zipalign -c -v 4` 通过。
+- 证书 SHA-256 指纹（非凭据，供分发核验）：
+  `13139c358304ccd79c8a2a6534da028e2b0a4e9b01e312ff8b3f0a925e062319`
+
+### 修掉三个会让签名「静默失效」或泄密的坑
+
+1. `keystore.properties.example` 原写 `storeFile=../dangerous-release.jks`，
+   而 README 的 `keytool` 命令在 `android/` 下生成，路径对不上 →
+   `hasReleaseKeystore=false` → `assembleRelease` **不报错**却产出
+   `app-release-unsigned.apk`。已改为 `storeFile=dangerous-release.jks`
+   （`rootProject.file()` 的基准是根项目 `android/`）。
+2. 根 `.gitignore` 原只排除 `*.pem`/`*.key`/`*.p12`，**漏 `*.jks`**；
+   按旧模板把密钥放仓库根会直接被 Git 追踪。已补
+   `*.jks` / `*.keystore` / `keystore.properties`。
+3. release 开了 `isMinifyEnabled=true`，R8 若不保留 `NativeBridge` 的
+   `@JavascriptInterface` 方法，网页调 `setToken()` 会静默失败 →
+   「登录了却收不到推送」。已在 `proguard-rules.pro` 显式 keep，
+   并用 `mapping.txt` 核对 `isNative`/`openSettings`/`saveFile`/`setToken`/`clearToken` 全部保留。
+
+### 真机验收（签名 release 包，非 debug）
+
+装 `app-release.apk`（`versionName=0.16.2`、`apkSigningVersion=2`）到模拟器：
+首启设置页 → 填地址检测（服务端 v0.14.1 / database up）→ 开通知 → 返回聊天 →
+登录（**R8 后 JS Bridge 正常，PushService 随登录即时启动，PID 归属确认为 release 包**）→
+另一账号发私聊 → 通知栏出现 `pkg=com.dangerous.app`、`tag=d:76:77`、
+正文「签名 release 包推送验收 …」。测试数据已清理，账号 7 / 无孤儿行。
+
+**服务端业务代码 0 行改动**，迁移仍到 0017。
+
+### 已知边界
+
+- 签名方案仅 v2（minSdk 24 已足够）；未启用 v1/v3，不影响 Android 7+ 安装。
+- debug 包用系统 `debug.keystore` 且 `applicationId` 带 `.debug` 后缀，
+  与发布密钥不同，**不能**覆盖安装 release 包，需先卸载（登录态会丢）。
+- 换 Mac / 新构建机时，密钥与口令必须**单独走安全通道传输**，快照本身不足以
+  签出可覆盖安装的更新包。口令绝不写入文档、日志、记忆。
+- 回滚：同一把密钥签的旧版本可直接覆盖回退；**换密钥重建则互不认**，故密钥需长期固定。
+
+### 回滚
+
+`git checkout v0.16.1` 或 `releases/PREVIOUS` 快照；不涉及数据库迁移。
+
+---
+
 ## v0.16.1 — 2026-11-08
 
 **性质：修复两个只在真机端到端验收才暴露的问题。服务端业务代码仍为零改动。**

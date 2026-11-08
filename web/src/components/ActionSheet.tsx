@@ -10,8 +10,15 @@
 //   2. 同一瞬间的 click 也可能落在刚铺开的遮罩上，把面板立刻关掉 ——
 //      这里对「打开后 350ms 内的遮罩点击」直接忽略；
 //   3. 手机刘海屏底部安全区要留出来，否则最后一项会被小白条压住。
+//
+// 🔴 必须挂到 document.body（portal）：下拉刷新容器 .ptr-body 上有
+//   `will-change: transform`（哪怕当前 transform 是单位矩阵），
+//   它会给所有后代建立**包含块** ⇒ `position: fixed` 的遮罩退化成相对它定位。
+//   表现为「面板跑到页面顶部、上半截被裁掉、遮罩只盖住半屏」。
+//   v0.13.0 首版就栽在这里，只有真截图才看得出来。
 import type { ReactNode } from 'react';
 import { useEffect, useRef } from 'react';
+import { createPortal } from 'react-dom';
 
 export interface SheetAction {
   key: string;
@@ -59,7 +66,7 @@ export function ActionSheet({ open, title, actions, onClose, children }: ActionS
     onClose();
   }
 
-  return (
+  return createPortal(
     <div className="sheet-mask" onClick={onMaskClick}>
       <div
         className="sheet"
@@ -90,6 +97,7 @@ export function ActionSheet({ open, title, actions, onClose, children }: ActionS
           取消
         </button>
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }

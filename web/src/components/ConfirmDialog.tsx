@@ -1,5 +1,9 @@
 // 通用确认弹窗：遮罩点击取消；对话框内容通过 children 扩展（如二次确认输入框）。
+//
+// 同样走 portal 挂到 body：下拉刷新容器 .ptr-body 带 `will-change: transform`，
+// 会给后代建立包含块，`position: fixed` 的遮罩会退化成相对它定位（只盖住半屏）。
 import type { ReactNode } from 'react';
+import { createPortal } from 'react-dom';
 
 export interface ConfirmDialogProps {
   open: boolean;
@@ -25,7 +29,7 @@ export function ConfirmDialog({
   children,
 }: ConfirmDialogProps) {
   if (!open) return null;
-  return (
+  return createPortal(
     <div className="dialog-mask" onClick={onCancel}>
       <div className="dialog" onClick={(e) => e.stopPropagation()} role="dialog" aria-modal="true">
         {title && <div className="dialog-title">{title}</div>}
@@ -44,6 +48,7 @@ export function ConfirmDialog({
           </button>
         </div>
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }

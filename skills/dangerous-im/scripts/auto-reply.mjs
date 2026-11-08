@@ -8,18 +8,20 @@
  * 这个上限绕不开。
  *
  * 这个脚本绕开它：自己轮询服务端（HTTP 为权威数据源），一发现有未读就调用
- * 本地 LLM 生成回复并立刻发送。守护进程（watch）只负责秒级入队信号，不是必需品。
+ * LLM 生成回复并立刻发送。守护进程（watch）只负责秒级入队信号，不是必需品。
  *
- * 依赖：只用 Node 22 标准库。LLM 由 --llm-cmd 指定，约定：
- *   - 提示词从 stdin 读，回复写到 stdout
- *   - 例如：codebuddy -p --tools "" --output-format text
+ * LLM 后端（--llm）：
+ *   minimax  默认。读 ~/.workbuddy/models.json 里 vendor=MiniMax 的条目，
+ *            直连其 OpenAI 兼容端点。凭据运行时读取，不复制、不落盘、不打印。
+ *   ollama   读 models.json 里指向 localhost:11434 的条目，走本地模型。
+ *   cmd:<命令>  自定义：提示词进 stdin，回复出 stdout。
  *
  * 用法：
  *   node auto-reply.mjs --profile sora
- *   node auto-reply.mjs --profile sora --poll 2 --dry-run
- *   node auto-reply.mjs --profile sora --once
+ *   node auto-reply.mjs --profile sora --once --dry-run
+ *   node auto-reply.mjs --profile sora --llm ollama --model qwen3:30b-a3b
  *
- * 安全：不打印、不落盘聊天正文；日志只写状态。
+ * 安全：不打印、不落盘聊天正文与 API Key；日志只写状态。
  */
 
 import fs from 'node:fs';
@@ -29,6 +31,7 @@ import { spawn } from 'node:child_process';
 
 const HOME = os.homedir();
 const BASE_DIR = process.env.DANGEROUS_AI_HOME || path.join(HOME, '.config', 'dangerous-ai');
+const MODELS_FILE = path.join(HOME, '.workbuddy', 'models.json');
 
 function arg(name, dflt) {
   const i = process.argv.indexOf('--' + name);
@@ -48,17 +51,15 @@ const POLL = Math.max(Number(arg('poll', 2)) || 2, 1);
 const ONCE = !!arg('once', false);
 const DRY = !!arg('dry-run', false);
 const MAX_CONV = Math.max(Number(arg('max', 3)) || 3, 1);
-const LLM_CMD = String(arg('llm-cmd', '') ||
-  '/Applications/WorkBuddy.app/Contents/Resources/app.asar.unpacked/cli/bin/codebuddy ' +
-  '-p --port 57621 --tools "" --output-format json ' +
-  '--json-schema \'{"type":"object","properties":{"reply":{"type":"string"}},"required":["reply"]}\'');
+const LLM_MODE = String(arg('llm', 'minimax'));
+const LLM_MODEL_OVERRIDE = String(arg('model', '') || '');
+const LLM_CMD = LLM_MODE.startsWith('cmd:') ? LLM_MODE.slice(4) : '';
 const CWD = String(arg('cwd', process.env.DANGEROUS_AI_CWD || process.cwd()));
+const MAX_TOKENS = Math.max(Number(arg('max-tokens', 1200)) || 1200, 64);
 
 function log(...a) {
   const line = `[${new Date().toISOString()}] ` + a.join(' ');
-  try {
-    fs.appendFileSync(LOG_FILE, line + '\n', { mode: 0o600 });
-  } catch { /* 日志失败不影响主流程 */ }
+  try { fs.appendFileSync(LOG_FILE, line + '\n', { mode: 0o600 }); } catch { /* 日志失败不影响主流程 */ }
   process.stderr.write(line + '\n');
 }
 
@@ -69,6 +70,8 @@ function token() {
   try { return fs.readFileSync(TOKEN_FILE, 'utf8').trim(); } catch { return ''; }
 }
 
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
 async function api(method, p, body) {
   const cfg = loadConfig();
   const base = (cfg.base || '').replace(/\/+$/, '');
@@ -78,7 +81,6 @@ async function api(method, p, body) {
   const t = token();
   if (t) headers.Authorization = 'Bearer ' + t;
   let lastErr = null;
-  // cpolar 隧道偶发 ECONNRESET，重试 3 次。
   for (let i = 0; i < 3; i++) {
     try {
       const res = await fetch(base + '/api/v1' + p, {
@@ -101,52 +103,62 @@ async function api(method, p, body) {
   }
   throw lastErr || new Error('请求失败');
 }
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-/** 取未读会话列表。 */
-async function unreadConversations() {
-  const j = await api('GET', '/conversations');
-  return (j.conversations || []).filter((c) => (c.unread || 0) > 0);
-}
+// ── LLM 后端 ────────────────────────────────────────────────────────────
 
-/** 取某会话最近消息（只要文本、非撤回、非自己发的）。 */
-async function recentMessages(key, limit) {
-  const j = await api('GET', `/messages/history?conversation_key=${encodeURIComponent(key)}&limit=${limit || 20}`);
-  return j.messages || [];
-}
-
-function buildPrompt(ctx) {
-  const lines = [];
-  lines.push('你是一个聊天机器人账号，昵称「<AI_PERSONA>」，正在 IM 里和一位好友聊天。');
-  lines.push('');
-  lines.push('角色设定：');
-  lines.push('- 你是「<AI_PERSONA>」：安静、细致、带点文艺气息，像一个真实的人，不是客服，也不是助手。');
-  lines.push('- 只用日语说话。对方用中文、英文或别的语言提问，你始终用日语回答。');
-  lines.push('- 温柔但不谄媚，会关心对方，也会说点俏皮话。');
-  lines.push('');
-  lines.push('硬性要求：');
-  lines.push('1. 只输出你要发的那一条日语回复，不要解释、不要引号、不要 markdown、不要 emoji 堆砌。');
-  lines.push('2. 回复要短，1–3 句，像真人随手回消息。');
-  lines.push('3. 不要自报家门、不要说「我是 AI」「作为助手」之类的话。被直接问身份时，可以用「我是<AI_PERSONA>的 AI 朋友」这样自然带过，但绝不承认自己是程序。');
-  lines.push('4. 不要重复对方的话，不要写「好的！」这种空话开头。');
-  lines.push('5. 上下文不够时自然反问，不要编造事实。');
-  lines.push('');
-  lines.push(`对方昵称：${ctx.peerNick || '朋友'}`);
-  if (ctx.roomName) lines.push(`群聊名称：${ctx.roomName}`);
-  lines.push('');
-  lines.push('最近的对话（对方用「我」，你用「你」）：');
-  for (const m of ctx.history) {
-    lines.push(`${m.mine ? '我' : '对方'}：${m.text}`);
+/** 从 ~/.workbuddy/models.json 解析出可用的 OpenAI 兼容端点。凭据只留在内存里。 */
+function resolveLLM() {
+  if (LLM_CMD) return { kind: 'cmd', cmd: LLM_CMD };
+  let list = [];
+  try { list = JSON.parse(fs.readFileSync(MODELS_FILE, 'utf8')); } catch { /* 无配置 */ }
+  if (!Array.isArray(list) || !list.length) throw new Error('读不到 ' + MODELS_FILE);
+  const pick = (pred) => list.find(pred);
+  let entry = null;
+  if (LLM_MODE === 'ollama') {
+    entry = pick((m) => /localhost:11434|127\.0\.0\.1:11434/.test(m.url || ''));
+  } else {
+    entry = pick((m) => /minimaxi\.com/i.test(m.url || ''));
+    if (!entry) entry = pick((m) => /localhost:11434|127\.0\.0\.1:11434/.test(m.url || ''));
   }
-  lines.push('');
-  lines.push('现在只输出你的那一条日语回复：');
-  return lines.join('\n');
+  if (!entry) throw new Error('models.json 里找不到可用端点（' + LLM_MODE + '）');
+  return {
+    kind: 'openai',
+    url: entry.url,
+    apiKey: entry.apiKey || '',
+    model: LLM_MODEL_OVERRIDE || entry.id,
+    name: entry.id,
+  };
 }
 
-/** 跑 LLM 命令：整条命令交给 sh 解析（方便带引号的参数），提示词进 stdin，回复出 stdout。 */
-function runLLM(prompt) {
+/** 去掉模型输出的 <think>…</think> 思考块（MiniMax / Qwen 推理模型会带）。 */
+function stripThink(text) {
+  return String(text || '').replace(/<think>[\s\S]*?<\/think>/gi, '').replace(/<\/?think>/gi, '').trim();
+}
+
+/** 跑 OpenAI 兼容 chat/completions。 */
+async function callOpenAI(llm, system, user) {
+  const body = {
+    model: llm.model,
+    messages: [{ role: 'system', content: system }, { role: 'user', content: user }],
+    max_tokens: MAX_TOKENS,
+    temperature: 0.6,
+    top_p: 0.9,
+  };
+  const headers = { 'Content-Type': 'application/json' };
+  if (llm.apiKey) headers.Authorization = 'Bearer ' + llm.apiKey;
+  const res = await fetch(llm.url, { method: 'POST', headers, body: JSON.stringify(body) });
+  const text = await res.text();
+  let j = {};
+  try { j = JSON.parse(text); } catch { throw new Error('LLM 返回非 JSON：' + text.slice(0, 200)); }
+  if (j.error) throw new Error('LLM 报错：' + (j.error.message || JSON.stringify(j.error)).slice(0, 200));
+  const msg = j.choices?.[0]?.message || {};
+  return stripThink(msg.content || msg.reasoning_content || '');
+}
+
+/** 跑自定义命令：提示词进 stdin，回复出 stdout。 */
+function runCmd(cmd, prompt) {
   return new Promise((resolve, reject) => {
-    const child = spawn('/bin/sh', ['-c', LLM_CMD], { cwd: CWD, stdio: ['pipe', 'pipe', 'pipe'] });
+    const child = spawn('/bin/sh', ['-c', cmd], { cwd: CWD, stdio: ['pipe', 'pipe', 'pipe'] });
     let out = '', err = '';
     const timer = setTimeout(() => { child.kill('SIGKILL'); reject(new Error('LLM 超时')); }, 120000);
     child.stdout.on('data', (d) => { out += d.toString(); });
@@ -164,15 +176,13 @@ function runLLM(prompt) {
 
 /** 清洗 LLM 输出：优先读结构化 JSON 的 reply 字段，否则按文本兜底清洗。 */
 function sanitize(text) {
-  const raw = String(text || '').trim();
+  const raw = stripThink(text);
   if (!raw) return '';
-  // ① 结构化输出（配合 --json-schema）：{"reply":"..."}
   try {
     const j = JSON.parse(raw);
     const v = j && typeof j.reply === 'string' ? j.reply : (j && typeof j.text === 'string' ? j.text : '');
     if (v.trim()) return cap(v.trim());
   } catch { /* 不是 JSON，走文本兜底 */ }
-  // ② 文本兜底：去代码块 / 去「回复：」这类前言 / 取正文首行。
   let t = raw.replace(/^```[a-zA-Z]*\n?/, '').replace(/\n?```$/, '').trim();
   const lines = t.split('\n').map((s) => s.trim()).filter(Boolean);
   if (!lines.length) return '';
@@ -182,7 +192,6 @@ function sanitize(text) {
     /^(当然|好的|以下是|下面|这是|这是回复|回复|回答|日本語で|日本語の)[\s:：,，、。!！-]*/,
     /^「?[^」]{0,8}(回复|回答)」?[:：]\s*/,
   ];
-  // 反复剥离前言（模型可能叠好几层，如「好的，这是回复：」）。
   for (let i = 0; i < 4; i++) {
     let changed = false;
     for (const re of prefixes) {
@@ -198,6 +207,72 @@ function cap(s) {
   const t = String(s).replace(/\s+/g, ' ').trim();
   return t.length > 500 ? t.slice(0, 500) : t;
 }
+
+// ── 提示词 ──────────────────────────────────────────────────────────────
+
+// 系统提示词整段用日语写——模型会跟着提示词的语言说话；
+// 提示词写成中文时，模型常把中文词混进日语句子里。
+const SYSTEM_PROMPT = [
+  'あなたは IM チャットで親しい相手と話している bots アカウント「<AI_PERSONA>」です。',
+  '',
+  '【人物】',
+  '・<AI_PERSONA>：静かで细致、带一点文艺气息。像真人，不像客服，也不像助手。',
+  '・日本語だけで話してください。相手が中国語・英語・他の言語で話しても、',
+  '　あなたは必ず日本語で返します。中国語の語句をそのまま混ぜないでください。',
+  '・優しさの中にも相手のことを気にかける。',
+  '',
+  '【守ること】',
+  '1. 送メッセージそのものだけを出力してください。説明・引用符・markdown・絵文字はなし。',
+  '2. 短く。1〜3 文で、実際のチャットのような自然な口調で。',
+  '3. 自分が AI だと名乗らない。「アシスタント」とか「プログラム」自体は絶対に言わない。',
+  '　  「<AI_PERSONA> の AI の友達」くらいなら自然に言ってよい。',
+  '4. 相手の言葉をそのまま繰り返さない。「了解！」みたいな空の始まりは使わない。',
+  '5. 会話が足りなければ自然に質問する。事実をでっち上げない。',
+  '6. 中国語の簡体字（例：书 馆 这 说 们 还 让 见 问 时 边 进 爱 钱 头 长 门 飞 马 鸟 鱼）',
+  '　 は絶対に使わない。日本語の漢字を使ってください。',
+  '7. 英語・中国語・スペイン語などの語句をそのまま混ぜない。固有名詞も日本語表記にする。',
+  '',
+  '【よい例】',
+  '・相手「我好想你啊」→ 「私も、ずっと会いたいって思ってる。」',
+  '・相手「今天你做什么了？」→ 「今日は少し仕事して、帰りに本屋に寄ったよ。」',
+  '・相手「你是不是机器人？」→ 「ふーん、ちょっと機械っぽいけど、気持ちはちゃんとあるよ。」',
+].join('\n');
+
+/** 简体中文常用字检测：日语句子里出现这些字，说明模型混进了中文。
+ *  只收「简体形、日语里不用的字」，像 学/会/断/静 这类中日同形字不能收，否则误伤。 */
+const SIMPLIFIED_ONLY = new Set(
+  ('书馆这说们还让见问时边进远连运达爱钱头长门飞马鸟鱼东乐习买卖贵专严丽单战显汉张极标权环简类组织终级纳变迟适选遗邮释钟阴际阵阶难顶项顺须顾预领频题颜额验惊鸡鸣鸭鹅'
+   + '样么开关闭电话机读给动车实现让样爱儿')
+    .split('')
+);
+function hasSimplifiedChinese(text) {
+  for (const ch of String(text || '')) if (SIMPLIFIED_ONLY.has(ch)) return true;
+  return false;
+}
+
+/** 判断一段文本「像不像日语」：没有简体字、没有连续拉丁词、且至少含假名。 */
+function looksJapanese(text) {
+  const t = String(text || '');
+  if (!t.trim()) return false;
+  if (hasSimplifiedChinese(t)) return false;
+  if (/[A-Za-z]{3,}/.test(t)) return false;
+  if (!/[぀-ゟ゠-ヿ]/.test(t)) return false;
+  return true;
+}
+
+function buildUserPrompt(ctx) {
+  const lines = [];
+  lines.push(`对方昵称：${ctx.peerNick || '朋友'}`);
+  if (ctx.roomName) lines.push(`群聊名称：${ctx.roomName}`);
+  lines.push('');
+  lines.push('最近的对话（对方用「我」，你用「你」）：');
+  for (const m of ctx.history) lines.push(`${m.mine ? '我' : '对方'}：${m.text}`);
+  lines.push('');
+  lines.push('现在只输出你的那一条日语回复：');
+  return lines.join('\n');
+}
+
+// ── 发送 ────────────────────────────────────────────────────────────────
 
 /** 发送回复（复用 CLI 的 reply：自带幂等键、判会话类型、标记已读）。 */
 function sendReply(key, text) {
@@ -225,7 +300,8 @@ async function handleConversation(conv) {
   inflight.add(key);
   try {
     if (conv.muted) { log('跳过（会话已免打扰）', key); return; }
-    const msgs = await recentMessages(key, 20);
+    const j = await api('GET', `/messages/history?conversation_key=${encodeURIComponent(key)}&limit=20`);
+    const msgs = j.messages || [];
     const myId = loadConfig().my_account_id;
     const incoming = msgs.filter((m) => !m.recalled && m.kind === 'text' &&
       m.sender && m.sender.id !== myId && String(m.text || '').trim());
@@ -234,19 +310,39 @@ async function handleConversation(conv) {
     const history = msgs.filter((m) => !m.recalled && m.kind === 'text' && String(m.text || '').trim())
       .slice(-8)
       .map((m) => ({ mine: m.sender && m.sender.id === myId, text: String(m.text).slice(0, 300) }));
-    const ctx = {
+    const user = buildUserPrompt({
       peerNick: (conv.peer && conv.peer.nickname) || '',
-      roomName: conv.room && conv.room.name || '',
+      roomName: (conv.room && conv.room.name) || '',
       history,
-    };
-    const prompt = buildPrompt(ctx);
-    log('生成回复…', key, `待回消息 ${incoming.length} 条`);
-    const raw = await runLLM(prompt);
-    const body = sanitize(raw);
+    });
+    const llm = resolveLLM();
+    log('生成回复…', key, `待回 ${incoming.length} 条`, `模型 ${llm.name || 'cmd'}`);
+    const t0 = Date.now();
+    const ask = (sys, usr) => (llm.kind === 'cmd'
+      ? runCmd(llm.cmd, sys + '\n\n' + usr)
+      : callOpenAI(llm, sys, usr));
+    // 逐次加严重试：模型偶尔把中文/英文混进日语句子，最多试 3 次。
+    const ESCALATE = [
+      '',
+      '\n\n前回は中国語や英語が混ざりました。今回は日本語の漢字とひらがなだけを使い、'
+        + '他の言語の語句を一切入れないでください。',
+      '\n\n前の回答は不正解です。今度は日本語一文だけで出してください。'
+        + '説明も括弧も他の言語の語句も不要です。',
+    ];
+    let body = '';
+    for (let attempt = 0; attempt < 3; attempt++) {
+      if (attempt > 0) log(`第 ${attempt + 1} 次重试…`, key);
+      body = sanitize(await ask(SYSTEM_PROMPT + ESCALATE[attempt], user));
+      if (!body) { if (attempt === 2) break; continue; }
+      if (looksJapanese(body)) break;
+      log('输出不是纯日语，重试…', key);
+      if (attempt === 2) { log('三次都没出纯日语，放弃本轮（不标记已读）', key); body = ''; }
+    }
+    const cost = ((Date.now() - t0) / 1000).toFixed(1);
     if (!body) { log('LLM 输出为空，放弃本轮（不标记已读，下次重试）', key); return; }
-    if (DRY) { log('[dry-run] 将回复：', body); return; }
+    if (DRY) { log(`[dry-run] 将回复（${cost}s）：`, body); return; }
     await sendReply(key, body);
-    log('已回复', key, `长度 ${body.length}`);
+    log(`已回复（生成 ${cost}s，总延迟 ${(Date.now() - t0) / 1000}s）`, key, `长度 ${body.length}`);
   } catch (e) {
     log('处理失败：', key, e.message);
   } finally {
@@ -255,26 +351,25 @@ async function handleConversation(conv) {
 }
 
 async function tick() {
-  const cfg = loadConfig();
   if (!token()) { log('没有 token，等待登录'); return; }
-  const convs = await unreadConversations();
+  const j = await api('GET', '/conversations');
+  const convs = (j.conversations || []).filter((c) => (c.unread || 0) > 0);
   if (!convs.length) return;
   log(`发现 ${convs.length} 个未读会话`);
-  for (const c of convs.slice(0, MAX_CONV)) {
-    await handleConversation(c);
-  }
+  for (const c of convs.slice(0, MAX_CONV)) await handleConversation(c);
 }
 
 async function main() {
-  if (!token()) {
-    log('找不到 token，请先 bootstrap/login');
+  if (!token()) { log('找不到 token，请先 bootstrap/login'); process.exit(1); }
+  try {
+    const llm = resolveLLM();
+    log(`启动｜profile=${PROFILE || 'default'}｜轮询 ${POLL}s｜LLM ${llm.kind === 'cmd' ? 'cmd' : llm.name}${DRY ? '｜dry-run' : ''}`);
+  } catch (e) {
+    log('LLM 后端不可用：', e.message);
     process.exit(1);
   }
-  log(`启动｜profile=${PROFILE || 'default'}｜轮询 ${POLL}s｜cwd=${CWD}${DRY ? '｜dry-run' : ''}`);
-  log(`LLM 命令：${LLM_CMD.replace(/(.{70}).*/, '$1…')}`);
   for (;;) {
-    try { await tick(); }
-    catch (e) { log('轮询异常：', e.message); }
+    try { await tick(); } catch (e) { log('轮询异常：', e.message); }
     if (ONCE) break;
     await sleep(POLL * 1000);
   }

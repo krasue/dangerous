@@ -6,6 +6,8 @@
 #   bash install.sh --start                      # 默认身份：安装并启动守护（要求已 login）
 #   bash install.sh --profile sora               # 独立身份：安装 + 生成独立 plist，不启动
 #   bash install.sh --profile sora --start       # 独立身份：安装并启动独立守护
+#   bash install.sh --profile sora --autoreply --start
+#                                               # 独立身份：额外装并启动「秒级自动回复」守护
 #
 # 多个身份各有独立的 LaunchAgent（Label 带后缀）、状态目录与 WS 连接，互不干扰。
 # 权威源码在 dangerous-src/skills/dangerous-im/；这里是安装副本。
@@ -20,9 +22,11 @@ UID_NUM="$(id -u)"
 
 PROFILE=""
 START=0
+AUTOREPLY=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --start) START=1; shift ;;
+    --autoreply) AUTOREPLY=1; shift ;;
     --profile) PROFILE="${2:-}"; shift 2 ;;
     *) echo "未知参数：$1" >&2; exit 1 ;;
   esac
@@ -65,6 +69,7 @@ cp "$SRC/SKILL.md" "$DEST/SKILL.md"
 cp -R "$SRC/scripts/." "$DEST/scripts/"
 cp -R "$SRC/launchd/." "$DEST/launchd/"
 chmod +x "$DEST/scripts/dangerous.mjs" 2>/dev/null || true
+chmod +x "$DEST/scripts/auto-reply.mjs" 2>/dev/null || true
 cp "$SRC/install.sh" "$DEST/install.sh"
 chmod +x "$DEST/install.sh"
 
@@ -83,12 +88,53 @@ fs.writeFileSync(out, s);
 chmod 644 "$PLIST"
 plutil -lint "$PLIST" >/dev/null
 
+# 秒级自动回复器的 LaunchAgent（--autoreply）。独立 Label，与 watch 守护并存。
+AR_PLIST=""
+AR_LABEL=""
+if [ "$AUTOREPLY" -eq 1 ]; then
+  if [ -n "$PROFILE" ]; then
+    AR_LABEL="com.dangerous.im-autoreply-$PROFILE"
+  else
+    AR_LABEL="com.dangerous.im-autoreply"
+  fi
+  AR_PLIST="$AGENTS/$AR_LABEL.plist"
+  "$NODE_BIN" -e '
+  const fs = require("fs");
+  const [tpl, out, nodeBin, script, state, label, env, prof] = process.argv.slice(1);
+  let s = fs.readFileSync(tpl, "utf8");
+  for (const [k, v] of Object.entries({
+    __NODE__: nodeBin, __SCRIPT__: script, __STATE__: state,
+    __LABEL__: label, __PROFILE_ENV__: env, __PROFILE_NAME__: prof || "default",
+  })) s = s.split(k).join(v);
+  fs.writeFileSync(out, s);
+  ' "$SRC/launchd/com.dangerous.im-autoreply.plist.template" "$AR_PLIST" \
+    "$NODE_BIN" "$DEST/scripts/auto-reply.mjs" "$STATE" "$AR_LABEL" "$PROFILE_ENV" "${PROFILE:-default}"
+  chmod 644 "$AR_PLIST"
+  plutil -lint "$AR_PLIST" >/dev/null
+fi
+
 echo "✓ Skill 已安装到 $DEST"
 echo "✓ 身份：${PROFILE:-default}  →  $STATE"
 echo "✓ node: $NODE_BIN"
 echo "✓ LaunchAgent: $PLIST"
+[ -n "$AR_PLIST" ] && echo "✓ 自动回复器 LaunchAgent: $AR_PLIST"
 
 if [ "$START" -eq 1 ]; then
+  launchctl bootout "gui/$UID_NUM/$LABEL" 2>/dev/null || true
+  launchctl bootstrap "gui/$UID_NUM" "$PLIST"
+  launchctl enable "gui/$UID_NUM/$LABEL" 2>/dev/null || true
+  echo "✓ 守护已启动。确认："
+  if [ -n "$PROFILE" ]; then
+    echo "    DANGEROUS_AI_PROFILE=$PROFILE node $DEST/scripts/dangerous.mjs watch-status"
+  else
+    echo "    node $DEST/scripts/dangerous.mjs watch-status"
+  fi
+  if [ -n "$AR_PLIST" ]; then
+    launchctl bootout "gui/$UID_NUM/$AR_LABEL" 2>/dev/null || true
+    launchctl bootstrap "gui/$UID_NUM" "$AR_PLIST"
+    launchctl enable "gui/$UID_NUM/$AR_LABEL" 2>/dev/null || true
+    echo "✓ 秒级自动回复器已启动。日志：$STATE/autoreply.log"
+  fi
   launchctl bootout "gui/$UID_NUM/$LABEL" 2>/dev/null || true
   launchctl bootstrap "gui/$UID_NUM" "$PLIST"
   launchctl enable "gui/$UID_NUM/$LABEL" 2>/dev/null || true
@@ -104,5 +150,9 @@ else
     echo "    bash $DEST/install.sh --profile $PROFILE --start"
   else
     echo "· 未启动守护。完成 login 后执行：bash $DEST/install.sh --start"
+  fi
+  if [ -n "$AR_PLIST" ]; then
+    echo "· 自动回复器 plist 已生成但未启动。执行上面那条命令时加 --autoreply 即可："
+    echo "    bash $DEST/install.sh --profile ${PROFILE:-default} --autoreply --start"
   fi
 fi

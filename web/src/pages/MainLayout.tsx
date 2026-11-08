@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import type { ReactNode } from 'react';
 import ChatsTab from './tabs/ChatsTab';
 import ContactsTab from './tabs/ContactsTab';
@@ -178,6 +178,44 @@ function MainShell() {
   // 老内核会直接抛 TypeError，整页白屏。
   const current = stack.length > 0 ? stack[stack.length - 1] : null;
   const nav: SubNav = { push: pushSub, pop: popSub, current };
+
+  // v0.14.0：通知点击深链。两条路径都得接住：
+  //   · 窗口已经开着  → Service Worker 用 postMessage 递 conv；
+  //   · 冷启动（锁屏点通知）→ SW 用 ?push_conv=<json> 打开窗口。
+  // 落点只做「跳到该会话」一件事：聊天页自己会拉历史，不需要 SW 参与。
+  useEffect(() => {
+    function openConv(raw: unknown) {
+      if (!raw || typeof raw !== 'object') return;
+      const conv = raw as { type?: string; peer_id?: number; room_id?: number; title?: string };
+      const title = conv.title || '';
+      if (conv.type === 'room' && conv.room_id) {
+        setTab('chats');
+        setStack([{ key: 'chat', params: { conversation_type: 'room', room_id: String(conv.room_id), title } }]);
+      } else if (conv.type === 'direct' && conv.peer_id) {
+        setTab('chats');
+        setStack([{ key: 'chat', params: { conversation_type: 'direct', peer_id: String(conv.peer_id), title } }]);
+      }
+    }
+
+    // 冷启动参数：消费后立刻从地址栏抹掉，免得刷新又跳一次。
+    try {
+      const q = new URLSearchParams(window.location.search).get('push_conv');
+      if (q) {
+        openConv(JSON.parse(q));
+        window.history.replaceState(null, '', window.location.pathname);
+      }
+    } catch {
+      /* 参数坏了就当没有：宁可停在会话列表，也不能白屏 */
+    }
+
+    if (!('serviceWorker' in navigator)) return;
+    function onSwMessage(e: MessageEvent) {
+      const data = e.data as { type?: string; conv?: unknown } | null;
+      if (data && data.type === 'dangerous:open') openConv(data.conv);
+    }
+    navigator.serviceWorker.addEventListener('message', onSwMessage);
+    return () => navigator.serviceWorker.removeEventListener('message', onSwMessage);
+  }, []);
 
   // 「+」菜单：只保留真正不同的两件事。此前「发起群聊」和「建房」两个入口指向同一页面，
   // 用户点哪个都一样，是纯粹的重复项（2026-11-07 用户反馈「建房要改成聊天群」）。

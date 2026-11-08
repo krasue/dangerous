@@ -1,0 +1,157 @@
+// Web Push 客户端（v0.14.0）。
+//
+// 只负责「这台浏览器要不要收推送」：注册 Service Worker、申请权限、subscribe、
+// 把订阅上报给服务端。通知怎么显示、点了去哪，全在 public/sw.js 里。
+//
+// 兼容性说明（务必保留）：
+//   - 能力探测必须逐项做，不能只看 PushManager：iOS 11–16.3 有 Service Worker
+//     但没有 PushManager，安卓老 WebView 可能三者都缺。
+//   - 只用同步风格的 `register` + `await`，不用 async/await 之外的语法糖；
+//     这里没有用任何 es2017 之后的内置方法（没有 .at / replaceAll / randomUUID）。
+import { api, getDeviceKey } from './api';
+
+export interface PushConfig {
+  enabled: boolean;
+  public_key: string;
+  subscriptions: number;
+}
+
+export type PushStatus = 'unsupported' | 'server_disabled' | 'denied' | 'on' | 'off';
+
+/** 这个浏览器是否具备 Web Push 三件套。 */
+export function pushSupported(): boolean {
+  if (typeof window === 'undefined' || typeof navigator === 'undefined') return false;
+  return 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window;
+}
+
+/**
+ * base64url → Uint8Array。
+ *
+ * 不用 atob 直接吃的标准 base64 是因为浏览器给的 applicationServerKey 是无填充
+ * 的 base64url（`-` `_` 代替 `+` `/`，且末尾没有 `=`）。少一步还原，subscribe
+ * 会抛 DOMException: InvalidAccessError，且错误信息完全不提编码问题。
+ */
+export function decodeBase64URL(input: string): Uint8Array {
+  const normalized = input.replace(/-/g, '+').replace(/_/g, '/');
+  const pad = normalized.length % 4 === 0 ? '' : '===='.slice(normalized.length % 4);
+  const raw = atob(normalized + pad);
+  const out = new Uint8Array(raw.length);
+  for (let i = 0; i < raw.length; i += 1) {
+    out[i] = raw.charCodeAt(i);
+  }
+  return out;
+}
+
+/** 取服务端能力（是否启用 + 浏览器需要的那把公钥）。 */
+export function getPushConfig(): Promise<PushConfig> {
+  return api<PushConfig>('/push/config');
+}
+
+function registerWorker(): Promise<ServiceWorkerRegistration> {
+  // register 幂等：已注册时只做一次更新检查，不会重复安装。
+  return navigator.serviceWorker.register('/sw.js');
+}
+
+/** 当前是否已有订阅（不申请权限、不联网）。 */
+export async function getSubscription(): Promise<PushSubscription | null> {
+  if (!pushSupported()) return null;
+  try {
+    const reg = await navigator.serviceWorker.getRegistration('/');
+    if (!reg) return null;
+    return await reg.pushManager.getSubscription();
+  } catch {
+    return null;
+  }
+}
+
+/** 把订阅上报给服务端（幂等 upsert）。 */
+async function postSubscription(sub: PushSubscription): Promise<void> {
+  const json = sub.toJSON();
+  await api('/push/subscribe', {
+    method: 'POST',
+    body: JSON.stringify({
+      endpoint: json.endpoint,
+      keys: {
+        p256dh: json.keys && json.keys.p256dh ? json.keys.p256dh : '',
+        auth: json.keys && json.keys.auth ? json.keys.auth : '',
+      },
+      // 带上 device_key：服务端据此跳过「这台设备此刻明确在线」的推送。
+      device_key: getDeviceKey(),
+    }),
+  });
+}
+
+/** 开启推送。失败时抛错（错误文案直接给用户看）。 */
+export async function enablePush(): Promise<void> {
+  if (!pushSupported()) {
+    throw new Error('此浏览器不支持网页推送');
+  }
+  const cfg = await getPushConfig();
+  if (!cfg.enabled || !cfg.public_key) {
+    throw new Error('服务端未启用推送');
+  }
+  const perm = await Notification.requestPermission();
+  if (perm !== 'granted') {
+    throw new Error(perm === 'denied' ? '通知权限被拒绝，请在浏览器设置里允许本站通知' : '未获得通知权限');
+  }
+  const reg = await registerWorker();
+  const key = decodeBase64URL(cfg.public_key);
+  let sub = await reg.pushManager.getSubscription();
+  if (!sub) {
+    sub = await reg.pushManager.subscribe({
+      userVisibleOnly: true,
+      applicationServerKey: key as unknown as BufferSource,
+    });
+  }
+  await postSubscription(sub);
+}
+
+/** 关闭推送：先通知服务端摘掉订阅，再本地退订。 */
+export async function disablePush(): Promise<void> {
+  const reg = await navigator.serviceWorker.getRegistration('/');
+  const sub = reg ? await reg.pushManager.getSubscription() : null;
+  if (!sub) return;
+  try {
+    await api('/push/unsubscribe', {
+      method: 'POST',
+      body: JSON.stringify({ endpoint: sub.endpoint }),
+    });
+  } catch {
+    // 服务端可能已经没有这条订阅了（换过账号、或已被 410 清理），
+    // 这不影响本地退订，继续往下走。
+  }
+  await sub.unsubscribe();
+}
+
+/**
+ * 打开设置页时对一次账：权限还在、订阅还在，就把订阅重报一遍。
+ *
+ * 必要性：endpoint 会随浏览器更新、清数据、换推送服务而失效，本地 `getSubscription`
+ * 拿到的可能是服务端已删掉的那条。重报一次（ON CONFLICT 覆盖）比让用户
+ * 「关掉再打开」更省事，也顺手把换账号后的归属修正回当前账号。
+ */
+export async function syncSubscription(): Promise<boolean> {
+  if (!pushSupported() || Notification.permission !== 'granted') return false;
+  const sub = await getSubscription();
+  if (!sub) return false;
+  try {
+    await postSubscription(sub);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** 发一条测试通知，返回服务端投递结果。 */
+export function sendTestPush(): Promise<{ sent: number; failed: number }> {
+  return api<{ sent: number; failed: number }>('/push/test', { method: 'POST' });
+}
+
+/** 综合服务端能力 + 本机权限 + 订阅状态，给出界面要显示的状态。 */
+export async function resolvePushStatus(cfg: PushConfig): Promise<PushStatus> {
+  if (!pushSupported()) return 'unsupported';
+  if (!cfg.enabled) return 'server_disabled';
+  if (Notification.permission === 'denied') return 'denied';
+  const sub = await getSubscription();
+  return sub ? 'on' : 'off';
+}

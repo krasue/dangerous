@@ -13,6 +13,7 @@ import (
 	"github.com/qclaw/dangerous/internal/crypto"
 	"github.com/qclaw/dangerous/internal/limiter"
 	"github.com/qclaw/dangerous/internal/media"
+	"github.com/qclaw/dangerous/internal/push"
 	"github.com/qclaw/dangerous/internal/realtime"
 	"github.com/qclaw/dangerous/internal/sensitive"
 	"github.com/qclaw/dangerous/internal/store"
@@ -48,6 +49,10 @@ type App struct {
 	Images   *media.ImageProc    // 图片编解码 / EXIF / 缩放
 	Sync     *realtime.Sync      // 上线补推 + 在线推送
 	Config   config.Config       // 图片 TTL / 体积上限等只读参数
+
+	// v0.14.0：Web Push 派发器。未配 VAPID 时为 nil 或 Enabled()==false，
+	// 所有调用点都要按「可能不支持」处理，不得假设它一定发得出去。
+	Push *push.Dispatcher
 }
 
 // NewRouter 组装全部路由。
@@ -107,6 +112,14 @@ func NewRouter(app *App) http.Handler {
 	mux.HandleFunc("POST /api/v1/messages/ack", app.withAccount(app.handleMessageAck))
 	mux.HandleFunc("GET /api/v1/devices", app.withAccount(app.handleListDevices))
 	mux.HandleFunc("DELETE /api/v1/devices/{id}", app.withAccount(app.handleDeleteDevice))
+
+	// ── v0.14.0：Web Push（浏览器推送）──
+	// 只管理「这台浏览器是否订阅」，真正的投递在消息落库后异步派发。
+	mux.HandleFunc("GET /api/v1/push/config", app.withAccount(app.handlePushConfig))
+	mux.HandleFunc("POST /api/v1/push/subscribe", app.withAccount(app.handlePushSubscribe))
+	mux.HandleFunc("POST /api/v1/push/unsubscribe", app.withAccount(app.handlePushUnsubscribe))
+	// 自测通知：跨 ECDH/HKDF/GCM/VAPID/厂商推送五段链路，点一下就知道哪段断了。
+	mux.HandleFunc("POST /api/v1/push/test", app.withAccount(app.handlePushTest))
 
 	// ── T02/B7：聊天群 / 邀请 / 成员 / 解散 ──
 	mux.HandleFunc("POST /api/v1/rooms", app.withAccount(app.handleCreateRoom))

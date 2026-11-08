@@ -9,6 +9,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/qclaw/dangerous/internal/crypto"
+	"github.com/qclaw/dangerous/internal/push"
 	"github.com/qclaw/dangerous/internal/store"
 	"github.com/qclaw/dangerous/internal/view"
 	"github.com/qclaw/dangerous/internal/ws"
@@ -95,6 +96,10 @@ func (app *App) handleSendMessage(w http.ResponseWriter, r *http.Request, a stor
 	var conversationKey string
 	var recipients []int64
 	var peerID, roomID *int64
+	// v0.14.0 推送用的上下文：通知标题（群名 / 对方昵称）、点击落点、收件人（不含自己）。
+	var pushTitle string
+	var pushConv push.ConvRef
+	var pushRecipients []int64
 
 	if req.ConversationType == "direct" {
 		if req.PeerID <= 0 {
@@ -116,6 +121,10 @@ func (app *App) handleSendMessage(w http.ResponseWriter, r *http.Request, a stor
 		conversationKey = store.DirectConversationKey(a.ID, pid)
 		// 接收方 + 发送方其它设备（发送设备本身由 REST 响应直接渲染）。
 		recipients = []int64{pid, a.ID}
+		// 私聊通知：标题是发信人，落点是对方的会话。
+		pushTitle = displayOrUsername(peer.Nickname, peer.Username)
+		pushConv = push.ConvRef{Type: "direct", PeerID: pid, Title: pushTitle}
+		pushRecipients = []int64{pid}
 	} else {
 		if req.RoomID <= 0 {
 			writeError(w, http.StatusBadRequest, "invalid_message", "缺少 room_id")
@@ -142,6 +151,15 @@ func (app *App) handleSendMessage(w http.ResponseWriter, r *http.Request, a stor
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, "internal", "服务端错误")
 			return
+		}
+		// 群聊通知：标题是群名，正文前缀发信人；落点是本群。
+		pushTitle = room.Name
+		pushConv = push.ConvRef{Type: "room", RoomID: rid, Title: room.Name}
+		pushRecipients = make([]int64, 0, len(recipients))
+		for _, id := range recipients {
+			if id != a.ID {
+				pushRecipients = append(pushRecipients, id)
+			}
 		}
 	}
 
@@ -238,6 +256,26 @@ func (app *App) handleSendMessage(w http.ResponseWriter, r *http.Request, a stor
 		app.Sync.NotifyNewMessage(r.Context(), recipients, mv)
 		app.Sync.NotifySendAck(a.ID, ws.SendAckData{
 			ClientMsgID: req.ClientMsgID, MessageID: messageID, CreatedAt: mv.CreatedAt,
+		})
+	}
+
+	// Web Push（v0.14.0）：消息已落库，再异步喊一声锁屏的人。
+	// 这里只做「投进有界队列」—— 队列满就丢，绝不让推送拖慢或拖死发送主链路。
+	// 派发器内部还会做三道过滤：跳过发送者、跳过静音会话、跳过正连着 WS 的设备。
+	if app.Push != nil {
+		body := textToSeal
+		switch {
+		case req.Kind == "image":
+			body = "[图片]"
+		case req.ConversationType == "room":
+			body = displayOrUsername(a.Nickname, a.Username) + "：" + textToSeal
+		}
+		app.Push.Enqueue(push.Job{
+			ConversationKey: conversationKey,
+			Conv:            pushConv,
+			Title:           pushTitle,
+			Body:            body,
+			Recipients:      pushRecipients,
 		})
 	}
 	writeJSON(w, http.StatusOK, mv)
@@ -661,4 +699,15 @@ func (app *App) handleDeleteDevice(w http.ResponseWriter, r *http.Request, a sto
 		app.Hub.DisconnectDevice(deviceKey)
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// displayOrUsername 取展示名：优先昵称，退回账号名。
+//
+// 推送通知的标题必须是「人认识的名字」。昵称可能为空（老账号 / 清空过），
+// 这时退回用户名，绝不能发出去一条标题是空白字符串的通知。
+func displayOrUsername(nickname, username string) string {
+	if s := strings.TrimSpace(nickname); s != "" {
+		return s
+	}
+	return username
 }

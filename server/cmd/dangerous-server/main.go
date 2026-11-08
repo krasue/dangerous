@@ -25,6 +25,7 @@ import (
 	"github.com/qclaw/dangerous/internal/limiter"
 	"github.com/qclaw/dangerous/internal/media"
 	"github.com/qclaw/dangerous/internal/normalize"
+	"github.com/qclaw/dangerous/internal/push"
 	"github.com/qclaw/dangerous/internal/realtime"
 	"github.com/qclaw/dangerous/internal/sensitive"
 	"github.com/qclaw/dangerous/internal/store"
@@ -185,6 +186,17 @@ func main() {
 	app.Sync = syncer
 	wsServer.SetEventHandler(syncer)
 
+	// v0.14.0：Web Push。VAPID 未配置（或配置不合法）时 dispatcher 保持
+	// Enabled()==false，前端不展示开关、后端不派发，其余功能完全不受影响。
+	var webPush *push.Dispatcher
+	if v, verr := push.NewVAPID(cfg.VAPIDPublicKey, cfg.VAPIDPrivateKey, cfg.VAPIDSubject); verr == nil {
+		webPush = push.NewDispatcher(db, hub, push.NewSender(v, slog.Default()), slog.Default())
+	} else {
+		// 只记录「未启用」这一事实，绝不打印任何密钥片段。
+		slog.Info("Web Push 未启用", "reason", verr)
+	}
+	app.Push = webPush
+
 	srv := &http.Server{
 		Addr:              cfg.Addr,
 		Handler:           httpapi.NewRouter(app),
@@ -207,6 +219,7 @@ func main() {
 			"version", cfg.Version,
 			"database", cfg.DatabaseEnabled(),
 			"message_kek", msgCipher != nil,
+			"web_push", webPush != nil && webPush.Enabled(),
 			"object_dir", objects.Root(),
 		)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -226,6 +239,10 @@ func main() {
 	// 再停清理器（避免它继续查库），然后 drain HTTP，最后由 defer 关闭连接池。
 	hub.Close()
 	cleaner.Stop()
+	// 先停推送派发器：它拿着 DB 连接，关库前必须等它把在途批次跑完。
+	if webPush != nil {
+		webPush.Close()
+	}
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if err := srv.Shutdown(shutdownCtx); err != nil {

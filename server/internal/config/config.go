@@ -69,6 +69,15 @@ type Config struct {
 	// 额外放行的 WS Origin（逗号分隔的 host 模式）。生产经 nginx 同源访问留空即可；
 	// Vite 开发代理会改写 Host，需显式放行 127.0.0.1:5173 之类的本地来源。
 	WsOriginPatterns []string
+
+	// ── v0.14.0 Web Push ────────────────────────────────
+	// VAPID 密钥对（base64url）。公钥会下发给浏览器，私钥只用于签 JWT：
+	// 私钥等同「可冒充本站向任何已订阅设备推送」，只存在于部署机环境变量。
+	// 任一为空则整个推送功能降级（不影响聊天、不影响 WS）。
+	VAPIDPublicKey  string
+	VAPIDPrivateKey string
+	// VAPID 的 sub 声明（mailto: 或 https:），推送服务出问题时联系谁。
+	VAPIDSubject string
 }
 
 // Load 从环境变量读取配置，缺省值适用于本机开发。
@@ -107,6 +116,10 @@ func Load() Config {
 		MomentImageTTLDays: envInt("DANGEROUS_MOMENT_IMAGE_TTL_DAYS", 365, 1, 3650),
 		SearchRatePerMin:   envInt("DANGEROUS_SEARCH_RATE_PER_MIN", 30, 1, 600),
 		WsOriginPatterns:   envList("DANGEROUS_WS_ORIGIN_PATTERNS"),
+
+		VAPIDPublicKey:  env("DANGEROUS_VAPID_PUBLIC_KEY", ""),
+		VAPIDPrivateKey: env("DANGEROUS_VAPID_PRIVATE_KEY", ""),
+		VAPIDSubject:    env("DANGEROUS_VAPID_SUBJECT", ""),
 	}
 }
 

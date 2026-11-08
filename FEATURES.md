@@ -1,7 +1,7 @@
 # 功能清单与完成状态
 
 > 需求出处：《危险 聊天软件设计方案与实施计划 v1.2》（§8 功能清单 F1–F18 + §13 增补 R15–R18 + 用户 v0.8.0 十四项新增需求）
-> 完成状态以代码版本为准，当前 **v0.13.0**。更新本文件请同步改版本号。
+> 完成状态以代码版本为准，当前 **v0.14.0**。更新本文件请同步改版本号。
 
 ---
 
@@ -78,6 +78,7 @@
 | 新增 | 群公告 | 迁移 `0015` 加 `announcement`（≤500 字）+ 更新时间；命中敏感词直接拒（不替换）；聊天页顶部单行公告条、点击展开全文；从群详情进聊天时用参数兜底，省一次全量成员请求 | v0.13.0 |
 | 新增 | 群管理员 | `POST /rooms/{id}/members/{account_id}/role`，仅群主可设 / 取消；SQL 带 `role <> 'owner'`（改群主必须走转让）；群名 / 说明 / 公告的编辑权同时放宽到群管理员；前端长按成员操作。**此前 `role='admin'` 在 CHECK 里但没有任何赋值路径，属半成品** | v0.13.0 |
 | 新增 | 忘记密码（管理员重置） | 本站无邮件 / 短信通道，自助找回做不了。`POST /admin/users/{id}/reset-password`：12 位一次性口令（去混淆字符集）→ 写 hash → 置 `must_change_password` → 删该账号全部 session → 写审计；口令只在响应里出现一次；允许重置自己（返回 `self`，前端随即登出）；登录页加「忘记密码？」说明 | v0.13.0 |
+| 新增 | **Web Push（浏览器推送）** | 迁移 `0017` 新表 `push_subscriptions`；`internal/push` 用标准库实现 RFC 8292（VAPID ES256 JWT）+ RFC 8291（ECDH/HKDF/AES-128-GCM `aes128gcm`）+ RFC 8030，**单测逐字节比对 RFC 官方测试向量**；`public/sw.js` 只做通知、故意不写 `fetch` handler；派发器三道过滤（跳过发送者 / 免打扰会话 / 正连着 WS 的设备）、404·410 立刻删订阅；`GET /push/config`、`POST /push/subscribe`、`POST /push/unsubscribe`、`POST /push/test`；设置页「消息通知」开关 + 测试通知 + 按状态区分文案；通知点击深链到会话（SW `postMessage` 或 `?push_conv=`）；`cmd/dangerous-vapid` 生成密钥；未配 VAPID 时整体降级 | v0.14.0 |
 
 ---
 

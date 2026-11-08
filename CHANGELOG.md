@@ -2,6 +2,61 @@
 
 > 格式：每个发布版本一节，倒序。版本号真源在 `VERSION`；打 tag 前必须先更新本文件。
 
+## v0.15.0 — 2026-11-08
+
+**性质：新增安卓客户端骨架。服务端行为零变化。**
+
+### 变更
+
+新增 `android/` 模块 —— 原生 Kotlin 客户端骨架，与既有 Web 端共用同一套后端。
+本次不含业务界面，只把「环境 → 构建 → 安装 → 运行 → 连通后端」整条链路打通并验证。
+
+### 后端零改动
+
+已通读 `dangerous-src` 源码确认以下五点，故原生客户端无需后端任何改动：
+
+| 事实 | 依据 |
+|---|---|
+| 前端零密码学代码 | `web/src/` grep `Seal\|Open\|encrypt\|crypto` 零命中；发消息传明文，服务端加密落库 |
+| 服务端可解密 | `crypto/message.go`：「服务端可解密…本版本不提供 E2EE 承诺」 |
+| WS 不校验 Origin | `ws/server.go` + `httpapi/ws.go` grep `Origin` 零命中 |
+| WS 用一次性 ticket | `ws/ticket.go`：30s TTL、单次消费 |
+| 后端无 CORS 中间件 | `app.go` 的 `NewRouter` 只有 `http.NewServeMux()` |
+
+### 已验证（实测，非推断）
+
+- Debug APK 8.3MB；Release APK 1.7MB（混淆 + 资源压缩，缩减 80%）
+- 签名流程实测通过（`apksigner verify` 输出证书）
+- 装入模拟器（AVD `probe35` / Android 15）运行，零崩溃
+- 真实连通公网后端：`/api/healthz` → `{"status":"ok","version":"v0.14.1","database":"up"}`
+- 登录错误链路正确：界面显示后端原文「用户名或密码错误」
+- token 存 Keystore 加密存储，无明文落盘
+
+### 工具链
+
+- AGP **9.0.0** + Gradle **9.8.2**（wrapper 指向腾讯云镜像；官方地址 302 跳 GitHub 不通）
+- minSdk 24 / targetSdk 35 / compileSdk 35
+- 图标复用 `web/public/icons`，各密度生成 + 自适应图标
+
+### 踩坑（详见 `android/README.md`）
+
+1. Gradle 9.8.2 与 AGP 8.x 不兼容 → 必须 AGP 9.x
+2. AGP 9 自带 Kotlin 扩展 → 勿再 apply Kotlin 插件
+3. AGP 9 移除 `android.kotlinOptions` → 改用顶层 `kotlin { compilerOptions }`
+4. `kotlinx.serialization` 的 `jsonObject`/`jsonPrimitive` 需显式 import
+5. `RepositoriesMode.FAIL_ON_PROJECT_REPOS` 与全局 `init.gradle` 冲突
+6. `storeFile` 相对路径基准是根项目，不是 app 模块（否则 release 静默产出 unsigned）
+7. 健康检查在 `/api/healthz`，不在 `/api/v1` 下
+8. `android:autocompleteHints` 是 API 26+ 属性，minSdk 24 下不可用
+9. `local.properties` 必须有（`ANDROID_HOME` 只在 `.zshrc`，非交互 shell 读不到）
+10. macOS 无 `setsid`
+
+### 待决
+
+- 安卓端路线：原生重写 / Capacitor 套壳 / 混合（详见方案评估文档）
+- 是否引入 FCM：套壳下 Web Push 在 Android WebView 不可用
+- 正式发布签名密钥（本次用临时密钥验证流程，已删除）
+
 ## v0.14.1 — 2026-11-08
 
 **性质：修「第一次点开启推送必然失败」。**

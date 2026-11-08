@@ -6,6 +6,7 @@ import android.app.DownloadManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Color
 import android.net.Uri
 import android.net.http.SslError
 import android.os.Build
@@ -29,6 +30,10 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import com.dangerous.app.data.TokenStore
 import com.dangerous.app.net.ApiClient
 import java.io.File
@@ -86,6 +91,7 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
+        setupStatusBarInsets()
         ApiClient.configure(this)
 
         if (!Prefs.hasServer(this)) {
@@ -142,6 +148,40 @@ class MainActivity : AppCompatActivity() {
             url = "$url/?push_conv=${Uri.encode(conv)}"
         }
         webView.loadUrl(url)
+    }
+
+    /**
+     * v0.17.0：Android 15（targetSdk 35）强制 edge-to-edge，WebView 会画进状态栏，
+     * 网页顶栏和信号/电池挤在同一行。这里在原生层按 systemBars 的 top inset
+     * 给根布局加 padding，让网页视口整体下移；padding 区域由根布局背景填充，
+     * 视觉上就是微信那种「状态栏与顶栏同一块底色」。
+     * 网页侧 --safe-top 在安卓被注入脚本强制为 0，避免两套偏移叠加。
+     */
+    private fun setupStatusBarInsets() {
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        val root = findViewById<View>(R.id.root)
+        ViewCompat.setOnApplyWindowInsetsListener(root) { v, insets ->
+            val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
+            if (v.paddingTop != bars.top) {
+                v.setPadding(v.paddingLeft, bars.top, v.paddingRight, v.paddingBottom)
+            }
+            insets
+        }
+        applyThemeToSystemBars(systemPrefersDark())
+    }
+
+    /** 网页还没加载时的初始主题；页面加载后由 DangerousNative.setTheme 覆盖。 */
+    private fun systemPrefersDark(): Boolean {
+        val mask = android.content.res.Configuration.UI_MODE_NIGHT_MASK
+        return (resources.configuration.uiMode and mask) ==
+            android.content.res.Configuration.UI_MODE_NIGHT_YES
+    }
+
+    /** 状态栏底色与网页顶栏同色，图标明暗随深浅翻转。 */
+    fun applyThemeToSystemBars(dark: Boolean) {
+        val root = findViewById<View>(R.id.root)
+        root.setBackgroundColor(if (dark) Color.parseColor("#191919") else Color.parseColor("#EDEDED"))
+        WindowInsetsControllerCompat(window, window.decorView).isAppearanceLightStatusBars = !dark
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -281,7 +321,7 @@ class MainActivity : AppCompatActivity() {
             (function(){
               try {
                 var st=document.createElement('style');
-                st.textContent='*{-webkit-touch-callout:none;-webkit-user-select:none;user-select:none}input,textarea{-webkit-user-select:text;user-select:text}';
+                st.textContent='*{-webkit-touch-callout:none;-webkit-user-select:none;user-select:none}input,textarea{-webkit-user-select:text;user-select:text}:root{--safe-top:0px!important}';
                 document.head.appendChild(st);
               } catch(e){}
               try {
@@ -330,6 +370,12 @@ class MainActivity : AppCompatActivity() {
                       return origClear.apply(this, arguments);
                     };
                   }
+                }
+              } catch(e){}
+              try {
+                var t=document.documentElement.getAttribute('data-theme');
+                if (t && window.DangerousNative && window.DangerousNative.setTheme) {
+                  window.DangerousNative.setTheme(t);
                 }
               } catch(e){}
             })();

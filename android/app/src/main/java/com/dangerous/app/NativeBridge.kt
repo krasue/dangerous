@@ -41,6 +41,15 @@ class NativeBridge(private val activity: MainActivity) {
         }
     }
 
+    /**
+     * v0.17.0：网页主题（浅/深）变化时同步原生状态栏底色与图标明暗。
+     * 只认 "dark" 为深色，其余一律按浅色处理，避免 JS 侧传脏值。
+     */
+    @JavascriptInterface
+    fun setTheme(theme: String) {
+        activity.runOnUiThread { activity.applyThemeToSystemBars(theme == "dark") }
+    }
+
     /** WebView 不支持 blob: + a.download，导出文件改走这里。 */
     @JavascriptInterface
     fun saveFile(base64: String, filename: String) {

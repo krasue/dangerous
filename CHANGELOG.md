@@ -2,6 +2,44 @@
 
 > 格式：每个发布版本一节，倒序。版本号真源在 `VERSION`；打 tag 前必须先更新本文件。
 
+## v0.17.0 — 2026-11-08
+
+**性质：对照微信 iOS 的界面改版 + 安卓 WebView 状态栏重叠修复。服务端业务代码仍为零改动。**
+
+用户提供三张微信 iOS 截图（会话列表 / 通讯录 / 发现，日文界面），要求「最上面有微信、联络、发现这样的标题」，结合图片把界面改得更好看。本版按截图的视觉规律重做四个一级 Tab 的统一语言，并顺手修掉真机截图里暴露的状态栏压顶问题。
+
+### 界面（微信式统一语言）
+
+- **四个 Tab 统一顶栏**：标题绝对居中（此前「我」页没有顶栏，切 Tab 时整页会跳一下），右侧统一「搜索 + 圆圈加号」双图标。搜索直接进 `search_user`，「+」下拉每项都指向真实页面（发起群聊 / 添加朋友 / 新的朋友），不摆死按钮。
+- **底部 Tab 图标重画**：未选中统一 1.7 笔画线性灰图标，选中实心绿；去掉此前「实心气泡 / 实心书 / 线性圆 / 实心人」的混搭。挖空圆点用 `style={{ fill: 'var(--nav-bg)' }}` 而不是 SVG `fill` 属性——presentation attribute 不吃 CSS 变量，写进去会被当无效值忽略，表现为绿气泡里冒出三个黑点。
+- **发现页**：从「四周留圆的小卡片 + 统一灰图标」改成白色通栏分组 + 组间灰底空隙 + 彩色线性图标（朋友圈绿 / 聊天群蓝 / 群邀请橙）；「群邀请」拆成独立入口，去掉「聊天群」上重复的待处理 badge。
+- **通讯录**：顶部两个功能入口从 48px 绿方块改成彩色圆角方块（新的朋友橙 / 群邀请绿），文案「聊天群邀请」简化为「群邀请」。
+- **会话列表**：群聊预览带发送者昵称（`昵称：正文`，微信同款），私聊不加前缀；撤回文案统一「撤回了一条消息」，不再有 `[已撤回]` 与「撤回了一条消息」两种说法。
+- 「我」页已是 `.me-menu` 通栏分组 + 彩色图标块，视觉与另三个 Tab 一致，本版不动。
+
+### 安卓状态栏重叠（真机暴露，纯 CSS 修不了）
+
+- **根因**：`targetSdk 35` / Android 15 强制 edge-to-edge，配合 `viewport-fit=cover`，WebView 内容画进状态栏区域，信号/电池/时间和网页标题挤在同一行。Android WebView 的 `env(safe-area-inset-top)` 恒为 0，纯 CSS 的 `--safe-top` 兜不住。
+- **原生修复**：`WindowCompat.setDecorFitsSystemWindows(window, false)` + `ViewCompat.setOnApplyWindowInsetsListener` 按 `systemBars().top` 给根布局加 `paddingTop`，网页视口整体下移；padding 区域由根布局背景填充，视觉上就是微信「状态栏与顶栏同一块底色」。`SetupActivity` 同样处理，避免设置页标题被压。
+- **深浅主题同步**：新增 `DangerousNative.setTheme()`，前端 `theme.ts` 的 `applyTheme()` 通过 `nativeSetTheme()` 主动推送；`injectFallbacks()` 另读一次 `<html data-theme>` 兜底（旧 dist 也能同步）。原生据此把状态栏底色设为 `#EDEDED` / `#191919` 并翻转图标明暗。
+- **防双偏移**：安卓容器注入 `:root{--safe-top:0px!important}`，状态栏偏移只由原生 padding 决定；iOS PWA 仍走 `env()`，两条路径互补。
+- R8 的 `-keepclassmembers ... @JavascriptInterface public *` 通配规则自动覆盖新方法，无需再加 keep。
+
+### 验收
+
+- `npm run build`：`tsc --noEmit` + `vite build`（es2017 / chrome61）通过，132 模块。
+- `go test -count=1 ./...`：12 个包全绿（服务端零改动，兼容测试不回归）。
+- `./gradlew assembleRelease`：`BUILD SUCCESSFUL`，Kotlin 编译、R8、v2 签名全过。
+- 真机（签名 release 包）截图核对四个 Tab 顶栏与状态栏分离、深浅主题下状态栏图标对比度。
+
+### 边界
+
+- 服务端 Go 代码、数据库迁移、环境变量、nginx 模板均未改动；本版前端 dist 必须单独部署到 Pi，`make-release.sh` 不处理 `web/dist`。
+- 安卓推送仍是 P1 尽力可达（前台服务 + 原生 WS），后台限制与国产 ROM 省电策略不变；消息本身不丢，服务端 `message_deliveries` + 上线 sync 补推。
+- 状态栏底色依赖网页主题同步；若用户在网页里强制切到与系统相反的深浅，App 会在 `applyTheme` 时同步，冷启动首帧短暂用系统主题，属可接受的渐进增强。
+
+---
+
 ## v0.16.2 — 2026-11-08
 
 **性质：补齐正式发布签名能力，产出可对外分发的签名 APK。服务端业务代码仍为零改动。**

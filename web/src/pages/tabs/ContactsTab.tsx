@@ -39,14 +39,16 @@ export default function ContactsTab({ refreshTick = 0 }: ContactsTabProps) {
         <span>搜索</span>
       </div>
 
+      {/* v0.17.0：微信通讯录顶部的彩色圆角方块入口（此前是两个 48px 绿方块）。 */}
       <div className="list">
         <button type="button" className="cell" onClick={() => nav.push('friend_requests')}>
-          <div className="avatar add-friend" aria-hidden="true">
-            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round">
-              <circle cx="10" cy="8" r="3.5" />
-              <path d="M3.5 20c0-3.3 2.7-5.3 6.5-5.3s6.5 2 6.5 5.3M18 8v5M15.5 10.5h5" />
+          <span className="entry-icon" data-tone="orange" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+              <circle cx="9.5" cy="8" r="3.4" />
+              <path d="M3.4 19.6c0-3.2 2.7-5.1 6.1-5.1s6.1 1.9 6.1 5.1" />
+              <path d="M18.6 6.6v5.2M16 9.2h5.2" />
             </svg>
-          </div>
+          </span>
           <div className="body">
             <div className="row1">
               <span className="name">新的朋友</span>
@@ -58,15 +60,16 @@ export default function ContactsTab({ refreshTick = 0 }: ContactsTabProps) {
         </button>
 
         <button type="button" className="cell" onClick={() => nav.push('room_invitations')}>
-          <div className="avatar room-avatar" aria-hidden="true">
-            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
-              <path d="M4 11l8-7 8 7" />
-              <path d="M6 9.5V20h12V9.5" />
+          <span className="entry-icon" data-tone="green" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
+              <circle cx="8.8" cy="8.2" r="3" />
+              <path d="M2.9 19c0-3.1 2.6-4.9 5.9-4.9s5.9 1.8 5.9 4.9" />
+              <path d="M16.6 6a2.9 2.9 0 0 1 0 5.5M17.6 14.2c2.1.5 3.5 2 3.5 4.6" />
             </svg>
-          </div>
+          </span>
           <div className="body">
             <div className="row1">
-              <span className="name">聊天群邀请</span>
+              <span className="name">群邀请</span>
               {rt.pendingRoomInvites > 0 && (
                 <span className="badge">{rt.pendingRoomInvites > 99 ? '99+' : String(rt.pendingRoomInvites)}</span>
               )}

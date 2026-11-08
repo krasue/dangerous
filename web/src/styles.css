@@ -42,6 +42,11 @@
   --nav-h: 56px;
   --side-w: 68px;
   --radius: 8px;
+
+  /* v0.17.0：刘海 / 状态栏安全区。iOS PWA 由 env() 给出真实值；
+     安卓 WebView 恒为 0，改由原生层按 WindowInsets 给 WebView 加 padding，
+     两条路径互补，不会重复偏移。 */
+  --safe-top: env(safe-area-inset-top, 0px);
 }
 
 /* 深色主题令牌。
@@ -171,7 +176,14 @@ input:focus-visible, select:focus-visible {
 .switch a { color: var(--link); text-decoration: none; }
 
 /* ── 主界面壳 ────────────────────────────────────────── */
-.app-shell { height: 100%; min-height: 0; display: flex; flex-direction: column; }
+/* v0.17.0：--safe-top 由原生层在安卓按状态栏高度注入（iOS PWA 走 env()）；
+   整壳下移，状态栏区域露出 --topbar-bg 同色，标题栏不再与信号/电池挤在一行。 */
+.app-shell {
+  height: 100%; min-height: 0;
+  display: flex; flex-direction: column;
+  padding-top: var(--safe-top);
+  background: var(--topbar-bg);
+}
 
 /* 电脑左侧竖条导航 */
 .side-nav {
@@ -207,24 +219,28 @@ input:focus-visible, select:focus-visible {
   position: relative;
   z-index: 20;
 }
+/* v0.17.0：标题居中（微信 iOS 同款）。absolute + translateX 而非 flex 均分，
+   这样右侧两个按钮个数变化也不会把标题推歪；pointer-events:none 避免挡住按钮。 */
 .topbar .title {
-  font-size: 17px; font-weight: 500;
+  position: absolute; left: 50%; transform: translateX(-50%);
+  font-size: 17px; font-weight: 600; white-space: nowrap;
+  pointer-events: none;
 }
-.topbar .top-actions { margin-left: auto; display: flex; gap: 4px; }
+.topbar .top-actions { margin-left: auto; display: flex; gap: 2px; z-index: 1; }
 .top-icon {
-  width: 36px; height: 36px;
+  width: 38px; height: 38px;
   display: grid; place-items: center;
-  color: var(--text); border-radius: 6px;
+  color: var(--text); border-radius: 50%;
 }
 .top-icon svg { display: block; }
 .top-icon:active { background: var(--panel-2); }
 
-/* 「+」下拉菜单 */
+/* 「+」下拉菜单：定位相对 .topbar（列表栏），不 portal 到 body。 */
 .dropdown {
-  position: absolute; top: calc(var(--topbar-h) - 6px); right: 8px;
-  min-width: 148px; padding: 6px 0;
-  background: var(--panel); border-radius: 8px;
-  box-shadow: 0 4px 24px rgba(0, 0, 0, 0.16);
+  position: absolute; top: calc(var(--topbar-h) - 4px); right: 8px;
+  min-width: 152px; padding: 6px 0;
+  background: var(--panel); border-radius: 10px;
+  box-shadow: 0 6px 28px rgba(0, 0, 0, 0.18);
   border: 1px solid var(--line);
   z-index: 40;
 }
@@ -383,6 +399,44 @@ input:focus-visible, select:focus-visible {
 .menu-row .label { flex: 1; }
 .menu-row .val { color: var(--text-3); font-size: 13px; }
 .menu-row .chev { color: var(--text-3); font-size: 16px; }
+
+/* ── v0.17.0 微信式通栏分组（发现页 / 我页） ────────────
+   微信的一级 Tab 是「白色通栏块 + 组间灰底空隙」，不是四周留圆的卡片。
+   之前 .menu 的圆角卡片只适合二级设置页，这里单独给一套 .wx-menu。 */
+.wx-menu {
+  background: var(--panel);
+  margin: 0 0 12px;
+  border-radius: 0;
+}
+.wx-menu .menu-row { min-height: 54px; padding: 0 16px; }
+.wx-menu .menu-row + .menu-row::before { left: 54px; }
+/* 每组前留一条灰底空隙，第一组也留，标题栏下沿不会紧贴白色块。 */
+.wx-menu:first-child { margin-top: 12px; }
+
+/* 彩色线性图标：微信发现页的图标各自有色，不是统一灰。 */
+.wx-icon {
+  width: 26px; height: 26px; flex: 0 0 26px;
+  display: grid; place-items: center;
+}
+.wx-icon svg { display: block; width: 24px; height: 24px; }
+.wx-icon[data-tone="green"] { color: #07c160; }
+.wx-icon[data-tone="blue"] { color: #3b8eea; }
+.wx-icon[data-tone="orange"] { color: #f0a13c; }
+.wx-icon[data-tone="purple"] { color: #8a7be0; }
+.wx-icon[data-tone="red"] { color: #f0625d; }
+
+/* 通讯录功能入口：彩色圆角方块 + 白色图标（微信同款）。 */
+.entry-icon {
+  width: 42px; height: 42px; flex: 0 0 42px;
+  border-radius: 9px;
+  display: grid; place-items: center;
+  color: #ffffff;
+}
+.entry-icon svg { display: block; width: 24px; height: 24px; }
+.entry-icon[data-tone="orange"] { background: #f5a623; }
+.entry-icon[data-tone="green"] { background: var(--green); }
+.entry-icon[data-tone="blue"] { background: var(--icon-blue); }
+.entry-icon[data-tone="purple"] { background: var(--icon-purple); }
 
 /* ── 我页头部（白底，微信 iOS 风） ────────────────────── */
 .me-head {

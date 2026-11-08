@@ -39,32 +39,81 @@ const TABS: { key: TabKey; label: string }[] = [
   { key: 'me', label: '我' },
 ];
 
-function TabIcon({ name }: { name: TabKey }) {
+// v0.17.0：对照微信 iOS —— 未选中是统一 1.7 笔画的线性灰图标，
+// 选中是实心绿图标（微信的强视觉锚点）。四个 Tab 用同一套语言，
+// 不再有此前「实心气泡 / 实心书 / 线性圆 / 实心人」的混搭。
+function TabIcon({ name, active }: { name: TabKey; active: boolean }) {
+  const line = {
+    width: 26,
+    height: 26,
+    viewBox: '0 0 24 24',
+    fill: 'none',
+    stroke: 'currentColor',
+    strokeWidth: 1.7,
+    strokeLinecap: 'round' as const,
+    strokeLinejoin: 'round' as const,
+    'aria-hidden': true as const,
+  };
+  const solid = {
+    width: 26,
+    height: 26,
+    viewBox: '0 0 24 24',
+    fill: 'currentColor',
+    'aria-hidden': true as const,
+  };
   switch (name) {
     case 'chats':
-      return (
-        <svg width="26" height="26" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+      return active ? (
+        <svg {...solid}>
           <path d="M12 2C6.5 2 2 6.1 2 11.2c0 2.7 1.3 5.1 3.4 6.8l-.5 2c-.2.8.7 1.4 1.4 1l2.3-1.2c1 .3 2 .4 3.1.4 5.5 0 10-4.1 10-9.2S17.5 2 12 2z" />
+          <circle cx="8.3" cy="11" r="1.15" style={{ fill: 'var(--nav-bg)' }} />
+          <circle cx="12" cy="11" r="1.15" style={{ fill: 'var(--nav-bg)' }} />
+          <circle cx="15.7" cy="11" r="1.15" style={{ fill: 'var(--nav-bg)' }} />
+        </svg>
+      ) : (
+        <svg {...line}>
+          <path d="M12 3C6.9 3 2.8 6.6 2.8 11.1c0 2.4 1.2 4.6 3.1 6.1l-.5 2.1c-.1.6.5 1 .9.7l2.4-1.4c1 .3 2.1.4 3.3.4 5.1 0 9.2-3.6 9.2-8s-4.1-8-9.2-8z" />
+          <circle cx="8.3" cy="11" r=".9" fill="currentColor" stroke="none" />
+          <circle cx="12" cy="11" r=".9" fill="currentColor" stroke="none" />
+          <circle cx="15.7" cy="11" r=".9" fill="currentColor" stroke="none" />
         </svg>
       );
     case 'contacts':
-      return (
-        <svg width="26" height="26" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-          <path d="M12 3.5c-2.6-1.3-5.3-1.3-8.3-.4-.8.2-1.7.7-1.7 1.6v14.5c0 .9.9 1.4 1.7 1.2 2.9-.8 5.5-.8 8.3.5 2.8-1.3 5.4-1.3 8.3-.5.8.2 1.7-.3 1.7-1.2V4.7c0-.9-.9-1.4-1.7-1.6-3-.9-5.7-.9-8.3.4zm0 2v14" />
+      return active ? (
+        <svg {...solid}>
+          <circle cx="11" cy="8" r="4" />
+          <path d="M3.4 20.5c0-4.1 3.4-6.5 7.6-6.5s7.6 2.4 7.6 6.5H3.4z" />
+          <path d="M19 6.4h4.2M21.1 4.3v4.2" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" />
+        </svg>
+      ) : (
+        <svg {...line}>
+          <circle cx="11" cy="8" r="3.6" />
+          <path d="M4 20c0-3.9 3.1-6.1 7-6.1s7 2.2 7 6.1" />
+          <path d="M19.2 6.4h3.8M21.1 4.5v3.8" />
         </svg>
       );
     case 'discover':
-      return (
-        <svg width="26" height="26" viewBox="0 0 24 24" aria-hidden="true">
-          <circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" strokeWidth="1.7" />
-          <path fill="currentColor" d="M15.8 8.2l-1.7 4.9-4.9 1.7 1.7-4.9 4.9-1.7z" />
+      return active ? (
+        <svg {...solid}>
+          <path d="M12 1.8a10.2 10.2 0 1 0 0 20.4 10.2 10.2 0 0 0 0-20.4zm4 6.2l-2.1 5.9-5.9 2.1 2.1-5.9 5.9-2.1z" fill="currentColor" />
+          <path d="M15.5 8.5l-1.9 5.1-5.1 1.9 1.9-5.1 5.1-1.9z" style={{ fill: 'var(--nav-bg)' }} />
+        </svg>
+      ) : (
+        <svg {...line}>
+          <circle cx="12" cy="12" r="9" />
+          <path d="M15.6 8.4l-1.8 4.9-4.9 1.8 1.8-4.9 4.9-1.8z" />
         </svg>
       );
     case 'me':
-      return (
-        <svg width="26" height="26" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+      return active ? (
+        <svg {...solid}>
+          <circle cx="12" cy="7.8" r="4.3" />
+          <path d="M3.9 20.8c0-4.5 3.6-7 8.1-7s8.1 2.5 8.1 7H3.9z" />
+        </svg>
+      ) : (
+        <svg {...line}>
           <circle cx="12" cy="8" r="4" />
-          <path d="M4 21c0-4.4 3.6-7 8-7s8 2.6 8 7H4z" />
+          <path d="M4.5 20.5c0-4.2 3.4-6.6 7.5-6.6s7.5 2.4 7.5 6.6" />
         </svg>
       );
   }
@@ -72,24 +121,25 @@ function TabIcon({ name }: { name: TabKey }) {
 
 function PlusIcon() {
   return (
-    <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" aria-hidden="true">
-      <path d="M12 5v14M5 12h14" />
+    <svg width="23" height="23" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" aria-hidden="true">
+      <circle cx="12" cy="12" r="9.2" />
+      <path d="M12 7.8v8.4M7.8 12h8.4" />
     </svg>
   );
 }
 
-function AddFriendIcon() {
+function SearchIcon() {
   return (
-    <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" aria-hidden="true">
-      <circle cx="10" cy="8" r="3.5" />
-      <path d="M3.5 20c0-3.3 2.7-5.3 6.5-5.3s6.5 2 6.5 5.3M18 8v5M15.5 10.5h5" />
+    <svg width="23" height="23" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" aria-hidden="true">
+      <circle cx="10.8" cy="10.8" r="6.6" />
+      <path d="M15.7 15.7L21 21" />
     </svg>
   );
 }
 
 function NavItem({ active, onClick, label, icon, badge }: { active: boolean; onClick: () => void; label: string; icon: ReactNode; badge?: number }) {
   return (
-    <button type="button" className={`nav-item ${active ? 'active' : ''}`} onClick={onClick}>
+    <button type="button" className={`nav-item ${active ? 'active' : ''}`} onClick={onClick} aria-current={active ? 'page' : undefined}>
       <span className="tab-icon">
         {icon}
         {badge != null && badge > 0 && (
@@ -233,31 +283,27 @@ function MainShell() {
     return () => navigator.serviceWorker.removeEventListener('message', onSwMessage);
   }, []);
 
-  // 「+」菜单：只保留真正不同的两件事。此前「发起群聊」和「建房」两个入口指向同一页面，
-  // 用户点哪个都一样，是纯粹的重复项（2026-11-07 用户反馈「建房要改成聊天群」）。
+  const shownToast = toast || rt.notice;
+
+  // v0.17.0：四个 Tab 顶栏统一「居中标题 + 搜索 + 加号」双图标（对照微信 iOS）。
+  // 搜索复用真实存在的 search_user 页，加号下拉里的每一项都对应真实页面，不摆死按钮。
   const plusMenu = [
     { label: '发起群聊', fn: () => pushSub('rooms') },
     { label: '添加朋友', fn: () => pushSub('search_user') },
+    { label: '新的朋友', fn: () => pushSub('friend_requests') },
   ];
 
-  const shownToast = toast || rt.notice;
-
   function topActions() {
-    if (tab === 'chats') {
-      return (
-        <button type="button" className="top-icon" aria-label="更多" onClick={() => setMenuOpen((v) => !v)}>
+    return (
+      <>
+        <button type="button" className="top-icon" aria-label="搜索" onClick={() => pushSub('search_user')}>
+          <SearchIcon />
+        </button>
+        <button type="button" className="top-icon" aria-label="更多" aria-expanded={menuOpen} onClick={() => setMenuOpen((v) => !v)}>
           <PlusIcon />
         </button>
-      );
-    }
-    if (tab === 'contacts') {
-      return (
-        <button type="button" className="top-icon" aria-label="新的朋友" onClick={() => pushSub('friend_requests')}>
-          <AddFriendIcon />
-        </button>
-      );
-    }
-    return null;
+      </>
+    );
   }
 
   const currentTabLabel = TABS.find((t) => t.key === tab)!.label;
@@ -273,33 +319,35 @@ function MainShell() {
   };
 
   // 列表区（顶部导航栏 + 可滚动内容）。手机单栏时它就是整页；宽屏时它落在左侧 .pane-list。
+  // v0.17.0：四个 Tab 统一顶栏（此前「我」页没有，切 Tab 时顶栏会跳一下）；
+  // 标题居中、右侧搜索 + 加号双图标。
+  // 下拉菜单仍留在 .topbar 内：它本来就不在 .ptr-body 里（不受 will-change 影响），
+  // 若 portal 到 body，宽屏下 right:8px 会跑到整屏最右、脱离 320px 列表栏。
   const listPane = (
     <>
-      {tab !== 'me' && (
-        <header className="topbar">
-          <span className="title">{currentTabLabel}</span>
-          <div className="top-actions">{topActions()}</div>
-          {menuOpen && tab === 'chats' && (
-            <>
-              <div className="mask" onClick={() => setMenuOpen(false)} />
-              <div className="dropdown">
-                {plusMenu.map((m) => (
-                  <button
-                    key={m.label}
-                    type="button"
-                    onClick={() => {
-                      setMenuOpen(false);
-                      m.fn();
-                    }}
-                  >
-                    {m.label}
-                  </button>
-                ))}
-              </div>
-            </>
-          )}
-        </header>
-      )}
+      <header className="topbar">
+        <span className="title">{currentTabLabel}</span>
+        <div className="top-actions">{topActions()}</div>
+        {menuOpen && (
+          <>
+            <div className="mask" onClick={() => setMenuOpen(false)} />
+            <div className="dropdown">
+              {plusMenu.map((m) => (
+                <button
+                  key={m.label}
+                  type="button"
+                  onClick={() => {
+                    setMenuOpen(false);
+                    m.fn();
+                  }}
+                >
+                  {m.label}
+                </button>
+              ))}
+            </div>
+          </>
+        )}
+      </header>
 
       <div className="content">
         <div className="content-inner">
@@ -331,7 +379,7 @@ function MainShell() {
         {(!current || wide) && (
           <aside className="side-nav">
             {TABS.map((t) => (
-              <NavItem key={t.key} active={tab === t.key} label={t.label} icon={<TabIcon name={t.key} />} badge={badgeFor(t.key)} onClick={() => switchTab(t.key)} />
+              <NavItem key={t.key} active={tab === t.key} label={t.label} icon={<TabIcon name={t.key} active={tab === t.key} />} badge={badgeFor(t.key)} onClick={() => switchTab(t.key)} />
             ))}
           </aside>
         )}
@@ -354,7 +402,7 @@ function MainShell() {
         {!current && !wide && (
           <nav className="tab-bar">
             {TABS.map((t) => (
-              <NavItem key={t.key} active={tab === t.key} label={t.label} icon={<TabIcon name={t.key} />} badge={badgeFor(t.key)} onClick={() => switchTab(t.key)} />
+              <NavItem key={t.key} active={tab === t.key} label={t.label} icon={<TabIcon name={t.key} active={tab === t.key} />} badge={badgeFor(t.key)} onClick={() => switchTab(t.key)} />
             ))}
           </nav>
         )}

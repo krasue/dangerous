@@ -29,8 +29,8 @@ android {
         applicationId = "com.dangerous.app"
         minSdk = 24
         targetSdk = 35
-        versionCode = 4
-        versionName = "0.16.2"
+        versionCode = 5
+        versionName = "0.17.0"
     }
 
     signingConfigs {

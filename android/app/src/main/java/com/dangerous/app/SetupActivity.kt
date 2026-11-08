@@ -7,6 +7,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.view.View
 import android.widget.Button
 import android.widget.EditText
 import android.widget.Switch
@@ -15,6 +16,10 @@ import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.lifecycleScope
 import com.dangerous.app.data.TokenStore
 import com.dangerous.app.net.ApiClient
@@ -49,6 +54,7 @@ class SetupActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_setup)
+        setupStatusBarInsets()
         ApiClient.configure(this)
 
         input = findViewById(R.id.server_input)
@@ -78,6 +84,20 @@ class SetupActivity : AppCompatActivity() {
         findViewById<Button>(R.id.btn_back).setOnClickListener { backToChat() }
         findViewById<TextView>(R.id.version_info).text =
             "客户端 ${BuildConfig.VERSION_NAME} · 当前 ${Prefs.baseUrl(this)}"
+    }
+
+    /** 设置页是原生白底页，同样要让出状态栏，否则标题会被信号/电池压住。 */
+    private fun setupStatusBarInsets() {
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        val root = findViewById<View>(R.id.root)
+        ViewCompat.setOnApplyWindowInsetsListener(root) { v, insets ->
+            val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
+            if (v.paddingTop != bars.top) {
+                v.setPadding(v.paddingLeft, bars.top, v.paddingRight, v.paddingBottom)
+            }
+            insets
+        }
+        WindowInsetsControllerCompat(window, window.decorView).isAppearanceLightStatusBars = true
     }
 
     private fun showCurrentStatus() {

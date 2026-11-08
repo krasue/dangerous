@@ -25,9 +25,15 @@ function previewOf(c: ConversationView): string {
   const m = c.last_message;
   if (!m) return '';
   // 撤回后服务端下发的 text 是空串，必须显式给一句提示，否则预览区一片空白。
-  if (m.recalled) return m.sender && c.conversation_type === 'room' ? '撤回了一条消息' : '[已撤回]';
-  if (m.kind === 'image') return '[图片]';
-  return m.text;
+  if (m.recalled) return '撤回了一条消息';
+  const body = m.kind === 'image' ? '[图片]' : m.text;
+  // v0.17.0：群聊预览带发送者昵称（微信同款），否则一屏群消息全是同样的正文，
+  // 分不清谁说的。私聊不加前缀。
+  if (c.conversation_type === 'room' && m.sender) {
+    const who = m.sender.nickname || m.sender.username;
+    return `${who}：${body}`;
+  }
+  return body;
 }
 
 function titleOf(c: ConversationView): string {

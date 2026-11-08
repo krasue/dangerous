@@ -14,6 +14,8 @@ declare global {
       clearToken?: () => void;
       openSettings?: () => void;
       saveFile?: (base64: string, filename: string) => void;
+      /** v0.17.0：同步当前网页主题，让原生状态栏底色与图标明暗跟着换。 */
+      setTheme?: (theme: string) => void;
     };
     /** 原生物理返回键会调用它；返回 true 表示网页已消费（弹掉一个二级页）。 */
     __dangerousBack?: () => boolean;
@@ -85,5 +87,19 @@ export function nativeSaveBlob(blob: Blob, filename: string): boolean {
     return true;
   } catch {
     return false;
+  }
+}
+
+/**
+ * v0.17.0：把当前生效主题同步给安卓容器，让它调整状态栏底色与图标明暗。
+ * 普通浏览器无此对象，是空操作；旧版 App 没有该方法时同样静默跳过。
+ */
+export function nativeSetTheme(theme: 'light' | 'dark'): void {
+  const n = typeof window !== 'undefined' ? window.DangerousNative : undefined;
+  if (!n || !n.setTheme) return;
+  try {
+    n.setTheme(theme);
+  } catch {
+    // 桥接失败不能阻断网页换肤。
   }
 }

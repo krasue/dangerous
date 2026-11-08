@@ -2,6 +2,7 @@
 // 默认 auto → 跟随系统 prefers-color-scheme；light / dark 为强制值。
 // 偏好只存本机，不上传服务端，也不涉及任何凭据。
 import type { ThemePreference } from './types';
+import { nativeSetTheme } from './native';
 
 const THEME_KEY = 'dangerous.theme';
 
@@ -39,6 +40,8 @@ export function applyTheme(preference: ThemePreference): void {
   const root = document.documentElement;
   root.setAttribute('data-theme', theme);
   root.style.colorScheme = theme;
+  // v0.17.0：安卓容器据此同步状态栏底色与图标明暗（普通浏览器是空操作）。
+  nativeSetTheme(theme);
 }
 
 /** 保存偏好并立即生效。 */

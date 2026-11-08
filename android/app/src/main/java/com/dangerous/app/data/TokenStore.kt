@@ -62,4 +62,14 @@ object TokenStore {
         prefs.edit().putString(KEY_DEVICE_KEY, key).apply()
         return key
     }
+
+    /**
+     * 原生 WS 专用 device key（v0.16.0）。
+     *
+     * 必须与网页 localStorage 里的 dangerous.device_key 不同：hub 是「一个
+     * device_key 一条连接」语义，两者相同会互相顶掉，表现为「消息要刷新才出来」
+     * （同 v0.12.2 devices_key_uq 那类坑）。前缀符合服务端正则
+     * ^[A-Za-z0-9._-]{1,128}$。
+     */
+    fun nativeDeviceKey(): String = "native-" + deviceKey()
 }

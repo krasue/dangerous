@@ -2,6 +2,7 @@
 // 所有外部数据由调用方走 React 文本渲染，天然防 XSS；密码不落 localStorage。
 
 import { newId } from './uuid';
+import { nativeSetToken } from './native';
 
 interface ApiErrorBody {
   error?: { code?: string; message?: string };
@@ -28,6 +29,9 @@ export function setToken(t: string | null): void {
   } else {
     localStorage.removeItem(TOKEN_KEY);
   }
+  // v0.16.0：安卓容器里同步给原生层（Keystore 存储 + 启停推送服务）。
+  // 普通浏览器无此对象，是空操作。
+  nativeSetToken(t);
 }
 
 export async function api<T>(path: string, opts: RequestInit = {}): Promise<T> {

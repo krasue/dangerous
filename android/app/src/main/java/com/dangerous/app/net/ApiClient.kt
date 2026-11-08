@@ -1,5 +1,7 @@
 package com.dangerous.app.net
 
+import android.content.Context
+import com.dangerous.app.Prefs
 import com.dangerous.app.data.TokenStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -12,6 +14,9 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
 import java.util.concurrent.TimeUnit
 
 /**
@@ -28,13 +33,18 @@ import java.util.concurrent.TimeUnit
  */
 object ApiClient {
 
-    /** 服务端基址。默认指向公网入口；调试期可在 BuildConfig 里改。 */
-    var baseUrl: String = "https://<N0_PUBLIC_HOST>"
+    /** 服务端基址：由用户在设置页填写，未配置时用公网入口做占位提示。 */
+    var baseUrl: String = Prefs.DEFAULT_BASE_URL
+
+    /** 从本地偏好恢复基址。Activity / Service / Application 启动时各调一次。 */
+    fun configure(context: Context) {
+        val saved = Prefs.baseUrl(context)
+        if (saved.isNotBlank()) baseUrl = saved
+    }
 
     private val json = Json {
         ignoreUnknownKeys = true
         isLenient = true
-        explicitNulls = false
     }
 
     private val http: OkHttpClient by lazy {
@@ -118,7 +128,14 @@ object ApiClient {
                 if (!resp.isSuccessful) {
                     throw ApiException("http_error", "HTTP ${resp.code}")
                 }
-                if (text.isBlank()) json.parseToJsonElement("{}") else json.parseToJsonElement(text)
-            }
+            if (text.isBlank()) json.parseToJsonElement("{}") else json.parseToJsonElement(text)
         }
+    }
+
+    /**
+     * 供 PushService 复用同一个 OkHttpClient（含 20s pingInterval），
+     * 保证原生 WS 与网页 WS 心跳节奏一致，不被服务端 watchdog 判掉线。
+     */
+    fun newWebSocket(request: Request, listener: WebSocketListener): WebSocket =
+        http.newWebSocket(request, listener)
 }

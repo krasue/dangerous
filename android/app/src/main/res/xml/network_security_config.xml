@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  用户自填服务器地址：既可能是公网 HTTPS，也可能是局域网 http://IP:port，
+  还可能是自签证书的 HTTPS。所以：
+    1. cleartextTrafficPermitted=true —— 允许明文 HTTP（Android 9+ 默认禁止）
+    2. 显式信任用户 CA —— Android 7+ 默认不信任用户安装的证书
+
+  安全边界：明文只在用户主动填写的地址上使用；公网主用 cpolar HTTPS。
+  地址录入处会做 scheme / host 校验，页面 WebViewClient 会拒绝非配置 origin 的导航。
+-->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system" />
+            <certificates src="user" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>

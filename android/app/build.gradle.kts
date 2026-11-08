@@ -29,8 +29,8 @@ android {
         applicationId = "com.dangerous.app"
         minSdk = 24
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = 2
+        versionName = "0.16.0"
     }
 
     signingConfigs {
@@ -78,6 +78,9 @@ android {
 
     buildFeatures {
         viewBinding = true
+        // v0.16.0：设置页与 WebView UA 需要读 BuildConfig.VERSION_NAME。
+        // AGP 8+ 默认不再生成 BuildConfig，必须显式打开。
+        buildConfig = true
     }
 
     packaging {

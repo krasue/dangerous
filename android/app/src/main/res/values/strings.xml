@@ -1,4 +1,24 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">危险</string>
+
+    <string name="setup_title">危险 · 连接设置</string>
+    <string name="setup_subtitle">填写服务器地址，网页端全部功能会原样加载</string>
+    <string name="server_address_label">服务器地址</string>
+    <string name="server_address_hint"><N0_PUBLIC_HOST> 或 http://192.0.2.230:8080</string>
+    <string name="server_address_tip">请填 nginx 的入口（同时提供网页与 /api），不要填后端 8081 端口。支持域名、IP、端口与自签证书。</string>
+    <string name="check_and_save">检测并保存</string>
+
+    <string name="notification_section">消息通知</string>
+    <string name="push_switch_label">新消息通知（后台接收）</string>
+    <string name="push_hint">开启后由 App 常驻连接接收新消息。系统可能因为省电策略中断连接，届时消息不会丢，下次打开会全部补上，但提醒可能晚到。</string>
+    <string name="battery_settings">后台运行设置</string>
+    <string name="battery_tip">国产手机请把本应用加入「自启动 / 电池优化白名单 / 锁定后台」，否则锁屏后可能收不到提醒。</string>
+    <string name="back_to_chat">返回聊天</string>
+
+    <string name="retry">重试</string>
+    <string name="go_settings">修改服务器地址</string>
+
+    <string name="service_notification_title">危险 · 正在接收消息</string>
+    <string name="service_notification_body">保持连接以便接收新消息提醒</string>
 </resources>

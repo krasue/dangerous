@@ -1,9 +1,11 @@
 # 危险（Dangerous）安卓客户端
 
-原生 Android 客户端（Kotlin + ViewBinding），对接 `dangerous-src` 的 Go 后端。
+方案 A 安卓客户端：WebView 同源加载线上 Web 端 + 原生 WebSocket 前台服务推送。
+对接 `dangerous-src` 的 Go 后端，**服务端业务代码零改动**。
 
-> 当前状态：**环境与链路骨架已就绪**。能构建、能装、能跑，已实测连通公网后端。
-> 业务界面（聊天、朋友圈、通讯录等）尚未实现。
+> 当前状态：**v0.16.0 可构建、可安装**。首启填写服务器地址，网页端全部功能原样可用；
+> 原生设置页可开关消息通知、更换服务器、检查后台运行权限。
+> 评估、实施规格与验收清单见 `/Users/qclaw/workspace/其他文档/聊天软件项目/` 下两份 v0.16.0 文档。
 
 ---
 
@@ -133,7 +135,7 @@ appcompat 也没有对应属性。**⇒ 直接不用这个属性。**
 
 ### 接口形状
 
-- 基址：`https://<N0_PUBLIC_HOST>`（`ApiClient.baseUrl`）
+- 基址：由用户在设置页填写并持久化（`Prefs.baseUrl` → `ApiClient.configure()`），不再硬编码域名；未配置时占位提示值为 `https://<N0_PUBLIC_HOST>`
 - 业务接口：`{base}/api/v1{path}`，`Authorization: Bearer <token>`
 - 错误体：`{ "error": { "code": "...", "message": "..." } }`
 - 登录响应：`{ token, account: {...}, must_change_password }`
@@ -189,9 +191,31 @@ android/
 
 ---
 
-## 七、下一步
+## 七、路线决议（v0.16.0）
 
-1. **定路线**：原生重写 vs Capacitor 套壳 vs 混合（详见
-   `/Users/qclaw/workspace/其他文档/安卓开发环境检查 2026年11月08日 11时20分00秒/`）
-2. **FCM 决策**：套壳下 Web Push 失效，是否引入 FCM（需后端加约 200 行）
-3. **业务实现**：按 Web 端 `web/src/pages/` 的功能清单逐个移植
+路线已定：**方案 A（WebView 容器 + 原生 WS 通知）**，不再逐个移植业务界面。
+
+- 不引入 FCM（大陆不可达）；Android WebView 无 Push API，网页设置页的 Web Push 开关在容器里改为「由 App 管理」入口。
+- 推送由原生层独立 WS 承担，利用服务端「跳过在线 WS 设备」过滤，服务端 0 行代码改动。
+- 前端只做 3 处最小适配 + 1 个 `native.ts`；原生另有注入兜底，Pi 上旧 dist 也能用。
+- 已知限制：推送为「尽力可达」，不承诺锁屏数小时必达；消息由服务端上线补推兜底，不会丢。
+
+后续可选：实测漏提醒率后评估「伪订阅中继」（方案 C-2，服务端仍零代码改动，但需新增公网中继与厂商推送账号）。
+
+## 八、v0.16.0 新增文件
+
+```
+java/com/dangerous/app/
+├── Prefs.kt          服务器地址 / 通知开关 / 重启标志
+├── DangerousApp.kt   Application + 前台状态跟踪
+├── NativeBridge.kt   @JavascriptInterface 桥
+├── SetupActivity.kt  首启配置 + 通知开关 + 保活引导
+├── MainActivity.kt   WebView 宿主（文件选择 / 返回键 / 下载 / 注入兜底）
+├── PushService.kt    前台服务 + 原生 WS + 通知
+├── BootReceiver.kt   开机尽力拉活
+├── data/TokenStore.kt  + nativeDeviceKey()
+└── net/ApiClient.kt    + configure() / newWebSocket()
+res/xml/   network_security_config.xml（明文 HTTP + 用户 CA）、file_paths.xml
+res/drawable/ ic_stat_dangerous.xml（通知小图标）
+res/layout/ activity_main.xml（WebView）、activity_setup.xml（设置页）
+```

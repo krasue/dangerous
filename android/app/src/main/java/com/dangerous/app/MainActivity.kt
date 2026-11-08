@@ -1,112 +1,420 @@
 package com.dangerous.app
 
+import android.Manifest
+import android.annotation.SuppressLint
+import android.app.DownloadManager
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.net.http.SslError
+import android.os.Build
 import android.os.Bundle
+import android.provider.MediaStore
+import android.util.Base64
+import android.view.View
+import android.webkit.SslErrorHandler
+import android.webkit.ValueCallback
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
+import android.webkit.WebResourceRequest
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import android.widget.Button
-import android.widget.EditText
+import android.widget.ProgressBar
 import android.widget.TextView
 import android.widget.Toast
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
-import androidx.lifecycle.lifecycleScope
+import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import com.dangerous.app.data.TokenStore
 import com.dangerous.app.net.ApiClient
-import kotlinx.coroutines.launch
-import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.contentOrNull
-import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
+import java.io.File
+import java.io.FileOutputStream
 
 /**
- * 危险（Dangerous）安卓客户端 · 主界面（骨架验证用）。
+ * 方案 A 的容器：把线上 Web 端原样加载进 WebView 同源运行。
  *
- * 这一版只做三件事，但都是真打真连：
- *   1. 调 /api/v1/healthz 验证网络与服务可达
- *   2. 调 /api/v1/login 验证认证链路与错误处理
- *   3. 调 /api/v1/me 验证 Bearer 鉴权
- *
- * 目的是把「客户端 ↔ 后端」这条链路在骨架阶段就打通，
- * 免得界面写完了才发现协议对不上。
+ * 关键约定：
+ *  - 网页全是 /api/v1 相对路径、WS 由 location.host 派生，加载到哪个 origin
+ *    就请求哪个 origin，所以「填域名或 IP」天然成立，服务端零改动。
+ *  - DangerousNative 只注入到用户自己配置的 origin；外链一律交系统浏览器。
+ *  - 前端新增的桥是渐进增强：旧 dist 下靠三段注入脚本兜底（token / 返回键 / CSV）。
  */
 class MainActivity : AppCompatActivity() {
 
-    private companion object {
-        const val TAG = "DangerousApp"
+    companion object {
+        const val EXTRA_PUSH_CONV = "push_conv"
+        private const val TAG = "DangerousMain"
     }
 
-    private lateinit var statusView: TextView
-    private lateinit var usernameInput: EditText
-    private lateinit var passwordInput: EditText
+    private lateinit var webView: WebView
+    private lateinit var progress: ProgressBar
+    private lateinit var errorView: View
+    private lateinit var errorText: TextView
 
+    private var filePathCallback: ValueCallback<Array<Uri>>? = null
+    private var cameraUri: Uri? = null
+    private var lastBackAt = 0L
+
+    private val fileLauncher =
+        registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+            val cb = filePathCallback
+            filePathCallback = null
+            val uris: Array<Uri>? = if (result.resultCode == RESULT_OK) {
+                val parsed = try {
+                    WebChromeClient.FileChooserParams.parseResult(result.resultCode, result.data)
+                } catch (e: Exception) {
+                    null
+                }
+                when {
+                    !parsed.isNullOrEmpty() -> parsed
+                    cameraUri != null -> arrayOf(cameraUri!!)
+                    else -> null
+                }
+            } else {
+                null
+            }
+            // 取消 / 失败也必须回调，否则下一次点上传会毫无反应。
+            cb?.onReceiveValue(uris)
+            cameraUri = null
+        }
+
+    @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        TokenStore.init(this)
         setContentView(R.layout.activity_main)
+        ApiClient.configure(this)
 
-        statusView = findViewById(R.id.status)
-        usernameInput = findViewById(R.id.username)
-        passwordInput = findViewById(R.id.password)
-
-        findViewById<Button>(R.id.btn_health).setOnClickListener { checkHealth() }
-        findViewById<Button>(R.id.btn_login).setOnClickListener { login() }
-    }
-
-    private fun checkHealth() {
-        android.util.Log.i(TAG, "checkHealth 被点击，开始请求 ${ApiClient.baseUrl}/api/healthz")
-        statusView.text = "正在检查服务…"
-        lifecycleScope.launch {
-            // 🔴 健康检查不在 /api/v1 下 —— 后端注册的是 /healthz 与 /api/healthz
-            // 两个别名（见 httpapi/app.go）。/api/v1/healthz 会 404。
-            runCatching { ApiClient.getRoot("/api/healthz", auth = false) }
-                .onSuccess {
-                    android.util.Log.i(TAG, "健康检查成功：$it")
-                    statusView.text = "服务正常：$it"
-                }
-                .onFailure {
-                    android.util.Log.e(TAG, "健康检查失败：${it.message}", it)
-                    statusView.text = "连接失败：${it.message}"
-                }
-        }
-    }
-
-    private fun login() {
-        val username = usernameInput.text.toString().trim()
-        val password = passwordInput.text.toString()
-        if (username.isEmpty() || password.isEmpty()) {
-            statusView.text = "请填写用户名和密码"
+        if (!Prefs.hasServer(this)) {
+            startActivity(Intent(this, SetupActivity::class.java))
+            finish()
             return
         }
-        statusView.text = "正在登录…"
-        lifecycleScope.launch {
-            runCatching {
-                val body = buildJsonObject {
-                    put("username", JsonPrimitive(username))
-                    put("password", JsonPrimitive(password))
-                }
-                ApiClient.post("/login", body, auth = false)
-            }.onSuccess { resp ->
-                // 后端登录响应结构：{ token, account: {...}, must_change_password }
-                // （见 httpapi/auth.go 的 loginResponse）
-                val obj = resp.jsonObject
-                val token = obj["token"]?.jsonPrimitive?.contentOrNull
-                if (token.isNullOrBlank()) {
-                    statusView.text = "登录响应异常：$resp"
-                    return@onSuccess
-                }
-                TokenStore.saveToken(token)
 
-                // 🔴 首登强制改密：must_change_password 为 true 时必须跳改密页，
-                //    否则用户能进主界面但很多接口会被拒。
-                val mustChange = obj["must_change_password"]?.jsonPrimitive?.contentOrNull == "true"
-                statusView.text = if (mustChange) {
-                    "登录成功（首次登录需修改密码）"
-                } else {
-                    "登录成功，token 已存入 Keystore 加密存储"
+        webView = findViewById(R.id.webview)
+        progress = findViewById(R.id.progress)
+        errorView = findViewById(R.id.error_view)
+        errorText = findViewById(R.id.error_text)
+
+        findViewById<Button>(R.id.btn_retry).setOnClickListener {
+            errorView.visibility = View.GONE
+            webView.reload()
+        }
+        findViewById<Button>(R.id.btn_settings).setOnClickListener {
+            startActivity(Intent(this, SetupActivity::class.java))
+        }
+
+        setupWebView()
+        loadPage(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (::webView.isInitialized) loadPage(intent)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (!::webView.isInitialized) return
+        val base = Prefs.baseUrl(this)
+        val current = webView.url
+        if (current == null || !current.startsWith(base)) {
+            errorView.visibility = View.GONE
+            webView.loadUrl(base)
+        }
+        if (Prefs.needRestart(this) || Prefs.pushEnabled(this)) maybeStartPush()
+    }
+
+    private fun loadPage(source: Intent?) {
+        var url = Prefs.baseUrl(this)
+        val conv = source?.getStringExtra(EXTRA_PUSH_CONV)
+        if (!conv.isNullOrBlank()) {
+            // 复用网页 v0.14.0 已有的冷启动深链，前端零改动。
+            url = "$url/?push_conv=${Uri.encode(conv)}"
+        }
+        webView.loadUrl(url)
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun setupWebView() {
+        val s = webView.settings
+        s.javaScriptEnabled = true
+        s.domStorageEnabled = true
+        s.allowFileAccess = true
+        s.allowContentAccess = true
+        s.mediaPlaybackRequiresUserGesture = true
+        s.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+        s.cacheMode = WebSettings.LOAD_DEFAULT
+        s.setSupportMultipleWindows(false)
+        s.userAgentString = "${s.userAgentString} DangerousAndroid/${BuildConfig.VERSION_NAME}"
+
+        // 网页自己实现了下拉回弹与长按菜单，别让 WebView 的边缘发光与系统选择菜单来抢。
+        webView.overScrollMode = View.OVER_SCROLL_NEVER
+        webView.addJavascriptInterface(NativeBridge(this), "DangerousNative")
+
+        webView.webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+                val u = request.url
+                val base = Uri.parse(Prefs.baseUrl(this@MainActivity))
+                if (u.scheme == base.scheme && u.host == base.host && u.port == base.port) return false
+                try {
+                    startActivity(Intent(Intent.ACTION_VIEW, u))
+                } catch (ignored: Exception) {
                 }
-                Toast.makeText(this@MainActivity, "登录成功", Toast.LENGTH_SHORT).show()
-            }.onFailure { e ->
-                val msg = (e as? ApiClient.ApiException)?.message ?: e.message
-                statusView.text = "登录失败：$msg"
+                return true
+            }
+
+            override fun onPageFinished(view: WebView, url: String) {
+                progress.visibility = View.GONE
+                errorView.visibility = View.GONE
+                injectFallbacks()
+                syncTokenFromStorage()
+                maybeStartPush()
+            }
+
+            override fun onReceivedError(
+                view: WebView,
+                request: WebResourceRequest,
+                error: WebResourceError,
+            ) {
+                if (request.isForMainFrame) showError("页面加载失败：${error.description}")
+            }
+
+            override fun onReceivedSslError(
+                view: WebView,
+                handler: SslErrorHandler,
+                error: SslError,
+            ) {
+                // 不强行 proceed：自签证书应由 network_security_config 信任用户 CA，
+                // 直接放过等于接受中间人。
+                handler.cancel()
+                showError("证书不受信任。请把服务器根证书装进系统「用户凭据」，或改用可信 HTTPS / http://IP:端口。")
             }
         }
+
+        webView.webChromeClient = object : WebChromeClient() {
+            override fun onProgressChanged(view: WebView, newProgress: Int) {
+                progress.progress = newProgress
+                progress.visibility = if (newProgress >= 100) View.GONE else View.VISIBLE
+            }
+
+            override fun onShowFileChooser(
+                view: WebView,
+                callback: ValueCallback<Array<Uri>>,
+                params: FileChooserParams,
+            ): Boolean {
+                // WebView 默认会取消所有文件请求；不实现这个方法，
+                // 头像 / 聊天图 / 群头像 / 朋友圈九图 / 敏感词 CSV 共 6 处全是死的。
+                filePathCallback?.onReceiveValue(null)
+                filePathCallback = callback
+                cameraUri = null
+
+                val baseIntent = try {
+                    params.createIntent()
+                } catch (e: Exception) {
+                    callback.onReceiveValue(null)
+                    filePathCallback = null
+                    return false
+                }
+
+                val chooser = Intent(Intent.ACTION_CHOOSER)
+                chooser.putExtra(Intent.EXTRA_INTENT, baseIntent)
+                val accepts = params.acceptTypes?.joinToString(",").orEmpty()
+                if (params.isCaptureEnabled || accepts.contains("image")) {
+                    createCameraIntent()?.let {
+                        chooser.putExtra(Intent.EXTRA_INITIAL_INTENTS, arrayOf(it))
+                    }
+                }
+                chooser.putExtra(Intent.EXTRA_TITLE, "选择文件")
+
+                return try {
+                    fileLauncher.launch(chooser)
+                    true
+                } catch (e: Exception) {
+                    callback.onReceiveValue(null)
+                    filePathCallback = null
+                    false
+                }
+            }
+        }
+
+        webView.setDownloadListener { url, _, _, _, _ ->
+            // blob: + a.download 在 WebView 不触发下载，已在 injectFallbacks 里 hook；
+            // 这里只处理普通的 http(s) 下载。
+            if (url.startsWith("blob:")) return@setDownloadListener
+            try {
+                val req = DownloadManager.Request(Uri.parse(url))
+                req.setNotificationVisibility(
+                    DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED
+                )
+                val dm = getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
+                dm.enqueue(req)
+            } catch (ignored: Exception) {
+            }
+        }
+    }
+
+    /**
+     * 旧 dist 兜底（Pi 上尚未重新构建前端时也能工作）：
+     *  1. 注入 CSS 抑制系统长按选择，保住网页自己的长按菜单；
+     *  2. hook URL.createObjectURL，把 CSV Blob 转 base64 交给原生保存。
+     * 物理返回键的兜底（点 .sub-back）在 onBackPressed 里做。
+     */
+    private fun injectFallbacks() {
+        val js = """
+            (function(){
+              try {
+                var st=document.createElement('style');
+                st.textContent='*{-webkit-touch-callout:none;-webkit-user-select:none;user-select:none}input,textarea{-webkit-user-select:text;user-select:text}';
+                document.head.appendChild(st);
+              } catch(e){}
+              try {
+                if (!window.URL.__dangerousHooked) {
+                  var orig=URL.createObjectURL;
+                  URL.createObjectURL=function(blob){
+                    var u=orig.call(URL,blob);
+                    try {
+                      if (blob && blob.type && blob.type.indexOf('csv')>=0 &&
+                          window.DangerousNative && window.DangerousNative.saveFile) {
+                        var r=new FileReader();
+                        r.onload=function(){
+                          var v=r.result;
+                          if (typeof v==='string') {
+                            var i=v.indexOf(',');
+                            if (i>=0) window.DangerousNative.saveFile(v.slice(i+1),'sensitive-words.csv');
+                          }
+                        };
+                        r.readAsDataURL(blob);
+                      }
+                    } catch(e){}
+                    return u;
+                  };
+                  window.URL.__dangerousHooked=true;
+                }
+              } catch(e){}
+            })();
+        """.trimIndent()
+        webView.evaluateJavascript(js, null)
+    }
+
+    /** 旧 dist 没有 native.ts 时，直接从 localStorage 把 token 读出来。 */
+    private fun syncTokenFromStorage() {
+        val js = "(function(){try{return localStorage.getItem('dangerous.token')||''}catch(e){return ''}})()"
+        webView.evaluateJavascript(js) { value ->
+            val token = value?.trim()?.trim('"')?.takeIf { it.isNotBlank() }
+            val current = TokenStore.currentToken()
+            if (token != null) {
+                if (token != current) TokenStore.saveToken(token)
+                maybeStartPush()
+            } else if (!current.isNullOrBlank()) {
+                TokenStore.clearToken()
+                stopService(Intent(this, PushService::class.java))
+            }
+        }
+    }
+
+    /** JS Bridge 调过来：登录 / 登出后启停推送服务。 */
+    fun onNativeTokenChanged() {
+        if (Prefs.pushEnabled(this) && !TokenStore.currentToken().isNullOrBlank()) {
+            maybeStartPush()
+        } else {
+            stopService(Intent(this, PushService::class.java))
+        }
+    }
+
+    fun maybeStartPush() {
+        if (!Prefs.pushEnabled(this)) return
+        if (TokenStore.currentToken().isNullOrBlank()) return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) return
+        try {
+            // 只从前台 Activity 启动，避开 Android 12+ 的后台启动限制。
+            val service = Intent(this, PushService::class.java)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                startForegroundService(service)
+            } else {
+                startService(service)
+            }
+        } catch (ignored: Exception) {
+        }
+    }
+
+    private fun createCameraIntent(): Intent? {
+        return try {
+            val dir = File(cacheDir, "camera")
+            if (!dir.exists()) dir.mkdirs()
+            val file = File(dir, "photo_${System.currentTimeMillis()}.jpg")
+            val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
+            cameraUri = uri
+            val i = Intent(MediaStore.ACTION_IMAGE_CAPTURE)
+            i.putExtra(MediaStore.EXTRA_OUTPUT, uri)
+            i.addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+            val targets = packageManager.queryIntentActivities(i, PackageManager.MATCH_DEFAULT_ONLY)
+            for (t in targets) {
+                grantUriPermission(
+                    t.activityInfo.packageName,
+                    uri,
+                    Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
+                )
+            }
+            i
+        } catch (e: Exception) {
+            cameraUri = null
+            null
+        }
+    }
+
+    /** 原生保存导出文件（敏感词 CSV），落 cache 后用 FileProvider 分享出去。 */
+    fun saveBase64File(base64: String, filename: String) {
+        try {
+            val bytes = Base64.decode(base64, Base64.DEFAULT)
+            val dir = File(cacheDir, "exports")
+            if (!dir.exists()) dir.mkdirs()
+            val file = File(dir, filename)
+            FileOutputStream(file).use { it.write(bytes) }
+            val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
+            val send = Intent(Intent.ACTION_SEND).apply {
+                type = "text/csv"
+                putExtra(Intent.EXTRA_STREAM, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            startActivity(Intent.createChooser(send, "导出 $filename"))
+        } catch (e: Exception) {
+            Toast.makeText(this, "保存失败：${e.message}", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    @Deprecated("Use OnBackPressedDispatcher", level = DeprecationLevel.WARNING)
+    override fun onBackPressed() {
+        val js = "(function(){" +
+            "try{if(window.__dangerousBack&&window.__dangerousBack())return true;" +
+            "var b=document.querySelector('.sub-back');if(b){b.click();return true;}}" +
+            "catch(e){}return false;})()"
+        webView.evaluateJavascript(js) { value ->
+            if (value?.trim() == "true") return@evaluateJavascript
+            if (webView.canGoBack()) {
+                webView.goBack()
+            } else {
+                val now = System.currentTimeMillis()
+                if (now - lastBackAt < 2000) {
+                    finish()
+                } else {
+                    lastBackAt = now
+                    Toast.makeText(this, "再按一次退出", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+    }
+
+    private fun showError(message: String) {
+        errorText.text = message
+        errorView.visibility = View.VISIBLE
+        progress.visibility = View.GONE
     }
 }

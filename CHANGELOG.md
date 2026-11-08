@@ -2,6 +2,49 @@
 
 > 格式：每个发布版本一节，倒序。版本号真源在 `VERSION`；打 tag 前必须先更新本文件。
 
+## v0.16.0 — 2026-11-08
+
+**性质：方案 A 落地 —— 安卓客户端可连任意服务器、网页功能全覆盖、原生消息通知。服务端业务代码零改动。**
+
+### 变更
+
+- 新增 `web/src/native.ts`：Android 容器桥（token 同步、物理返回键、原生设置入口、导出文件）；普通浏览器下全为空操作。
+- 前端最小适配 3 处：`api.ts` 的 `setToken()` 同步 token；`MainLayout.tsx` 暴露 `window.__dangerousBack`；`SettingsPage.tsx` 在容器里把「新消息推送」改为「由 App 管理」入口。
+- 安卓骨架升级为完整容器：`Prefs`（地址 / 通知开关 / 重启标志）、`DangerousApp`（前台状态）、`NativeBridge`、`SetupActivity`（地址探测 + 通知开关 + 保活引导）、`MainActivity`（WebView 宿主）、`PushService`（原生 WS 前台服务 + 通知）、`BootReceiver`。
+- `ApiClient.baseUrl` 不再硬编码 cpolar 域名，改由用户填写并持久化；新增 `newWebSocket()` 供推送服务复用同一个 OkHttpClient。
+- `TokenStore.nativeDeviceKey()`：原生 WS 用独立于网页的 device_key，避免两条连接互顶（同 v0.12.2 那类坑）。
+- 新增 `network_security_config.xml`（明文 HTTP + 用户 CA）、`file_paths.xml`、`ic_stat_dangerous.xml`、两套布局与字符串；Manifest 补 FGS 类型、通知权限、FileProvider、开机接收器。
+
+### 服务端零改动（已核验）
+
+`server/` 一行未改，迁移仍为 `0001`–`0017`（下一个编号 0018），`server.env.example` / nginx 模板未动。全部复用现有 `/api/healthz`、`/api/v1/ws/ticket`、`/api/v1/ws`、`/api/v1/conversations`。推送利用 `push/dispatcher.go` 的「跳过正连着 WS 的设备」过滤——原生 WS 在线时服务端自动不发 Web Push，无需订阅、无需 VAPID。
+
+### 关键设计
+
+- **填域名或 IP**：WebView 同源加载用户填的地址；前端全是 `/api/v1` 相对路径、WS 由 `location.host` 派生；Bearer 不绑域名、服务端无 Cookie / CORS / Host 校验，WS 同源放行。地址必须指向 nginx 那一层（同时托管 dist + 反代 `/api/`），不能填后端 `:8081`。
+- **推送**：Android WebView 无 Push API、FCM 大陆不可达，故原生层再开一条独立 WS（不设 Origin，服务端放行），收到 `message` 帧发系统通知；**忽略 `sync_start/batch/end` 补推帧**，否则每次重连会把 30 天历史刷成一屏通知。前台抑制、免打扰过滤、按 `conversation_key` 做 tag 去重、点击复用 `/?push_conv=` 深链。
+- **Android 15**：`dataSync` 前台服务有约 6h/24h 上限，`onTimeout()` 正常停止（不触发 START_STICKY 重建循环），下次打开 App 从前台上下文恢复。
+- **旧 dist 兼容**：原生层注入三段兜底脚本（读 localStorage 取 token、点 `.sub-back` 弹栈、hook `URL.createObjectURL` 导出 CSV），Pi 上不更新前端也能完整工作。
+
+### 已验证
+
+- `web`：`tsc --noEmit` + `vite build` 通过（132 模块，JS 377KB / CSS 57KB）。
+- `android`：`./gradlew assembleDebug` **BUILD SUCCESSFUL**；清理了 deprecation / 参数名 / opt-in 警告。
+- 服务端代码 diff：`git diff v0.15.0..v0.16.0 -- server/` 为空。
+
+### 已知限制
+
+- 推送为 **P1 尽力可达**，不承诺锁屏数小时必达；消息由 `message_deliveries` + 上线 `sync` 补推 30 天兜底，**不会丢**。
+- 填局域网 IP 直连需服务器 nginx 放开 `0.0.0.0` 监听（部署配置，非代码），本迭代不做。
+- 网页版 Web Push 在大陆安卓底层走 FCM，疑似不通（v0.14 验收用的是 CDP 假推送服务），建议真机实测。
+- Release APK 未配正式签名密钥时为 unsigned。
+
+### 回滚
+
+`git checkout v0.15.0` 或 `releases/PREVIOUS` 快照；**服务端无需任何回滚动作**，不涉及数据库迁移回退。
+
+---
+
 ## v0.15.0 — 2026-11-08
 
 **性质：新增安卓客户端骨架。服务端行为零变化。**

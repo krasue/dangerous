@@ -179,6 +179,22 @@ function MainShell() {
   const current = stack.length > 0 ? stack[stack.length - 1] : null;
   const nav: SubNav = { push: pushSub, pop: popSub, current };
 
+  // v0.16.0：安卓物理返回键。把「弹掉一个二级页」暴露给原生容器；
+  // 普通浏览器不读这个属性，零影响；旧 dist 下原生会兜底点击 .sub-back。
+  useEffect(() => {
+    const handler = () => {
+      if (stack.length > 0) {
+        setStack((s) => s.slice(0, -1));
+        return true;
+      }
+      return false;
+    };
+    window.__dangerousBack = handler;
+    return () => {
+      if (window.__dangerousBack === handler) delete window.__dangerousBack;
+    };
+  }, [stack.length]);
+
   // v0.14.0：通知点击深链。两条路径都得接住：
   //   · 窗口已经开着  → Service Worker 用 postMessage 递 conv；
   //   · 冷启动（锁屏点通知）→ SW 用 ?push_conv=<json> 打开窗口。

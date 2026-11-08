@@ -17,6 +17,7 @@ import {
   syncSubscription,
 } from '../../push';
 import type { PushStatus } from '../../push';
+import { inAndroidApp, nativeOpenSettings } from '../../native';
 import { useSubNav } from '../SubPage';
 import SubPage from '../SubPage';
 
@@ -46,6 +47,8 @@ export default function SettingsPage({ onBack }: { onBack: () => void }) {
   const { account, logout } = useAuth();
   const navigate = useNavigate();
   const nav = useSubNav();
+  // v0.16.0：安卓容器里推送由原生前台服务承担，网页 Web Push 不可用。
+  const nativeApp = inAndroidApp();
   const [theme, setTheme] = useState<ThemePreference>(getThemePreference);
   const [loggingOut, setLoggingOut] = useState(false);
 
@@ -72,6 +75,10 @@ export default function SettingsPage({ onBack }: { onBack: () => void }) {
   useEffect(() => {
     let alive = true;
     (async () => {
+      if (nativeApp) {
+        if (alive) setPushState('unsupported');
+        return;
+      }
       if (!pushSupported()) {
         if (alive) setPushState('unsupported');
         return;
@@ -145,6 +152,9 @@ export default function SettingsPage({ onBack }: { onBack: () => void }) {
   }
 
   const pushHintDefault = (() => {
+    if (nativeApp) {
+      return '消息通知由 App 管理。点上方「新消息通知」可开关推送、更换服务器地址，或检查后台运行权限。';
+    }
     switch (pushState) {
       case 'unsupported':
         // iOS 只有 16.4+ 且「添加到主屏幕」后才支持网页推送，这个前提必须写明，
@@ -189,6 +199,12 @@ export default function SettingsPage({ onBack }: { onBack: () => void }) {
 
       <div className="menu-group-title">消息通知</div>
       <div className="menu">
+        {nativeApp ? (
+          <button type="button" className="menu-row" onClick={nativeOpenSettings}>
+            <span className="label">新消息通知</span>
+            <span className="val">由 App 管理 ›</span>
+          </button>
+        ) : (
         <button
           type="button"
           className="menu-row"
@@ -205,7 +221,8 @@ export default function SettingsPage({ onBack }: { onBack: () => void }) {
             {pushState === 'loading' ? '读取中…' : pushBusy ? '处理中…' : pushStateText(pushState)}
           </span>
         </button>
-        {pushState === 'on' && (
+        )}
+        {!nativeApp && pushState === 'on' && (
           <button type="button" className="menu-row" onClick={() => void onTestPush()} disabled={pushBusy}>
             <span className="label">发送测试通知</span>
             <span className="chev">›</span>

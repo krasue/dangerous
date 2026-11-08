@@ -10,16 +10,22 @@
  * 这个脚本绕开它：自己轮询服务端（HTTP 为权威数据源），一发现有未读就调用
  * LLM 生成回复并立刻发送。守护进程（watch）只负责秒级入队信号，不是必需品。
  *
- * LLM 后端（--llm）：
- *   minimax  默认。读 ~/.workbuddy/models.json 里 vendor=MiniMax 的条目，
- *            直连其 OpenAI 兼容端点。凭据运行时读取，不复制、不落盘、不打印。
- *   ollama   读 models.json 里指向 localhost:11434 的条目，走本地模型。
- *   cmd:<命令>  自定义：提示词进 stdin，回复出 stdout。
+ * LLM 后端与故障切换：
+ *   默认链 minimax → deepseek → ollama，全部从 ~/.workbuddy/models.json 读端点与凭据
+ *   （运行时读取，不复制、不落盘、不打印）。额度用尽 / 限流 / 5xx / 网络错误时，
+ *   该后端进入冷却期并自动切到下一个；冷却期满后下一条消息会重新回探主模型，
+ *   所以主模型额度恢复后会自动切回来，不是一次性永久切走。
+ *
+ *   --llm-chain minimax,deepseek,ollama  自定义顺序（可只写一个）
+ *   --llm <单个后端>                      单后端覆盖，等于只写一个的链
+ *   --cooldown 600                      额度类故障冷却秒数（默认 600）
+ *   --model <id>                        覆盖链里所有后端的模型 id（一般别用）
+ *   cmd:<命令>                          自定义后端：提示词进 stdin，回复出 stdout
  *
  * 用法：
  *   node auto-reply.mjs --profile sora
  *   node auto-reply.mjs --profile sora --once --dry-run
- *   node auto-reply.mjs --profile sora --llm ollama --model qwen3:30b-a3b
+ *   node auto-reply.mjs --profile sora --llm-chain minimax,deepseek
  *
  * 安全：不打印、不落盘聊天正文与 API Key；日志只写状态。
  */
@@ -31,7 +37,7 @@ import { spawn } from 'node:child_process';
 
 const HOME = os.homedir();
 const BASE_DIR = process.env.DANGEROUS_AI_HOME || path.join(HOME, '.config', 'dangerous-ai');
-const MODELS_FILE = path.join(HOME, '.workbuddy', 'models.json');
+const MODELS_FILE = process.env.DANGEROUS_AI_MODELS_FILE || path.join(HOME, '.workbuddy', 'models.json');
 
 function arg(name, dflt) {
   const i = process.argv.indexOf('--' + name);
@@ -51,11 +57,15 @@ const POLL = Math.max(Number(arg('poll', 2)) || 2, 1);
 const ONCE = !!arg('once', false);
 const DRY = !!arg('dry-run', false);
 const MAX_CONV = Math.max(Number(arg('max', 3)) || 3, 1);
-const LLM_MODE = String(arg('llm', 'minimax'));
+const DEFAULT_CHAIN = 'minimax,deepseek,ollama';
+const CHAIN_STR = String(arg('llm-chain', '') || arg('llm', '') || DEFAULT_CHAIN);
+const CHAIN_NAMES = CHAIN_STR.split(',').map((s) => s.trim()).filter(Boolean);
 const LLM_MODEL_OVERRIDE = String(arg('model', '') || '');
-const LLM_CMD = LLM_MODE.startsWith('cmd:') ? LLM_MODE.slice(4) : '';
 const CWD = String(arg('cwd', process.env.DANGEROUS_AI_CWD || process.cwd()));
 const MAX_TOKENS = Math.max(Number(arg('max-tokens', 1200)) || 1200, 64);
+const COOLDOWN_MS = Math.max(Number(arg('cooldown', 600)) || 600, 0) * 1000;
+const SOFT_COOLDOWN_MS = 60 * 1000;   // 非额度类故障（网络抖动等）的短冷却
+const cooldownUntil = new Map();       // 后端名 -> 冷却截止时间戳（仅内存，重启即回探）
 
 function log(...a) {
   const line = `[${new Date().toISOString()}] ` + a.join(' ');
@@ -106,28 +116,51 @@ async function api(method, p, body) {
 
 // ── LLM 后端 ────────────────────────────────────────────────────────────
 
-/** 从 ~/.workbuddy/models.json 解析出可用的 OpenAI 兼容端点。凭据只留在内存里。 */
-function resolveLLM() {
-  if (LLM_CMD) return { kind: 'cmd', cmd: LLM_CMD };
+/** 从 ~/.workbuddy/models.json 解析出一条有序的后端链。凭据只留在内存里。 */
+function resolveChain() {
   let list = [];
   try { list = JSON.parse(fs.readFileSync(MODELS_FILE, 'utf8')); } catch { /* 无配置 */ }
   if (!Array.isArray(list) || !list.length) throw new Error('读不到 ' + MODELS_FILE);
   const pick = (pred) => list.find(pred);
-  let entry = null;
-  if (LLM_MODE === 'ollama') {
-    entry = pick((m) => /localhost:11434|127\.0\.0\.1:11434/.test(m.url || ''));
-  } else {
-    entry = pick((m) => /minimaxi\.com/i.test(m.url || ''));
-    if (!entry) entry = pick((m) => /localhost:11434|127\.0\.0\.1:11434/.test(m.url || ''));
-  }
-  if (!entry) throw new Error('models.json 里找不到可用端点（' + LLM_MODE + '）');
-  return {
-    kind: 'openai',
-    url: entry.url,
-    apiKey: entry.apiKey || '',
-    model: LLM_MODEL_OVERRIDE || entry.id,
-    name: entry.id,
+  // 优先按 vendor 字段找（用户可能把云端模型挂到自己的网关/代理上，URL 会变）；
+// URL 只作为 vendor 缺失时的兜底。
+  const byName = {
+    minimax: () => pick((m) => /minimax/i.test(m.vendor || ''))
+      || pick((m) => /minimaxi\.com/i.test(m.url || '')),
+    deepseek: () => pick((m) => /deepseek/i.test(m.vendor || ''))
+      || pick((m) => /deepseek\.com/i.test(m.url || '')),
+    ollama: () => pick((m) => /ollama/i.test(m.vendor || ''))
+      || pick((m) => /localhost:11434|127\.0\.0\.1:11434/.test(m.url || '')),
   };
+  const chain = [];
+  for (const raw of CHAIN_NAMES) {
+    // cmd:<命令> 自定义后端。
+    if (raw.startsWith('cmd:')) {
+      chain.push({ kind: 'cmd', cmd: raw.slice(4), name: 'cmd', label: '自定义命令' });
+      continue;
+    }
+    const key = raw.toLowerCase();
+    const entry = byName[key] ? byName[key]() : null;
+    if (!entry) { log('链里的后端不可用，跳过：', raw); continue; }
+    chain.push({
+      kind: 'openai',
+      url: entry.url,
+      apiKey: entry.apiKey || '',
+      model: LLM_MODEL_OVERRIDE || entry.id,
+      name: key,
+      label: `${key} (${entry.id})`,
+    });
+  }
+  if (!chain.length) throw new Error('没有任何可用 LLM 后端：' + CHAIN_STR);
+  return chain;
+}
+
+/** 判断是不是「额度用完 / 限流 / 服务端不可用」这类该换后端的错误。 */
+function isQuotaError(e) {
+  const s = String(e?.message || '').toLowerCase();
+  const code = e?.status || 0;
+  if (code === 402 || code === 429 || code >= 500) return true;
+  return /quota|insufficient|balance|rate.?limit|too many requests|exceeded|额度|余额|欠费|限流|频率|1401|1004|payment|billing/.test(s);
 }
 
 /** 去掉模型输出的 <think>…</think> 思考块（MiniMax / Qwen 推理模型会带）。 */
@@ -149,8 +182,17 @@ async function callOpenAI(llm, system, user) {
   const res = await fetch(llm.url, { method: 'POST', headers, body: JSON.stringify(body) });
   const text = await res.text();
   let j = {};
-  try { j = JSON.parse(text); } catch { throw new Error('LLM 返回非 JSON：' + text.slice(0, 200)); }
-  if (j.error) throw new Error('LLM 报错：' + (j.error.message || JSON.stringify(j.error)).slice(0, 200));
+  try { j = JSON.parse(text); } catch {
+    const e = new Error('LLM 返回非 JSON (HTTP ' + res.status + ')：' + text.slice(0, 200));
+    e.status = res.status; throw e;
+  }
+  if (j.error || !res.ok) {
+    const e = new Error('LLM 报错 (HTTP ' + res.status + ')：'
+      + String(j.error?.message || j.error?.code || JSON.stringify(j.error) || text).slice(0, 200));
+    e.status = res.status;
+    e.code = j.error?.code || j.error?.type || '';
+    throw e;
+  }
   const msg = j.choices?.[0]?.message || {};
   return stripThink(msg.content || msg.reasoning_content || '');
 }
@@ -315,13 +357,10 @@ async function handleConversation(conv) {
       roomName: (conv.room && conv.room.name) || '',
       history,
     });
-    const llm = resolveLLM();
-    log('生成回复…', key, `待回 ${incoming.length} 条`, `模型 ${llm.name || 'cmd'}`);
+    const chain = resolveChain();
+    log('生成回复…', key, `待回 ${incoming.length} 条`, `链 ${chain.map((c) => c.name).join('→')}`);
     const t0 = Date.now();
-    const ask = (sys, usr) => (llm.kind === 'cmd'
-      ? runCmd(llm.cmd, sys + '\n\n' + usr)
-      : callOpenAI(llm, sys, usr));
-    // 逐次加严重试：模型偶尔把中文/英文混进日语句子，最多试 3 次。
+    // 逐次加严重试：模型偶尔把中文/英文混进日语句子，同一后端最多试 3 次。
     const ESCALATE = [
       '',
       '\n\n前回は中国語や英語が混ざりました。今回は日本語の漢字とひらがなだけを使い、'
@@ -329,20 +368,45 @@ async function handleConversation(conv) {
       '\n\n前の回答は不正解です。今度は日本語一文だけで出してください。'
         + '説明も括弧も他の言語の語句も不要です。',
     ];
-    let body = '';
-    for (let attempt = 0; attempt < 3; attempt++) {
-      if (attempt > 0) log(`第 ${attempt + 1} 次重试…`, key);
-      body = sanitize(await ask(SYSTEM_PROMPT + ESCALATE[attempt], user));
-      if (!body) { if (attempt === 2) break; continue; }
-      if (looksJapanese(body)) break;
-      log('输出不是纯日语，重试…', key);
-      if (attempt === 2) { log('三次都没出纯日语，放弃本轮（不标记已读）', key); body = ''; }
+    let body = '', usedLabel = '';
+    for (const llm of chain) {
+      const until = cooldownUntil.get(llm.name) || 0;
+      if (Date.now() < until) {
+        log('后端冷却中，跳过：', llm.label, `剩余 ${Math.ceil((until - Date.now()) / 1000)}s`);
+        continue;
+      }
+      const ask = (sys, usr) => (llm.kind === 'cmd'
+        ? runCmd(llm.cmd, sys + '\n\n' + usr)
+        : callOpenAI(llm, sys, usr));
+      try {
+        for (let attempt = 0; attempt < 3; attempt++) {
+          if (attempt > 0) log(`第 ${attempt + 1} 次重试…`, llm.label, key);
+          const candidate = sanitize(await ask(SYSTEM_PROMPT + ESCALATE[attempt], user));
+          if (candidate && looksJapanese(candidate)) {
+            body = candidate; usedLabel = llm.label;
+            cooldownUntil.delete(llm.name);   // 成功即视为健康
+            break;
+          }
+        }
+      } catch (e) {
+        const quota = isQuotaError(e);
+        cooldownUntil.set(llm.name, Date.now() + (quota ? COOLDOWN_MS : SOFT_COOLDOWN_MS));
+        log('后端故障，切换：', llm.label, quota ? '(额度/限流，长冷却)' : '(瞬时故障，短冷却)',
+          String(e.message).slice(0, 140));
+        continue;
+      }
+      if (usedLabel) break;
+      log('三次都没出纯日语，换下一个后端…', llm.label);
     }
     const cost = ((Date.now() - t0) / 1000).toFixed(1);
-    if (!body) { log('LLM 输出为空，放弃本轮（不标记已读，下次重试）', key); return; }
-    if (DRY) { log(`[dry-run] 将回复（${cost}s）：`, body); return; }
+    if (!body || !usedLabel) {
+      log('所有后端都没产出合格日语，放弃本轮（不标记已读，下轮重试）', key);
+      return;
+    }
+    if (DRY) { log(`[dry-run] 将回复（${usedLabel}，${cost}s）：`, body); return; }
     await sendReply(key, body);
-    log(`已回复（生成 ${cost}s，总延迟 ${(Date.now() - t0) / 1000}s）`, key, `长度 ${body.length}`);
+    log(`已回复（${usedLabel}，生成 ${cost}s，总延迟 ${((Date.now() - t0) / 1000).toFixed(1)}s）`, key,
+      `长度 ${body.length}`);
   } catch (e) {
     log('处理失败：', key, e.message);
   } finally {
@@ -362,8 +426,9 @@ async function tick() {
 async function main() {
   if (!token()) { log('找不到 token，请先 bootstrap/login'); process.exit(1); }
   try {
-    const llm = resolveLLM();
-    log(`启动｜profile=${PROFILE || 'default'}｜轮询 ${POLL}s｜LLM ${llm.kind === 'cmd' ? 'cmd' : llm.name}${DRY ? '｜dry-run' : ''}`);
+    const chain = resolveChain();
+    log(`启动｜profile=${PROFILE || 'default'}｜轮询 ${POLL}s｜链 ${chain.map((c) => c.label).join(' → ')}`
+      + `｜额度冷却 ${COOLDOWN_MS / 1000}s${DRY ? '｜dry-run' : ''}`);
   } catch (e) {
     log('LLM 后端不可用：', e.message);
     process.exit(1);

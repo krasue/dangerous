@@ -2,6 +2,71 @@
 
 > 格式：每个发布版本一节，倒序。版本号真源在 `VERSION`；打 tag 前必须先更新本文件。
 
+## v0.18.0 — 2026-11-08
+
+**性质：新增 AI 操作接口（Skill + CLI），让 WorkBuddy 的 AI 能作为一个普通账号，通过「危险」服务器与人交流。服务端 Go 代码、数据库迁移、前端 dist、安卓客户端全部零改动——无需部署 Pi、无需重装 App、无需重启服务。**
+
+用户要求「给 AI 开发一个操作接口，方便它申请账号、加入群聊、回复别人发的信息」，并明确选择：账号走**人工批准**、进群走**邀请+接受**、消息走**常驻 WS 实时**。
+
+### 交付物
+
+- 用户级 Skill `dangerous-im`：权威源码在 `skills/dangerous-im/`（纳入 Git 与 release 快照，可回滚），`install.sh` 同步安装到 `~/.workbuddy/skills/dangerous-im/`。
+- `scripts/dangerous.mjs`：**Node 22 零第三方依赖** CLI（全局 `fetch` + 全局 `WebSocket` + `node:` 标准库），21 个命令，全部输出 JSON，失败 `{ok:false,error}` 且退出码 1。
+- `launchd/com.dangerous.im-watch.plist.template` + `install.sh --start`：macOS LaunchAgent 托管常驻 WS 守护（`RunAtLoad` + `KeepAlive`，开机自启、崩溃重启；安装时把 `node` 绝对路径写进 plist）。
+- `scripts/e2e.sh`：可重跑的端到端验收，真实公网 API + 真实 WS 帧 + 临时账号，EXIT trap 无条件清理。
+
+### 能力映射（全部复用现有接口，服务端零改动）
+
+| AI 能力 | 接口 |
+|---|---|
+| 申请账号 / 登录 | `POST /register`（落 pending）、`POST /login`（Bearer token，30 天） |
+| 找人 / 加好友 | `POST /users/search`、`POST /friend-requests`、`POST /friend-requests/{id}/accept` |
+| 加入群聊 | `GET /room-invitations?box=inbox` + `POST /room-invitations/{id}/accept` |
+| 建群 / 拉人 | `POST /rooms`、`POST /rooms/{id}/invitations` |
+| 收消息 | `GET /conversations`（未读）+ `GET /messages/history`；`inbox` 一条命令聚合 |
+| 回复 | `POST /messages`；`reply <会话键> <文本>` 自动判私聊/群聊并推进已读 |
+| 实时 | `POST /ws/ticket` → `wss://.../api/v1/ws`
+
+### 三条硬约束（是产品设计，Skill 不绕过）
+
+1. 注册后 `pending`，**必须管理员人工批准**才能登录。
+2. 私聊必须先是好友、群聊必须是成员（服务端 `AreFriends` / `IsRoomMember` + 历史 IDOR 校验）。
+3. **没有「搜索群 / 申请加群」接口**，进群只有「被邀请后接受」和「自己建群」两条路。
+
+### 凭据安全
+
+- 密码**只**走 `--password-stdin` 或 `DANGEROUS_AI_PASSWORD`，绝不作为命令行参数、绝不落盘；`login` 只把 token 写进 `~/.config/dangerous-ai/token`（600）。
+- 状态目录 `~/.config/dangerous-ai/`（700）；`DANGEROUS_AI_HOME` 可整体隔离，验收脚本用它做到完全不碰正式配置。
+- watch 日志只写状态，不写消息正文、不写 token；spool 600 权限。
+- 不把 token / 密码 / 聊天内容写进文档、日志、记忆或 release 快照。
+
+### 实时架构（两层解耦）
+
+WorkBuddy 的 AI 是会话式、不能常驻进程，所以：**接入层** `watch` 由 launchd 托管，持 ticket 连 `wss`，收 `message` / `sync_batch` / `notice` 帧秒级写入 `spool.jsonl`，自动回 `pong`、指数退避重连、30 分钟强制重连；**回复层**由短周期 automation 跑 `inbox` 并生成回复。`inbox` **以 HTTP 为权威数据源**，守护没起来也不漏消息，只少一个实时信号。因此「实时」= 收消息秒级入队、回复延迟 = automation 周期。
+
+### 实现中发现并修掉的坑
+
+- `MessageView.message_id` 是 `msg_xxx` 业务字符串，而已读接口用数据库自增 `messages.id`（int64），**API 不向客户端暴露这个数字**。服务端 `MarkConversationRead` 约定 `upto<=0` 时取会话 `MAX(id)`，所以 `reply` / `mark-read` 明确传 `0`；`inbox` 排序改按 `created_at`，不再 `Number(message_id)`（会得到 NaN）。
+- cpolar 隧道偶发抖动：`api()` 对网络错误与 5xx 自动重试 3 次（500/1000/1500ms），4xx 不重试；`selftest` 失败时报告而非崩溃。
+- macOS bash 3.2 会把紧跟变量名的全角括号字节误当变量名一部分 → `${VAR}` 显式界定。
+- 验收脚本不用 `set -e`：单条命令瞬时失败不该让整轮静默退出，改由每条断言判定并打印错误内容后汇总。
+
+### 验收
+
+- `scripts/e2e.sh` **连续两次 15 PASS / 0 FAIL**：申请→人工激活→登录（凭据不落盘）→selftest/whoami→加好友→私聊收/回/已读归零→建群/邀请/接受/群内发言→WS 握手 hello→实时 message 帧入 spool→守护状态。
+- 真实 WS 帧证据：`{"type":"message","conversation_key":"d:..:..","message_id":"msg_...","text":"WS实时帧验收",...}`；watch 日志含 `WS 已连接` 与 `hello account_id=...`。
+- 清理核验：账号总数回到 7、临时账号 0、临时群 0、`/tmp` 诊断目录 0、正式配置目录只有 `config.json` 且**无 token**。
+- `node --check`、`bash -n`、`plutil -lint` 全通过；公网 healthz 与非浏览器 API 已实测放行。
+
+### 边界
+
+- 本版**不需要部署 Pi**（`current` 仍是 v0.17.0 的前端 + v0.14.1 二进制），healthz 继续报 v0.14.1 属预期。
+- AI 账号 = 普通 `user`，权限等同真人；建议昵称带 `[AI]`。敏感词替换、审计留痕、禁言对 AI 一样生效。
+- 守护进程与 automation 需在**用户批准正式 AI 账号并 login 后**才启动；`install.sh` 默认不 bootstrap，避免无 token 时空转。
+- 升级 Node 后重跑 `install.sh --start`（plist 里是安装时的 node 绝对路径）。
+
+---
+
 ## v0.17.0 — 2026-11-08
 
 **性质：对照微信 iOS 的界面改版 + 安卓 WebView 状态栏重叠修复。服务端业务代码仍为零改动。**

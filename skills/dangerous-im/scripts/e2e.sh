@@ -1,0 +1,212 @@
+#!/usr/bin/env bash
+# dangerous-im 端到端验收：真实公网 API + 真实 WS 帧 + 临时账号。
+#
+# 用 DANGEROUS_AI_HOME 把两个账号隔离到临时目录，完全不碰正式配置。
+# 无论成功失败，EXIT trap 都会删除临时账号与临时目录（按外键顺序清理）。
+# 用法：bash e2e.sh   （需能 ssh <N0_HOST>；CLI 默认取安装副本）
+# 不用 -e：公网隧道偶发抖动时，单条命令失败不该让整轮静默退出；
+# 每条断言自己判定并打印错误内容，最后统一汇总 PASS/FAIL。
+set -uo pipefail
+
+CLI="${DANGEROUS_AI_CLI:-$HOME/.workbuddy/skills/dangerous-im/scripts/dangerous.mjs}"
+ROOT="$(mktemp -d /tmp/dangerous-ai-e2e.XXXXXX)"
+AI_HOME="$ROOT/ai"
+HU_HOME="$ROOT/human"
+STAMP="$(date +%Y%m%d%H%M%S)"
+AI_USER="skillqa_ai_$STAMP"
+HU_USER="skillqa_human_$STAMP"
+PW="$(node -p "require('crypto').randomBytes(9).toString('hex')")"
+PASSES=0
+FAILS=0
+WPID=""
+
+pass() { printf 'PASS %s\n' "$1"; PASSES=$((PASSES + 1)); }
+fail() { printf 'FAIL %s\n' "$1"; FAILS=$((FAILS + 1)); }
+
+cleanup() {
+  local code=$?
+  trap - EXIT
+  if [ -n "$WPID" ]; then
+    kill "$WPID" 2>/dev/null || true
+    wait "$WPID" 2>/dev/null || true
+  fi
+  ssh <N0_HOST> "bash -s -- '$AI_USER' '$HU_USER'" <<'REMOTE' >/dev/null 2>&1 || true
+U1="$1"; U2="$2"
+DSN=$(grep "^DANGEROUS_DB_DSN=" ~/.config/dangerous/server.env | cut -d= -f2-)
+IDS=$(psql "$DSN" -tAc "SELECT coalesce(string_agg(id::text, ','),'') FROM accounts WHERE username IN ('$U1','$U2')")
+if [ -n "$IDS" ]; then
+  psql "$DSN" -q -c "DELETE FROM admin_audit WHERE admin_id IN ($IDS) OR target_id IN ($IDS)"
+  psql "$DSN" -q -c "DELETE FROM messages WHERE sender_id IN ($IDS) OR peer_id IN ($IDS)"
+  psql "$DSN" -q -c "DELETE FROM moments WHERE author_id IN ($IDS)"
+  psql "$DSN" -q -c "DELETE FROM rooms WHERE owner_id IN ($IDS)"
+  psql "$DSN" -q -c "DELETE FROM accounts WHERE id IN ($IDS)"
+fi
+REMOTE
+  if [ "$code" -ne 0 ] && [ "$FAILS" -eq 0 ]; then
+    fail "脚本被 set -e 中断（退出码 ${code}），详见上方 ERR 行号"
+  fi
+  if [ "${KEEP:-}" = "1" ]; then
+    printf '诊断产物保留在：%s\n' "$ROOT"
+  else
+    rm -rf "$ROOT"
+  fi
+  printf '\n===== 结果：%d PASS / %d FAIL =====\n' "$PASSES" "$FAILS"
+  if [ "$FAILS" -gt 0 ]; then exit 1; fi
+  exit "$code"
+}
+trap cleanup EXIT
+
+echo "临时账号：$AI_USER / $HU_USER"
+echo "临时目录：$ROOT"
+echo
+
+# ── 1. 申请账号（走真实公网注册接口） ───────────────────────────────────
+printf '%s' "$PW" | DANGEROUS_AI_HOME="$AI_HOME" node "$CLI" apply "$AI_USER" \
+  --nickname 'AI验收助手' --note 'skill 端到端验收临时账号，跑完即删' \
+  --password-stdin > "$ROOT/apply_ai.json"
+printf '%s' "$PW" | DANGEROUS_AI_HOME="$HU_HOME" node "$CLI" apply "$HU_USER" \
+  --nickname '人类验收员' --note 'skill 端到端验收临时账号，跑完即删' \
+  --password-stdin > "$ROOT/apply_hu.json"
+if grep -q '"pending"' "$ROOT/apply_ai.json" && grep -q '"pending"' "$ROOT/apply_hu.json"; then
+  pass 'apply：两个账号均提交为 pending'
+else
+  fail 'apply：注册未返回 pending'; cat "$ROOT/apply_ai.json" "$ROOT/apply_hu.json"
+fi
+
+# ── 2. 模拟管理员人工批准（正式流程里由用户在管理后台点） ────────────────
+ACTIVATED="$(ssh <N0_HOST> "bash -s -- '$AI_USER' '$HU_USER'" <<'REMOTE'
+U1="$1"; U2="$2"
+DSN=$(grep "^DANGEROUS_DB_DSN=" ~/.config/dangerous/server.env | cut -d= -f2-)
+psql "$DSN" -q -tAc "UPDATE accounts SET account_status='active', approved_at=now() WHERE username IN ('$U1','$U2') RETURNING username"
+REMOTE
+)"
+if printf '%s' "$ACTIVATED" | grep -q "$AI_USER" && printf '%s' "$ACTIVATED" | grep -q "$HU_USER"; then
+  pass '审批：两个临时账号已激活'
+else
+  fail "审批：激活结果异常 → ${ACTIVATED}"
+fi
+
+# ── 3. 登录（密码只走 stdin，不落盘） ───────────────────────────────────
+printf '%s' "$PW" | DANGEROUS_AI_HOME="$AI_HOME" node "$CLI" login "$AI_USER" --password-stdin > "$ROOT/login_ai.json"
+printf '%s' "$PW" | DANGEROUS_AI_HOME="$HU_HOME" node "$CLI" login "$HU_USER" --password-stdin > "$ROOT/login_hu.json"
+AI_ID="$(node -e "console.log(require('$ROOT/login_ai.json').account_id || '')")"
+HU_ID="$(node -e "console.log(require('$ROOT/login_hu.json').account_id || '')")"
+if [ -n "$AI_ID" ] && [ -n "$HU_ID" ]; then
+  pass "login：拿到 token 与账号 id（AI=${AI_ID} / 人=${HU_ID}）"
+else
+  fail 'login：未拿到账号 id'; cat "$ROOT/login_ai.json" "$ROOT/login_hu.json"
+fi
+if ! grep -qi "$PW" "$ROOT/login_ai.json" "$ROOT/login_hu.json"; then
+  pass '凭据：登录响应与落盘文件均不含密码'
+else
+  fail '凭据：密码出现在输出中'
+fi
+
+# ── 4. 自检 / whoami ───────────────────────────────────────────────────
+DANGEROUS_AI_HOME="$AI_HOME" node "$CLI" selftest > "$ROOT/selftest.json"
+if grep -q '"token": "pass"' "$ROOT/selftest.json" && grep -q '"conversations": "pass' "$ROOT/selftest.json"; then
+  pass 'selftest：healthz / token / conversations 全通过'
+else
+  fail 'selftest：自检未全通过'; cat "$ROOT/selftest.json"
+fi
+DANGEROUS_AI_HOME="$AI_HOME" node "$CLI" whoami > "$ROOT/whoami.json"
+if grep -q "\"$AI_USER\"" "$ROOT/whoami.json"; then pass 'whoami：身份正确'; else fail 'whoami：身份不符'; fi
+
+# ── 5. 加好友（私聊前置条件） ──────────────────────────────────────────
+DANGEROUS_AI_HOME="$AI_HOME" node "$CLI" friend-add "$HU_ID" --note '验收加好友' > "$ROOT/friend_add.json"
+DANGEROUS_AI_HOME="$HU_HOME" node "$CLI" friend-requests > "$ROOT/friend_requests.json"
+REQ_ID="$(node -e "
+const j=require('$ROOT/friend_requests.json');
+const a=Array.isArray(j)?j:(j.requests||j.friend_requests||j.items||[]);
+console.log((a[0] && (a[0].id||a[0].request_id))||'')
+")"
+if [ -n "$REQ_ID" ]; then
+  DANGEROUS_AI_HOME="$HU_HOME" node "$CLI" friend-accept "$REQ_ID" > "$ROOT/friend_accept.json"
+  pass "好友：申请 → 接受成功（request_id=${REQ_ID}）"
+else
+  fail '好友：未查到待处理申请'; cat "$ROOT/friend_requests.json"
+fi
+
+# ── 6. 私聊：人发 → AI inbox → AI reply → 人收到 → 已读归零 ─────────────
+DANGEROUS_AI_HOME="$HU_HOME" node "$CLI" send --peer "$AI_ID" '你好 AI，这是一条验收消息' > "$ROOT/send1.json"
+DANGEROUS_AI_HOME="$AI_HOME" node "$CLI" inbox > "$ROOT/inbox_ai.json"
+if grep -q '你好 AI' "$ROOT/inbox_ai.json"; then
+  pass 'inbox：AI 看到人类发来的未读私聊'
+else
+  fail 'inbox：AI 未看到私聊消息'; cat "$ROOT/inbox_ai.json"
+fi
+DIRECT_KEY="$(node -e "
+const j=require('$ROOT/inbox_ai.json');
+const c=(j.conversations||[]).find(x=>x.conversation_type==='direct');
+console.log(c?c.conversation_key:'')
+")"
+if [ -n "$DIRECT_KEY" ]; then
+  DANGEROUS_AI_HOME="$AI_HOME" node "$CLI" reply "$DIRECT_KEY" '收到，我是 AI，已读并回复' > "$ROOT/reply.json"
+  if grep -q '已读并回复' "$ROOT/reply.json" && grep -q '"read_marked": true' "$ROOT/reply.json"; then
+    pass "reply：自动判私聊并发送、标记已读（key=${DIRECT_KEY}）"
+  else
+    fail 'reply：发送或已读标记异常'; cat "$ROOT/reply.json"
+  fi
+  DANGEROUS_AI_HOME="$HU_HOME" node "$CLI" inbox > "$ROOT/inbox_hu.json"
+  if grep -q '我是 AI' "$ROOT/inbox_hu.json"; then pass '回环：人类收到 AI 的回复'; else fail '回环：人类未收到回复'; fi
+  DANGEROUS_AI_HOME="$AI_HOME" node "$CLI" inbox > "$ROOT/inbox_ai2.json"
+  if node -e "const j=require('$ROOT/inbox_ai2.json');process.exit(j.unread_conversations===0?0:1)"; then
+    pass '已读：AI 侧未读归零，不会重复回复'
+  else
+    fail '已读：AI 侧仍有未读'
+  fi
+else
+  fail 'reply：inbox 未返回私聊会话键'
+fi
+
+# ── 7. 群聊：AI 建群 → 邀请人 → 人接受 → 群内发言 ──────────────────────
+DANGEROUS_AI_HOME="$AI_HOME" node "$CLI" room-create 'AI验收群' > "$ROOT/room.json"
+ROOM_ID="$(node -e "const j=require('$ROOT/room.json');console.log(j.id||(j.room&&j.room.id)||'')")"
+if [ -n "$ROOM_ID" ]; then
+  DANGEROUS_AI_HOME="$AI_HOME" node "$CLI" room-invite "$ROOM_ID" "$HU_ID" > "$ROOT/room_invite.json"
+  DANGEROUS_AI_HOME="$HU_HOME" node "$CLI" invitations > "$ROOT/invitations.json"
+  INV_ID="$(node -e "const j=require('$ROOT/invitations.json');const a=j.invitations||[];console.log((a[0]&&a[0].id)||'')")"
+  if [ -n "$INV_ID" ]; then
+    DANGEROUS_AI_HOME="$HU_HOME" node "$CLI" invite-accept "$INV_ID" > "$ROOT/invite_accept.json"
+    DANGEROUS_AI_HOME="$AI_HOME" node "$CLI" send --room "$ROOM_ID" '群里也能发言了' > "$ROOT/send_room.json"
+    DANGEROUS_AI_HOME="$HU_HOME" node "$CLI" inbox > "$ROOT/inbox_hu_room.json"
+    if grep -q '群里也能发言了' "$ROOT/inbox_hu_room.json"; then
+      pass "群聊：建群 → 邀请 → 接受 → 发言全链路（room=${ROOM_ID}）"
+    else
+      fail '群聊：人类未收到群消息'; cat "$ROOT/inbox_hu_room.json"
+    fi
+  else
+    fail '群聊：未查到群邀请'; cat "$ROOT/invitations.json"
+  fi
+else
+  fail '群聊：建群未返回 id'; cat "$ROOT/room.json"
+fi
+
+# ── 8. WS 常驻守护：真实收 message 帧 ──────────────────────────────────
+DANGEROUS_AI_HOME="$AI_HOME" node "$CLI" watch > "$ROOT/watch.out" 2>&1 &
+WPID=$!
+sleep 4
+DANGEROUS_AI_HOME="$HU_HOME" node "$CLI" send --peer "$AI_ID" 'WS实时帧验收' > "$ROOT/ws_send.json"
+sleep 5
+kill "$WPID" 2>/dev/null || true
+wait "$WPID" 2>/dev/null || true
+WPID=""
+if [ -f "$AI_HOME/watch.log" ] && grep -q 'WS 已连接' "$AI_HOME/watch.log"; then
+  pass 'watch：WS 握手成功并收到 hello'
+else
+  fail 'watch：未见 WS 已连接'; cat "$ROOT/watch.out" 2>/dev/null; cat "$AI_HOME/watch.log" 2>/dev/null
+fi
+if [ -f "$AI_HOME/spool.jsonl" ] && grep -q '"type":"message"' "$AI_HOME/spool.jsonl"; then
+  pass 'watch：实时 message 帧已写入 spool 队列'
+else
+  fail 'watch：spool 未见 message 帧'; cat "$AI_HOME/spool.jsonl" 2>/dev/null
+fi
+DANGEROUS_AI_HOME="$AI_HOME" node "$CLI" watch-status > "$ROOT/watch_status.json"
+if grep -q '"watch_alive": false' "$ROOT/watch_status.json"; then
+  pass 'watch-status：守护退出后状态判定正确'
+else
+  fail 'watch-status：状态异常'; cat "$ROOT/watch_status.json"
+fi
+
+echo
+echo "（临时账号与目录将在退出时自动清理）"

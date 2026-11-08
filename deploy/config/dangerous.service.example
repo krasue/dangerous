@@ -11,6 +11,12 @@ Documentation=file:///opt/dangerous/current/README.md
 After=network-online.target postgresql.service
 Wants=network-online.target
 
+# 断电重启后必须能自己起来（2026-11-08 加固）。
+# 默认 10 秒内失败 5 次就判 start-limit-hit 并永久放弃；而断电后 PostgreSQL
+# 可能要做几十秒崩溃恢复，此时后端 store.Open 失败会 os.Exit(1)，
+# 会被 systemd 误判成「起不来」。这里彻底关掉启动限流，交给 Restart 一直重试。
+StartLimitIntervalSec=0
+
 [Service]
 Type=simple
 User=dangerous
@@ -18,7 +24,8 @@ Group=dangerous
 WorkingDirectory=/opt/dangerous/current
 EnvironmentFile=/etc/dangerous/server.env
 ExecStart=/opt/dangerous/current/bin/dangerous-server
-Restart=on-failure
+# 用 always 而不是 on-failure：进程无论是崩溃还是被信号正常收尾都要拉起来。
+Restart=always
 RestartSec=5
 
 # 最小权限

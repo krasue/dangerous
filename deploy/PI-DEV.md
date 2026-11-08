@@ -115,7 +115,62 @@ curl -fsS http://127.0.0.1:8081/healthz   # version 应回到上一版
 - PostgreSQL 17 只监听 `127.0.0.1:5432` / `[::1]:5432`，**不穿透、不对外**。
 - 后端只监听 `127.0.0.1:8081`，**绝不要**直接把 8081 或 5432 穿透到公网。
 
-## 7. 探针
+## 7. 开机自启与断电恢复（2026-11-08 加固）
+
+目标：拔电再来电，不用任何人登录，聊天软件自己跑起来。
+
+### 7.1 关键坑：这是 user 单元，不是系统单元
+
+Pi 上跑的是 `~/.config/systemd/user/dangerous.service`（用户级）。用户级 systemd 默认**只在有登录会话时存在** —— 一旦断电重启停在图形登录页，`<DEPLOY_USER>` 没有会话，用户级 systemd 根本不会启动，那么 `systemctl --user enable dangerous` 就是摆设。
+
+之前之所以「看起来能自启」，是因为 lightdm 在 `tty1` 上留着一个 `<DEPLOY_USER>` 的会话（`loginctl list-sessions` 能看到 `seat0`），恰好把用户级 systemd 拉起来了。**这是巧合，不是配置。**
+
+必须开用户常驻（一次性，标记落在 `/var/lib/systemd/linger/`，掉电不丢）：
+
+```bash
+loginctl enable-linger <DEPLOY_USER>
+loginctl show-user <DEPLOY_USER> -p Linger     # 期望 Linger=yes
+ls -l /var/lib/systemd/linger/               # 期望有以用户名命名的空文件
+```
+
+### 7.2 单元加固
+
+`Restart=on-failure` → `Restart=always`（进程被信号收尾也要拉起来），并在 `[Unit]` 段加 `StartLimitIntervalSec=0`：默认 10 秒内失败 5 次就判 `start-limit-hit` 永久放弃，而断电后 PostgreSQL 要做崩溃恢复，几十秒内 `store.Open` 连不上会 `os.Exit(1)`，会被误判成起不来。放宽后由 systemd 每 5 秒重试，直到数据库就绪。
+
+改完 `systemctl --user daemon-reload`。备份：`~/.config/systemd/user/dangerous.service.bak-20261108`。
+
+### 7.3 依赖组件状态（已确认 `enabled`）
+
+| 组件 | 单元 | 作用 |
+|---|---|---|
+| PostgreSQL 17 | `postgresql.service` | 数据库，仅回环 5432 |
+| nginx | `nginx.service` | 127.0.0.1:8080 反代 |
+| cpolar | `cpolar.service` | 公网隧道 `<N0_PUBLIC_HOST>` |
+| 后端 | `dangerous.service`（user） | 127.0.0.1:8081 |
+
+⚠️ `cpolar.service` 是 `After=network.target`（不是 `network-online.target`），而本机只有 wlan0（Wi-Fi DHCP），断电后 Wi-Fi 关联要十几秒 —— cpolar 有可能在没网时就启动。它是常驻 daemon，通常自己重连，实测能恢复；若某次公网打不开而本机正常，先查 `systemctl status cpolar`。
+
+### 7.4 验证方法
+
+```bash
+# 断电/reboot 后（不要登录桌面，直接 SSH 进来查）
+systemctl --user is-active dangerous      # active
+systemctl is-active postgresql nginx cpolar
+curl -s http://127.0.0.1:8081/api/healthz  # database=up
+curl -s https://<N0_PUBLIC_HOST>/api/healthz
+journalctl --user -u dangerous -b --no-pager | tail -20
+```
+
+### 7.5 换服务器时
+
+- 用**系统单元**（`deploy/config/dangerous.service.example`）就**不需要 linger**，且能 `After=postgresql.service` 正确排依赖，比 user 单元更省心；模板里已同步加上 `Restart=always` + `StartLimitIntervalSec=0`。
+- 仍用 user 单元时，`enable-linger` 是**必做项**，漏了就只有「有人登录才跑」。
+
+### 7.6 硬件层面
+
+根分区是 SD 卡（`/dev/mmcblk0p2` ext4）。频繁硬断电有坏卡与文件系统损坏风险，journald 已写 `/var/log/journal`（占 22MB），长期建议加 UPS 或限制 `SystemMaxUse`，避免写满导致服务起不来。
+
+## 8. 探针
 
 | 路径 | 语义 | DB 故障时 |
 |---|---|---|

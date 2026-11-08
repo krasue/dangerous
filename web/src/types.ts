@@ -139,6 +139,8 @@ export interface MessageView {
   kind: string;
   text: string;
   blob_id: string | null;
+  /** v0.13.0：已撤回。为 true 时 text 恒为空串、blob_id 恒为 null。 */
+  recalled: boolean;
   created_at: string;
 }
 
@@ -151,6 +153,10 @@ export interface ConversationView {
   last_message?: MessageView | null;
   unread: number;
   updated_at: string;
+  /** v0.13.0：我把它置顶了。只影响我的排序。 */
+  pinned: boolean;
+  /** v0.13.0：我开了消息免打扰。只影响我的角标。 */
+  muted: boolean;
 }
 
 /** GET /friends 的每一项。 */
@@ -182,6 +188,10 @@ export interface RoomView {
   avatar_object: string;
   /** 群说明（≤200 字）。 */
   description: string;
+  /** 群公告（≤500 字，v0.13.0）。空串=没设。 */
+  announcement: string;
+  /** 群公告最后更新时间；没设过公告时为 null。 */
+  announcement_updated_at: string | null;
 }
 
 /** 房间成员项。 */

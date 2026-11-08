@@ -48,6 +48,11 @@ const (
 	NoticeSoftDeleted        = "soft_deleted"
 	NoticeRoomDissolved      = "room_dissolved"
 	NoticeRoomMemberRemoved  = "room_member_removed"
+	// v0.13.0：消息撤回。payload 带 message_id + conversation_key，
+	// 客户端据此把本地的这条消息原地改成「已撤回」，不重新拉历史。
+	NoticeMessageRecalled = "message_recalled"
+	// v0.13.0：群成员角色变更（设/取消管理员）。payload 带 room_id + role。
+	NoticeRoomRoleChanged = "room_role_changed"
 )
 
 // 帧级 / 握手级错误码（§8.1）。错误体形状沿用 httpapi.writeError：

@@ -51,12 +51,15 @@ type MessageRow struct {
 	KeyVersion       int
 	HitCount         int
 	CreatedAt        time.Time
-	Sender           *PublicAccount // nil 且 SenderID 有值 = 已注销用户（墓碑）
+	// RecalledAt 非空表示已被发送者撤回（v0.13.0，迁移 0013）。
+	// 此时 ContentCipher 已是空串的密文、BlobID 为 NULL，原文不可恢复。
+	RecalledAt *time.Time
+	Sender     *PublicAccount // nil 且 SenderID 有值 = 已注销用户（墓碑）
 }
 
 const messageColumns = `m.id, m.message_id, m.client_msg_id, m.conversation_type,
 	m.conversation_key, m.sender_id, m.peer_id, m.room_id, m.kind,
-	m.content_cipher, m.blob_id, m.key_version, m.hit_count, m.created_at`
+	m.content_cipher, m.blob_id, m.key_version, m.hit_count, m.created_at, m.recalled_at`
 
 // scanMessageRow 按 messageColumns 顺序扫描。
 // Sender 由 handler 用 ListPublicAccountsByIDs 批量补齐（只取白名单四列），
@@ -68,6 +71,7 @@ func scanMessageRow(m *MessageRow) []any {
 		&m.ID, &m.MessageID, &m.ClientMsgID, &m.ConversationType,
 		&m.ConversationKey, &m.SenderID, &m.PeerID, &m.RoomID, &m.Kind,
 		&m.ContentCipher, &m.BlobID, &m.KeyVersion, &m.HitCount, &m.CreatedAt,
+		&m.RecalledAt,
 	}
 }
 
@@ -128,7 +132,7 @@ func (s *Store) CreateMessage(ctx context.Context, p CreateMessageParams) (Creat
 		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
 		RETURNING id, message_id, client_msg_id, conversation_type, conversation_key,
 		          sender_id, peer_id, room_id, kind, content_cipher, blob_id,
-		          key_version, hit_count, created_at`,
+		          key_version, hit_count, created_at, recalled_at`,
 		p.MessageID, p.ClientMsgID, p.ConversationType, p.ConversationKey,
 		p.SenderID, p.PeerID, p.RoomID, p.Kind, p.ContentCipher, p.BlobID,
 		p.KeyVersion, p.HitCount,
@@ -136,6 +140,7 @@ func (s *Store) CreateMessage(ctx context.Context, p CreateMessageParams) (Creat
 		&row.ID, &row.MessageID, &row.ClientMsgID, &row.ConversationType,
 		&row.ConversationKey, &row.SenderID, &row.PeerID, &row.RoomID, &row.Kind,
 		&row.ContentCipher, &row.BlobID, &row.KeyVersion, &row.HitCount, &row.CreatedAt,
+		&row.RecalledAt,
 	)
 	if err != nil {
 		// 并发同 client_msg_id：命中 messages_client_idem_uq 唯一索引，
@@ -223,13 +228,13 @@ func (s *Store) MessageByClientID(ctx context.Context, senderID int64, clientMsg
 	err := s.pool.QueryRow(ctx, `
 		SELECT id, message_id, client_msg_id, conversation_type, conversation_key,
 		       sender_id, peer_id, room_id, kind, content_cipher, blob_id,
-		       key_version, hit_count, created_at
+		       key_version, hit_count, created_at, recalled_at
 		  FROM messages WHERE sender_id = $1 AND client_msg_id = $2`,
 		senderID, clientMsgID,
 	).Scan(
 		&m.ID, &m.MessageID, &m.ClientMsgID, &m.ConversationType, &m.ConversationKey,
 		&m.SenderID, &m.PeerID, &m.RoomID, &m.Kind, &m.ContentCipher, &m.BlobID,
-		&m.KeyVersion, &m.HitCount, &m.CreatedAt,
+		&m.KeyVersion, &m.HitCount, &m.CreatedAt, &m.RecalledAt,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return m, ErrNotFound
@@ -246,17 +251,72 @@ func (s *Store) GetMessageByID(ctx context.Context, id int64) (MessageRow, error
 	err := s.pool.QueryRow(ctx, `
 		SELECT id, message_id, client_msg_id, conversation_type, conversation_key,
 		       sender_id, peer_id, room_id, kind, content_cipher, blob_id,
-		       key_version, hit_count, created_at
+		       key_version, hit_count, created_at, recalled_at
 		  FROM messages WHERE id = $1`, id,
 	).Scan(
 		&m.ID, &m.MessageID, &m.ClientMsgID, &m.ConversationType, &m.ConversationKey,
 		&m.SenderID, &m.PeerID, &m.RoomID, &m.Kind, &m.ContentCipher, &m.BlobID,
-		&m.KeyVersion, &m.HitCount, &m.CreatedAt,
+		&m.KeyVersion, &m.HitCount, &m.CreatedAt, &m.RecalledAt,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return m, ErrNotFound
 	}
 	return m, err
+}
+
+// GetMessageByPublicID 按对外 message_id（TEXT）取消息。
+//
+// 撤回入口用的是对外 ID：客户端手里只有 message_id，没有数值主键。
+// 不加发送者条件 —— 鉴权放在 handler，这样「不是我的消息」能明确回 403 而不是 404，
+// 也不会把「消息存在但无权」和「消息不存在」混成一回事。
+func (s *Store) GetMessageByPublicID(ctx context.Context, messageID string) (MessageRow, error) {
+	var m MessageRow
+	if s == nil || s.pool == nil {
+		return m, ErrNotFound
+	}
+	err := s.pool.QueryRow(ctx, `
+		SELECT id, message_id, client_msg_id, conversation_type, conversation_key,
+		       sender_id, peer_id, room_id, kind, content_cipher, blob_id,
+		       key_version, hit_count, created_at, recalled_at
+		  FROM messages WHERE message_id = $1`, messageID,
+	).Scan(
+		&m.ID, &m.MessageID, &m.ClientMsgID, &m.ConversationType, &m.ConversationKey,
+		&m.SenderID, &m.PeerID, &m.RoomID, &m.Kind, &m.ContentCipher, &m.BlobID,
+		&m.KeyVersion, &m.HitCount, &m.CreatedAt, &m.RecalledAt,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return m, ErrNotFound
+	}
+	return m, err
+}
+
+// RecallMessage 覆写消息内容为「已撤回」：密文换成空串的密文、图片引用断开、
+// 记 recalled_at。原文在数据库里就再也解不出来了。
+//
+// 三个条件缺一不可：
+//   - id + sender_id：只能撤回自己发的；
+//   - recalled_at IS NULL：重复撤回不报错也不改时间（幂等）；
+//   - created_at > now() - 2 minutes：2 分钟窗口在 SQL 里判，不靠调用方传参，
+//     避免「客户端时钟 / 时间解析」把窗口绕过去。
+//     视频/语音将来接入时若要放宽窗口，改这里一处即可。
+//
+// 返回 ErrNotFound 表示「不是你的、已撤回、或已超时」，由 handler 细分提示。
+func (s *Store) RecallMessage(ctx context.Context, id, senderID int64, cipher []byte) error {
+	if s == nil || s.pool == nil {
+		return ErrNotFound
+	}
+	tag, err := s.pool.Exec(ctx, `
+		UPDATE messages
+		   SET content_cipher = $3, blob_id = NULL, recalled_at = now()
+		 WHERE id = $1 AND sender_id = $2 AND recalled_at IS NULL
+		   AND created_at > now() - interval '2 minutes'`, id, senderID, cipher)
+	if err != nil {
+		return fmt.Errorf("recall message: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
 }
 
 // ListConversations 返回私聊 + 房间统一会话列表（最后一条 + 未读数）。

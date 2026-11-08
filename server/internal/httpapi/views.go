@@ -70,17 +70,23 @@ func (app *App) buildMessageViews(ctx context.Context, rows []store.MessageRow) 
 
 	out := make([]view.MessageView, 0, len(rows))
 	for _, m := range rows {
-		plain, err := app.MsgCipher.Open(m.ContentCipher,
-			crypto.MessageAAD(m.ConversationKey, m.MessageID))
-		if err != nil {
-			// 不记录密文 / 明文，只回报「解密失败」（可能是 KEK 轮换期旧密文）。
-			return nil, fmt.Errorf("decrypt message: %w", err)
-		}
 		mv := view.MessageView{
 			MessageID: m.MessageID, ClientMsgID: m.ClientMsgID,
 			ConversationType: m.ConversationType, ConversationKey: m.ConversationKey,
-			Kind: m.Kind, Text: string(plain), BlobID: m.BlobID,
+			Kind: m.Kind, Recalled: m.RecalledAt != nil,
 			CreatedAt: store.TimeString(m.CreatedAt),
+		}
+		// 已撤回（v0.13.0）：密文已被覆写成空串、blob_id 已断开，
+		// 不必解密也不该把空串当正文下发 —— 客户端只看 Recalled 渲染提示行。
+		if !mv.Recalled {
+			plain, err := app.MsgCipher.Open(m.ContentCipher,
+				crypto.MessageAAD(m.ConversationKey, m.MessageID))
+			if err != nil {
+				// 不记录密文 / 明文，只回报「解密失败」（可能是 KEK 轮换期旧密文）。
+				return nil, fmt.Errorf("decrypt message: %w", err)
+			}
+			mv.Text = string(plain)
+			mv.BlobID = m.BlobID
 		}
 		if m.SenderID == nil {
 			mv.SenderDeleted = true

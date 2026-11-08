@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/qclaw/dangerous/internal/crypto"
 	"github.com/qclaw/dangerous/internal/store"
 	"github.com/qclaw/dangerous/internal/view"
 	"github.com/qclaw/dangerous/internal/ws"
@@ -136,6 +137,62 @@ func (app *App) handleHardDeleteUser(w http.ResponseWriter, r *http.Request, ope
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "purged"})
+}
+
+// handleAdminResetPassword 管理员重置某个账号的密码（v0.13.0）。
+//
+// 背景：本产品没有短信与邮件通道，忘记密码本来是死路 —— 只能硬删重建，
+// 好友关系、群成员身份、朋友圈会一起没掉。这里补上人工通道：
+// 管理员一键生成一次性口令，线下告知本人，本人登录后被强制改密。
+//
+// 故意**允许重置自己**：小社区可能只有一名管理员，而他恰恰是最可能忘密码的人。
+// 代价是重置自己会立刻顶掉自己的登录态，所以前端会二次确认并把临时口令显示出来。
+func (app *App) handleAdminResetPassword(w http.ResponseWriter, r *http.Request, operator store.Account) {
+	id := int64(parseQueryInt(r.PathValue("id"), 0))
+	if id <= 0 {
+		writeError(w, http.StatusNotFound, "not_found", "用户不存在")
+		return
+	}
+	target, err := app.Store.GetAccountByID(r.Context(), id)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "not_found", "用户不存在")
+		return
+	}
+	if target.DeletedAt != nil {
+		writeError(w, http.StatusConflict, "user_deleted", "该账号已被封禁，请先恢复再重置密码")
+		return
+	}
+	// 12 位去混淆字符（不含 0/O/1/l/I）：管理员要用嘴念或抄在纸上转交。
+	tempPassword, err := crypto.RandomPassword(12)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal", "生成临时口令失败")
+		return
+	}
+	hash, err := crypto.HashPassword(tempPassword)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal", "服务端错误")
+		return
+	}
+	if err := app.Store.ResetPasswordByAdmin(r.Context(), operator.ID, id, hash); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "not_found", "用户不存在")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "internal", "服务端错误")
+		return
+	}
+	// 旧会话已从库里删掉；在线连接也要立刻断，否则对方页面还能继续收发直到下次请求。
+	if app.Hub != nil {
+		app.Hub.DisconnectAccount(id)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status": "reset",
+		// 只在这里返回一次，服务端不落库、不写日志。
+		"temp_password": tempPassword,
+		"username":      target.Username,
+		// 提示前端：如果重置的是自己，当前会话已经失效。
+		"self": id == operator.ID,
+	})
 }
 
 // ── C5：禁言 ────────────────────────────────────────────────

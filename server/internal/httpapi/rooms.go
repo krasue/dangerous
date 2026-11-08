@@ -18,8 +18,9 @@ import (
 )
 
 const (
-	maxRoomNameRunes = 32
-	maxRoomDescRunes = 200 // 群说明上限，与 0007 的 CHECK 一致
+	maxRoomNameRunes     = 32
+	maxRoomDescRunes     = 200 // 群说明上限，与 0007 的 CHECK 一致
+	maxRoomAnnounceRunes = 500 // 群公告上限，与 0015 的 CHECK 一致
 )
 
 // viewRoom 把 RoomRow 转为视图（owner 用白名单公开账号；已注销房主显示 nil）。
@@ -29,6 +30,9 @@ func (app *App) viewRoom(r *http.Request, room store.RoomRow) *view.RoomView {
 		MaxMembers: room.MaxMembers, MemberCount: room.MemberCount,
 		CreatedAt:    store.TimeString(room.CreatedAt),
 		AvatarObject: room.AvatarObject, Description: room.Description,
+		// v0.13.0 群公告
+		Announcement:          room.Announcement,
+		AnnouncementUpdatedAt: store.RFC3339(room.AnnouncementUpdatedAt),
 	}
 	if room.OwnerID != nil && app.Store != nil {
 		if p, err := app.Store.GetPublicAccountByID(r.Context(), *room.OwnerID); err == nil {
@@ -423,9 +427,12 @@ func (app *App) handleDissolveRoom(w http.ResponseWriter, r *http.Request, a sto
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// handlePatchRoom 改群资料（v0.9.0）：群名 + 群说明，字段可只给一个。
+// handlePatchRoom 改群资料（v0.9.0 群名 + 说明，v0.13.0 加群公告）。
 //
-// 权限：群主或站点管理员。成员能看到群说明但改不了——与微信「群公告只有群主/管理员能发」一致。
+// 权限（v0.13.0 起放宽一档）：群主、**群管理员**、站点管理员。
+// 之前只有群主，理由是 role='admin' 当时没有任何赋值路径；现在 6 号功能把
+// 管理员补齐了，一个 2000 人上限的群再让群主一个人改资料就不合逻辑了。
+// 成员仍然只能看不能改。
 func (app *App) handlePatchRoom(w http.ResponseWriter, r *http.Request, a store.Account) {
 	roomID := int64(parseQueryInt(r.PathValue("id"), 0))
 	if roomID <= 0 {
@@ -433,8 +440,9 @@ func (app *App) handlePatchRoom(w http.ResponseWriter, r *http.Request, a store.
 		return
 	}
 	var req struct {
-		Name        *string `json:"name"`
-		Description *string `json:"description"`
+		Name         *string `json:"name"`
+		Description  *string `json:"description"`
+		Announcement *string `json:"announcement"`
 	}
 	if !decodeJSON(w, r, &req) {
 		return
@@ -460,7 +468,21 @@ func (app *App) handlePatchRoom(w http.ResponseWriter, r *http.Request, a store.
 		}
 		patch.Description = &desc
 	}
-	if patch.Name == nil && patch.Description == nil {
+	if req.Announcement != nil {
+		ann := strings.TrimSpace(*req.Announcement)
+		if utf8.RuneCountInString(ann) > maxRoomAnnounceRunes {
+			writeError(w, http.StatusBadRequest, "invalid_room_announcement", "群公告最多 500 字")
+			return
+		}
+		// 公告是全群可见的广播位，比群说明更需要过词库；命中直接拒，不替换
+		// （替换成随机串的公告读起来像乱码，反而更糟）。
+		if ann != "" && app.roomNameReject(r, ann) {
+			writeError(w, http.StatusBadRequest, "sensitive_word", "群公告包含敏感词，请修改")
+			return
+		}
+		patch.Announcement = &ann
+	}
+	if patch.Name == nil && patch.Description == nil && patch.Announcement == nil {
 		writeError(w, http.StatusBadRequest, "bad_request", "没有要修改的内容")
 		return
 	}
@@ -469,8 +491,8 @@ func (app *App) handlePatchRoom(w http.ResponseWriter, r *http.Request, a store.
 		writeError(w, http.StatusNotFound, "room_not_found", "聊天群不存在")
 		return
 	}
-	if !a.IsAdmin() && (room.OwnerID == nil || *room.OwnerID != a.ID) {
-		writeError(w, http.StatusForbidden, "forbidden", "只有群主可以修改群资料")
+	if !app.canEditRoomProfile(r, a, room) {
+		writeError(w, http.StatusForbidden, "forbidden", "只有群主或管理员可以修改群资料")
 		return
 	}
 	updated, err := app.Store.UpdateRoomProfile(r.Context(), roomID, patch)
@@ -479,6 +501,78 @@ func (app *App) handlePatchRoom(w http.ResponseWriter, r *http.Request, a store.
 		return
 	}
 	writeJSON(w, http.StatusOK, app.viewRoom(r, updated))
+}
+
+// canEditRoomProfile 判断能否修改群资料 / 公告：站点管理员、群主、群管理员。
+//
+// 三个来源都查：rooms.owner_id 是权威归属，room_members.role 才是「谁是管理员」。
+// 只用其中一个的话，一旦历史数据出现偏差就会出现「群主改不了自己的群」。
+func (app *App) canEditRoomProfile(r *http.Request, a store.Account, room store.RoomRow) bool {
+	if a.IsAdmin() {
+		return true
+	}
+	if room.OwnerID != nil && *room.OwnerID == a.ID {
+		return true
+	}
+	if app.Store == nil {
+		return false
+	}
+	role, err := app.Store.RoomMemberRole(r.Context(), room.ID, a.ID)
+	return err == nil && role == "admin"
+}
+
+// handleSetRoomMemberRole 设置 / 取消群管理员（v0.13.0）。
+//
+// 这是 room_members.role='admin' 的第一个赋值路径。在 v0.12.x 之前，
+// 该枚举值存在于 CHECK 约束、界面上也画着「管理员」胶囊，但没有任何接口能赋予它 ——
+// 属于「看起来有、其实永远不可能有」的半成品。
+//
+// 权限：仅群主（群管理员不能任命其它管理员，避免互相提权）与站点管理员。
+func (app *App) handleSetRoomMemberRole(w http.ResponseWriter, r *http.Request, a store.Account) {
+	roomID := int64(parseQueryInt(r.PathValue("id"), 0))
+	targetID := int64(parseQueryInt(r.PathValue("account_id"), 0))
+	if roomID <= 0 || targetID <= 0 {
+		writeError(w, http.StatusNotFound, "not_room_member", "成员不存在")
+		return
+	}
+	var req struct {
+		Role string `json:"role"`
+	}
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	role := strings.TrimSpace(req.Role)
+	if role != "admin" && role != "member" {
+		writeError(w, http.StatusBadRequest, "invalid_role", "role 只能是 admin 或 member")
+		return
+	}
+	room, err := app.Store.GetRoom(r.Context(), roomID)
+	if err != nil || room.Status != "active" {
+		writeError(w, http.StatusNotFound, "room_not_found", "聊天群不存在")
+		return
+	}
+	isOwner := room.OwnerID != nil && *room.OwnerID == a.ID
+	if !isOwner && !a.IsAdmin() {
+		writeError(w, http.StatusForbidden, "forbidden", "只有群主可以设置管理员")
+		return
+	}
+	if targetID == a.ID {
+		writeError(w, http.StatusBadRequest, "invalid_target", "不能给自己设角色")
+		return
+	}
+	if err := app.Store.SetRoomMemberRole(r.Context(), roomID, targetID, role); err != nil {
+		if errors.Is(err, store.ErrNotRoomMember) {
+			writeError(w, http.StatusNotFound, "not_room_member", "该成员不在群里，或他是群主（改群主请用转让）")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "internal", "服务端错误")
+		return
+	}
+	_ = app.Store.RoomDissolveAudit(r.Context(), a.ID, roomID, "room_role_"+role)
+	app.pushNotice(targetID, ws.NoticeRoomRoleChanged, marshalPayload(map[string]any{
+		"room_id": roomID, "role": role, "room_name": room.Name,
+	}))
+	writeJSON(w, http.StatusOK, map[string]any{"account_id": targetID, "role": role})
 }
 
 // handleUploadRoomAvatar 设置 / 替换群头像（群主或站点管理员）。

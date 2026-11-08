@@ -96,7 +96,11 @@ func NewRouter(app *App) http.Handler {
 
 	// ── T02/B5–B6：消息 / 会话 / 历史 / ACK / 设备 ──
 	mux.HandleFunc("POST /api/v1/messages", app.withAccount(app.handleSendMessage))
+	// v0.13.0：撤回（2 分钟窗口，仅发送者）。
+	mux.HandleFunc("POST /api/v1/messages/{message_id}/recall", app.withAccount(app.handleRecallMessage))
 	mux.HandleFunc("GET /api/v1/conversations", app.withAccount(app.handleConversations))
+	// v0.13.0：会话偏好（置顶 / 免打扰）。只影响本人视图，与管理员禁言无关。
+	mux.HandleFunc("POST /api/v1/conversations/prefs", app.withAccount(app.handleSetConversationPref))
 	// v0.9.1：会话已读上报（进会话 / 正在看的会话收到新消息时调用）。
 	mux.HandleFunc("POST /api/v1/conversations/read", app.withAccount(app.handleMarkConversationRead))
 	mux.HandleFunc("GET /api/v1/messages/history", app.withAccount(app.handleMessageHistory))
@@ -118,6 +122,8 @@ func NewRouter(app *App) http.Handler {
 	mux.HandleFunc("POST /api/v1/room-invitations/{id}/reject", app.withAccount(app.handleRejectRoomInvitation))
 	mux.HandleFunc("POST /api/v1/rooms/{id}/leave", app.withAccount(app.handleLeaveRoom))
 	mux.HandleFunc("DELETE /api/v1/rooms/{id}/members/{account_id}", app.withAccount(app.handleRemoveRoomMember))
+	// v0.13.0：群管理员设置 / 取消（仅群主）。role 只接受 admin / member。
+	mux.HandleFunc("POST /api/v1/rooms/{id}/members/{account_id}/role", app.withAccount(app.handleSetRoomMemberRole))
 	mux.HandleFunc("POST /api/v1/rooms/{id}/transfer", app.withAccount(app.handleTransferRoom))
 	mux.HandleFunc("POST /api/v1/rooms/{id}/dissolve", app.withAccount(app.handleDissolveRoom))
 	// v0.9.0：群头像（群主可改，登录可见）。
@@ -152,6 +158,8 @@ func NewRouter(app *App) http.Handler {
 	mux.HandleFunc("POST /api/v1/admin/users/{id}/soft-delete", app.withAdmin(app.handleSoftDeleteUser))
 	mux.HandleFunc("POST /api/v1/admin/users/{id}/restore", app.withAdmin(app.handleRestoreUser))
 	mux.HandleFunc("POST /api/v1/admin/users/{id}/hard-delete", app.withAdmin(app.handleHardDeleteUser))
+	// v0.13.0：管理员重置密码（忘记密码的唯一通道：无短信/邮件，走人工）。
+	mux.HandleFunc("POST /api/v1/admin/users/{id}/reset-password", app.withAdmin(app.handleAdminResetPassword))
 	// 单房间禁言允许 admin / 房主 / 房管（非全局 admin 亦可），故用 withAccount +
 	// handler 内显式鉴权；approver 一律 403（C5）。
 	mux.HandleFunc("POST /api/v1/admin/mutes", app.withAccount(app.handleCreateMute))

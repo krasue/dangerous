@@ -2,7 +2,10 @@
 // 硬删需 confirm_username 与服务端校验一致，否则返回 confirm_mismatch（400）。
 //
 // 版面：顶部是「这个人是谁」的卡片（头像 + 昵称 + 状态胶囊），
-// 中间是常规操作（禁言），底部才是危险区 —— 危险按钮不和普通入口混在一张卡里。
+// 中间是常规操作（禁言、**重置登录密码**），底部才是危险区 —— 危险按钮不和普通入口混在一张卡里。
+//
+// v0.13.0 加「重置登录密码」：这是「忘记密码」在没有邮件 / 短信通道时的唯一解 ——
+// 管理员生成一次性口令交给本人，本人登录后必须自己改掉（服务端置 must_change_password）。
 import { useEffect, useState } from 'react';
 import { api } from '../../../api';
 import { useAuth } from '../../../auth';
@@ -10,26 +13,41 @@ import { useSubNav } from '../../SubPage';
 import SubPage from '../../SubPage';
 import { ConfirmDialog } from '../../../components/ConfirmDialog';
 import { Avatar } from '../../../components/Avatar';
-import { IconMute } from '../../../components/UiIcons';
+import { IconMute, IconShield } from '../../../components/UiIcons';
+import { copyText } from '../../../clipboard';
 import { statusLabel, roleLabel } from '../../../types';
 import type { AdminUser } from '../../../types';
 
+/** 服务端 POST /admin/users/{id}/reset-password 的返回。 */
+interface ResetPasswordResult {
+  status: string;
+  /** 一次性口令：只在这一次响应里出现，服务端不存明文。 */
+  temp_password: string;
+  username: string;
+  /** 重置的是自己 → 当前登录状态已失效。 */
+  self: boolean;
+}
+
 export default function UserDeletePage() {
   const nav = useSubNav();
-  const { account } = useAuth();
+  const { account, logout } = useAuth();
   const isAdmin = !!account?.is_admin;
   const params = nav.current?.params ?? {};
   const accountId = Number(params.account_id);
 
   const [user, setUser] = useState<AdminUser | null>(null);
   const [error, setError] = useState('');
-  const [, setBusy] = useState(false);
+  const [busy, setBusy] = useState(false);
 
   const [softOpen, setSoftOpen] = useState(false);
   const [restoreOpen, setRestoreOpen] = useState(false);
   const [hardOpen, setHardOpen] = useState(false);
   const [reason, setReason] = useState('');
   const [confirmName, setConfirmName] = useState('');
+
+  const [resetOpen, setResetOpen] = useState(false);
+  const [resetResult, setResetResult] = useState<ResetPasswordResult | null>(null);
+  const [copied, setCopied] = useState(false);
 
   useEffect(() => {
     if (!accountId) return;
@@ -94,6 +112,39 @@ export default function UserDeletePage() {
     }
   }
 
+  /**
+   * 重置登录密码：服务端生成 12 位一次性口令，同时把该账号所有会话踢下线。
+   *
+   * 口令只在这一份响应里出现（库里只存 hash），所以必须当场展示、当场复制；
+   * 关掉弹窗就再也拿不到了，只能重来一次。
+   */
+  async function resetPassword() {
+    setBusy(true);
+    setError('');
+    try {
+      const res = await api<ResetPasswordResult>(`/admin/users/${accountId}/reset-password`, {
+        method: 'POST',
+      });
+      setResetOpen(false);
+      setCopied(false);
+      setResetResult(res);
+    } catch (err) {
+      const code = err instanceof Error ? (err as { code?: string }).code : undefined;
+      setResetOpen(false);
+      if (code === 'user_deleted') setError('该账号已封禁，请先恢复账号再重置密码');
+      else setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function copyTempPassword() {
+    if (!resetResult) return;
+    const ok = await copyText(resetResult.temp_password);
+    setCopied(ok);
+    if (!ok) setError('复制失败，请长按口令手动选择');
+  }
+
   if (!isAdmin) {
     return (
       <SubPage title="用户处置" onBack={nav.pop}>
@@ -156,6 +207,20 @@ export default function UserDeletePage() {
           <span className="ui-arrow">›</span>
         </button>
         {!banned && (
+          <button
+            type="button"
+            className="ui-row ui-row--tap"
+            onClick={() => setResetOpen(true)}
+          >
+            <span className="ui-ico" data-tone="purple"><IconShield /></span>
+            <span className="ui-main">
+              <span className="ui-title">重置登录密码</span>
+              <span className="ui-sub">生成一次性口令，本人登录后须自行改密</span>
+            </span>
+            <span className="ui-arrow">›</span>
+          </button>
+        )}
+        {!banned && (
           <button type="button" className="ui-row ui-row--tap" onClick={() => setSoftOpen(true)}>
             <span className="ui-main"><span className="ui-title">封禁账号</span></span>
             <span className="ui-arrow">›</span>
@@ -217,7 +282,48 @@ export default function UserDeletePage() {
             />
           </label>
         </div>
+      </ConfirmDialog>      <ConfirmDialog open={resetOpen} title="重置登录密码" danger confirmText={busy ? '处理中…' : '重置'} onConfirm={() => void resetPassword()} onCancel={() => setResetOpen(false)}>
+        <p className="danger-warn">
+          将把 <b>{name}</b> 的登录密码换成一个一次性口令，该账号在所有设备上的登录状态会立刻失效。
+        </p>
+        <div className="dialog-hint">
+          口令只显示一次，服务端不保存明文。请当面或电话告诉本人，不要发在群里、不要留在聊天记录里。
+        </div>
       </ConfirmDialog>
+
+      {/* 一次性口令：拿到就得抄走，关掉不会再出现。 */}
+      <ConfirmDialog
+        open={resetResult != null}
+        title="一次性口令"
+        cancelText="关闭"
+        confirmText="我已记下"
+        onConfirm={() => {
+          const wasSelf = !!resetResult?.self;
+          setResetResult(null);
+          // 重置的是自己：token 已被服务端删除，留在页面上也只会到处 401。
+          if (wasSelf) void logout();
+        }}
+        onCancel={() => setResetResult(null)}
+      >
+        <div className="dialog-hint">
+          账号 <b>{resetResult?.username}</b> 的新口令：
+        </div>
+        <div className="temp-pass">
+          <span>{resetResult?.temp_password}</span>
+          <button type="button" className="temp-pass-copy" onClick={() => void copyTempPassword()}>
+            {copied ? '已复制' : '复制'}
+          </button>
+        </div>
+        <div className="dialog-hint">
+          本人用它登录后会被要求立即改密；旧口令与所有已登录设备同时失效。
+        </div>
+        {resetResult?.self && (
+          <div className="dialog-msg" style={{ color: 'var(--red)' }}>
+            你重置的是自己的密码 —— 点「我已记下」后会退出登录，请用上面的口令重新登录并改密。
+          </div>
+        )}
+      </ConfirmDialog>
+
     </SubPage>
   );
 }

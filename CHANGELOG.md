@@ -2,6 +2,113 @@
 
 > 格式：每个发布版本一节，倒序。版本号真源在 `VERSION`；打 tag 前必须先更新本文件。
 
+## v0.13.0 — 2026-11-08
+
+**性质：补齐微信里最常用的七件事 —— 长按菜单、撤回、表情、置顶/免打扰、群公告、群管理员、忘记密码。**
+
+这一轮没有新架构，全是「别人有、你没有」的缺口。七项都按「后端先立契约、前端再接」的顺序做，
+每一项都能单独回滚（三个新迁移只加列 / 加表，不改既有数据）。
+
+### 1. 长按菜单基座
+
+新组件 `ActionSheet`（底部动作面板）+ `useLongPress`（长按手势）。
+
+- **手势必须同时绑 touch 与 mouse**：兼容下限 iOS 11 / Android 5 没有 PointerEvent，
+  只用 `onPointerDown` 等于在老机型上完全不响应。桌面端右键等价于长按。
+- **长按松手后浏览器会补一个 click**：不挡掉就是「弹出菜单的同时跳进了会话」。
+  `useLongPress` 暴露 `consume()`，由使用方在自己的 `onClick` 里先问一句。
+- 遮罩点击在打开后 350ms 内忽略 —— 手指抬起的位置正好在遮罩上，会立刻把菜单关掉。
+- hook 不能写在 `messages.map` 里（数量随消息条数变化，违反 hooks 规则），
+  所以聊天页拆出 `MessageItem`、会话列表拆出 `ConversationCell`、群成员拆出 `MemberRow`。
+
+### 2. 消息撤回 / 复制 / 删除
+
+迁移 `0013_message_recall.sql`：`messages.recalled_at`。
+
+- **真撤回**：`content_cipher` 覆写成空串的密文、`blob_id = NULL`、写 `recalled_at`。
+  数据库里再也解不出原文，不是「前端不显示」这种假撤回。
+- **不删行**：会话列表的 `last_message` 靠 `max(id)` 取、已读位置 `last_read_message_id`
+  也是个 id，删行会留下空洞；合规查看也需要看到「这里曾被撤回」。
+- 2 分钟窗口写在 SQL 的 `WHERE` 里（`created_at > now() - interval '2 minutes'`），
+  不靠调用方传参 —— 客户端时钟不可信。并发或刚好越界时 `RowsAffected = 0`，映射成 409 `recall_expired`。
+- 撤回后广播 `notice` 帧 `message_recalled`（不进补推队列、不累加未读）；
+  发起方直接用响应里的视图覆盖本地，不再重拉一次历史。
+- `buildMessageViews` 先判 `Recalled`：已撤回**不尝试解密**，避免把空串密文喂给 Open 报错。
+- 「删除」只删本机显示（内存），刷新会回来 —— 这是「暂时不想看见」，撤回才是「销毁」。
+- 复制走 `navigator.clipboard`，失败退 `execCommand('copy')` + `setSelectionRange`
+  （iOS 上 `select()` 不一定真的选中）。抽到 `web/src/clipboard.ts`，管理后台的一次性口令也用它。
+
+### 3. 表情面板
+
+- 只用 **Unicode 字符**，不走图片表情包：复用现有 text 密文通道，不需要新 kind/新迁移；
+  跟着系统字体走，老设备不会因为缺图空出一块。
+- 插到**光标处**而不是一律追加（在句子中间补个笑脸是常事）；
+  `setTimeout(0)` 之后再复位光标，否则 `setSelectionRange` 会被 React 的重新渲染覆盖。
+- 「最近使用」存 localStorage（上限 16），关掉面板再打开还在。
+
+### 4. 会话置顶 + 用户侧免打扰
+
+迁移 `0014_conversation_prefs.sql`：新表 `conversation_prefs(account_id, conversation_key, pinned_at, muted)`。
+
+- 只影响调用者自己的视图，与 `/admin/mutes`（管理员禁言）是两件完全不同的事：
+  一个改阅读偏好，一个限制发消息。
+- `SetConversationPref` 用单条 upsert + `CASE`，只改请求里出现的字段；
+  `pinned_at` 用 `COALESCE(旧值, now())` 保住「最近置顶的排前面」。
+- `/conversations` 返回时置顶区按 `pinned_at` 倒序在前，普通区保持原来的「最后消息倒序」。
+- 前端置顶排序**不用 `Array.sort`**：老引擎排序不保证稳定，置顶区内部会随机跳动；
+  改用两次 `filter` 拼接，行为在任何引擎上都一样。
+- 免打扰会话：数字角标换成小圆点，且不计入底部 Tab 总数（`unreadTotal` 过掉 `muted`）。
+  会话内消息照常累加，只是不打扰。
+
+### 5. 群公告
+
+迁移 `0015_room_announcement.sql`：`rooms.announcement`（≤500 字）+ `announcement_updated_at`。
+
+- 公告是广播位，命中敏感词**直接拒**（400 `sensitive_word`），不做随机替换 ——
+  替换成乱码的公告比没有公告更糟。
+- 聊天页顶部一条单行公告条，点一下展开全文；不做自动跑马灯（公告是「需要时看一眼」的信息）。
+- 公告来源优先取会话列表里的房间视图；从群详情点「进入聊天」进来时该群可能还没有任何消息
+  也就没有会话项，这时用群详情页随参数带过去的 `announce` 兜底，
+  省掉一次「打开聊天就拉全量成员」的请求。
+
+### 6. 群管理员设置 / 取消
+
+`room_members.role` 的 CHECK 里早就有 `'admin'`，但 v0.12.x 之前**没有任何赋值接口** ——
+界面上画着「管理员」胶囊，实际永远不可能有人是管理员。
+
+- 新增 `POST /rooms/{id}/members/{account_id}/role`（`admin` / `member`），
+  仅**群主**与站点管理员可调；群管理员不能任命其它管理员（避免互相提权）。
+- SQL 带 `role <> 'owner'`：改群主必须走「转让群主」，不能从这个口子绕过去。
+- 权限随之放宽一档：群名 / 群说明 / 群公告的编辑权从「仅群主」扩到「群主 + 群管理员」。
+  解散、转让、移除管理员仍然只有群主。
+- 前端在群成员列表里**长按**成员弹菜单设置 / 取消（行内已经挤了头像、昵称、账号、角色胶囊、移除按钮，
+  再加一个按钮 390px 下昵称只剩两三个字）。变动推 `notice` 帧 `room_role_changed`。
+
+### 7. 忘记密码：管理员重置
+
+本站没有邮件 / 短信通道，自助找回做不了，只能由管理员发一次性口令。
+
+- `POST /admin/users/{id}/reset-password`（仅 admin）：服务端生成 12 位口令（去混淆字符集，
+  无 `0/O/1/l/I`，拒绝采样避免模偏差）→ 写密码 hash → `must_change_password = TRUE`
+  → **删除该账号全部 session** → 写审计（中文 note）。
+- 口令只在这一次响应里出现，库里只存 hash；关掉弹窗就再也拿不到，只能重来。
+- 允许重置**自己**（小社区可能只有一个管理员），返回 `self` 标志：
+  前端提示「当前登录状态已失效」，点确认后走 `logout()`。
+- 已封禁账号回 409 `user_deleted`，提示先恢复再重置。
+- 登录页加「忘记密码？」展开说明：明写「找管理员」，不摆一个假的找回流程。
+
+### 数据库
+
+迁移 `0013` / `0014` / `0015`，均为新增列 / 新增表，不动既有数据。回滚只需切回上一版快照，
+旧代码不读这三处新字段（`0015` 的 `NOT NULL DEFAULT ''` 对旧代码完全透明）。
+
+### 兼容性
+
+新增前端代码全部过 `httpapi/browser_compat_test.go` 的源码扫描：
+无 `crypto.randomUUID` / `Array.prototype.at` / `structuredClone` / `Object.hasOwn` /
+`replaceAll` / `AbortSignal.timeout`；CSS 未用 `aspect-ratio` 与裸 `inset`；
+`vite build.target` 仍为 `es2017`。
+
 ## v0.12.2 — 2026-11-08
 
 **性质：修一个会让实时消息通道彻底失效的严重 bug —— 同一个浏览器换账号登录后，后登录的账号永远连不上 WebSocket。**

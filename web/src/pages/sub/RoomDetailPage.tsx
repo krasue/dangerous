@@ -1,5 +1,9 @@
 // 聊天群详情页（v0.9.0）：群头像 / 群名 / 群说明 / 成员列表 + 邀请（多选后点「邀请」）/
 // 改群名 / 改群说明 / 转让 / 退出 / 解散 / 移除成员（按角色显隐）。
+//
+// v0.13.0 增加两件事：
+//   1. 群公告 —— 全群可见的广播位，群主与群管理员都能改，成员只能看；
+//   2. 群管理员 —— 长按成员弹菜单设置 / 取消，此前 role='admin' 没有任何赋值入口。
 import { useEffect, useRef, useState } from 'react';
 import { api, uploadXHR, toApiError } from '../../api';
 import { useAuth } from '../../auth';
@@ -7,12 +11,94 @@ import { useRealtime } from '../../realtime';
 import { useSubNav } from '../SubPage';
 import SubPage from '../SubPage';
 import { Avatar } from '../../components/Avatar';
+import { ActionSheet } from '../../components/ActionSheet';
 import { ConfirmDialog } from '../../components/ConfirmDialog';
 import { SearchBox } from '../../components/SearchBox';
+import { useLongPress } from '../../components/useLongPress';
+import { fmtDateTime } from '../../format';
 import { IconCam, IconChat, IconInvite, IconEdit, IconShield } from '../../components/UiIcons';
 import type { RoomDetailView, RoomMemberView, InviteCandidate } from '../../types';
 
 const MAX_DESC = 200;
+/** 与后端 maxRoomAnnounceRunes 保持一致。 */
+const MAX_ANNOUNCE = 500;
+
+interface MemberRowProps {
+  m: RoomMemberView;
+  meId: number | undefined;
+  isOwner: boolean;
+  canRemove: boolean;
+  busy: boolean;
+  onOpenProfile: () => void;
+  onSetRole: (role: 'admin' | 'member') => void;
+  onRemove: () => void;
+}
+
+/**
+ * 一个成员行。群主长按弹菜单设 / 取消群管理员。
+ *
+ * 为什么不把「设为管理员」做成行内按钮：群成员列表本来就挤（头像 + 昵称 + 账号 + 角色胶囊 + 移除），
+ * 再塞一个按钮，390px 下昵称会被压到只剩两三个字。长按是零宽度成本。
+ * 拆成独立组件同样是因为 useLongPress 是 hook，不能在 map 里直接调。
+ */
+function MemberRow({
+  m, meId, isOwner, canRemove, busy, onOpenProfile, onSetRole, onRemove,
+}: MemberRowProps) {
+  const [sheetOpen, setSheetOpen] = useState(false);
+  const lp = useLongPress(() => {
+    // 群主自己、以及非群主长按别人，都没有可执行的动作，别弹空菜单。
+    if (!isOwner || m.role === 'owner' || m.user.id === meId) return;
+    setSheetOpen(true);
+  });
+  const name = m.user.nickname || m.user.username;
+
+  return (
+    <>
+      <div className="ui-row" {...lp.handlers}>
+        <button
+          type="button"
+          className="ui-main"
+          onClick={() => {
+            // 长按后浏览器会补一次 click：不挡掉就会出现「弹了菜单又跳走」。
+            if (lp.consume()) return;
+            onOpenProfile();
+          }}
+          style={{ display: 'flex', alignItems: 'center', gap: 11, background: 'transparent', border: 0, padding: 0, textAlign: 'left', color: 'inherit' }}
+        >
+          <span className="ui-ava">
+            <Avatar objectKey={m.user.avatar_object} name={name} size={44} />
+          </span>
+          <span style={{ flex: '1 1 auto', minWidth: 0 }}>
+            <span className="ui-title">{name}</span>
+            <span className="ui-sub">@{m.user.username}</span>
+          </span>
+        </button>
+        {m.role === 'owner' && <span className="ui-chip" data-tone="green">群主</span>}
+        {m.role === 'admin' && <span className="ui-chip" data-tone="amber">管理员</span>}
+        {canRemove && (
+          <button
+            type="button"
+            className="ui-btn ui-btn--danger ui-btn--sm"
+            disabled={busy}
+            onClick={onRemove}
+          >
+            移除
+          </button>
+        )}
+      </div>
+      <ActionSheet
+        open={sheetOpen}
+        title={name}
+        onClose={() => setSheetOpen(false)}
+        actions={[
+          m.role === 'admin'
+            ? { key: 'unadmin', label: '取消管理员', onSelect: () => onSetRole('member') }
+            : { key: 'admin', label: '设为管理员', hint: '可改群名、群说明、群公告', onSelect: () => onSetRole('admin') },
+        ]}
+      />
+    </>
+  );
+}
 
 export default function RoomDetailPage() {
   const nav = useSubNav();
@@ -41,6 +127,8 @@ export default function RoomDetailPage() {
   const [nameDraft, setNameDraft] = useState('');
   const [descOpen, setDescOpen] = useState(false);
   const [descDraft, setDescDraft] = useState('');
+  const [announceOpen, setAnnounceOpen] = useState(false);
+  const [announceDraft, setAnnounceDraft] = useState('');
   const [confirmDissolve, setConfirmDissolve] = useState(false);
   const [confirmLeave, setConfirmLeave] = useState(false);
   const [memberToRemove, setMemberToRemove] = useState<RoomMemberView | null>(null);
@@ -104,6 +192,9 @@ export default function RoomDetailPage() {
 
   const isOwner = room.owner?.id === account?.id;
   const isMember = isOwner || room.members.some((m) => m.user.id === account?.id);
+  const myRole = room.members.find((m) => m.user.id === account?.id)?.role ?? '';
+  // 群资料 / 公告的编辑权：群主、群管理员、站点管理员三者任一（与后端 canEditRoomProfile 对齐）。
+  const canEditProfile = isOwner || myRole === 'admin' || !!account?.is_admin;
 
   function toggleInvitee(c: InviteCandidate) {
     if (c.already_member) return; // 已在群里：置灰，不参与勾选
@@ -257,6 +348,57 @@ export default function RoomDetailPage() {
     }
   }
 
+  async function saveAnnouncement() {
+    const next = announceDraft.trim();
+    setBusy(true);
+    setError('');
+    try {
+      const updated = await api<RoomDetailView>(`/rooms/${roomId}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ announcement: next }),
+      });
+      setAnnounceOpen(false);
+      setRoom((prev) =>
+        prev
+          ? {
+              ...prev,
+              announcement: updated.announcement,
+              announcement_updated_at: updated.announcement_updated_at,
+            }
+          : prev,
+      );
+      setNotice(next ? '群公告已更新，全群可见' : '群公告已清空');
+      // 顺手把公告同步进会话列表里的房间视图：从这儿点「进入聊天」时，
+      // 聊天页的公告条直接读得到，不必再为一条公告去请求一次全量成员。
+      const { members: _members, ...roomView } = updated;
+      rt.upsertRoomConversation(roomView);
+    } catch (err) {
+      const code = err instanceof Error ? (err as { code?: string }).code : undefined;
+      if (code === 'sensitive_word') setError('群公告包含敏感词，请修改');
+      else setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  /** 设 / 取消群管理员。只有群主能点，后端同样只放行群主与站点管理员。 */
+  async function setMemberRole(targetId: number, role: 'admin' | 'member') {
+    setBusy(true);
+    setError('');
+    try {
+      await api<unknown>(`/rooms/${roomId}/members/${targetId}/role`, {
+        method: 'POST',
+        body: JSON.stringify({ role }),
+      });
+      await load();
+      setNotice(role === 'admin' ? '已设为群管理员' : '已取消群管理员');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function removeMember(id: number) {
     setBusy(true);
     setError('');
@@ -311,9 +453,41 @@ export default function RoomDetailPage() {
         </div>
       </div>
 
+      {/* 群公告：全群可见的广播位。放在群说明之前 —— 公告是要所有人看见的，
+          说明是介绍，权重本来就更低。 */}
+      <div className="ui-sec">
+        <span className="ui-sec-title">群公告</span>
+        {room.announcement_updated_at && (
+          <span className="ui-sec-note" style={{ marginLeft: 8 }}>
+            {fmtDateTime(room.announcement_updated_at)}
+          </span>
+        )}
+        {canEditProfile && (
+          <button
+            type="button"
+            className="ui-log-toggle"
+            style={{ marginLeft: 'auto' }}
+            onClick={() => {
+              setAnnounceDraft(room.announcement || '');
+              setAnnounceOpen(true);
+            }}
+          >
+            编辑
+          </button>
+        )}
+      </div>
+      <div className="ui-card">
+        <div
+          className={`rm-announce-text${room.announcement ? '' : ' rm-announce-text--empty'}`}
+          style={{ padding: '12px 14px' }}
+        >
+          {room.announcement || '暂无群公告'}
+        </div>
+      </div>
+
       <div className="ui-sec">
         <span className="ui-sec-title">群说明</span>
-        {isOwner && (
+        {canEditProfile && (
           <button
             type="button"
             className="ui-log-toggle"
@@ -340,7 +514,14 @@ export default function RoomDetailPage() {
             <button
               type="button"
               className="ui-row ui-row--tap"
-              onClick={() => nav.push('chat', { conversation_type: 'room', room_id: String(roomId), title: room.name })}
+              onClick={() =>
+                nav.push('chat', {
+                  conversation_type: 'room',
+                  room_id: String(roomId),
+                  title: room.name,
+                  announce: room.announcement,
+                })
+              }
             >
               <span className="ui-ico" data-tone="green"><IconChat /></span>
               <span className="ui-main"><span className="ui-title">进入聊天</span></span>
@@ -352,45 +533,34 @@ export default function RoomDetailPage() {
 
       <div className="ui-sec">
         <span className="ui-sec-title">群成员</span>
-        <span className="ui-sec-note">{room.members.length} 人</span>
+        <span className="ui-sec-note">
+          {room.members.length} 人{isOwner ? ' · 长按可设管理员' : ''}
+        </span>
       </div>
       <div className="ui-card">
         {room.members.map((m) => {
-          const name = m.user.nickname || m.user.username;
+          const targetIsSelf = m.user.id === account?.id;
+          // 移除权限与后端 handleRemoveRoomMember 对齐：
+          //   群主 / 站点管理员 → 除自己与群主外都能移除（含其他管理员）；
+          //   群管理员 → 只能移除普通成员（不能互踢，v0.9.0 收口结论不变）。
+          const canRemove = !targetIsSelf && m.role !== 'owner' && (isOwner || !!account?.is_admin || (myRole === 'admin' && m.role === 'member'));
           return (
-            <div className="ui-row" key={m.user.id}>
-              <button
-                type="button"
-                className="ui-main"
-                onClick={() =>
-                  nav.push('user_profile', {
-                    account_id: String(m.user.id),
-                    user: JSON.stringify(m.user),
-                  })
-                }
-                style={{ display: 'flex', alignItems: 'center', gap: 11, background: 'transparent', border: 0, padding: 0, textAlign: 'left', color: 'inherit' }}
-              >
-                <span className="ui-ava">
-                  <Avatar objectKey={m.user.avatar_object} name={name} size={44} />
-                </span>
-                <span style={{ flex: '1 1 auto', minWidth: 0 }}>
-                  <span className="ui-title">{name}</span>
-                  <span className="ui-sub">@{m.user.username}</span>
-                </span>
-              </button>
-              {m.role === 'owner' && <span className="ui-chip" data-tone="green">群主</span>}
-              {m.role === 'admin' && <span className="ui-chip" data-tone="amber">管理员</span>}
-              {isOwner && m.role !== 'owner' && m.user.id !== account?.id && (
-                <button
-                  type="button"
-                  className="ui-btn ui-btn--danger ui-btn--sm"
-                  disabled={busy}
-                  onClick={() => setMemberToRemove(m)}
-                >
-                  移除
-                </button>
-              )}
-            </div>
+            <MemberRow
+              key={m.user.id}
+              m={m}
+              meId={account?.id}
+              isOwner={isOwner}
+              canRemove={canRemove}
+              busy={busy}
+              onOpenProfile={() =>
+                nav.push('user_profile', {
+                  account_id: String(m.user.id),
+                  user: JSON.stringify(m.user),
+                })
+              }
+              onSetRole={(role) => void setMemberRole(m.user.id, role)}
+              onRemove={() => setMemberToRemove(m)}
+            />
           );
         })}
       </div>
@@ -414,7 +584,7 @@ export default function RoomDetailPage() {
             <span className="ui-arrow">›</span>
           </button>
         )}
-        {isOwner && (
+        {canEditProfile && (
           <button
             type="button"
             className="ui-row ui-row--tap"
@@ -549,6 +719,28 @@ export default function RoomDetailPage() {
             placeholder="例如：本群只聊周末爬山，广告一律移除"
           />
         </label>
+      </ConfirmDialog>
+
+      {/* 修改群公告对话框 */}
+      <ConfirmDialog
+        open={announceOpen}
+        title="群公告"
+        confirmText={busy ? '保存中…' : '保存'}
+        onConfirm={() => void saveAnnouncement()}
+        onCancel={() => setAnnounceOpen(false)}
+      >
+        <label className="field">
+          公告（最多 {MAX_ANNOUNCE} 字，留空即清空）
+          <textarea
+            className="note-area"
+            value={announceDraft}
+            maxLength={MAX_ANNOUNCE}
+            disabled={busy}
+            onChange={(e) => setAnnounceDraft(e.target.value)}
+            placeholder="例如：本周六 8:30 地铁 2 号线北新泾站集合，迟到不候"
+          />
+        </label>
+        <div className="dialog-hint">公告全群可见，会显示在聊天页顶部，建议只写时间、地点一类必须知道的事。</div>
       </ConfirmDialog>
 
       {/* 转让对话框 */}

@@ -61,6 +61,39 @@ func RandomHex(n int) (string, error) {
 	return hex.EncodeToString(b), nil
 }
 
+// RandomPassword 生成临时口令（v0.13.0）。长度钳制在 [12,64]。
+//
+// 与 RandomString 的区别：那个是敏感词替换串，被钳到 [2,8] 以保证替换后长度接近原词；
+// 临时口令要能抵抗暴力破解，至少 12 位。字符集沿用去混淆的一套
+// （去掉 0/O/1/l/I），因为管理员要口头或纸条转交，念错一个字符就登不进去。
+func RandomPassword(n int) (string, error) {
+	if n < 12 {
+		n = 12
+	}
+	if n > 64 {
+		n = 64
+	}
+	out := make([]byte, n)
+	buf := make([]byte, n*2)
+	filled := 0
+	for filled < n {
+		if _, err := rand.Read(buf); err != nil {
+			return "", fmt.Errorf("%w: %v", errRand, err)
+		}
+		for _, b := range buf {
+			if b >= randomAlphabetLimit {
+				continue // 拒绝采样，避免模偏差
+			}
+			out[filled] = randomAlphabet[int(b)%len(randomAlphabet)]
+			filled++
+			if filled == n {
+				break
+			}
+		}
+	}
+	return string(out), nil
+}
+
 // NewMessageID 生成 §8.2 约定的对外消息 ID：
 // "msg_" + unixMilli(hex 12) + crypto/rand 8B(hex 16)，全局唯一、可按 ID 幂等去重。
 func NewMessageID() (string, error) {

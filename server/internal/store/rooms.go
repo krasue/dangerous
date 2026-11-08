@@ -30,12 +30,16 @@ type RoomRow struct {
 	Name         string
 	Description  string
 	AvatarObject string // 群头像对象键（rooms/<id>/<key>.jpg），空串表示没设
-	OwnerID      *int64
-	Status       string
-	MaxMembers   int
-	MemberCount  int
-	CreatedAt    time.Time
-	DissolvedAt  *time.Time
+	// Announcement 是群公告（v0.13.0，≤500 字）。与 Description 分工：
+	// description 说明「这个群是干什么的」，announcement 说「最近要通知的一件事」。
+	Announcement          string
+	AnnouncementUpdatedAt *time.Time
+	OwnerID               *int64
+	Status                string
+	MaxMembers            int
+	MemberCount           int
+	CreatedAt             time.Time
+	DissolvedAt           *time.Time
 }
 
 // RoomMemberRow 是房间成员一行（含公开账号）。
@@ -75,9 +79,11 @@ func (s *Store) CreateRoom(ctx context.Context, ownerID int64, name string, maxM
 	err = tx.QueryRow(ctx, `
 		INSERT INTO rooms (name, owner_id, status, max_members)
 		VALUES ($1,$2,'active',$3)
-		RETURNING id, name, description, avatar_object, owner_id, status, max_members, created_at, dissolved_at`,
+		RETURNING id, name, description, avatar_object, announcement, announcement_updated_at,
+		          owner_id, status, max_members, created_at, dissolved_at`,
 		name, ownerID, maxMembers,
-	).Scan(&r.ID, &r.Name, &r.Description, &r.AvatarObject, &r.OwnerID, &r.Status,
+	).Scan(&r.ID, &r.Name, &r.Description, &r.AvatarObject, &r.Announcement,
+		&r.AnnouncementUpdatedAt, &r.OwnerID, &r.Status,
 		&r.MaxMembers, &r.CreatedAt, &r.DissolvedAt)
 	if err != nil {
 		return r, err
@@ -101,11 +107,13 @@ func (s *Store) GetRoom(ctx context.Context, roomID int64) (RoomRow, error) {
 		return r, ErrRoomNotFound
 	}
 	err := s.pool.QueryRow(ctx, `
-		SELECT r.id, r.name, r.description, r.avatar_object, r.owner_id, r.status, r.max_members,
+		SELECT r.id, r.name, r.description, r.avatar_object, r.announcement,
+		       r.announcement_updated_at, r.owner_id, r.status, r.max_members,
 		       (SELECT count(*) FROM room_members rm WHERE rm.room_id = r.id AND rm.left_at IS NULL),
 		       r.created_at, r.dissolved_at
 		  FROM rooms r WHERE r.id = $1`, roomID,
-	).Scan(&r.ID, &r.Name, &r.Description, &r.AvatarObject, &r.OwnerID, &r.Status, &r.MaxMembers,
+	).Scan(&r.ID, &r.Name, &r.Description, &r.AvatarObject, &r.Announcement,
+		&r.AnnouncementUpdatedAt, &r.OwnerID, &r.Status, &r.MaxMembers,
 		&r.MemberCount, &r.CreatedAt, &r.DissolvedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return r, ErrRoomNotFound
@@ -120,7 +128,8 @@ func (s *Store) ListRooms(ctx context.Context, accountID int64) ([]RoomRow, erro
 		return out, nil
 	}
 	rows, err := s.pool.Query(ctx, `
-		SELECT r.id, r.name, r.description, r.avatar_object, r.owner_id, r.status, r.max_members,
+		SELECT r.id, r.name, r.description, r.avatar_object, r.announcement,
+		       r.announcement_updated_at, r.owner_id, r.status, r.max_members,
 		       (SELECT count(*) FROM room_members rm WHERE rm.room_id = r.id AND rm.left_at IS NULL),
 		       r.created_at, r.dissolved_at
 		  FROM rooms r
@@ -133,7 +142,8 @@ func (s *Store) ListRooms(ctx context.Context, accountID int64) ([]RoomRow, erro
 	defer rows.Close()
 	for rows.Next() {
 		var r RoomRow
-		if err := rows.Scan(&r.ID, &r.Name, &r.Description, &r.AvatarObject, &r.OwnerID, &r.Status,
+		if err := rows.Scan(&r.ID, &r.Name, &r.Description, &r.AvatarObject, &r.Announcement,
+			&r.AnnouncementUpdatedAt, &r.OwnerID, &r.Status,
 			&r.MaxMembers, &r.MemberCount, &r.CreatedAt, &r.DissolvedAt); err != nil {
 			return nil, fmt.Errorf("scan room: %w", err)
 		}
@@ -549,26 +559,31 @@ func (s *Store) RenameRoom(ctx context.Context, roomID int64, name string) error
 // RoomProfilePatch 是群资料增量修改：nil 表示「这一项不改」。
 // 用指针而不是空串判断，是为了让「把群说明清空」和「根本不传群说明」区分开。
 type RoomProfilePatch struct {
-	Name        *string
-	Description *string
+	Name         *string
+	Description  *string
+	Announcement *string
 }
 
-// UpdateRoomProfile 修改群名 / 群说明（owner 或站点管理员，鉴权在接口层）。
+// UpdateRoomProfile 修改群名 / 群说明 / 群公告（鉴权在接口层：群主、群管理员或站点管理员）。
 // 只更新 patch 里显式给出的字段，未给出的原样保留。
 func (s *Store) UpdateRoomProfile(ctx context.Context, roomID int64, p RoomProfilePatch) (RoomRow, error) {
 	var r RoomRow
 	if s == nil || s.pool == nil {
 		return r, ErrRoomNotFound
 	}
-	if p.Name == nil && p.Description == nil {
+	if p.Name == nil && p.Description == nil && p.Announcement == nil {
 		return s.GetRoom(ctx, roomID)
 	}
 	// COALESCE + 参数绑定：不改的字段传 NULL，SQL 里回落原值（不做字符串拼 SQL）。
+	// announcement_updated_at 只在真的改了公告时才刷新 —— 单独改群名不该让
+	// 公告看起来「刚刚更新过」。
 	tag, err := s.pool.Exec(ctx, `
 		UPDATE rooms SET
 			name        = COALESCE($2, name),
-			description = COALESCE($3, description)
-		 WHERE id=$1 AND status='active'`, roomID, p.Name, p.Description)
+			description = COALESCE($3, description),
+			announcement = COALESCE($4, announcement),
+			announcement_updated_at = CASE WHEN $4::text IS NULL THEN announcement_updated_at ELSE now() END
+		 WHERE id=$1 AND status='active'`, roomID, p.Name, p.Description, p.Announcement)
 	if err != nil {
 		return r, err
 	}
@@ -576,6 +591,35 @@ func (s *Store) UpdateRoomProfile(ctx context.Context, roomID int64, p RoomProfi
 		return r, ErrRoomNotFound
 	}
 	return s.GetRoom(ctx, roomID)
+}
+
+// SetRoomMemberRole 设置 / 取消群管理员（v0.13.0）。
+//
+// 这是 room_members.role='admin' 的第一个赋值路径 —— 在此之前该枚举值只存在于
+// CHECK 约束和界面胶囊里，实际永远没人能拥有它（v0.12.x 的遗留半成品）。
+//
+// 只接受 admin / member：owner 的变更必须走 TransferRoom（要同时改 rooms.owner_id），
+// 否则会出现「rooms.owner_id 说 A 是群主，room_members 说 B 是群主」的不一致。
+// 鉴权（仅群主 / 站点管理员）在 handler 层。
+func (s *Store) SetRoomMemberRole(ctx context.Context, roomID, accountID int64, role string) error {
+	if s == nil || s.pool == nil {
+		return ErrRoomNotFound
+	}
+	if role != "admin" && role != "member" {
+		return ErrForbidden
+	}
+	tag, err := s.pool.Exec(ctx, `
+		UPDATE room_members SET role = $3
+		 WHERE room_id = $1 AND account_id = $2 AND left_at IS NULL AND role <> 'owner'`,
+		roomID, accountID, role)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		// 不是成员、已退群，或目标是群主（改群主要走转让）。
+		return ErrNotRoomMember
+	}
+	return nil
 }
 
 // SetRoomAvatarObject 记录群头像对象键（传空串表示清除）。

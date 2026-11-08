@@ -58,7 +58,7 @@ export interface RealtimeContextValue {
   /** 该会话是否还有更早的消息可加载（由 history 接口的 has_more 驱动）。 */
   hasMoreFor: (key: string) => boolean;
   unreadFor: (key: string) => number;
-  /** 全部会话的未读总数（Tab 栏「微信」角标）。 */
+  /** 全部会话的未读总数（Tab 栏「微信」角标）。免打扰会话不计入。 */
   unreadTotal: number;
   /** 待处理的好友申请数（「通讯录」角标）。 */
   pendingFriendRequests: number;
@@ -75,6 +75,12 @@ export interface RealtimeContextValue {
   loadMore: (params: OpenChatParams) => Promise<{ has_more: boolean }>;
   sendText: (params: SendTextParams) => Promise<void>;
   sendImage: (params: SendImageParams) => Promise<void>;
+  /** 撤回自己发的消息（2 分钟窗口，服务端判定）。 */
+  recallMessage: (messageId: string) => Promise<void>;
+  /** 本地删除一条消息：只影响本机显示，服务端与对方都不受影响。 */
+  removeLocalMessage: (key: string, messageId: string) => void;
+  /** 会话置顶 / 免打扰（只影响自己）。 */
+  setConversationPref: (key: string, patch: { pinned?: boolean; muted?: boolean }) => Promise<void>;
   setActiveKey: (key: string | null) => void;
   refreshConversations: () => Promise<void>;
   /** 创建房间成功后把该房间立即插入本地会话列表（不依赖 WS / 后端返回空房间）。 */
@@ -101,6 +107,7 @@ const NOTICE_TEXT: Record<string, string> = {
   soft_deleted: '你的账号已被封禁',
   room_dissolved: '聊天群已被解散',
   room_member_removed: '你已被移出聊天群',
+  room_role_changed: '你在聊天群中的身份已变更',
   moment_new: '好友发了新的朋友圈',
   moment_like: '有人赞了你的朋友圈',
   moment_comment: '有人评论了你的朋友圈',
@@ -184,6 +191,8 @@ export default function RealtimeProvider({ children }: { children: ReactNode }) 
         unread: 0,
         updated_at: room.created_at,
         last_message: undefined,
+        pinned: false,
+        muted: false,
       };
       if (idx >= 0) {
         const next = [...prev];
@@ -368,6 +377,29 @@ export default function RealtimeProvider({ children }: { children: ReactNode }) 
     void refreshConversations();
   }
 
+  // 原地改一条已存在的消息（撤回 / 删除后的占位）。
+  // 同步改会话列表里的 last_message：否则列表预览还停在原文，撤回等于没生效。
+  function patchMessage(key: string, messageId: string, patch: Partial<MessageView>) {
+    setMessagesByKey((prev) => {
+      const arr = prev[key];
+      if (!arr) return prev;
+      let hit = false;
+      const next = arr.map((m) => {
+        if (m.message_id !== messageId) return m;
+        hit = true;
+        return { ...m, ...patch };
+      });
+      return hit ? { ...prev, [key]: next } : prev;
+    });
+    setConversations((prev) =>
+      prev.map((c) =>
+        c.last_message && c.last_message.message_id === messageId
+          ? { ...c, last_message: { ...c.last_message, ...patch } }
+          : c,
+      ),
+    );
+  }
+
   function showNoticeFor(event: string) {
     const msg = NOTICE_TEXT[event] ?? '收到一条新通知';
     setNotice(msg);
@@ -395,6 +427,14 @@ export default function RealtimeProvider({ children }: { children: ReactNode }) 
       }
       case 'notice': {
         const d = frame.data as NoticeData;
+        if (d.event === 'message_recalled') {
+          const p = (d.payload ?? {}) as { message_id?: string; conversation_key?: string };
+          if (p.message_id && p.conversation_key) {
+            patchMessage(p.conversation_key, p.message_id, { recalled: true, text: '', blob_id: null });
+          }
+          // 不弹提示条：气泡本身变成「已撤回」比弹一句 toast 更清楚，也不会盖住输入区。
+          break;
+        }
         showNoticeFor(d.event);
         // 会改变「待处理」数量的事件：申请来了 / 被处理了 / 收到群邀请。
         // 不需要精确识别每一条，凡涉及好友或群邀请就重拉一次（两个轻量 GET）。
@@ -509,6 +549,46 @@ export default function RealtimeProvider({ children }: { children: ReactNode }) 
     setActiveKeyState(key);
   }
 
+  // ── 撤回 / 本地删除 / 会话偏好（v0.13.0）─────────────────
+  //
+  // 撤回：服务端返回撤回后的消息视图（recalled=true、text 空），直接拿来覆盖本地那条，
+  // 不重拉历史 —— 公网隧道下重拉一次整屏消息要好几秒。
+  async function recallMessage(messageId: string): Promise<void> {
+    const m = await api<MessageView>(`/messages/${encodeURIComponent(messageId)}/recall`, {
+      method: 'POST',
+    });
+    patchMessage(m.conversation_key, m.message_id, { recalled: true, text: '', blob_id: null });
+  }
+
+  // 本地删除：只从内存里摘掉。故意不落 localStorage —— 刷新或重新进会话会重新拉回来，
+  // 这是「暂时不想看见它」而不是「销毁证据」，撤回才是后者。
+  function removeLocalMessage(key: string, messageId: string): void {
+    setMessagesByKey((prev) => {
+      const arr = prev[key];
+      if (!arr) return prev;
+      return { ...prev, [key]: arr.filter((m) => m.message_id !== messageId) };
+    });
+  }
+
+  // 置顶 / 免打扰：先本地生效再上报。等网络回来才变，用户会以为「点了没反应」。
+  // 上报失败就重拉会话列表回到服务端真相，不做静默漂移。
+  async function setConversationPref(
+    key: string,
+    patch: { pinned?: boolean; muted?: boolean },
+  ): Promise<void> {
+    setConversations((prev) =>
+      prev.map((c) => (c.conversation_key === key ? { ...c, ...patch } : c)),
+    );
+    try {
+      await api<unknown>('/conversations/prefs', {
+        method: 'POST',
+        body: JSON.stringify({ conversation_key: key, ...patch }),
+      });
+    } catch {
+      void refreshConversations();
+    }
+  }
+
   function messagesFor(key: string): MessageView[] {
     return messagesByKey[key] ?? EMPTY;
   }
@@ -535,7 +615,7 @@ export default function RealtimeProvider({ children }: { children: ReactNode }) 
     messagesFor,
     hasMoreFor,
     unreadFor,
-    unreadTotal: conversations.reduce((sum, c) => sum + (c.unread > 0 ? c.unread : 0), 0),
+    unreadTotal: conversations.reduce((sum, c) => sum + (c.unread > 0 && !c.muted ? c.unread : 0), 0),
     pendingFriendRequests,
     pendingRoomInvites,
     momentBadge,
@@ -546,6 +626,9 @@ export default function RealtimeProvider({ children }: { children: ReactNode }) 
     loadMore,
     sendText,
     sendImage,
+    recallMessage,
+    removeLocalMessage,
+    setConversationPref,
     setActiveKey,
     refreshConversations,
     upsertRoomConversation,

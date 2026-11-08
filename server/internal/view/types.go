@@ -58,7 +58,10 @@ type MessageView struct {
 	Kind             string      `json:"kind"`
 	Text             string      `json:"text"`
 	BlobID           *string     `json:"blob_id"`
-	CreatedAt        string      `json:"created_at"`
+	// Recalled 为 true 表示已撤回（v0.13.0）：Text 恒为空串、BlobID 恒为 nil，
+	// 客户端据此渲染「你撤回了一条消息」而不是空气泡。
+	Recalled  bool   `json:"recalled"`
+	CreatedAt string `json:"created_at"`
 }
 
 // ConversationView 是会话列表项（私聊 + 房间统一）。
@@ -70,6 +73,9 @@ type ConversationView struct {
 	LastMessage      *MessageView `json:"last_message"`
 	Unread           int          `json:"unread"`
 	UpdatedAt        string       `json:"updated_at"`
+	// v0.13.0 用户侧偏好：置顶与免打扰。只影响本人的排序与角标。
+	Pinned bool `json:"pinned"`
+	Muted  bool `json:"muted"`
 }
 
 // FriendRequestView 是好友申请视图。
@@ -95,6 +101,9 @@ type RoomView struct {
 	// v0.9.0 群资料：群头像对象键（空串=没设）与群说明。
 	AvatarObject string `json:"avatar_object"`
 	Description  string `json:"description"`
+	// v0.13.0 群公告（≤500 字）与最后更新时间（没有公告时为 nil）。
+	Announcement          string  `json:"announcement"`
+	AnnouncementUpdatedAt *string `json:"announcement_updated_at"`
 }
 
 // RoomMemberView 是房间成员项。

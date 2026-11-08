@@ -45,6 +45,47 @@ func (s *Store) InsertAudit(ctx context.Context, adminID int64, targetID *int64,
 	return insertAuditTx(ctx, s.pool, adminID, targetID, action, note, detail)
 }
 
+// ResetPasswordByAdmin 管理员重置密码（v0.13.0）。
+//
+// 这是本产品「忘记密码」的唯一通道 —— 没有短信、没有邮件，走人工。
+// 三件事必须在同一事务里：
+//  1. 写新的 password_hash 并置 must_change_password = TRUE：临时口令只是让用户
+//     暂时进得来，登录后会被强制改密（复用 SeedAdmin 的首登改密链路）；
+//  2. 删掉该账号所有 sessions：重置通常意味着账号可能失控，旧 token 必须立刻失效；
+//  3. 写 admin_audit 留痕（谁在什么时候重置了谁）。
+//
+// 不重置已软删（deleted_at 非空）的账号：那种账号应先在后台「恢复」再重置，
+// 否则等于绕过封禁给一个被封账号开了后门。
+func (s *Store) ResetPasswordByAdmin(ctx context.Context, adminID, targetID int64, passwordHash string) error {
+	if s == nil || s.pool == nil {
+		return ErrNotFound
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	tag, err := tx.Exec(ctx, `
+		UPDATE accounts
+		   SET password_hash = $2, must_change_password = TRUE, updated_at = now()
+		 WHERE id = $1 AND deleted_at IS NULL`, targetID, passwordHash)
+	if err != nil {
+		return fmt.Errorf("reset password: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM sessions WHERE account_id = $1`, targetID); err != nil {
+		return fmt.Errorf("revoke sessions: %w", err)
+	}
+	if err := insertAuditTx(ctx, tx, adminID, &targetID, "reset_password",
+		"重置登录密码：旧会话已全部失效，用户持临时口令登录后必须改密", ""); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
 // AdminUserRow 是管理用户列表的一行（含软删标记与禁言态）。
 type AdminUserRow struct {
 	Account

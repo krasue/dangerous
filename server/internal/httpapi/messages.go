@@ -3,6 +3,7 @@ package httpapi
 import (
 	"errors"
 	"net/http"
+	"sort"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -242,6 +243,99 @@ func (app *App) handleSendMessage(w http.ResponseWriter, r *http.Request, a stor
 	writeJSON(w, http.StatusOK, mv)
 }
 
+// recallWindow 是撤回的时间窗口。判定放在 SQL 里（RecallMessage），
+// 这里只用于「提前给出准确提示」，不作为唯一闸门。
+const recallWindow = 2 * time.Minute
+
+// handleRecallMessage 撤回自己发送的消息（v0.13.0）。
+//
+// 必须与「删除」分清：
+//
+//	撤回 = 覆写密文为空串 + 断开图片引用 + 记 recalled_at，服务端自己也读不回原文；
+//	删除 = 纯客户端行为，只让自己不再看到，对方的记录不受影响。
+//
+// 幂等：已撤回的消息再撤一次直接回当前视图，不报错（网络重试很常见）。
+func (app *App) handleRecallMessage(w http.ResponseWriter, r *http.Request, a store.Account) {
+	if !app.requireMsgCipher(w) {
+		return
+	}
+	publicID := strings.TrimSpace(r.PathValue("message_id"))
+	if publicID == "" || len(publicID) > 128 {
+		writeError(w, http.StatusBadRequest, "invalid_message", "消息标识不合法")
+		return
+	}
+	row, err := app.Store.GetMessageByPublicID(r.Context(), publicID)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "message_not_found", "消息不存在")
+		return
+	}
+	if row.SenderID == nil || *row.SenderID != a.ID {
+		writeError(w, http.StatusForbidden, "not_sender", "只能撤回自己发送的消息")
+		return
+	}
+	if row.Kind == "system" {
+		writeError(w, http.StatusBadRequest, "invalid_message", "系统消息不能撤回")
+		return
+	}
+	if row.RecalledAt == nil {
+		if time.Since(row.CreatedAt) > recallWindow {
+			writeError(w, http.StatusConflict, "recall_expired", "超过 2 分钟，消息无法撤回")
+			return
+		}
+		cipher, cerr := app.MsgCipher.Seal([]byte(""),
+			crypto.MessageAAD(row.ConversationKey, row.MessageID))
+		if cerr != nil {
+			writeError(w, http.StatusInternalServerError, "internal", "服务端错误")
+			return
+		}
+		if rerr := app.Store.RecallMessage(r.Context(), row.ID, a.ID, cipher); rerr != nil {
+			if errors.Is(rerr, store.ErrNotFound) {
+				// 并发撤回，或刚好越过 2 分钟窗口（SQL 里用的是 now()）。
+				writeError(w, http.StatusConflict, "recall_expired", "超过 2 分钟，消息无法撤回")
+				return
+			}
+			writeError(w, http.StatusInternalServerError, "internal", "服务端错误")
+			return
+		}
+		if updated, e := app.Store.GetMessageByID(r.Context(), row.ID); e == nil {
+			row = updated
+		}
+	}
+	views, verr := app.buildMessageViews(r.Context(), []store.MessageRow{row})
+	if verr != nil || len(views) == 0 {
+		writeError(w, http.StatusInternalServerError, "internal", "服务端错误")
+		return
+	}
+	app.broadcastRecall(r, row, a.ID)
+	writeJSON(w, http.StatusOK, views[0])
+}
+
+// broadcastRecall 把「已撤回」推给会话其他参与者与自己的其它设备。
+//
+// 用 notice 而不是 message 帧：撤回不是新消息，不该进补推队列、不该累加未读。
+// 客户端收到后只把本地那条原地改掉，不重新拉历史（省一次隧道往返）。
+func (app *App) broadcastRecall(r *http.Request, row store.MessageRow, senderID int64) {
+	var recipients []int64
+	switch {
+	case row.RoomID != nil:
+		ids, err := app.Store.ListRoomMemberIDs(r.Context(), *row.RoomID)
+		if err != nil {
+			return
+		}
+		recipients = ids
+	case row.PeerID != nil:
+		recipients = []int64{*row.PeerID, senderID}
+	default:
+		recipients = []int64{senderID}
+	}
+	payload := marshalPayload(map[string]any{
+		"message_id": row.MessageID, "conversation_key": row.ConversationKey,
+	})
+	for _, id := range recipients {
+		app.pushNotice(id, ws.NoticeMessageRecalled, payload)
+	}
+}
+
 // handleConversations 会话列表（私聊 + 房间统一、最后一条、未读数）。
 func (app *App) handleConversations(w http.ResponseWriter, r *http.Request, a store.Account) {
 	if !app.requireMsgCipher(w) {
@@ -252,7 +346,19 @@ func (app *App) handleConversations(w http.ResponseWriter, r *http.Request, a st
 		writeError(w, http.StatusInternalServerError, "internal", "服务端错误")
 		return
 	}
-	out := make([]view.ConversationView, 0, len(rows))
+	// v0.13.0 用户侧偏好（置顶 / 免打扰）。读失败不该让整个会话列表 500 ——
+	// 这两个字段是锦上添花，缺了最多是排序和角标样式退化成默认。
+	prefs, perr := app.Store.ListConversationPrefs(r.Context(), a.ID)
+	if perr != nil {
+		prefs = nil
+	}
+
+	type pinnedItem struct {
+		v  view.ConversationView
+		at time.Time
+	}
+	pinnedOut := make([]pinnedItem, 0, 4)
+	normalOut := make([]view.ConversationView, 0, len(rows))
 	for _, c := range rows {
 		cv := view.ConversationView{
 			ConversationKey: c.ConversationKey, ConversationType: c.ConversationType,
@@ -287,9 +393,63 @@ func (app *App) handleConversations(w http.ResponseWriter, r *http.Request, a st
 				cv.Room = app.viewRoom(r, room)
 			}
 		}
-		out = append(out, cv)
+		if p, ok := prefs[c.ConversationKey]; ok {
+			cv.Pinned, cv.Muted = p.Pinned, p.Muted
+			if p.Pinned && p.PinnedAt != nil {
+				pinnedOut = append(pinnedOut, pinnedItem{v: cv, at: *p.PinnedAt})
+				continue
+			}
+		}
+		normalOut = append(normalOut, cv)
 	}
+
+	// 置顶区内部按「最近置顶的在前」，普通区保持 ListConversations 的
+	// 「最后消息 id 倒序」。不用时间字符串排序：不同来源的时间格式混在一起会乱序。
+	sort.SliceStable(pinnedOut, func(i, j int) bool { return pinnedOut[i].at.After(pinnedOut[j].at) })
+	out := make([]view.ConversationView, 0, len(rows))
+	for _, p := range pinnedOut {
+		out = append(out, p.v)
+	}
+	out = append(out, normalOut...)
+
 	writeJSON(w, http.StatusOK, map[string]any{"conversations": out})
+}
+
+// handleSetConversationPref 设置会话置顶 / 免打扰（v0.13.0）。
+//
+// 只影响调用者自己的视图：别人看不到你把哪个会话置顶了，也不会因此少收到消息。
+// 与 /admin/mutes（管理员禁言）完全是两件事。
+func (app *App) handleSetConversationPref(w http.ResponseWriter, r *http.Request, a store.Account) {
+	var req struct {
+		ConversationKey string `json:"conversation_key"`
+		Pinned          *bool  `json:"pinned"`
+		Muted           *bool  `json:"muted"`
+	}
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	key := strings.TrimSpace(req.ConversationKey)
+	if key == "" || len(key) > 64 {
+		writeError(w, http.StatusBadRequest, "invalid_conversation", "会话标识不合法")
+		return
+	}
+	if req.Pinned == nil && req.Muted == nil {
+		writeError(w, http.StatusBadRequest, "bad_request", "没有要修改的偏好")
+		return
+	}
+	// 不能给别人的会话写偏好，也不能给一个自己根本不在其中的会话写。
+	if !app.canAccessConversation(r, a.ID, key) {
+		writeError(w, http.StatusForbidden, "forbidden", "无权操作该会话")
+		return
+	}
+	p, err := app.Store.SetConversationPref(r.Context(), a.ID, key, req.Pinned, req.Muted)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal", "服务端错误")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"conversation_key": p.ConversationKey, "pinned": p.Pinned, "muted": p.Muted,
+	})
 }
 
 // handleMarkConversationRead 记录会话已读位置（v0.9.1）。

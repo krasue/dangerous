@@ -98,6 +98,21 @@ type setRoleRequest struct {
 	Role     string `json:"role"`
 }
 
+// roleLabelCN 把角色枚举翻成后台能看到的中文。
+// 留痕 note 会原样显示在「操作日志」页，早先直接拼英文枚举，
+// 中文界面里就蹦出一行 "set role to approver"（v0.12.1 改）。
+func roleLabelCN(role string) string {
+	switch role {
+	case "admin":
+		return "管理员"
+	case "approver":
+		return "审批员"
+	case "user":
+		return "普通用户"
+	}
+	return role
+}
+
 // handleSetRole 由管理员设置其他账号的角色（admin / approver / user），写 admin_audit 留痕。
 // 不能修改自己的角色，避免把自己降级后锁死（保证始终至少有一名管理员）。
 func (app *App) handleSetRole(w http.ResponseWriter, r *http.Request, admin store.Account) {
@@ -124,7 +139,7 @@ func (app *App) handleSetRole(w http.ResponseWriter, r *http.Request, admin stor
 		return
 	}
 
-	note := "set role to " + role
+	note := "设置角色为" + roleLabelCN(role)
 	if err := app.Store.SetRole(r.Context(), admin.ID, target.ID, role, note); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "not_found", "账号不存在")

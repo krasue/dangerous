@@ -55,11 +55,16 @@ export function muteScopeLabel(scope: string): string {
   return scope;
 }
 
-/** 禁言剩余时间：「还剩 3 小时」「已到期」。 */
+/** 禁言剩余时间：「还剩 3 小时」「已到期」「永久」。
+ *  按最大可读单位取整，不出现「还剩 603804 秒」这种没人算得出来的数字。 */
 export function fmtRemain(iso: string | null): string {
   const d = toDate(iso);
   if (!d) return '永久';
   const ms = d.getTime() - Date.now();
   if (ms <= 0) return '已到期';
-  return `还剩 ${fmtDuration(Math.ceil(ms / 1000))}`;
+  const s = Math.floor(ms / 1000);
+  if (s >= 86400) return `还剩 ${Math.floor(s / 86400)} 天`;
+  if (s >= 3600) return `还剩 ${Math.floor(s / 3600)} 小时`;
+  if (s >= 60) return `还剩 ${Math.floor(s / 60)} 分钟`;
+  return `还剩 ${s} 秒`;
 }

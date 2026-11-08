@@ -1,10 +1,12 @@
-// 管理后台 · 操作日志（v0.12.0 重做版面）。
+// 管理后台 · 操作日志（v0.12.0 重做版面，v0.12.1 改掉 ID 筛选）。
 //
-// 三件具体的事：
+// 四件具体的事：
 //  1. 时间不再直接印 ISO 字符串，改成「11月8日 08:06」；
 //  2. detail 原来是 JSON 原文糊在条目里，现在默认收起，点「详情」才展开，
 //     能解析的 JSON 顺便转成「键: 值」，不再是一堆引号括号；
-//  3. 列表改成时间线（左侧圆点 + 竖线），一眼能看出先后与动作类型。
+//  3. 列表改成时间线（左侧圆点 + 竖线），一眼能看出先后与动作类型；
+//  4. v0.12.1：不再让人手填「操作者 ID」。日志里本来就写着操作者名字，
+//     点名字即按那个人筛选，筛选态显示成一枚可清除的胶囊。
 import { useCallback, useEffect, useState } from 'react';
 import { api, apiBlob, ApiError } from '../../../api';
 import { useSubNav } from '../../SubPage';
@@ -81,7 +83,9 @@ export default function AuditLogPage() {
   const [loading, setLoading] = useState(false);
 
   const [action, setAction] = useState('');
+  // actor 是后端要的数字 ID；actorName 只用于把筛选态显示成人名。
   const [actor, setActor] = useState('');
+  const [actorName, setActorName] = useState('');
 
   const [openIds, setOpenIds] = useState<number[]>([]);
 
@@ -145,6 +149,18 @@ export default function AuditLogPage() {
     setOpenIds((prev) => (prev.indexOf(id) >= 0 ? prev.filter((x) => x !== id) : prev.concat(id)));
   }
 
+  function filterByActor(id: number, name: string) {
+    setActor(String(id));
+    setActorName(name);
+    setPage(1);
+  }
+
+  function clearActor() {
+    setActor('');
+    setActorName('');
+    setPage(1);
+  }
+
   return (
     <SubPage title="操作日志" onBack={nav.pop} right={<span className="ui-val">{total > 0 ? `${total} 条` : ''}</span>}>
       {error && <div className="banner sub-banner" data-kind="error">{error}</div>}
@@ -160,13 +176,12 @@ export default function AuditLogPage() {
             <option key={a} value={a}>{ACTION_LABEL[a]}</option>
           ))}
         </select>
-        <input
-          className="ui-input"
-          placeholder="按操作者 ID 筛选"
-          inputMode="numeric"
-          value={actor}
-          onChange={(e) => { setActor(e.target.value); setPage(1); }}
-        />
+        {actor && (
+          <button type="button" className="ui-filter-chip" onClick={clearActor}>
+            操作者：{actorName || `#${actor}`}
+            <span aria-hidden="true">×</span>
+          </button>
+        )}
       </div>
 
       {loading && records.length === 0 ? (
@@ -186,7 +201,19 @@ export default function AuditLogPage() {
                     <span className="ui-log-time">{fmtDateTime(r.created_at)}</span>
                   </div>
                   <div className="ui-log-who">
-                    操作者 <b>{who(r.admin)}</b>
+                    操作者{' '}
+                    {r.admin ? (
+                      <button
+                        type="button"
+                        className="ui-log-who-btn"
+                        title="只看这个人的操作"
+                        onClick={() => filterByActor(r.admin!.id, who(r.admin))}
+                      >
+                        {who(r.admin)}
+                      </button>
+                    ) : (
+                      <b>系统</b>
+                    )}
                     {r.target ? <> · 对象 <b>{who(r.target)}</b></> : null}
                   </div>
                   {r.note && <div className="ui-log-more">{r.note}</div>}

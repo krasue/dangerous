@@ -1,11 +1,12 @@
-// 管理后台 · 禁言管理（v0.12.0 重做版面）。
+// 管理后台 · 禁言管理（v0.12.0 重做版面，v0.12.1 换掉账号 ID 输入）。
 //
 // 旧版是「label 在上、输入框在下、满宽绿按钮」的网页表单，加一串 ISO 时间与
 // 英文 scope。这一版：
 //  · 时长换成档位选择，管理员不用心算 3600 = 1 小时；
 //  · 想精确到某个时刻仍然可以，选「指定」才露出时间控件；
 //  · 列表带被禁言者的昵称与头像（后端 v0.12.0 起 LEFT JOIN 出来），不再只显示「账号 44」；
-//  · 剩余时间说人话：「还剩 23 小时」而不是 2026-11-15T00:06:25Z。
+//  · 剩余时间说人话：「还剩 23 小时」而不是 2026-11-15T00:06:25Z；
+//  · v0.12.1：新建禁言不再让人填数据库主键，改成按昵称 / @用户名搜人（UserPicker）。
 import { useEffect, useState } from 'react';
 import { api } from '../../../api';
 import { useAuth } from '../../../auth';
@@ -13,8 +14,9 @@ import { useSubNav } from '../../SubPage';
 import SubPage from '../../SubPage';
 import { ConfirmDialog } from '../../../components/ConfirmDialog';
 import { Avatar } from '../../../components/Avatar';
+import { UserPicker } from '../../../components/UserPicker';
 import { fmtDateTime, fmtRemain, muteScopeLabel } from '../../../format';
-import type { MuteView } from '../../../types';
+import type { AdminUser, MuteView } from '../../../types';
 
 /** 时长档位：value 为秒，0 = 永久，-1 = 指定时刻。 */
 const DURATIONS: { key: number; label: string }[] = [
@@ -31,7 +33,27 @@ export default function MutePage() {
   const params = nav.current?.params ?? {};
   const presetId = params.account_id ? Number(params.account_id) : undefined;
 
-  const [accountId, setAccountId] = useState<string>(presetId ? String(presetId) : '');
+  // 从「用户处置」页跳进来时会带 account_id，可能还带一份 user JSON。
+  // 只有 ID 的老入口也不至于崩：拼一个占位对象，选人卡片上显示「账号 44」，
+  // 但 status 留空 —— UserPicker 见到空 status 就不画状态胶囊，不编造状态。
+  const [target, setTarget] = useState<AdminUser | null>(() => {
+    if (params.user) {
+      try {
+        const u = JSON.parse(params.user) as AdminUser;
+        if (u && typeof u.id === 'number') return u;
+      } catch {
+        /* 参数坏了就当没带 */
+      }
+    }
+    if (presetId) {
+      return {
+        id: presetId, username: '', nickname: `账号 ${presetId}`, gender: null,
+        avatar_object: null, status: '', role: '', is_admin: false,
+        deleted_at: null, muted: false, mute_until: null, created_at: '',
+      };
+    }
+    return null;
+  });
   const [scope, setScope] = useState<'global' | 'room'>('global');
   const [roomId, setRoomId] = useState('');
   const [pick, setPick] = useState<number>(86400);
@@ -61,11 +83,11 @@ export default function MutePage() {
   }, []);
 
   async function submit() {
-    const id = Number(accountId);
-    if (!id) {
-      setError('请填写账号 ID');
+    if (!target) {
+      setError('请先选择要禁言的人');
       return;
     }
+    const id = target.id;
     if (account && id === account.id) {
       setError('不能禁言自己');
       return;
@@ -90,7 +112,7 @@ export default function MutePage() {
     else if (pick > 0) body.duration = pick;
     try {
       await api<MuteView>('/admin/mutes', { method: 'POST', body: JSON.stringify(body) });
-      setAccountId('');
+      setTarget(null);
       setRoomId('');
       setReason('');
       setMuteUntil('');
@@ -170,16 +192,10 @@ export default function MutePage() {
       </div>
       <div className="ui-card">
         <div className="ui-form">
-          <label className="ui-field">
-            <span className="ui-label">账号 ID</span>
-            <input
-              className="ui-input"
-              value={accountId}
-              inputMode="numeric"
-              onChange={(e) => setAccountId(e.target.value)}
-              placeholder="被禁言用户的数字 ID"
-            />
-          </label>
+          <div className="ui-field">
+            <span className="ui-label">禁言对象</span>
+            <UserPicker value={target} onPick={setTarget} placeholder="搜昵称 / @用户名 / 手机号" />
+          </div>
 
           <div className="ui-field">
             <span className="ui-label">范围</span>

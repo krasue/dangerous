@@ -142,7 +142,14 @@ export default function UserDeletePage() {
         <button
           type="button"
           className="ui-row ui-row--tap"
-          onClick={() => nav.push('admin_mute', { account_id: String(accountId) })}
+          onClick={() =>
+            nav.push('admin_mute', {
+              account_id: String(accountId),
+              // 顺手把档案带过去：禁言页的选人卡片能直接显示昵称与头像，
+              // 不用再回头查一次。参数坏了禁言页会自己降级，不影响使用。
+              ...(user ? { user: JSON.stringify(user) } : {}),
+            })
+          }
         >
           <span className="ui-ico" data-tone="orange"><IconMute /></span>
           <span className="ui-main"><span className="ui-title">禁言管理</span></span>

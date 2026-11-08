@@ -152,14 +152,26 @@ ls -l /var/lib/systemd/linger/               # 期望有以用户名命名的空
 
 ### 7.4 验证方法
 
+一键自检（不需要 root，任何一项 ✗ 退出码非 0）：
+
+```bash
+bash ~/dangerous/check-autostart.sh
+```
+
+脚本会核对 linger、四个服务的 enabled/active、后端是否在开机后 300 秒内自己启动（超出说明是被人手动拉起来的）、本机与公网探针，并附带本次开机的后端日志。脚本源码在 `deploy/check-autostart.sh`。
+
+手动核对：
+
 ```bash
 # 断电/reboot 后（不要登录桌面，直接 SSH 进来查）
 systemctl --user is-active dangerous      # active
 systemctl is-active postgresql nginx cpolar
 curl -s http://127.0.0.1:8081/api/healthz  # database=up
 curl -s https://<N0_PUBLIC_HOST>/api/healthz
-journalctl --user -u dangerous -b --no-pager | tail -20
+journalctl -t dangerous -b --no-pager | tail -20
 ```
+
+🔴 查日志要用 `journalctl -t dangerous`（靠 unit 里的 `SyslogIdentifier`），**不要**用 `journalctl --user -u dangerous` —— 用户单元设了 `StandardOutput=journal`，日志实际落在系统 journal 里，前者会报 `No journal files were found`。
 
 ### 7.5 换服务器时
 

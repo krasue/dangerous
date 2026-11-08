@@ -40,7 +40,6 @@ const CATEGORY_LABELS: Record<string, string> = {
 const CATEGORY_SUGGESTIONS = ['默认', '辱骂', '广告拉客', '赌博诈骗', '垃圾链接', '隐私信息', '违禁品'];
 const catLabel = (c: string) => CATEGORY_LABELS[c] ?? c;
 const scopeLabel = (s: string) => SCOPES.find((x) => x.value === s)?.label ?? s;
-const modeLabel = (m: string) => MATCH_MODES.find((x) => x.value === m)?.label ?? m;
 const ruleLabel = (r: string) => RULE_TYPES.find((x) => x.value === r)?.label ?? r;
 
 // 当前规则类型下允许的作用域。替换只改消息、拒绝只拦名字，交叉组合后端必拒。
@@ -322,20 +321,22 @@ export default function SensitiveWordsPage() {
       {importMsg && <div className="banner sub-banner" data-kind="info">{importMsg}</div>}
       {feedback && <div className="banner sub-banner" data-kind="info">{feedback}</div>}
 
-      <div className="filter-bar">
+      {/* 筛选：搜索占一行，三个下拉各占 1/3。旧版三个 select 横着并排，窄屏直接溢出到屏幕外：
+          「全部状态」被切掉、行尾按钮只露出半个。改成两行后永不横向溢出。 */}
+      <div className="ui-filter">
         <SearchBox value={q} onChange={setQ} onSubmit={() => { setPage(1); void load(); }} placeholder="搜索词条" />
-        <div className="filter-selects">
-          <select value={ruleType} onChange={(e) => { setRuleType(e.target.value); setPage(1); }}>
+        <div className="ui-filter-row ui-filter-row--three">
+          <select className="ui-select" value={ruleType} onChange={(e) => { setRuleType(e.target.value); setPage(1); }}>
             <option value="">全部类型</option>
-            {RULE_TYPES.map((r) => <option key={r.value} value={r.value}>{r.label}</option>)}
+            {RULE_TYPES.map((r) => <option key={r.value} value={r.value}>{r.value === 'replace' ? '替换' : '拒绝'}</option>)}
           </select>
-          <select value={category} onChange={(e) => { setCategory(e.target.value); setPage(1); }}>
+          <select className="ui-select" value={category} onChange={(e) => { setCategory(e.target.value); setPage(1); }}>
             <option value="">全部分类</option>
             {cats.map((c) => (
               <option key={c.category} value={c.category}>{catLabel(c.category)}（{c.count}）</option>
             ))}
           </select>
-          <select value={enabled} onChange={(e) => { setEnabled(e.target.value); setPage(1); }}>
+          <select className="ui-select" value={enabled} onChange={(e) => { setEnabled(e.target.value); setPage(1); }}>
             <option value="">全部状态</option>
             <option value="true">启用</option>
             <option value="false">停用</option>
@@ -343,86 +344,166 @@ export default function SensitiveWordsPage() {
         </div>
       </div>
 
-      <div className="menu-group-title">实时预览（不落库）</div>
-      <div className="preview-box">
-        <textarea
-          className="note-area"
-          value={previewText}
-          onChange={(e) => setPreviewText(e.target.value)}
-          placeholder="输入一段文本，实时查看敏感词替换 / 命中结果"
-        />
-        <button type="button" className="btn-primary" onClick={() => void runPreview()} disabled={previewBusy}>
-          {previewBusy ? '检测中…' : '预览'}
-        </button>
-        {preview && (
-          <div className="preview-result">
-            <div><b>替换后：</b>{preview.result}</div>
-            <div className="preview-meta">命中 {preview.hit_count} 处 · 耗时 {preview.elapsed_ms} ms</div>
-          </div>
-        )}
+      <div className="ui-sec">
+        <span className="ui-sec-title">实时预览</span>
+        <span className="ui-sec-note">不落库</span>
+      </div>
+      <div className="ui-card">
+        <div className="ui-form">
+          <label className="ui-field" style={{ marginTop: 6 }}>
+            <textarea
+              className="ui-input"
+              value={previewText}
+              onChange={(e) => setPreviewText(e.target.value)}
+              placeholder="粘一段文本进来，看看哪些词会被替换、会被换成什么"
+              style={{ minHeight: 76 }}
+            />
+          </label>
+          <button
+            type="button"
+            className="ui-btn ui-btn--primary ui-btn--block"
+            onClick={() => void runPreview()}
+            disabled={previewBusy || !previewText}
+          >
+            {previewBusy ? '检测中…' : '预览'}
+          </button>
+          {preview && (
+            <div className="ui-preview">
+              <div className="ui-preview-text">{preview.result}</div>
+              <div className="ui-preview-meta">命中 {preview.hit_count} 处 · 耗时 {preview.elapsed_ms} ms</div>
+            </div>
+          )}
+        </div>
       </div>
 
-      <div className="menu-group-title">词库（{total}）</div>
+      <div className="ui-sec">
+        <span className="ui-sec-title">词库</span>
+        <span className="ui-sec-note">{total} 条</span>
+      </div>
       {loading && terms.length === 0 ? (
-        <div className="empty">加载中…</div>
+        <div className="ui-empty">加载中…</div>
       ) : terms.length === 0 ? (
-        <div className="empty"><div className="big">暂无词条</div></div>
+        <div className="ui-empty">没有符合条件的词条</div>
       ) : (
-        <div className="list">
+        <div className="ui-card">
           {terms.map((t) => (
-            <div className="cell term-cell" key={t.id}>
-              <div className="body">
-                <div className="row1"><span className="name">{t.term}</span><span className="time">{ruleLabel(t.rule_type)}</span></div>
-                <div className="row2"><span className="preview">{scopeLabel(t.scope)} · {catLabel(t.category)} · {modeLabel(t.match_mode)} · 优先级 {t.priority}{t.replacement ? ` · 替换：${t.replacement}` : ''}</span></div>
-              </div>
-              <div className="term-actions">
-                <button type="button" className={`mini ${t.enabled ? 'on' : 'off'}`} onClick={() => void toggleEnabled(t)}>{t.enabled ? '启用' : '停用'}</button>
-                <button type="button" className="mini" onClick={() => openEdit(t)}>编辑</button>
-                <button type="button" className="mini reject" onClick={() => setDelId(t.id)}>删除</button>
-              </div>
+            <div className="ui-row" key={t.id}>
+              {/* 主体可点进编辑；右侧胶囊单独可点，一键启停（管理员高频操作，不塞进弹窗）。 */}
+              <button
+                type="button"
+                className="ui-main"
+                onClick={() => openEdit(t)}
+                style={{ textAlign: 'left', background: 'transparent', border: 0, padding: 0, color: 'inherit' }}
+              >
+                <span className="ui-title">{t.term}</span>
+                <span className="ui-sub">
+                  {ruleLabel(t.rule_type)} · {scopeLabel(t.scope)} · {catLabel(t.category)}
+                  {t.replacement ? ` · 换成「${t.replacement}」` : ''}
+                </span>
+              </button>
+              <button
+                type="button"
+                className="ui-chip"
+                data-tone={t.enabled ? 'green' : 'gray'}
+                onClick={() => void toggleEnabled(t)}
+                title={t.enabled ? '点击停用' : '点击启用'}
+              >
+                {t.enabled ? '启用' : '停用'}
+              </button>
+              <button type="button" className="ui-arrow" onClick={() => openEdit(t)} aria-label="编辑词条" style={{ background: 'transparent', border: 0, padding: '0 0 0 6px' }}>
+                ›
+              </button>
             </div>
           ))}
         </div>
       )}
 
-      <div className="pager">
-        <button type="button" className="mini" disabled={page <= 1} onClick={() => setPage((p) => Math.max(1, p - 1))}>上一页</button>
-        <span className="pager-info">{page} / {totalPages}</span>
-        <button type="button" className="mini" disabled={page >= totalPages} onClick={() => setPage((p) => p + 1)}>下一页</button>
+      <div className="ui-pager">
+        <button type="button" className="ui-btn ui-btn--ghost ui-btn--sm" disabled={page <= 1} onClick={() => setPage((p) => Math.max(1, p - 1))}>上一页</button>
+        <span className="ui-pager-info">{page} / {totalPages}</span>
+        <button type="button" className="ui-btn ui-btn--ghost ui-btn--sm" disabled={page >= totalPages} onClick={() => setPage((p) => p + 1)}>下一页</button>
       </div>
 
-      <div className="menu">
-        <button type="button" className="menu-row" onClick={openCreate}><span className="label">新建词条</span><span className="chev">›</span></button>
-        <button type="button" className="menu-row" onClick={() => void importPreset()}><span className="label">导入预置词库</span></button>
-        <button type="button" className="menu-row" onClick={() => void exportCsv()}><span className="label">导出 CSV</span></button>
-        <button type="button" className="menu-row" onClick={() => csvRef.current?.click()}><span className="label">导入 CSV</span></button>
+      <div className="ui-sec">
+        <span className="ui-sec-title">维护</span>
+      </div>
+      <div className="ui-card">
+        <button type="button" className="ui-row ui-row--tap" onClick={openCreate}>
+          <span className="ui-main"><span className="ui-title">新建词条</span></span>
+          <span className="ui-arrow">›</span>
+        </button>
+        <button type="button" className="ui-row ui-row--tap" onClick={() => void importPreset()}>
+          <span className="ui-main"><span className="ui-title">导入预置词库</span></span>
+          <span className="ui-arrow">›</span>
+        </button>
+        <button type="button" className="ui-row ui-row--tap" onClick={() => void exportCsv()}>
+          <span className="ui-main"><span className="ui-title">导出 CSV</span></span>
+          <span className="ui-arrow">›</span>
+        </button>
+        <button type="button" className="ui-row ui-row--tap" onClick={() => csvRef.current?.click()}>
+          <span className="ui-main"><span className="ui-title">导入 CSV</span></span>
+          <span className="ui-arrow">›</span>
+        </button>
         <input ref={csvRef} type="file" accept=".csv,text/csv" hidden onChange={(e) => void importCsv(e.target.files?.[0])} />
       </div>
 
+      <div className="ui-foot">词库更新后，下一条消息起生效，不需要重启服务。</div>
+
       <ConfirmDialog open={formOpen} title={editing ? '编辑词条' : '新建词条'} confirmText="保存" onConfirm={() => void submitForm()} onCancel={() => { setFormOpen(false); setFormErr(''); }}>
         {formErr && <div className="dialog-msg" style={{ color: 'var(--red)', marginBottom: 12 }}>{formErr}</div>}
-        <div className="panel-form">
-          <label className="field">词条<input value={form.term} onChange={(e) => setForm({ ...form, term: e.target.value })} placeholder="要拦的词，填什么都可以" /></label>
-          <label className="field">类型
-            <select value={form.rule_type} onChange={(e) => changeRuleType(e.target.value)}>
-              {RULE_TYPES.map((r) => <option key={r.value} value={r.value}>{r.label}</option>)}
-            </select>
+        <div className="ui-form" style={{ padding: 0 }}>
+          <label className="ui-field">
+            <span className="ui-label">词条</span>
+            <input className="ui-input" value={form.term} onChange={(e) => setForm({ ...form, term: e.target.value })} placeholder="要拦的词" />
           </label>
+          <div className="ui-field">
+            <span className="ui-label">类型</span>
+            <div className="ui-seg">
+              {RULE_TYPES.map((r) => (
+                <button
+                  key={r.value}
+                  type="button"
+                  className={`ui-seg-item ${form.rule_type === r.value ? 'is-on' : ''}`}
+                  onClick={() => changeRuleType(r.value)}
+                >
+                  {r.value === 'replace' ? '替换' : '拒绝'}
+                </button>
+              ))}
+            </div>
+            <div className="ui-hint">
+              {form.rule_type === 'replace'
+                ? '命中后改写成替换词，对方看不出被拦。'
+                : '注册或改名时直接拦下，提示换一个。'}
+            </div>
+          </div>
           {form.rule_type === 'replace' && (
-            <label className="field">替换为
-              <input value={form.replacement} onChange={(e) => setForm({ ...form, replacement: e.target.value })} placeholder="留空则用同等长度的随机字符" />
+            <label className="ui-field">
+              <span className="ui-label">替换为</span>
+              <input className="ui-input" value={form.replacement} onChange={(e) => setForm({ ...form, replacement: e.target.value })} placeholder="留空则用等长随机字符" />
             </label>
           )}
-          <label className="field">作用范围
-            <select value={form.scope} onChange={(e) => setForm({ ...form, scope: e.target.value })}>
-              {scopesFor(form.rule_type).map((s) => <option key={s.value} value={s.value}>{s.label}</option>)}
-            </select>
-          </label>
-          <label className="field">分类
+          <div className="ui-field">
+            <span className="ui-label">作用范围</span>
+            <div className="ui-seg">
+              {scopesFor(form.rule_type).map((s) => (
+                <button
+                  key={s.value}
+                  type="button"
+                  className={`ui-seg-item ${form.scope === s.value ? 'is-on' : ''}`}
+                  onClick={() => setForm({ ...form, scope: s.value })}
+                >
+                  {s.label}
+                </button>
+              ))}
+            </div>
+          </div>
+          <label className="ui-field">
+            <span className="ui-label">分类</span>
             <input
+              className="ui-input"
               value={form.category}
               onChange={(e) => setForm({ ...form, category: e.target.value })}
-              placeholder="随便填，只用于分组"
+              placeholder="只用于分组，随意填"
               list="term-category-options"
             />
             <datalist id="term-category-options">
@@ -431,14 +512,43 @@ export default function SensitiveWordsPage() {
               ))}
             </datalist>
           </label>
-          <label className="field">匹配方式
-            <select value={form.match_mode} onChange={(e) => setForm({ ...form, match_mode: e.target.value })}>
+          <label className="ui-field">
+            <span className="ui-label">匹配方式</span>
+            <select className="ui-select" value={form.match_mode} onChange={(e) => setForm({ ...form, match_mode: e.target.value })}>
               {MATCH_MODES.map((m) => <option key={m.value} value={m.value}>{m.label}</option>)}
             </select>
           </label>
-          <label className="field">优先级<input value={form.priority} inputMode="numeric" onChange={(e) => setForm({ ...form, priority: e.target.value })} /></label>
-          <label className="field checkbox"><input type="checkbox" checked={form.enabled} onChange={(e) => setForm({ ...form, enabled: e.target.checked })} /> 启用</label>
-          <div className="field-hint">分类只是给你自己分组用，填中文、英文、emoji 都行；只有词条本身不能为空。</div>
+          <div className="ui-field">
+            <span className="ui-label">优先级与状态</span>
+            <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+              <input
+                className="ui-input"
+                value={form.priority}
+                inputMode="numeric"
+                onChange={(e) => setForm({ ...form, priority: e.target.value })}
+                style={{ flex: '1 1 auto' }}
+              />
+              <button
+                type="button"
+                className="ui-btn ui-btn--sm"
+                data-tone={form.enabled ? 'green' : 'gray'}
+                onClick={() => setForm({ ...form, enabled: !form.enabled })}
+                style={form.enabled ? { background: 'var(--ui-chip-green-bg)', color: 'var(--ui-chip-green-fg)' } : undefined}
+              >
+                {form.enabled ? '已启用' : '已停用'}
+              </button>
+            </div>
+            <div className="ui-hint">数字越大越先匹配。分类只是给你自己分组；只有词条本身不能为空。</div>
+          </div>
+          {editing && (
+            <button
+              type="button"
+              className="ui-btn ui-btn--danger ui-btn--block"
+              onClick={() => { setFormOpen(false); setDelId(editing.id); }}
+            >
+              删除该词条
+            </button>
+          )}
         </div>
       </ConfirmDialog>
 

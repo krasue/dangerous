@@ -9,6 +9,7 @@ import SubPage from '../SubPage';
 import { Avatar } from '../../components/Avatar';
 import { ConfirmDialog } from '../../components/ConfirmDialog';
 import { SearchBox } from '../../components/SearchBox';
+import { IconCam, IconChat, IconInvite, IconEdit, IconShield } from '../../components/UiIcons';
 import type { RoomDetailView, RoomMemberView, InviteCandidate } from '../../types';
 
 const MAX_DESC = 200;
@@ -275,43 +276,48 @@ export default function RoomDetailPage() {
       {error && <div className="banner sub-banner" data-kind="error">{error}</div>}
       {notice && <div className="banner sub-banner" data-kind="info">{notice}</div>}
 
-      {/* 群资料头：头像 + 群名 + 人数 */}
-      <div className="room-hero">
-        <button
-          type="button"
-          className="room-hero-avatar"
-          aria-label={isOwner ? '更换群头像' : '群头像'}
-          disabled={!isOwner || busy}
-          onClick={() => avatarRef.current?.click()}
-        >
-          <Avatar objectKey={room.avatar_object || null} name={room.name} size={64} scope="room" />
-          {isOwner && <span className="room-hero-avatar-tip">换</span>}
-        </button>
-        <input
-          ref={avatarRef}
-          type="file"
-          accept="image/*"
-          hidden
-          onChange={(e) => void uploadRoomAvatar(e.target.files?.[0])}
-        />
-        <div className="room-hero-body">
-          <div className="room-hero-name">{room.name}</div>
-          <div className="room-hero-meta">
-            {room.member_count}/{room.max_members} 人
-            {room.status !== 'active' && ` · 已${room.status === 'dissolved' ? '解散' : room.status}`}
+      {/* 群资料头：头像 + 群名 + 人数。头像角标做成右下角小相机，不再是一个黑底「换」方块。 */}
+      <div className="ui-card" style={{ marginTop: 12 }}>
+        <div className="rm-hero">
+          <button
+            type="button"
+            className="rm-hero-ava"
+            aria-label={isOwner ? '更换群头像' : '群头像'}
+            disabled={!isOwner || busy}
+            onClick={() => avatarRef.current?.click()}
+            style={{ padding: 0, border: 0 }}
+          >
+            <Avatar objectKey={room.avatar_object || null} name={room.name} size={64} scope="room" />
+            {isOwner && (
+              <span className="rm-hero-cam" aria-hidden="true">
+                <IconCam size={14} />
+              </span>
+            )}
+          </button>
+          <input
+            ref={avatarRef}
+            type="file"
+            accept="image/*"
+            hidden
+            onChange={(e) => void uploadRoomAvatar(e.target.files?.[0])}
+          />
+          <div style={{ flex: '1 1 auto', minWidth: 0 }}>
+            <div className="rm-hero-name">{room.name}</div>
+            <div className="rm-hero-sub">
+              {room.member_count} / {room.max_members} 人
+              {room.status !== 'active' && ` · 已${room.status === 'dissolved' ? '解散' : room.status}`}
+            </div>
           </div>
         </div>
       </div>
 
-      <div className="menu-group-title">群说明</div>
-      <div className="room-desc">
-        <div className={`room-desc-text ${room.description ? '' : 'room-desc-text--empty'}`}>
-          {room.description || '群主还没有填写群说明'}
-        </div>
+      <div className="ui-sec">
+        <span className="ui-sec-title">群说明</span>
         {isOwner && (
           <button
             type="button"
-            className="mini"
+            className="ui-log-toggle"
+            style={{ marginLeft: 'auto' }}
             onClick={() => {
               setDescDraft(room.description || '');
               setDescOpen(true);
@@ -321,69 +327,80 @@ export default function RoomDetailPage() {
           </button>
         )}
       </div>
-
-      {isMember && (
-        <div className="menu">
-          <button type="button" className="menu-row" onClick={() => nav.push('chat', { conversation_type: 'room', room_id: String(roomId), title: room.name })}>
-            <span className="label">进入聊天</span>
-            <span className="chev">›</span>
-          </button>
+      <div className="ui-card">
+        <div className={`rm-desc-box ${room.description ? '' : 'rm-desc-box--empty'}`}>
+          {room.description || '群主还没有填写群说明'}
         </div>
-      )}
-
-      <div className="menu-group-title">群成员（{room.members.length}）</div>
-      <div className="list">
-        {room.members.map((m) => (
-          <div
-            className="cell"
-            key={m.user.id}
-            role="button"
-            tabIndex={0}
-            onClick={() =>
-              nav.push('user_profile', {
-                account_id: String(m.user.id),
-                user: JSON.stringify(m.user),
-              })
-            }
-            onKeyDown={(e) => {
-              if (e.key === 'Enter') {
-                nav.push('user_profile', {
-                  account_id: String(m.user.id),
-                  user: JSON.stringify(m.user),
-                });
-              }
-            }}
-          >
-            <Avatar objectKey={m.user.avatar_object} name={m.user.nickname || m.user.username} />
-            <div className="body">
-              <div className="row1">
-                <span className="name">{m.user.nickname || m.user.username}</span>
-                {m.role === 'owner' && <span className="tag">群主</span>}
-                {m.role === 'admin' && <span className="tag">管理员</span>}
-              </div>
-            </div>
-            {isOwner && m.role !== 'owner' && m.user.id !== account?.id && (
-              <button
-                type="button"
-                className="mini reject"
-                disabled={busy}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setMemberToRemove(m);
-                }}
-              >
-                移除
-              </button>
-            )}
-          </div>
-        ))}
       </div>
 
-      <div className="menu">
+      {isMember && (
+        <>
+          <div className="ui-sec"><span className="ui-sec-title">操作</span></div>
+          <div className="ui-card">
+            <button
+              type="button"
+              className="ui-row ui-row--tap"
+              onClick={() => nav.push('chat', { conversation_type: 'room', room_id: String(roomId), title: room.name })}
+            >
+              <span className="ui-ico" data-tone="green"><IconChat /></span>
+              <span className="ui-main"><span className="ui-title">进入聊天</span></span>
+              <span className="ui-arrow">›</span>
+            </button>
+          </div>
+        </>
+      )}
+
+      <div className="ui-sec">
+        <span className="ui-sec-title">群成员</span>
+        <span className="ui-sec-note">{room.members.length} 人</span>
+      </div>
+      <div className="ui-card">
+        {room.members.map((m) => {
+          const name = m.user.nickname || m.user.username;
+          return (
+            <div className="ui-row" key={m.user.id}>
+              <button
+                type="button"
+                className="ui-main"
+                onClick={() =>
+                  nav.push('user_profile', {
+                    account_id: String(m.user.id),
+                    user: JSON.stringify(m.user),
+                  })
+                }
+                style={{ display: 'flex', alignItems: 'center', gap: 11, background: 'transparent', border: 0, padding: 0, textAlign: 'left', color: 'inherit' }}
+              >
+                <span className="ui-ava">
+                  <Avatar objectKey={m.user.avatar_object} name={name} size={44} />
+                </span>
+                <span style={{ flex: '1 1 auto', minWidth: 0 }}>
+                  <span className="ui-title">{name}</span>
+                  <span className="ui-sub">@{m.user.username}</span>
+                </span>
+              </button>
+              {m.role === 'owner' && <span className="ui-chip" data-tone="green">群主</span>}
+              {m.role === 'admin' && <span className="ui-chip" data-tone="amber">管理员</span>}
+              {isOwner && m.role !== 'owner' && m.user.id !== account?.id && (
+                <button
+                  type="button"
+                  className="ui-btn ui-btn--danger ui-btn--sm"
+                  disabled={busy}
+                  onClick={() => setMemberToRemove(m)}
+                >
+                  移除
+                </button>
+              )}
+            </div>
+          );
+        })}
+      </div>
+
+      <div className="ui-sec"><span className="ui-sec-title">管理</span></div>
+      <div className="ui-card">
         {isMember && (
           <button
             type="button"
-            className="menu-row"
+            className="ui-row ui-row--tap"
             onClick={() => {
               setInviteMsg('');
               setInviteSelected([]);
@@ -392,40 +409,45 @@ export default function RoomDetailPage() {
               setInviteOpen(true);
             }}
           >
-            <span className="label">邀请成员</span>
-            <span className="chev">›</span>
+            <span className="ui-ico" data-tone="blue"><IconInvite /></span>
+            <span className="ui-main"><span className="ui-title">邀请成员</span></span>
+            <span className="ui-arrow">›</span>
           </button>
         )}
         {isOwner && (
           <button
             type="button"
-            className="menu-row"
+            className="ui-row ui-row--tap"
             onClick={() => {
               setNameDraft(room.name);
               setRenameOpen(true);
             }}
           >
-            <span className="label">修改群名</span>
-            <span className="chev">›</span>
+            <span className="ui-ico" data-tone="gray"><IconEdit /></span>
+            <span className="ui-main"><span className="ui-title">修改群名</span></span>
+            <span className="ui-arrow">›</span>
           </button>
         )}
         {isOwner && (
-          <button type="button" className="menu-row" onClick={() => setTransferOpen(true)}>
-            <span className="label">转让群主</span>
-            <span className="chev">›</span>
+          <button type="button" className="ui-row ui-row--tap" onClick={() => setTransferOpen(true)}>
+            <span className="ui-ico" data-tone="purple"><IconShield /></span>
+            <span className="ui-main"><span className="ui-title">转让群主</span></span>
+            <span className="ui-arrow">›</span>
           </button>
         )}
         {isMember && !isOwner && (
-          <button type="button" className="menu-row menu-row--danger" onClick={() => setConfirmLeave(true)}>
-            <span className="label">退出群聊</span>
+          <button type="button" className="ui-row ui-row--tap" onClick={() => setConfirmLeave(true)}>
+            <span className="ui-main"><span className="ui-title" style={{ color: 'var(--red)' }}>退出群聊</span></span>
           </button>
         )}
         {isOwner && (
-          <button type="button" className="menu-row menu-row--danger" onClick={() => setConfirmDissolve(true)}>
-            <span className="label">解散群聊</span>
+          <button type="button" className="ui-row ui-row--tap" onClick={() => setConfirmDissolve(true)}>
+            <span className="ui-main"><span className="ui-title" style={{ color: 'var(--red)' }}>解散群聊</span></span>
           </button>
         )}
       </div>
+
+      <div className="ui-foot">群成员看到的是同一份群资料；头像与说明由群主维护。</div>
 
       {/* 邀请对话框：输入即搜 → 多选 → 点「邀请」发出。 */}
       <ConfirmDialog

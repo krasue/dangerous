@@ -26,6 +26,11 @@ type MuteRow struct {
 	Reason    string
 	CreatedBy int64
 	CreatedAt time.Time
+	// 后台列表要显示「谁被禁言」，只丢一个账号 ID 管理员没法看（v0.12.0）。
+	// 这两项只在 ListMutes 的 LEFT JOIN 里填，其余查询留零值。
+	Username     string
+	Nickname     string
+	AvatarObject *string
 }
 
 // EffectiveMute 判定式查询（§8.8 #8）：全局优先；
@@ -155,12 +160,14 @@ func (s *Store) ListMutes(ctx context.Context, accountID int64, roomID *int64) (
 		return out, nil
 	}
 	rows, err := s.pool.Query(ctx, `
-		SELECT id, account_id, scope, room_id, mute_until, reason, created_by, created_at
-		  FROM mutes
-		 WHERE ($1 = 0 OR account_id = $1)
-		   AND ($2::bigint IS NULL OR room_id = $2)
-		   AND (mute_until IS NULL OR mute_until > now())
-		 ORDER BY created_at DESC LIMIT 200`, accountID, roomID)
+		SELECT m.id, m.account_id, m.scope, m.room_id, m.mute_until, m.reason, m.created_by, m.created_at,
+		       COALESCE(a.username, ''), COALESCE(a.nickname, ''), a.avatar_object
+		  FROM mutes m
+		  LEFT JOIN accounts a ON a.id = m.account_id
+		 WHERE ($1 = 0 OR m.account_id = $1)
+		   AND ($2::bigint IS NULL OR m.room_id = $2)
+		   AND (m.mute_until IS NULL OR m.mute_until > now())
+		 ORDER BY m.created_at DESC LIMIT 200`, accountID, roomID)
 	if err != nil {
 		return nil, fmt.Errorf("list mutes: %w", err)
 	}
@@ -168,7 +175,8 @@ func (s *Store) ListMutes(ctx context.Context, accountID int64, roomID *int64) (
 	for rows.Next() {
 		var m MuteRow
 		if err := rows.Scan(&m.ID, &m.AccountID, &m.Scope, &m.RoomID, &m.MuteUntil,
-			&m.Reason, &m.CreatedBy, &m.CreatedAt); err != nil {
+			&m.Reason, &m.CreatedBy, &m.CreatedAt,
+			&m.Username, &m.Nickname, &m.AvatarObject); err != nil {
 			return nil, err
 		}
 		out = append(out, m)

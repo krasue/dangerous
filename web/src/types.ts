@@ -207,7 +207,7 @@ export interface RoomInvitationView {
   created_at: string;
 }
 
-/** 禁言视图。 */
+/** 禁言视图。v0.12.0 起带 account（列表接口 LEFT JOIN 出来的被禁言者）。 */
 export interface MuteView {
   id: number;
   account_id: number;
@@ -217,6 +217,7 @@ export interface MuteView {
   reason: string;
   created_by: number;
   created_at: string;
+  account?: PublicUser | null;
 }
 
 /** 词库后台视图。 */

@@ -131,6 +131,9 @@ type MuteView struct {
 	Reason    string  `json:"reason"`
 	CreatedBy int64   `json:"created_by"`
 	CreatedAt string  `json:"created_at"`
+	// 被禁言者（v0.12.0）：后台列表要显示昵称与头像，只给 account_id 没法看。
+	// 账号已注销时为 nil。
+	Account *PublicUser `json:"account,omitempty"`
 }
 
 // TermView 是词库后台视图。

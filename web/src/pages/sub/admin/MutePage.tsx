@@ -1,11 +1,29 @@
-// 管理后台 · 禁言管理：创建 / 查看 / 解除禁言。scope=global 不可带 room_id，不可禁言自己。
+// 管理后台 · 禁言管理（v0.12.0 重做版面）。
+//
+// 旧版是「label 在上、输入框在下、满宽绿按钮」的网页表单，加一串 ISO 时间与
+// 英文 scope。这一版：
+//  · 时长换成档位选择，管理员不用心算 3600 = 1 小时；
+//  · 想精确到某个时刻仍然可以，选「指定」才露出时间控件；
+//  · 列表带被禁言者的昵称与头像（后端 v0.12.0 起 LEFT JOIN 出来），不再只显示「账号 44」；
+//  · 剩余时间说人话：「还剩 23 小时」而不是 2026-11-15T00:06:25Z。
 import { useEffect, useState } from 'react';
 import { api } from '../../../api';
 import { useAuth } from '../../../auth';
 import { useSubNav } from '../../SubPage';
 import SubPage from '../../SubPage';
 import { ConfirmDialog } from '../../../components/ConfirmDialog';
+import { Avatar } from '../../../components/Avatar';
+import { fmtDateTime, fmtRemain, muteScopeLabel } from '../../../format';
 import type { MuteView } from '../../../types';
+
+/** 时长档位：value 为秒，0 = 永久，-1 = 指定时刻。 */
+const DURATIONS: { key: number; label: string }[] = [
+  { key: 3600, label: '1 小时' },
+  { key: 86400, label: '1 天' },
+  { key: 604800, label: '7 天' },
+  { key: 0, label: '永久' },
+  { key: -1, label: '指定' },
+];
 
 export default function MutePage() {
   const nav = useSubNav();
@@ -16,12 +34,13 @@ export default function MutePage() {
   const [accountId, setAccountId] = useState<string>(presetId ? String(presetId) : '');
   const [scope, setScope] = useState<'global' | 'room'>('global');
   const [roomId, setRoomId] = useState('');
-  const [duration, setDuration] = useState('');
+  const [pick, setPick] = useState<number>(86400);
   const [muteUntil, setMuteUntil] = useState('');
   const [reason, setReason] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [mutes, setMutes] = useState<MuteView[]>([]);
+  const [loaded, setLoaded] = useState(false);
   const [removeId, setRemoveId] = useState<number | null>(null);
 
   async function loadMutes() {
@@ -31,6 +50,8 @@ export default function MutePage() {
       setMutes(data.mutes);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLoaded(true);
     }
   }
 
@@ -49,27 +70,30 @@ export default function MutePage() {
       setError('不能禁言自己');
       return;
     }
+    if (pick === -1 && !muteUntil) {
+      setError('请选择到期时间');
+      return;
+    }
     setBusy(true);
     setError('');
-    const body: Record<string, unknown> = { account_id: id, scope, reason: reason || '违规禁言' };
+    const body: Record<string, unknown> = { account_id: id, scope, reason: reason.trim() || '违规禁言' };
     if (scope === 'room') {
       const rid = Number(roomId);
       if (!rid) {
-        setError('房间禁言需填写 room_id');
+        setError('群内禁言需填写群 ID');
         setBusy(false);
         return;
       }
       body.room_id = rid;
     }
-    if (muteUntil) body.mute_until = new Date(muteUntil).toISOString();
-    else if (duration) body.duration = Number(duration);
+    if (pick === -1) body.mute_until = new Date(muteUntil).toISOString();
+    else if (pick > 0) body.duration = pick;
     try {
       await api<MuteView>('/admin/mutes', { method: 'POST', body: JSON.stringify(body) });
       setAccountId('');
       setRoomId('');
-      setDuration('');
-      setMuteUntil('');
       setReason('');
+      setMuteUntil('');
       await loadMutes();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -93,45 +117,150 @@ export default function MutePage() {
   }
 
   return (
-    <SubPage title="禁言管理" onBack={nav.pop}>
+    <SubPage title="禁言管理" onBack={nav.pop} right={<span className="ui-val">{loaded ? `${mutes.length} 条生效中` : ''}</span>}>
       {error && <div className="banner sub-banner" data-kind="error">{error}</div>}
 
-      <div className="menu-group-title">新建禁言</div>
-      <div className="panel-form">
-        <label className="field">账号 ID<input value={accountId} inputMode="numeric" onChange={(e) => setAccountId(e.target.value)} placeholder="目标用户 ID" /></label>
-        <label className="field">范围
-          <select value={scope} onChange={(e) => setScope(e.target.value as 'global' | 'room')}>
-            <option value="global">全局</option>
-            <option value="room">房间</option>
-          </select>
-        </label>
-        {scope === 'room' && (
-          <label className="field">房间 ID<input value={roomId} inputMode="numeric" onChange={(e) => setRoomId(e.target.value)} placeholder="room_id" /></label>
+      <div className="ui-sec">
+        <span className="ui-sec-title">当前禁言</span>
+      </div>
+      <div className="ui-card">
+        {!loaded ? (
+          <div className="ui-empty">加载中…</div>
+        ) : mutes.length === 0 ? (
+          <div className="ui-empty">没有正在生效的禁言</div>
+        ) : (
+          mutes.map((m) => {
+            const name = m.account ? m.account.nickname || m.account.username : `账号 ${m.account_id}`;
+            return (
+              <div className="ui-row" key={m.id} style={{ alignItems: 'flex-start' }}>
+                <span className="ui-ava">
+                  <Avatar objectKey={m.account?.avatar_object ?? null} name={name} size={44} />
+                </span>
+                <span className="ui-main">
+                  <span className="ui-title">{name}</span>
+                  <span className="ui-sub" style={{ whiteSpace: 'normal' }}>{m.reason || '（未填写原因）'}</span>
+                  <span className="ui-sub">
+                    {fmtRemain(m.mute_until)}
+                    {m.mute_until ? ` · 至 ${fmtDateTime(m.mute_until)}` : ''}
+                  </span>
+                </span>
+                <span className="ui-row-side" style={{ flexDirection: 'column', alignItems: 'flex-end', gap: 8 }}>
+                  <span className="ui-chip" data-tone={m.scope === 'global' ? 'red' : 'amber'}>
+                    {muteScopeLabel(m.scope)}
+                    {m.room_id ? ` #${m.room_id}` : ''}
+                  </span>
+                  <button
+                    type="button"
+                    className="ui-btn ui-btn--danger ui-btn--sm"
+                    disabled={busy}
+                    onClick={() => setRemoveId(m.id)}
+                  >
+                    解除
+                  </button>
+                </span>
+              </div>
+            );
+          })
         )}
-        <label className="field">时长（秒，可选）<input value={duration} inputMode="numeric" onChange={(e) => setDuration(e.target.value)} placeholder="例如 3600" /></label>
-        <label className="field">或到期时间（可选）<input type="datetime-local" value={muteUntil} onChange={(e) => setMuteUntil(e.target.value)} /></label>
-        <label className="field">原因<input value={reason} onChange={(e) => setReason(e.target.value)} placeholder="违规说明" /></label>
-        <button type="button" className="btn-primary" onClick={() => void submit()} disabled={busy}>提交禁言</button>
       </div>
 
-      <div className="menu-group-title">当前禁言（{mutes.length}）</div>
-      {mutes.length === 0 ? (
-        <div className="empty">暂无禁言记录</div>
-      ) : (
-        <div className="list">
-          {mutes.map((m) => (
-            <div className="cell" key={m.id}>
-              <div className="body">
-                <div className="row1"><span className="name">账号 {m.account_id}</span><span className="time">{m.scope}</span></div>
-                <div className="row2"><span className="preview">{m.reason}{m.mute_until ? ` · 至 ${m.mute_until}` : ' · 永久'}</span></div>
-              </div>
-              <button type="button" className="mini reject" disabled={busy} onClick={() => setRemoveId(m.id)}>解除</button>
-            </div>
-          ))}
-        </div>
-      )}
+      <div className="ui-sec">
+        <span className="ui-sec-title">新建禁言</span>
+        <span className="ui-sec-note">全局禁言仅管理员</span>
+      </div>
+      <div className="ui-card">
+        <div className="ui-form">
+          <label className="ui-field">
+            <span className="ui-label">账号 ID</span>
+            <input
+              className="ui-input"
+              value={accountId}
+              inputMode="numeric"
+              onChange={(e) => setAccountId(e.target.value)}
+              placeholder="被禁言用户的数字 ID"
+            />
+          </label>
 
-      <ConfirmDialog open={removeId != null} title="解除禁言" confirmText="解除" danger onConfirm={() => removeId != null && void remove(removeId)} onCancel={() => setRemoveId(null)} />
+          <div className="ui-field">
+            <span className="ui-label">范围</span>
+            <div className="ui-seg">
+              <button type="button" className={`ui-seg-item ${scope === 'global' ? 'is-on' : ''}`} onClick={() => setScope('global')}>
+                全局
+              </button>
+              <button type="button" className={`ui-seg-item ${scope === 'room' ? 'is-on' : ''}`} onClick={() => setScope('room')}>
+                单个群
+              </button>
+            </div>
+          </div>
+
+          {scope === 'room' && (
+            <label className="ui-field">
+              <span className="ui-label">群 ID</span>
+              <input
+                className="ui-input"
+                value={roomId}
+                inputMode="numeric"
+                onChange={(e) => setRoomId(e.target.value)}
+                placeholder="例如 7"
+              />
+            </label>
+          )}
+
+          <div className="ui-field">
+            <span className="ui-label">时长</span>
+            <div className="ui-seg">
+              {DURATIONS.map((d) => (
+                <button
+                  key={d.key}
+                  type="button"
+                  className={`ui-seg-item ${pick === d.key ? 'is-on' : ''}`}
+                  onClick={() => setPick(d.key)}
+                >
+                  {d.label}
+                </button>
+              ))}
+            </div>
+            {pick === -1 && (
+              <input
+                className="ui-input"
+                type="datetime-local"
+                value={muteUntil}
+                onChange={(e) => setMuteUntil(e.target.value)}
+                style={{ marginTop: 8 }}
+              />
+            )}
+            <div className="ui-hint">
+              {pick === 0 ? '永久禁言要手动解除才会恢复发言。' : '到期自动解除，不需要再回来点一次。'}
+            </div>
+          </div>
+
+          <label className="ui-field">
+            <span className="ui-label">原因</span>
+            <input
+              className="ui-input"
+              value={reason}
+              onChange={(e) => setReason(e.target.value)}
+              placeholder="违规说明，会留进操作日志"
+              maxLength={100}
+            />
+          </label>
+
+          <button type="button" className="ui-btn ui-btn--primary ui-btn--block" onClick={() => void submit()} disabled={busy}>
+            {busy ? '提交中…' : '提交禁言'}
+          </button>
+        </div>
+      </div>
+
+      <div className="ui-foot">禁言只看是否到期，不跑定时任务：到点自动恢复。</div>
+
+      <ConfirmDialog
+        open={removeId != null}
+        title="解除禁言"
+        confirmText="解除"
+        danger
+        onConfirm={() => removeId != null && void remove(removeId)}
+        onCancel={() => setRemoveId(null)}
+      />
     </SubPage>
   );
 }

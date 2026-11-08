@@ -271,11 +271,19 @@ func (app *App) handleListMutes(w http.ResponseWriter, r *http.Request, _ store.
 }
 
 func viewMute(m store.MuteRow) view.MuteView {
-	return view.MuteView{
+	v := view.MuteView{
 		ID: m.ID, AccountID: m.AccountID, Scope: m.Scope, RoomID: m.RoomID,
 		MuteUntil: store.RFC3339(m.MuteUntil), Reason: m.Reason,
 		CreatedBy: m.CreatedBy, CreatedAt: store.TimeString(m.CreatedAt),
 	}
+	// 列表查询带了账号信息才填；单条返回（创建禁言）不 JOIN，留 nil 由前端退化为账号 ID。
+	if m.Username != "" {
+		v.Account = &view.PublicUser{
+			ID: m.AccountID, Username: m.Username, Nickname: m.Nickname,
+			AvatarObject: m.AvatarObject,
+		}
+	}
+	return v
 }
 
 // ── C2：词库后台 ────────────────────────────────────────────

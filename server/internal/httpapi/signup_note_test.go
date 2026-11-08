@@ -21,8 +21,8 @@ func TestSignupAllowsOptionalDuplicatePhoneAndNote(t *testing.T) {
 	}
 	m := string(migration)
 	for _, want := range []string{
-		"ALTER COLUMN phone_cipher DROP NOT NULL", // 手机号可选
-		"ADD COLUMN IF NOT EXISTS apply_note",     // 申请留言列
+		"ALTER COLUMN phone_cipher DROP NOT NULL",     // 手机号可选
+		"ADD COLUMN IF NOT EXISTS apply_note",         // 申请留言列
 		"DROP INDEX IF EXISTS accounts_phone_hash_uq", // 手机号不再唯一
 		"accounts_phone_hash_idx",                     // 但搜索仍走索引
 		"accounts_apply_note_len",                     // 留言长度上限
@@ -97,7 +97,9 @@ func TestSignupUIExposesNoteAndOptionalPhone(t *testing.T) {
 	if err != nil {
 		t.Fatalf("读取审批页失败：%v", err)
 	}
-	if !strings.Contains(string(adminPage), "it.apply_note") {
+	// v0.12.0 把待审批项拆成了 ApplyCard 子组件，字段名从 it.apply_note 变成 item.apply_note，
+	// 所以这里只认「卡片里出现了 apply_note」这件事，不绑定变量名。
+	if !strings.Contains(string(adminPage), "apply_note") {
 		t.Error("审批卡片没有展示申请留言")
 	}
 

@@ -1,11 +1,22 @@
-// 管理工具页：审批 / 设置角色面板保留，并作为后台入口，跳转各管理二级页（按角色显隐）。
+// 管理工具（v0.12.0 重做版面）：从「两个白面板 + 裸表单」改成
+// 「身份卡 + 待审批卡片 + 分组菜单」。
+//
+// 取舍：
+//  · 顶部三个数字全部来自真实接口（待审批 / 用户 / 禁言中），不摆假数据；
+//    approver 没有禁言权限，第三个数字就不出现，而不是显示 0。
+//  · 待审批卡片把「申请留言」当主角（管理员批不批主要看那句话），其余字段降为元信息。
+//  · 设置角色用分段选择器替掉原生 select —— 只有三个选项，下拉是多余的。
 import { useEffect, useState } from 'react';
 import type { FormEvent } from 'react';
 import { api } from '../../api';
 import { useAuth } from '../../auth';
-import type { PendingItem } from '../../types';
+import type { MuteView, PendingItem } from '../../types';
+import { roleLabel } from '../../types';
 import { useSubNav } from '../SubPage';
 import SubPage from '../SubPage';
+import { Avatar } from '../../components/Avatar';
+import { IconUsers, IconMute, IconTerms, IconLog, IconShield } from '../../components/UiIcons';
+import { fmtDateTime } from '../../format';
 
 export default function AdminToolsPage({ onBack }: { onBack: () => void }) {
   const { account } = useAuth();
@@ -13,101 +24,212 @@ export default function AdminToolsPage({ onBack }: { onBack: () => void }) {
   const canApprove = !!account && (account.is_admin || account.role === 'approver');
   const isAdmin = !!account && account.is_admin;
 
-  return (
-    <SubPage title="管理工具" onBack={onBack}>
-      {!canApprove && !isAdmin && <div className="empty">当前账号没有管理权限</div>}
-      {canApprove && <ReviewPanel />}
-      {isAdmin && <RolePanel />}
+  const [pending, setPending] = useState<PendingItem[] | null>(null);
+  const [userTotal, setUserTotal] = useState<number | null>(null);
+  const [muteTotal, setMuteTotal] = useState<number | null>(null);
+  const [error, setError] = useState('');
 
-      {canApprove && (
-        <div className="menu-group-title">用户</div>
-      )}
-      {canApprove && (
-        <div className="menu">
-          <button type="button" className="menu-row" onClick={() => nav.push('admin_users')}>
-            <span className="label">用户管理</span>
-            <span className="chev">›</span>
-          </button>
-        </div>
-      )}
-
-      {isAdmin && (
-        <>
-          <div className="menu-group-title">内容治理</div>
-          <div className="menu">
-            <button type="button" className="menu-row" onClick={() => nav.push('admin_mute')}>
-              <span className="label">禁言管理</span>
-              <span className="chev">›</span>
-            </button>
-            <button type="button" className="menu-row" onClick={() => nav.push('admin_terms')}>
-              <span className="label">敏感词库</span>
-              <span className="chev">›</span>
-            </button>
-            <button type="button" className="menu-row" onClick={() => nav.push('admin_audit')}>
-              <span className="label">操作日志</span>
-              <span className="chev">›</span>
-            </button>
-          </div>
-        </>
-      )}
-    </SubPage>
-  );
-}
-
-function ReviewPanel() {
-  const [items, setItems] = useState<PendingItem[] | null>(null);
-  const [msg, setMsg] = useState('');
-
-  async function load() {
+  async function loadPending() {
     try {
-      setItems(await api<PendingItem[]>('/admin/pending'));
+      setPending(await api<PendingItem[]>('/admin/pending'));
     } catch (err) {
-      setMsg(err instanceof Error ? err.message : String(err));
+      setError(err instanceof Error ? err.message : String(err));
+      setPending([]);
     }
   }
 
   useEffect(() => {
-    void load();
-  }, []);
+    if (!canApprove) return;
+    void loadPending();
+    void api<{ total: number }>('/admin/users?page=1&limit=1')
+      .then((d) => setUserTotal(d.total))
+      .catch(() => setUserTotal(null));
+    if (isAdmin) {
+      void api<{ mutes: MuteView[] }>('/admin/mutes')
+        .then((d) => setMuteTotal(d.mutes.length))
+        .catch(() => setMuteTotal(null));
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [canApprove, isAdmin]);
 
-  async function review(username: string, action: string) {
+  if (!canApprove && !isAdmin) {
+    return (
+      <SubPage title="管理工具" onBack={onBack}>
+        <div className="ui-empty">当前账号没有管理权限</div>
+      </SubPage>
+    );
+  }
+
+  const waitCount = pending ? pending.length : null;
+  const roleText = isAdmin ? '管理员' : '审批员';
+
+  return (
+    <SubPage title="管理工具" onBack={onBack}>
+      <div className="ui-hero">
+        <div className="ui-hero-name">管理控制台</div>
+        <div className="ui-hero-meta">
+          {account ? account.nickname || account.username : ''} · {roleText}
+        </div>
+        <div className="ui-stats">
+          <div className="ui-stat">
+            <b>{waitCount === null ? '—' : waitCount}</b>
+            <span>待审批</span>
+          </div>
+          <div className="ui-stat">
+            <b>{userTotal === null ? '—' : userTotal}</b>
+            <span>用户</span>
+          </div>
+          {isAdmin && (
+            <div className="ui-stat">
+              <b>{muteTotal === null ? '—' : muteTotal}</b>
+              <span>禁言中</span>
+            </div>
+          )}
+        </div>
+      </div>
+
+      {error && <div className="banner sub-banner" data-kind="error">{error}</div>}
+
+      <div className="ui-sec">
+        <span className="ui-sec-title">待审批申请</span>
+        <span className="ui-sec-note">
+          {pending === null ? '加载中…' : pending.length === 0 ? '暂无' : `${pending.length} 条`}
+        </span>
+      </div>
+      <div className="ui-card">
+        {pending === null ? (
+          <div className="ui-empty">加载中…</div>
+        ) : pending.length === 0 ? (
+          <div className="ui-empty">没有等待处理的申请</div>
+        ) : (
+          pending.map((it) => (
+            <ApplyCard key={it.id} item={it} onDone={() => void loadPending()} />
+          ))
+        )}
+      </div>
+
+      {isAdmin && (
+        <>
+          <div className="ui-sec">
+            <span className="ui-sec-title">权限</span>
+          </div>
+          <div className="ui-card">
+            <RolePanel />
+          </div>
+        </>
+      )}
+
+      <div className="ui-sec">
+        <span className="ui-sec-title">管理</span>
+      </div>
+      <div className="ui-card">
+        <button type="button" className="ui-row ui-row--tap" onClick={() => nav.push('admin_users')}>
+          <span className="ui-ico" data-tone="blue"><IconUsers /></span>
+          <span className="ui-main"><span className="ui-title">用户管理</span></span>
+          <span className="ui-val">{userTotal === null ? '' : `${userTotal} 人`}</span>
+          <span className="ui-arrow">›</span>
+        </button>
+        {isAdmin && (
+          <>
+            <button type="button" className="ui-row ui-row--tap" onClick={() => nav.push('admin_mute')}>
+              <span className="ui-ico" data-tone="orange"><IconMute /></span>
+              <span className="ui-main"><span className="ui-title">禁言管理</span></span>
+              <span className="ui-val">{muteTotal === null ? '' : `${muteTotal} 条`}</span>
+              <span className="ui-arrow">›</span>
+            </button>
+            <button type="button" className="ui-row ui-row--tap" onClick={() => nav.push('admin_terms')}>
+              <span className="ui-ico" data-tone="purple"><IconTerms /></span>
+              <span className="ui-main"><span className="ui-title">敏感词库</span></span>
+              <span className="ui-arrow">›</span>
+            </button>
+            <button type="button" className="ui-row ui-row--tap" onClick={() => nav.push('admin_audit')}>
+              <span className="ui-ico" data-tone="gray"><IconLog /></span>
+              <span className="ui-main"><span className="ui-title">操作日志</span></span>
+              <span className="ui-arrow">›</span>
+            </button>
+          </>
+        )}
+      </div>
+
+      <div className="ui-foot">
+        {isAdmin ? '管理员可审批、封禁、禁言与维护词库，所有操作留痕' : '审批员可审批注册申请，其余操作需管理员'}
+      </div>
+    </SubPage>
+  );
+}
+
+/** 单条待审批：留言当主角，其余是元信息，底部两个动作。 */
+function ApplyCard({ item, onDone }: { item: PendingItem; onDone: () => void }) {
+  const [busy, setBusy] = useState('');
+  const [err, setErr] = useState('');
+
+  async function review(action: 'approve' | 'reject') {
+    if (busy) return;
+    setBusy(action);
+    setErr('');
     try {
       await api<{ status: string }>('/admin/review', {
         method: 'POST',
-        body: JSON.stringify({ username, action }),
+        body: JSON.stringify({ username: item.username, action }),
       });
-      await load();
-    } catch (err) {
-      setMsg(err instanceof Error ? err.message : String(err));
+      onDone();
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy('');
     }
   }
 
+  const name = item.nickname || item.username;
   return (
-    <div className="panel">
-      <h2>待审批申请</h2>
-      {msg && <div className="banner" data-kind="error">{msg}</div>}
-      {items === null ? (
-        <div style={{ color: 'var(--text-3)' }}>加载中…</div>
-      ) : items.length === 0 ? (
-        <div style={{ color: 'var(--text-3)' }}>暂无待审批申请</div>
+    <div className="ui-apply">
+      <div className="ui-apply-head">
+        <span className="ui-ava">
+          <Avatar objectKey={item.avatar_object} name={name} size={44} />
+        </span>
+        <span className="ui-main">
+          <span className="ui-title">{name}</span>
+          <span className="ui-sub">@{item.username}</span>
+        </span>
+        <span className="ui-chip" data-tone="amber">待审批</span>
+      </div>
+
+      {item.apply_note ? (
+        <p className="ui-apply-note">{item.apply_note}</p>
       ) : (
-        items.map((it) => (
-          <div className="pending-li" key={it.id}>
-            <div className="kv"><dt>用户名</dt><dd>{it.username}</dd></div>
-            <div className="kv"><dt>昵称</dt><dd>{it.nickname || '—'}</dd></div>
-            <div className="kv"><dt>手机号</dt><dd>{it.phone || '未填写'}</dd></div>
-            <div className="kv"><dt>申请留言</dt><dd>{it.apply_note || '（未填写）'}</dd></div>
-            <div className="actions">
-              <button type="button" className="approve" onClick={() => void review(it.username, 'approve')}>批准</button>
-              <button type="button" className="reject" onClick={() => void review(it.username, 'reject')}>拒绝</button>
-            </div>
-          </div>
-        ))
+        <p className="ui-apply-note" style={{ color: 'var(--text-3)' }}>（申请人没写留言）</p>
       )}
+
+      <div className="ui-apply-meta">
+        <span>手机号 {item.phone || '未填写'}</span>
+        <span>申请于 {fmtDateTime(item.created_at)}</span>
+      </div>
+
+      {err && <div className="banner" data-kind="error">{err}</div>}
+
+      <div className="ui-actions">
+        <button
+          type="button"
+          className="ui-btn ui-btn--ghost"
+          disabled={!!busy}
+          onClick={() => void review('reject')}
+        >
+          {busy === 'reject' ? '处理中…' : '拒绝'}
+        </button>
+        <button
+          type="button"
+          className="ui-btn ui-btn--primary"
+          disabled={!!busy}
+          onClick={() => void review('approve')}
+        >
+          {busy === 'approve' ? '处理中…' : '批准'}
+        </button>
+      </div>
     </div>
   );
 }
 
+/** 设置角色：档位只有三个，用分段选择器，不用下拉。 */
 function RolePanel() {
   const [username, setUsername] = useState('');
   const [role, setRole] = useState('user');
@@ -117,15 +239,17 @@ function RolePanel() {
 
   async function submit(e: FormEvent) {
     e.preventDefault();
+    const u = username.trim();
+    if (!u || busy) return;
     setBusy(true);
     setMsg('');
     try {
       await api<{ status: string }>('/admin/set-role', {
         method: 'POST',
-        body: JSON.stringify({ username: username.trim(), role }),
+        body: JSON.stringify({ username: u, role }),
       });
       setKind('info');
-      setMsg('角色已更新');
+      setMsg(`已把 @${u} 设为${roleLabel[role] ?? role}`);
       setUsername('');
     } catch (err) {
       setKind('error');
@@ -135,23 +259,53 @@ function RolePanel() {
     }
   }
 
+  const roles: { key: string; label: string }[] = [
+    { key: 'user', label: '普通用户' },
+    { key: 'approver', label: '审批员' },
+    { key: 'admin', label: '管理员' },
+  ];
+
   return (
-    <div className="panel">
-      <h2>设置角色</h2>
+    <form className="ui-form" onSubmit={submit}>
+      <div className="ui-row" style={{ minHeight: 0, padding: '14px 0 0' }}>
+        <span className="ui-ico" data-tone="green"><IconShield /></span>
+        <span className="ui-main">
+          <span className="ui-title">设置角色</span>
+          <span className="ui-sub">输入用户名，选择档位后提交</span>
+        </span>
+      </div>
+      <label className="ui-field">
+        <span className="ui-label">用户名</span>
+        <input
+          className="ui-input"
+          value={username}
+          onChange={(e) => setUsername(e.target.value)}
+          maxLength={32}
+          placeholder="例如 <OWNER_ACCOUNT>"
+          autoCapitalize="none"
+          autoCorrect="off"
+        />
+      </label>
+      <div className="ui-field">
+        <span className="ui-label">角色</span>
+        <div className="ui-seg">
+          {roles.map((r) => (
+            <button
+              key={r.key}
+              type="button"
+              className={`ui-seg-item ${role === r.key ? 'is-on' : ''}`}
+              onClick={() => setRole(r.key)}
+            >
+              {r.label}
+            </button>
+          ))}
+        </div>
+        <div className="ui-hint">审批员可以处理注册申请；管理员额外拥有封禁、禁言与词库权限。</div>
+      </div>
       {msg && <div className="banner" data-kind={kind}>{msg}</div>}
-      <form className="form" onSubmit={submit}>
-        <label className="field">用户名
-          <input value={username} onChange={(e) => setUsername(e.target.value)} maxLength={32} required />
-        </label>
-        <label className="field">角色
-          <select value={role} onChange={(e) => setRole(e.target.value)}>
-            <option value="user">普通用户</option>
-            <option value="approver">审批员</option>
-            <option value="admin">管理员</option>
-          </select>
-        </label>
-        <button type="submit" className="btn-primary" disabled={busy}>设置角色</button>
-      </form>
-    </div>
+      <button type="submit" className="ui-btn ui-btn--primary ui-btn--block" disabled={busy || !username.trim()}>
+        {busy ? '提交中…' : '设置角色'}
+      </button>
+    </form>
   );
 }

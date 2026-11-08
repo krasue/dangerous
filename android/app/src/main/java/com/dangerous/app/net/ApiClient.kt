@@ -82,8 +82,17 @@ object ApiClient {
             }
         }
 
-        val payload = body?.toString()
-            ?.toRequestBody("application/json; charset=utf-8".toMediaType())
+        // 🔴 OkHttp 硬性要求 POST/PUT/PATCH 必须带 body，传 null 会直接抛
+        //    "method POST must have a request body."。v0.16.0 的 /ws/ticket
+        //    正是这样调的，导致推送服务永远取不到票据、WS 连不上、通知全哑。
+        //    后端这些接口都不读 body，补一个空 JSON 对象即可。
+        val jsonMediaType = "application/json; charset=utf-8".toMediaType()
+        val payload = body?.toString()?.toRequestBody(jsonMediaType)
+            ?: if (method == "POST" || method == "PUT" || method == "PATCH") {
+                "{}".toRequestBody(jsonMediaType)
+            } else {
+                null
+            }
 
         builder.method(method, payload)
 

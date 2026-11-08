@@ -2,6 +2,66 @@
 
 > 格式：每个发布版本一节，倒序。版本号真源在 `VERSION`；打 tag 前必须先更新本文件。
 
+## v0.16.1 — 2026-11-08
+
+**性质：修复两个只在真机端到端验收才暴露的问题。服务端业务代码仍为零改动。**
+
+v0.16.0 只验到「构建成功 + 设置页可填写地址 + WebView 加载网页端」，推送链路没有真跑过。
+本版在模拟器上按真实用户流程走了一遍（全新安装 → 填地址 → 检测 → 开通知 → 登录 → 另一账号发消息 → 看系统通知 → 点通知进聊天），发现两处硬伤并修掉。
+
+### 修复 1（致命）：`/ws/ticket` 永远拿不到，推送整体失效
+
+`ApiClient.request()` 在 `body == null` 时把 `null` 直接交给 `builder.method("POST", null)`，
+OkHttp 会抛 `method POST must have a request body.`。`PushService.connect()` 正是
+`ApiClient.post("/ws/ticket", null, true)`，日志里 `DangerousPush: 取 ticket 失败` 每几秒刷一次：
+服务起来了、token 也有了，但握手票据永远取不到 → 原生 WS 连不上 → 一条通知都发不出来。
+
+修法：`POST` / `PUT` / `PATCH` 缺 body 时补一个空 JSON `{}`（后端这些接口都不读 body），
+`GET` / `DELETE` 仍传 null。这是通用修法，避免后续新增无 body 的 POST 再踩同一个坑。
+
+### 修复 2：旧 dist 首次登录当次拿不到 token
+
+`Login.tsx` 登录成功后走的是 React Router 的 `navigate()`，**不重载页面**，也就不会触发
+`WebViewClient.onPageFinished`。而 v0.16.0 只在 `onPageFinished` 里调一次
+`syncTokenFromStorage()` 读 localStorage —— 首次登录时读到的还是空，原生层拿不到 token，
+必须等用户下次冷启动 App 才同步。这与「Pi 上不更新前端也能完整工作」的承诺不符
+（新 dist 有 `native.ts` 主动调 bridge，旧 dist 没有）。
+
+修法：`injectFallbacks()` 注入的脚本增加 `Storage.prototype.setItem/removeItem/clear` 钩子，
+`dangerous.token` 一变更就实时推给 `DangerousNative`；另在 `onResume()` 补一次对账，
+且传 `allowClear=false`，避免页面尚未加载完时把已存 token 误清掉、连带停掉推送服务。
+
+### 已验证（真机端到端，v0.16.1-debug / Pi 服务端 v0.14.1 旧 dist）
+
+- 全新安装 → 设置页填 `https://<N0_PUBLIC_HOST>` → 「连接成功：服务端 v0.14.1，数据库 up」。
+- 开启通知开关（未登录时提示「已开启。登录网页后会自动开始接收消息」）→ 返回聊天 → 登录。
+- **登录当次** PushService 即启动，日志 `DangerousPush: 原生 WS 已连接`，不再有 `取 ticket 失败`。
+- 另一账号发私聊 → 通知栏出现 `tag=d:74:75` 的消息通知，标题「危险」、正文与发送内容一致，
+  另有常驻「危险 · 正在接收消息」服务通知。
+- 点通知深链 → 进入「推送发送方」聊天窗口，消息气泡、输入框、发送按钮齐全。
+- 测试账号 `qa_v16_a` / `qa_v16_b` 与消息已清理：账号回到 7、消息 33、审计 112，
+  好友表与 `message_deliveries` 无 74/75 孤儿行。
+
+### 顺带修掉的遗留红测
+
+`go test ./...` 全量回归发现 `TestBrowserCompatNoUnpolyfilledAPIs` 自 v0.16.0 起就是红的：
+`banned` 表里 5 项都带左括号（只匹配真实调用），唯独 `AbortSignal.timeout` 漏了，
+于是 `web/src/native.ts` 第 7 行「兼容性铁律」注释里列出的禁用 API 名被 `strings.Contains`
+误判成使用。v0.16.0 当时只跑了 tsc / vite / gradle，没跑 Go 全量，漏掉了。
+按 v0.11.1 处理 `aspect-ratio` 注释误报的同一思路补上左括号。
+**这是测试断言的修正，不是服务端业务代码改动** —— `git diff v0.16.0 -- server/` 只有这一份
+`_test.go`，非测试文件 0 行。
+
+### 回归
+
+`go test -count=1 ./...` 全绿；`tsc --noEmit` + `vite build` 通过；`assembleDebug` BUILD SUCCESSFUL。
+
+### 回滚
+
+`git checkout v0.16.0` 或 `releases/PREVIOUS` 快照；服务端无需任何动作，不涉及数据库迁移。
+
+---
+
 ## v0.16.0 — 2026-11-08
 
 **性质：方案 A 落地 —— 安卓客户端可连任意服务器、网页功能全覆盖、原生消息通知。服务端业务代码零改动。**

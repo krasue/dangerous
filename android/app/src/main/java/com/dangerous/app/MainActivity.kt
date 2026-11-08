@@ -126,6 +126,11 @@ class MainActivity : AppCompatActivity() {
             errorView.visibility = View.GONE
             webView.loadUrl(base)
         }
+        // 页面从后台回来 / WebView 被系统重建时再对一次 token，
+        // 覆盖 SPA 内部换账号登录、登出等没有页面重载的场景。
+        // allowClear=false：onResume 可能早于页面加载完成，此时 localStorage
+        // 读出来是空的，绝不能据此清掉已保存的 token 并停掉推送服务。
+        syncTokenFromStorage(allowClear = false)
         if (Prefs.needRestart(this) || Prefs.pushEnabled(this)) maybeStartPush()
     }
 
@@ -261,8 +266,15 @@ class MainActivity : AppCompatActivity() {
     /**
      * 旧 dist 兜底（Pi 上尚未重新构建前端时也能工作）：
      *  1. 注入 CSS 抑制系统长按选择，保住网页自己的长按菜单；
-     *  2. hook URL.createObjectURL，把 CSV Blob 转 base64 交给原生保存。
+     *  2. hook URL.createObjectURL，把 CSV Blob 转 base64 交给原生保存；
+     *  3. hook Storage.setItem/removeItem，把 token 变更实时推给原生层。
      * 物理返回键的兜底（点 .sub-back）在 onBackPressed 里做。
+     *
+     * 🔴 第 3 条为什么必须有：登录是 React Router 的 navigate()，不会重载页面，
+     *    也就不触发 onPageFinished。v0.16.0 只在 onPageFinished 里读一次
+     *    localStorage，结果「首次登录当次」原生层拿不到 token —— 要等用户下次
+     *    冷启动 App 才同步，推送在那之前完全不工作。新 dist 有 native.ts 会主动
+     *    调 bridge，旧 dist 没有，只能靠这个钩子补上。
      */
     private fun injectFallbacks() {
         val js = """
@@ -296,13 +308,37 @@ class MainActivity : AppCompatActivity() {
                   window.URL.__dangerousHooked=true;
                 }
               } catch(e){}
+              try {
+                if (!window.__dangerousTokenHooked) {
+                  window.__dangerousTokenHooked=true;
+                  var n=window.DangerousNative;
+                  var KEY='dangerous.token';
+                  if (n) {
+                    var origSet=Storage.prototype.setItem;
+                    Storage.prototype.setItem=function(k,v){
+                      try { if (k===KEY && v!=null && n.setToken) n.setToken(String(v)); } catch(e){}
+                      return origSet.apply(this, arguments);
+                    };
+                    var origRemove=Storage.prototype.removeItem;
+                    Storage.prototype.removeItem=function(k){
+                      try { if (k===KEY && n.clearToken) n.clearToken(); } catch(e){}
+                      return origRemove.apply(this, arguments);
+                    };
+                    var origClear=Storage.prototype.clear;
+                    Storage.prototype.clear=function(){
+                      try { if (n.clearToken) n.clearToken(); } catch(e){}
+                      return origClear.apply(this, arguments);
+                    };
+                  }
+                }
+              } catch(e){}
             })();
         """.trimIndent()
         webView.evaluateJavascript(js, null)
     }
 
     /** 旧 dist 没有 native.ts 时，直接从 localStorage 把 token 读出来。 */
-    private fun syncTokenFromStorage() {
+    private fun syncTokenFromStorage(allowClear: Boolean = true) {
         val js = "(function(){try{return localStorage.getItem('dangerous.token')||''}catch(e){return ''}})()"
         webView.evaluateJavascript(js) { value ->
             val token = value?.trim()?.trim('"')?.takeIf { it.isNotBlank() }
@@ -310,7 +346,7 @@ class MainActivity : AppCompatActivity() {
             if (token != null) {
                 if (token != current) TokenStore.saveToken(token)
                 maybeStartPush()
-            } else if (!current.isNullOrBlank()) {
+            } else if (allowClear && !current.isNullOrBlank()) {
                 TokenStore.clearToken()
                 stopService(Intent(this, PushService::class.java))
             }

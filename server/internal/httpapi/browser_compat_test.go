@@ -28,8 +28,10 @@ func TestBrowserCompatNoUnpolyfilledAPIs(t *testing.T) {
 		".at(-1)":           "Array.prototype.at 需 iOS 15.4 / Chrome 92，改用 [arr.length-1]",
 		"structuredClone(":  "structuredClone 需 Safari 15.4 / Chrome 98，自己写深拷贝",
 		"Object.hasOwn(":    "Object.hasOwn 需 Safari 15.4 / Chrome 93",
-		".replaceAll(":       "String.replaceAll 需 Safari 13.1，用 split/join 或正则",
-		"AbortSignal.timeout": "AbortSignal.timeout 需 Safari 16 / Chrome 103",
+		".replaceAll(":        "String.replaceAll 需 Safari 13.1，用 split/join 或正则",
+		// 必须带左括号：只匹配真实调用，别把「兼容性铁律」注释里列出的
+		// API 名当成使用（v0.11.1 aspect-ratio 注释误报是同一类坑）。
+		"AbortSignal.timeout(": "AbortSignal.timeout 需 Safari 16 / Chrome 103",
 	}
 
 	err := filepath.WalkDir(filepath.Join(root, "src"), func(path string, d fs.DirEntry, err error) error {

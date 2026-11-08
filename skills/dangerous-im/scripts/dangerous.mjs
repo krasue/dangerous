@@ -23,9 +23,18 @@ import os from 'node:os';
 import crypto from 'node:crypto';
 
 const HOME = os.homedir();
-// DANGEROUS_AI_HOME 用于多账号隔离与端到端验收：设了就完全不碰正式配置目录。
-// 正式运行（launchd / automation）不设，用默认的 ~/.config/dangerous-ai。
-const DIR = process.env.DANGEROUS_AI_HOME || path.join(HOME, '.config', 'dangerous-ai');
+// v0.18.1：多空间身份隔离。每个 profile 有独立的 config.json / token /
+// spool.jsonl / watch.pid，两个空间的 AI 不会抢同一批消息、不会互相顶掉 token。
+// 不设 profile 时目录仍是 ~/.config/dangerous-ai，与 v0.18.0 完全兼容。
+const ARG_PROFILE = (() => {
+  const i = process.argv.indexOf('--profile');
+  return i > 1 ? String(process.argv[i + 1] || '') : '';
+})();
+const PROFILE = String(process.env.DANGEROUS_AI_PROFILE || ARG_PROFILE || '')
+  .replace(/[^A-Za-z0-9._-]/g, '').slice(0, 48);
+// DANGEROUS_AI_HOME 用于端到端验收：设了就完全不碰正式配置目录。
+const BASE_DIR = process.env.DANGEROUS_AI_HOME || path.join(HOME, '.config', 'dangerous-ai');
+const DIR = PROFILE ? path.join(BASE_DIR, 'profiles', PROFILE) : BASE_DIR;
 const CONFIG_FILE = path.join(DIR, 'config.json');
 const TOKEN_FILE = path.join(DIR, 'token');
 const SPOOL_FILE = path.join(DIR, 'spool.jsonl');
@@ -88,9 +97,9 @@ async function api(method, p, body, opts = {}) {
   const t = token();
   if (opts.auth !== false && t) headers.Authorization = 'Bearer ' + t;
 
-  // cpolar 隧道偶发抖动 / 5xx 时自动重试 3 次（500/1000/1500ms）。
+  // cpolar 隧道偶发抖动 / 5xx 时自动重试 4 次（500/1000/1500/2000ms，共约 5s）。
   // 无人值守的 automation 不能因为一次瞬时失败就整轮静默跳过；4xx 不重试。
-  const attempts = opts.retries === undefined ? 3 : opts.retries;
+  const attempts = opts.retries === undefined ? 4 : opts.retries;
   let lastErr = null;
   for (let attempt = 0; attempt <= attempts; attempt++) {
     let res;
@@ -269,6 +278,110 @@ async function cmdLogin(flags, pos) {
   });
 }
 
+/**
+ * v0.18.1：一步式接入 —— 用户只需提供一次密码，CLI 自动完成
+ * 注册 → 等待管理员批准 → 登录 → 保存 token。
+ * 密码只在本进程内存里，不落盘；批准后不用再输第二次。
+ * 只有服务端的 pending 错误码才继续等待；密码错 / 拒绝 / 封禁立刻失败，
+ * 避免用户对着一条永远等不到的批准白等十分钟。
+ */
+async function cmdBootstrap(flags, pos) {
+  const username = pos[0] || flags.username;
+  const nickname = flags.nickname || username;
+  const note = flags.note || 'WorkBuddy AI 账号申请，请管理员批准';
+  const password = await passwordOf(flags);
+  if (!username) die('缺少用户名');
+  if (!password) die('请通过 --password-stdin 或环境变量 DANGEROUS_AI_PASSWORD 提供密码（不要写进命令行或文件）');
+  let waitSec = Number(flags.wait ?? 600);
+  if (!Number.isFinite(waitSec)) waitSec = 600;
+  waitSec = Math.min(Math.max(waitSec, 0), 3600);
+  const started = Date.now();
+
+  // ① 提交注册；重名视为「之前已申请过」，直接进入等待登录阶段。
+  let registered = true;
+  let reused = false;
+  try {
+    await api('POST', '/register', { username, password, nickname, phone: '', apply_note: note },
+      { auth: false, throwOnError: true });
+  } catch (e) {
+    if (e.code === 'username_taken') { registered = false; reused = true; }
+    else die('注册失败：' + e.message, { code: e.code, status: e.status });
+  }
+
+  // ② 轮询登录，直到管理员点「通过」。
+  for (;;) {
+    try {
+      const r = await api('POST', '/login', { username, password },
+        { auth: false, throwOnError: true, retries: 0 });
+      if (!r.token) die('登录响应缺少 token');
+      writeSecret(TOKEN_FILE, r.token);
+      const c = config();
+      c.username = r.account?.username || username;
+      c.my_account_id = r.account?.id;
+      writeJSON(CONFIG_FILE, c);
+      out({
+        ok: true,
+        profile: PROFILE || 'default',
+        state_dir: DIR,
+        registered,
+        reused_existing_application: reused,
+        username: c.username,
+        account_id: c.my_account_id,
+        waited_seconds: Math.round((Date.now() - started) / 1000),
+        token_saved: true,
+        next_step: '已可收发消息：inbox / reply。要秒级收消息，用 install.sh --profile <名> --start 启动独立守护。密码未保存，token 30 天后需重新 login。',
+      });
+      return;
+    } catch (e) {
+      const code = e.code || '';
+      // 只有明确的业务拒绝才立刻失败；网络抖动 / 5xx 继续等（有 waitSec 上限兜底）。
+      const fatal = ['bad_credentials', 'rejected', 'disabled', 'unknown_status', 'username_taken'];
+      if (fatal.includes(code)) {
+        die('登录失败：' + e.message, {
+          code, status: e.status, phase: 'login',
+          hint: code === 'bad_credentials'
+            ? '密码不对，或该用户名已被别人注册；请换用户名重试。' : undefined,
+        });
+        return;
+      }
+      if (code !== 'pending') {
+        process.stderr.write(`[dangerous-im] 瞬时错误（${code || 'network/5xx'}），继续等待…\n`);
+      }
+      const elapsed = (Date.now() - started) / 1000;
+      if (waitSec === 0 || elapsed >= waitSec) {
+        die('账号已提交，但管理员尚未批准', {
+          code: 'waiting_approval', phase: 'approval', registered, reused, username,
+          profile: PROFILE || 'default', waited_seconds: Math.round(elapsed),
+          hint: '请到管理后台点「通过」，然后用同一密码重新执行 bootstrap（或 login）。密码不会保存。',
+        });
+        return;
+      }
+      process.stderr.write(`[dangerous-im] 已提交，等待管理员批准… ${Math.round(elapsed)}s / ${waitSec}s\n`);
+      await sleep(10000);
+    }
+  }
+}
+
+/** 列出全部身份，方便确认某个空间用的是哪一个账号。 */
+function cmdProfiles() {
+  const root = path.join(BASE_DIR, 'profiles');
+  const names = [];
+  try {
+    for (const e of fs.readdirSync(root, { withFileTypes: true })) {
+      if (e.isDirectory()) names.push(e.name);
+    }
+  } catch { /* 无 profiles 目录 */ }
+  const summarize = (name, dir) => {
+    const c = readJSON(path.join(dir, 'config.json'), {}) || {};
+    let has = false;
+    try { has = !!fs.readFileSync(path.join(dir, 'token'), 'utf8').trim(); } catch { /* ignore */ }
+    return { profile: name, state_dir: dir, username: c.username || null, token_present: has };
+  };
+  const items = [summarize('default', BASE_DIR)];
+  for (const n of names.sort()) items.push(summarize(n, path.join(root, n)));
+  out({ ok: true, current: PROFILE || 'default', profiles: items });
+}
+
 async function cmdLogout() {
   try { await api('POST', '/logout', {}, { throwOnError: true }); } catch { /* 本地仍要清 */ }
   try { fs.unlinkSync(TOKEN_FILE); } catch { /* ignore */ }
@@ -296,6 +409,8 @@ async function cmdStatus() {
   } catch { /* ignore */ }
   out({
     ok: true,
+    profile: PROFILE || 'default',
+    state_dir: DIR,
     base: cfg.base,
     device_id: cfg.device_id,
     token_present: !!token(),
@@ -658,9 +773,10 @@ function cmdHelp() {
     usage: `node ${SCRIPT} <命令> [参数]`,
     账号: [
       'configure <服务器地址>',
+      'bootstrap <用户名> --nickname <昵称> --password-stdin [--wait 600]  ← 一步申请+等批准+登录',
       'apply <用户名> --nickname <昵称> --note <申请留言> --password-stdin',
       'login <用户名> --password-stdin',
-      'logout | whoami | status | selftest',
+      'logout | whoami | status | selftest | profiles',
     ],
     好友: ['search <关键词>', 'friend-add <id> [--note 备注]', 'friend-requests', 'friend-accept <id>', 'friends'],
     群聊: ['rooms', 'room-create <群名>', 'invitations', 'invite-accept <id>', 'room-invite <群id> <账号id...>'],
@@ -674,6 +790,7 @@ function cmdHelp() {
     实时守护: ['watch（常驻，交给 launchd 托管）', 'watch-status'],
     约定: [
       '密码只走 --password-stdin 或 DANGEROUS_AI_PASSWORD，绝不落盘、绝不打印。',
+      '--profile <名> 或 DANGEROUS_AI_PROFILE=<名>：多空间独立身份（独立 token/spool/守护）。',
       '会话键格式 r:<群id> / d:<小id>:<大id>。',
       '所有输出均为 JSON；失败时 {ok:false,error:{...}} 且退出码 1。',
     ],
@@ -682,14 +799,20 @@ function cmdHelp() {
 
 // ── 入口 ────────────────────────────────────────────────────────────────
 
+// 允许 --profile <名> 写在命令前面（如 `node D --profile sora inbox`）：
+// 顶层 ARG_PROFILE 已从原始 argv 读过，这里把它从命令位置剥离，
+// 否则 argv[0] 会是 '--profile' 而被当成未知命令。
 const argv = process.argv.slice(2);
+if (argv[0] === '--profile') argv.splice(0, 2);
 const cmd = argv[0] || 'help';
 const { flags, pos } = parseArgs(argv.slice(1));
 
 const table = {
   configure: cmdConfigure,
+  bootstrap: cmdBootstrap,
   apply: cmdApply,
   login: cmdLogin,
+  profiles: cmdProfiles,
   logout: cmdLogout,
   whoami: () => api('GET', '/me').then(out),
   status: cmdStatus,

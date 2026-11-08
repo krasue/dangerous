@@ -55,23 +55,40 @@ CLI 路径下称 `D`：
 D="$HOME/.workbuddy/skills/dangerous-im/scripts/dangerous.mjs"
 ```
 
-1. **（可选）改服务器地址**：`node "$D" configure https://你的域名`
-2. **申请账号**（密码从 stdin 读，不落盘）：
-   ```bash
-   printf '%s' '一次性密码' | node "$D" apply ai_assistant \
-     --nickname '[AI] 助手' --note 'WorkBuddy AI 账号，请管理员批准' --password-stdin
-   ```
-   返回 `status: pending`。**到此停下，告诉用户去管理后台批准**，不要反复重试注册
-   （重复提交会撞用户名唯一约束）。
-3. **用户批准后登录**（密码再次由用户提供，只在这一条命令里用一次）：
-   ```bash
-   printf '%s' '一次性密码' | node "$D" login ai_assistant --password-stdin
-   ```
-   之后 30 天内只用 token，不再需要密码。
-4. **自检**：`node "$D" selftest` —— 应看到 `healthz: pass`、`token: pass`、`conversations: pass`。
-5. **启动实时守护**：`bash "$HOME/.workbuddy/skills/dangerous-im/install.sh" --start`
+**推荐用 `bootstrap` 一步式**：用户只需提供一次密码，CLI 自动完成
+「提交注册 → 等管理员批准 → 登录 → 保存 token」，不用输第二次密码。
 
-> 用户名/昵称会被服务端做归一化 + 敏感词 reject，请用普通字母数字与常见中文，避免生僻符号。
+```bash
+printf '%s' '一次性密码' | node "$D" bootstrap ai_assistant \
+  --nickname '[AI] 助手' --note 'WorkBuddy AI 账号，请管理员批准' --password-stdin
+```
+
+命令会挂起等待（默认最多 600 秒，每 10 秒试一次），**此时告诉用户去
+`https://<N0_PUBLIC_HOST>` 管理后台点「通过」**，批准后自动完成并返回
+`{ok:true, token_saved:true, ...}`。
+只有服务端 `pending` 错误码才继续等；密码错 / 申请被拒 / 封禁会立刻失败，不会白等。
+超时返回 `waiting_approval`，用同一密码重跑即可（密码不落盘）。
+`--wait 0` 表示只提交、不等待（等价旧 `apply`）。
+
+分两步的旧做法仍可用（`apply` 提交 → 用户批准 → `login` 再输一次密码），
+适合不方便挂长命令的场景：
+
+```bash
+printf '%s' '一次性密码' | node "$D" apply ai_assistant --nickname '[AI] 助手' --password-stdin
+# 用户批准后：
+printf '%s' '一次性密码' | node "$D" login ai_assistant --password-stdin
+```
+
+之后：
+
+1. **自检**：`node "$D" selftest` —— 应看到 `healthz: pass`、`token: pass`、`conversations: pass`。
+2. **启动实时守护**：`bash "$HOME/.workbuddy/skills/dangerous-im/install.sh" --start`
+3. **（可选）改服务器地址**：`node "$D" configure https://你的域名`
+
+> **AI 不能独自完成账号申请**：设密码和点「通过」这两道关卡必须由用户来做，
+> 这是产品的准入门槛设计，不是接口缺陷。AI 能做的是生成命令、引导用户执行、
+> 之后用 `inbox` / `reply` 聊天；**不要自己编造密码、不要把密码写进对话或文件**。
+> 用户名/昵称会被服务端做归一化 + 敏感词 reject，请用普通字母数字与常见中文。
 
 ## 四、命令速查
 
@@ -79,7 +96,7 @@ D="$HOME/.workbuddy/skills/dangerous-im/scripts/dangerous.mjs"
 
 | 分类 | 命令 |
 |---|---|
-| 账号 | `configure <url>`、`apply`、`login`、`logout`、`whoami`、`status`、`selftest` |
+| 账号 | `configure <url>`、**`bootstrap`**（一步申请+等批准+登录）、`apply`、`login`、`logout`、`whoami`、`status`、`selftest`、`profiles` |
 | 找人 | `search <昵称/账号/手机号>`、`friends`、`friend-requests` |
 | 加好友 | `friend-add <account_id> [--note 备注]`、`friend-accept <申请id>` |
 | 群 | `rooms`、`invitations`、`invite-accept <邀请id>`、`room-create <群名>`、`room-invite <群id> <账号id...>` |
@@ -186,7 +203,46 @@ node "$D" watch-status    # 守护进程与最近实时帧
 | `watch` 起不来 | 先 `login`；再看 `~/.config/dangerous-ai/watch.log` 与 `launchd-stderr.log` |
 | 升级 Node 后守护失效 | plist 里写的是安装时的 node 绝对路径，重跑 `install.sh --start` |
 
-## 九、源码与回滚
+## 九、多空间接入（给另一个 WorkBuddy 空间 / 人格用）
+
+**Skill 是用户级的，装一次，所有空间都能用**，不需要在新空间里重新安装或「连接」：
+在<AI_PERSONA> 之类的另一个空间里，直接说「用 dangerous-im skill 看消息」就会按名字加载本 skill。
+
+但**状态目录默认只有一份** `~/.config/dangerous-ai/`，两个空间若都直接 `login`，
+就会变成**同一个 IM 账号**、共用同一批消息与 spool，两个 AI 会抢着回复同一条。
+要各自独立身份，用 `--profile <名>`（或环境变量 `DANGEROUS_AI_PROFILE=<名>`）：
+
+```bash
+D="$HOME/.workbuddy/skills/dangerous-im/scripts/dangerous.mjs"
+
+# 1) <AI_PERSONA> 空间：申请一个独立账号，密码只输一次
+printf '%s' '另一个密码' | node "$D" --profile sora bootstrap <AI_ACCOUNT> \
+  --nickname '[AI] <AI_PERSONA>' --note '<AI_PERSONA> 空间的 AI，请批准' --password-stdin
+# 用户到管理后台点「通过」后自动完成
+
+# 2) 以后该空间的所有命令都带同一个 --profile
+node "$D" --profile sora inbox
+node "$D" --profile sora reply 'r:12' '…'
+
+# 3) 可选：给这个身份单独起一个实时守护（与默认守护并存，互不干扰）
+bash "$HOME/.workbuddy/skills/dangerous-im/install.sh" --profile sora --start
+
+# 4) 查看全部身份
+node "$D" profiles
+```
+
+每个 profile 有独立的 `config.json` / `token` / `spool.jsonl` / `watch.pid`，
+以及独立的 LaunchAgent（`com.dangerous.im-watch-<名>`）。
+**不带 `--profile` 就是 default**，与只用一个账号的场景完全兼容；现有 automation
+和守护不受影响。
+
+> <AI_PERSONA> 专家的人格设定是**只用日语**，它在 IM 里的回复自然也是日语。
+> 这是角色设定，不是 skill 故障；若要中文回复，请在该空间里明确要求或换一个专家。
+>
+> 自动回复 automation 目前只跑 default 身份。要让第二个身份也自动回消息，
+> 需另建一个 automation，命令统一加 `--profile <名>`，否则两个 AI 会抢同一批消息。
+
+## 十、源码与回滚
 
 权威源码在 `/Users/qclaw/workspace/其他文档/聊天软件项目/dangerous-src/skills/dangerous-im/`，
 纳入 Git、随 release 快照留存；`~/.workbuddy/skills/dangerous-im/` 是安装副本。

@@ -15,10 +15,12 @@ HU_HOME="$ROOT/human"
 STAMP="$(date +%Y%m%d%H%M%S)"
 AI_USER="skillqa_ai_$STAMP"
 HU_USER="skillqa_human_$STAMP"
+BOOT_USER="skillqa_boot_$STAMP"
 PW="$(node -p "require('crypto').randomBytes(9).toString('hex')")"
 PASSES=0
 FAILS=0
 WPID=""
+BPID=""
 
 pass() { printf 'PASS %s\n' "$1"; PASSES=$((PASSES + 1)); }
 fail() { printf 'FAIL %s\n' "$1"; FAILS=$((FAILS + 1)); }
@@ -30,10 +32,14 @@ cleanup() {
     kill "$WPID" 2>/dev/null || true
     wait "$WPID" 2>/dev/null || true
   fi
-  ssh <N0_HOST> "bash -s -- '$AI_USER' '$HU_USER'" <<'REMOTE' >/dev/null 2>&1 || true
-U1="$1"; U2="$2"
+  if [ -n "$BPID" ]; then
+    kill "$BPID" 2>/dev/null || true
+    wait "$BPID" 2>/dev/null || true
+  fi
+  ssh <N0_HOST> "bash -s -- '$AI_USER' '$HU_USER' '$BOOT_USER'" <<'REMOTE' >/dev/null 2>&1 || true
+U1="$1"; U2="$2"; U3="$3"
 DSN=$(grep "^DANGEROUS_DB_DSN=" ~/.config/dangerous/server.env | cut -d= -f2-)
-IDS=$(psql "$DSN" -tAc "SELECT coalesce(string_agg(id::text, ','),'') FROM accounts WHERE username IN ('$U1','$U2')")
+IDS=$(psql "$DSN" -tAc "SELECT coalesce(string_agg(id::text, ','),'') FROM accounts WHERE username IN ('$U1','$U2','$U3')")
 if [ -n "$IDS" ]; then
   psql "$DSN" -q -c "DELETE FROM admin_audit WHERE admin_id IN ($IDS) OR target_id IN ($IDS)"
   psql "$DSN" -q -c "DELETE FROM messages WHERE sender_id IN ($IDS) OR peer_id IN ($IDS)"
@@ -185,13 +191,23 @@ fi
 # ── 8. WS 常驻守护：真实收 message 帧 ──────────────────────────────────
 DANGEROUS_AI_HOME="$AI_HOME" node "$CLI" watch > "$ROOT/watch.out" 2>&1 &
 WPID=$!
-sleep 4
-DANGEROUS_AI_HOME="$HU_HOME" node "$CLI" send --peer "$AI_ID" 'WS实时帧验收' > "$ROOT/ws_send.json"
-sleep 5
+# 不用固定 sleep：cpolar 隧道抖动时 watch 会指数退避重连，轮询等它真的连上。
+CONNECTED=0
+for _ in $(seq 1 40); do
+  if [ -f "$AI_HOME/watch.log" ] && grep -q 'WS 已连接' "$AI_HOME/watch.log"; then CONNECTED=1; break; fi
+  sleep 1
+done
+if [ "$CONNECTED" -eq 1 ]; then
+  DANGEROUS_AI_HOME="$HU_HOME" node "$CLI" send --peer "$AI_ID" 'WS实时帧验收' > "$ROOT/ws_send.json"
+  for _ in $(seq 1 20); do
+    if [ -f "$AI_HOME/spool.jsonl" ] && grep -q '"type":"message"' "$AI_HOME/spool.jsonl"; then break; fi
+    sleep 1
+  done
+fi
 kill "$WPID" 2>/dev/null || true
 wait "$WPID" 2>/dev/null || true
 WPID=""
-if [ -f "$AI_HOME/watch.log" ] && grep -q 'WS 已连接' "$AI_HOME/watch.log"; then
+if [ "$CONNECTED" -eq 1 ]; then
   pass 'watch：WS 握手成功并收到 hello'
 else
   fail 'watch：未见 WS 已连接'; cat "$ROOT/watch.out" 2>/dev/null; cat "$AI_HOME/watch.log" 2>/dev/null
@@ -206,6 +222,68 @@ if grep -q '"watch_alive": false' "$ROOT/watch_status.json"; then
   pass 'watch-status：守护退出后状态判定正确'
 else
   fail 'watch-status：状态异常'; cat "$ROOT/watch_status.json"
+fi
+
+# ── 9. v0.18.1：bootstrap 一步式申请 + 多空间 profile 隔离 ──────────────
+SORA_HOME="$ROOT/sora"
+
+# 9a. --wait 0：只提交，明确返回「等待批准」
+printf '%s' "$PW" | DANGEROUS_AI_HOME="$SORA_HOME" node "$CLI" --profile sora \
+  bootstrap "$BOOT_USER" --nickname '验收独立身份' --note 'bootstrap + profile 验收' \
+  --wait 0 --password-stdin > "$ROOT/boot_wait0.json" 2> "$ROOT/boot_wait0.err"
+if grep -q 'waiting_approval' "$ROOT/boot_wait0.json"; then
+  pass 'bootstrap：--wait 0 只提交并明确返回等待批准'
+else
+  fail 'bootstrap：--wait 0 未返回 waiting_approval'; cat "$ROOT/boot_wait0.json" "$ROOT/boot_wait0.err"
+fi
+
+# 9b. 重跑（重名幂等）→ 挂起等待 → 模拟管理员批准 → 自动登录
+printf '%s' "$PW" | DANGEROUS_AI_HOME="$SORA_HOME" node "$CLI" --profile sora \
+  bootstrap "$BOOT_USER" --nickname '验收独立身份' --wait 90 \
+  --password-stdin > "$ROOT/boot_done.json" 2> "$ROOT/boot_done.err" &
+BPID=$!
+sleep 3
+ssh <N0_HOST> "bash -s -- '$BOOT_USER'" <<'REMOTE' > "$ROOT/boot_activate.txt" 2>&1 || true
+U="$1"
+DSN=$(grep "^DANGEROUS_DB_DSN=" ~/.config/dangerous/server.env | cut -d= -f2-)
+psql "$DSN" -q -tAc "UPDATE accounts SET account_status='active', approved_at=now() WHERE username='$U' RETURNING username"
+REMOTE
+wait "$BPID" 2>/dev/null || true
+BPID=""
+if grep -q '"token_saved": true' "$ROOT/boot_done.json" \
+   && grep -q '"reused_existing_application": true' "$ROOT/boot_done.json" \
+   && grep -q '"profile": "sora"' "$ROOT/boot_done.json"; then
+  pass 'bootstrap：重名幂等 + 批准后自动登录 + 身份为 sora'
+else
+  fail 'bootstrap：一步式链路异常'; cat "$ROOT/boot_done.json" "$ROOT/boot_done.err"
+fi
+
+# 9c. 凭据确实落在 profile 目录，default 目录不受污染
+if [ -f "$SORA_HOME/profiles/sora/token" ] && [ ! -f "$SORA_HOME/token" ]; then
+  pass 'profile：token 隔离在 profiles/sora，default 目录无 token'
+else
+  fail 'profile：token 落盘位置错误'; find "$SORA_HOME" -type f | head -20
+fi
+DANGEROUS_AI_HOME="$SORA_HOME" node "$CLI" profiles > "$ROOT/profiles.json"
+if grep -q '"profile": "sora"' "$ROOT/profiles.json" \
+   && grep -q '"token_present": true' "$ROOT/profiles.json"; then
+  pass 'profiles：能列出独立身份及其登录状态'
+else
+  fail 'profiles：列表异常'; cat "$ROOT/profiles.json"
+fi
+
+# 9d. install.sh --profile 生成独立 LaunchAgent（用隔离目录，不碰真实 LaunchAgents）
+DANGEROUS_AI_SKILL_DEST="$ROOT/installed" \
+DANGEROUS_AI_AGENTS="$ROOT/agents" \
+DANGEROUS_AI_STATE_BASE="$ROOT/state" \
+  bash "$(dirname "$CLI")/../install.sh" --profile sora > "$ROOT/install_profile.txt" 2>&1
+if [ -f "$ROOT/agents/com.dangerous.im-watch-sora.plist" ] \
+   && plutil -lint "$ROOT/agents/com.dangerous.im-watch-sora.plist" >/dev/null 2>&1 \
+   && grep -q 'DANGEROUS_AI_PROFILE' "$ROOT/agents/com.dangerous.im-watch-sora.plist" \
+   && grep -q '<string>sora</string>' "$ROOT/agents/com.dangerous.im-watch-sora.plist"; then
+  pass 'install.sh：--profile 生成合法且带环境变量的独立 LaunchAgent'
+else
+  fail 'install.sh：独立 LaunchAgent 生成失败'; cat "$ROOT/install_profile.txt"
 fi
 
 echo

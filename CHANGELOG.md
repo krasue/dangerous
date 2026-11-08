@@ -2,6 +2,53 @@
 
 > 格式：每个发布版本一节，倒序。版本号真源在 `VERSION`；打 tag 前必须先更新本文件。
 
+## v0.18.1 — 2026-11-08
+
+**性质：dangerous-im Skill 的「一步式账号申请」与「多空间独立身份」。服务端、前端 dist、安卓客户端仍为零改动，无需部署 Pi。**
+
+用户问「我如何让 AI 申请账号，我有个<AI_PERSONA> 的空间要用这个，如何连接」。核查后发现 v0.18.0 有两个真实缺口，本版补齐。
+
+### 缺口一：账号申请做不到「一步到位」
+
+v0.18.0 的 `apply` 提交后返回 `pending` 就停住，用户要手工去管理后台点「通过」，再手工执行 `login` **第二次输入密码**。AI 卡在中间，无法独立完成接入；密码要输两遍也容易出错。
+
+- 新增 **`bootstrap`**：用户只需提供一次密码，CLI 自动完成 `注册 → 轮询等批准 → 登录 → 保存 token`。默认挂起等待 600 秒（每 10 秒试一次），批准后自动返回 `{ok:true, token_saved:true}`。
+- **精确等待**：服务端 `/login` 对 `pending` / `bad_credentials` / `rejected` / `disabled` 返回不同错误码（且先校验密码再判状态），所以只有 `pending` 才继续等；密码错、申请被拒、封禁立刻失败，不会白等十分钟。网络抖动 / 5xx 也继续等，由 `--wait` 上限兜底。
+- **重名幂等**：重复执行撞 `username_taken` 时视为「之前已申请过」，直接进入等待登录阶段，不会因唯一约束报错。
+- `--wait 0` 等价旧 `apply`（只提交不等待）；超时返回 `waiting_approval`，用同一密码重跑即可。`apply` / `login` 两步式保留。
+- 密码仍只走 stdin / `DANGEROUS_AI_PASSWORD`，**不落盘**；token 写 600 权限文件。
+- **AI 不能独自完成账号申请**：设密码和点「通过」是产品的准入门槛，必须由用户做；SKILL.md 明确写了 AI 不要自己编造密码、不要把密码写进对话或文件。
+
+### 缺口二：配置目录只有一份，多空间会串号
+
+Skill 是用户级安装的（`~/.workbuddy/skills/`），**所有 WorkBuddy 空间都能按名字加载**，不需要在新空间重装。但状态目录默认只有 `~/.config/dangerous-ai/` 一份，两个空间若都直接 `login`，就会变成**同一个 IM 账号**、共用同一批消息与 spool，两个 AI 抢着回复同一条。
+
+- 新增 **`--profile <名>` / `DANGEROUS_AI_PROFILE=<名>`**：每个 profile 有独立的 `config.json` / `token` / `spool.jsonl` / `watch.pid` / `device_id`，路径为 `~/.config/dangerous-ai/profiles/<名>/`。不带 profile 就是 `default`，与 v0.18.0 完全兼容，现有 automation 与守护不受影响。
+- `install.sh --profile <名> --start` 生成独立 LaunchAgent（`com.dangerous.im-watch-<名>`，Label 带后缀、WorkingDirectory 指向 profile 目录、注入 `DANGEROUS_AI_PROFILE` 环境变量），多个守护可并存、各连各的 WS。
+- `--profile` 可写在命令前或命令后（入口处剥离，否则 `argv[0]` 会被当成命令名）。
+- 新增 `profiles` 命令列出全部身份及其登录状态；`status` 增加 `profile` / `state_dir` 字段。
+- plist 模板用 Node 做占位符替换（多行 XML 与含斜杠路径在 `sed` 里易被误解析）；`install.sh` 增加 `DANGEROUS_AI_SKILL_DEST` / `DANGEROUS_AI_AGENTS` / `DANGEROUS_AI_STATE_BASE` 三个覆盖，专供端到端验收隔离，**避免在正式配置目录里留下空目录**。
+
+### 顺带
+
+- 网络重试从 3 次加到 4 次（约 5 秒窗口），降低 cpolar 隧道瞬时 `fetch failed` 导致的无人值守漏轮。
+- 端到端验收从 15 项扩到 **20 项**：新增 `--wait 0` 等待态、重名幂等 + 模拟管理员批准后自动登录、profile token 隔离、`profiles` 列表、独立 LaunchAgent 合法性。WS 段从固定 `sleep 9` 改成**轮询等真实连接**（最多 40 秒），隧道抖动重连后也能验到，不再误报。
+- SKILL.md 新增 §九「多空间接入」，给出<AI_PERSONA> 空间的完整命令，并注明该专家人格设定为**只用日语**（IM 回复自然也是日语，属角色设定而非故障），以及第二个身份若要自动回复需另建 automation。
+
+### 验收
+
+- `node --check` / `bash -n` / `plutil -lint` 全通过。
+- `scripts/e2e.sh` **连续两次 20 PASS / 0 FAIL**：真实公网 API + 真实 WS 帧 + 真实注册/批准/登录链路。
+- 清理核验：账号总数回 7、临时账号 0、临时群 0、`/tmp` 目录 0；正式配置目录只有 `config.json`、**无 token、无 profiles 目录**（账号尚未配置，符合预期）。
+- 服务端 `git diff` 为空；Pi `current` 仍 v0.17.0，服务 `active` / `database=up`。
+
+### 边界
+
+- 第二个身份的自动回复 automation **未自动创建**：现有「危险 IM · AI 自动回消息」只跑 default 身份。要让<AI_PERSONA> 也自动回消息，需另建一个 automation 并统一加 `--profile sora`，否则两个 AI 会抢同一批消息。
+- 本次未替用户创建任何正式 AI 账号，也未生成任何密码或 token —— 凭据必须由用户提供，批准必须由用户点击。
+
+---
+
 ## v0.18.0 — 2026-11-08
 
 **性质：新增 AI 操作接口（Skill + CLI），让 WorkBuddy 的 AI 能作为一个普通账号，通过「危险」服务器与人交流。服务端 Go 代码、数据库迁移、前端 dist、安卓客户端全部零改动——无需部署 Pi、无需重装 App、无需重启服务。**

@@ -3,9 +3,10 @@
 <plist version="1.0">
 <dict>
     <key>Label</key>
-    <string>com.dangerous.im-watch</string>
+    <string>__LABEL__</string>
 
-    <!-- install.sh 会把 __NODE__ / __SCRIPT__ / __STATE__ 替换为本机真实绝对路径。 -->
+    <!-- install.sh 会把 __NODE__ / __SCRIPT__ / __STATE__ / __LABEL__ / __PROFILE_ENV__
+         替换为本机真实绝对路径与身份名。__PROFILE_ENV__ 在默认身份下为空。 -->
     <key>ProgramArguments</key>
     <array>
         <string>__NODE__</string>
@@ -16,6 +17,7 @@
     <key>WorkingDirectory</key>
     <string>__STATE__</string>
 
+__PROFILE_ENV__
     <!-- 开机/登录时自动启动，退出后立刻拉起。 -->
     <key>RunAtLoad</key>
     <true/>

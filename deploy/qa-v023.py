@@ -435,8 +435,11 @@ def main():
             check("24c. 探针认出自个（is_self）", pr.get("is_self") is True, pr.get("is_self"))
             check("24d. 信任域一致", pr.get("same_realm") is True, pr.get("same_realm"))
             fp = str(pr.get("fingerprint") or "")
-            check("24e. 指纹格式为分组十六进制（xx:xx:…）",
-                  len(fp) == 29 and fp.count(":") == 8, fp)
+            # 6 组 × 4 位十六进制 + 5 个冒号 = 29 字符（SHA256 前 12 字节）。
+            check("24e. 指纹格式为分组十六进制（xxxx:xxxx:… 共 6 组）",
+                  len(fp) == 29 and fp.count(":") == 5
+                  and all(len(g) == 4 and all(c in "0123456789abcdef" for c in g)
+                          for g in fp.split(":")), fp)
 
         st, b, _ = call("POST", "/admin/federation/nodes",
                         {"url": PROBE_URL, "expected_pubkey": "", "accept": True}, token=token)

@@ -217,6 +217,11 @@ func (app *App) handleFederationMessage(w http.ResponseWriter, r *http.Request) 
 		RecipientIDs:    []int64{in.PeerID},
 	})
 	if ierr != nil {
+		// 🔴 必须记原文。只回 503 的话，对端只会一遍遍重试，而本机日志里
+		// 除了一句「消息落库失败」什么都没有 —— 排查只能靠猜。
+		slog.Error("联邦：远端消息落库失败",
+			"err", ierr, "message", in.MessageID,
+			"sender", in.SenderID, "peer", in.PeerID)
 		// 写不进去就让对端重试：错的是本机的瞬时状态，不该让它以为已送达。
 		writeError(w, http.StatusServiceUnavailable, "db_unavailable", "消息落库失败")
 		return

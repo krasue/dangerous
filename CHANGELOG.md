@@ -2,6 +2,62 @@
 
 > 格式：每个发布版本一节，倒序。版本号真源在 `VERSION`；打 tag 前必须先更新本文件。
 
+## v0.24.3 — 2026-11-10
+
+**性质：修 bug（P2 消息链路最后一项红）+ 补日志与节点 0 守卫。服务端改动，需部署 Pi。无迁移。**
+
+v0.24.2 之后入队终于通了，但 n1 收到消息时回 503 `db_unavailable`，对端
+一直重试，消息永远进不了 n1。补上落库错误日志后，从 Pi 抓到原文：
+
+```
+ERROR 联邦：远端消息落库失败 err="store: 远端消息缺少来源节点"
+     message=msg_01a1c25684dccecb99bae9c1a8a9 sender=227 peer=8796093022223
+```
+
+### 原因：0 号节点被当成「未设置」
+
+`InsertRemoteMessage` 的守卫写的是 `if m.OriginNode <= 0`。而 `sender=227`
+属于 **n0**（`home_node = 0`），于是 `OriginNode = 0`，撞上守卫被判死 ——
+只有 0 号节点自己收发正常，**凡是 n0 发给别的节点的消息全被拒**。
+
+这是同一个坑的**第五次**：
+
+1. P1 的 `planPeers`（把 n0 当成「没有节点」跳过）
+2. 迁移 `0023` 的 `CHECK`（节点号 > 0，n0 建不出来）
+3. P1 的 plan 表清理（`node_id = 0` 被当作哨兵）
+4. `federation_outbox` 的入队校验（同样是 `<= 0`）
+5. 本条 `InsertRemoteMessage`
+
+改法：只判负数。
+
+```go
+if m.OriginNode < 0 {   // 负数才是「未设置」；0 是合法节点号
+    return false, fmt.Errorf("store: 远端消息的来源节点非法")
+}
+```
+
+### 顺手修的两件事
+
+- **入参校验提到 `pool` 判空之前。** 原来 `s == nil || s.pool == nil` 在最前面，
+  单测里库永远是关的，`InsertRemoteMessage` 一律先返回 `ErrDisabled`，
+  那条守卫写对写错都测不出来 —— 这正是它错了两版还没被发现的原因。
+  现在的原则：坏入参无论库开没开都是坏的，先判入参。
+- **`handleFederationMessage` 落库失败必须记原文。** 原来只回 503 不写日志，
+  对端一遍遍重试，本机日志里除了一句「消息落库失败」什么都没有，
+  排查只能靠猜（本次就是靠新增这行日志才拿到「缺少来源节点」）。
+
+### 补的守卫
+
+- `TestRemoteInsertAllowsNodeZero`：断言 `OriginNode: 0` 能过守卫
+  （落到 `ErrDisabled`，而不是「来源节点非法」）。
+- `TestRemoteInsertNeverCarriesPlaintext`：改为传 `OriginNode: -1`
+  断言报错，并在注释里写明「这条用例验的是负数分支，不是 0」。
+
+### 验收
+
+`deploy/qa-v024.py` 第 11 项（「消息 15 秒级内出现在 n1」，不靠客户端在线）
+由红转绿；同时重跑 `deploy/qa-federation-2node.py` 确认 P1 无回归。
+
 ## v0.24.2 — 2026-11-10
 
 **性质：修 bug（v0.24.1 修不彻底）+ 补占位符连续性守卫。服务端改动，需部署 Pi。无迁移。**

@@ -39,8 +39,9 @@ type IncomingMessage struct {
 	HitCount         int
 	CreatedAt        time.Time
 	QuotedMessageID  *string
-	// OriginNode 是消息的来源节点（对端）。写成 NULL 表示「本节点产生」，
-	// 所以这里只接受 > 0 的值 —— 0 号节点也合法，不能用 0 表示未知。
+	// OriginNode 是消息的来源节点（对端），写进 messages.origin_node。
+	// 写成 NULL 表示「本节点产生」，所以这个字段永远是非负的 —— **0 是合法值**
+	// （0 号节点常常就是网络里的第一台）。负数才是「未设置」，见下面的守卫。
 	OriginNode int16
 	// RecipientIDs 是本节点上要收到这条消息的账号（私聊就是本地那一方）。
 	RecipientIDs []int64
@@ -53,13 +54,20 @@ type IncomingMessage struct {
 // 幂等靠 `messages.message_id` 的唯一约束：重试、重复投递、对端补发都只会命中一次。
 // 返回 (false, nil) 表示「早就有了」，调用方照常回 200 —— 对端重试不该收到错误。
 func (s *Store) InsertRemoteMessage(ctx context.Context, m IncomingMessage) (bool, error) {
+	// 先判入参，再看库在不在：坏入参无论库开没开都是坏的，
+	// 而「这层校验到底写没写对」只有在库关着的时候才验得到。
+	// 🔴 只判负数是「未设置」，**不能判 <= 0**。
+	//
+	// 0 是完全合法的节点号，而且往往就是网络里的第一个节点（生产这台就是 n0）。
+	// 写成 `<= 0` 的后果是：n0 发来的消息在接收端被一律判成「缺少来源节点」，
+	// 于是每一台节点都收不到 n0 的消息，而 n0 自己发出去的却一切正常 ——
+	// 现象是「只有一台机器收不到消息」，排查方向会先被引向网络。
+	// 这已经是这个项目里第三次踩同一个坑（P1 的 planPeers、0023 的 CHECK、这里）。
+	if m.OriginNode < 0 {
+		return false, fmt.Errorf("store: 远端消息的来源节点非法")
+	}
 	if s == nil || s.pool == nil {
 		return false, ErrDisabled
-	}
-	if m.OriginNode <= 0 {
-		// 0 是合法节点号，所以「未设置」只能靠 <= 0 里的小于 0 表达。
-		// 真进来 0 说明调用方把「本节点产生」和「来自 n0」搞混了。
-		return false, fmt.Errorf("store: 远端消息缺少来源节点")
 	}
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {

@@ -1,6 +1,7 @@
 package store
 
 import (
+	"errors"
 	"regexp"
 	"sort"
 	"strconv"
@@ -50,10 +51,32 @@ func TestRemoteInsertNeverCarriesPlaintext(t *testing.T) {
 	// InsertRemoteMessage 的入参字段名就是它的契约：只有 ContentCipher，没有 Text。
 	var m IncomingMessage
 	_ = m.ContentCipher
-	// 来源节点必须 > 0（0 也合法，所以只能用 <= 0 表达「未设置」）。
-	if _, err := (&Store{}).InsertRemoteMessage(t.Context(), m); err == nil {
-		t.Fatalf("OriginNode 未设置时应立刻报错，而不是当成 n0 落库")
+	// 负数才是「未设置」，必须立刻报错。
+	m.OriginNode = -1
+	_, err := (&Store{}).InsertRemoteMessage(t.Context(), m)
+	if err == nil || !strings.Contains(err.Error(), "来源节点") {
+		t.Fatalf("负数来源节点应立刻报错，实际 err=%v", err)
 	}
+}
+
+// TestRemoteInsertAllowsNodeZero 0 号节点必须能落库（这个项目第四次踩同一个坑）。
+//
+// `origin_node` 为 0 表示「这条来自 n0」，而不是「未设置」—— n0 恰恰常常是
+// 生产那台。守卫写成 <= 0 的后果：n0 的消息在每一台节点上都被判成
+// 「缺少来源节点」，只有 n0 自己收发正常。现象是「只有一台机器收不到」，
+// 排查会先怀疑网络。
+func TestRemoteInsertAllowsNodeZero(t *testing.T) {
+	m := IncomingMessage{
+		MessageID: "msg_zero", ConversationType: "direct", ConversationKey: "d:1:2",
+		SenderID: 1, PeerID: 2, Kind: "text", ContentCipher: []byte{1},
+		OriginNode: 0,
+	}
+	// 没连库：只要不被「来源节点」守卫拦下，就会走到 pool==nil 的 ErrDisabled。
+	_, err := (&Store{}).InsertRemoteMessage(t.Context(), m)
+	if errors.Is(err, ErrDisabled) {
+		return // 守卫放行，符合预期
+	}
+	t.Fatalf("🔴 0 号节点的消息被守卫拦下了：err=%v", err)
 }
 
 // TestEnqueueOutboxSQLKeepsBackoff 重复入队不许把退避打回 0。

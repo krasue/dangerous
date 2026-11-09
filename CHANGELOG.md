@@ -2,6 +2,99 @@
 
 > 格式：每个发布版本一节，倒序。版本号真源在 `VERSION`；打 tag 前必须先更新本文件。
 
+## v0.19.2 — 2026-11-09
+
+**性质：纯缺陷修复，无新功能、无数据库迁移、无新增依赖。** 不动 `0001`–`0018` 任何迁移，不改 `messages_check`。API 契约仅两处**状态码纠正**（槽位写接口在「机器人不存在」时由 400/500 改为 404），错误码字符串、请求 / 响应结构均未变。本次不部署 Pi（由主理人执行）。
+
+v0.19.1 上线软删后，静态复核又发现四类缺陷：两个是**软删留下的写路径漏洞**（数据被写进已下架机器人），一个管理端**口径问题**（用户列表混入机器人），一个**运维可辨识性**问题（同名冲突只给笼统文案）。
+
+### 修复 1（严重，B-3）：`UpdateBot` 只提交 profile 字段时「脏写先提交、404 后返回」
+
+**现象**：对一个已软删（下架）的机器人发 PATCH，只带 `enabled` / `timeout_ms` / `rate_per_min` / 兜底文案这类 profile 字段，接口返回 404，但 `bot_profiles` 里的值**已经被改了**。
+
+**机制**：`UpdateBot` 的两条 UPDATE 分支各自独立。账号分支的 UPDATE 带 `deleted_at IS NULL`，但它只在 `len(accountSets) > 0`（即提交了 nickname / gender / avatar 至少一个字段）时才执行；profile 分支的 UPDATE 只按 `account_id` 定位，**没有任何未删校验**。于是「只提交 profile 字段」的 PATCH 会把脏写提交进事务，错误一直拖到收尾的 `GetBot` 才以 `ErrBotNotFound`（404）冒出来。
+
+**修法**：在事务开始、**任何写之前**先做一次存在性断言，不满足直接 `return BotAccount{}, ErrBotNotFound`。没有采用「给 profile UPDATE 加 `EXISTS` 子查询」的做法 —— 那只会把脏写变成静默 0 行，404 依然来自 `GetBot`，本质问题没解决。
+
+### 修复 2（B-4）：三处写路径不校验账号存在性，可写已下架机器人
+
+**现象**：已软删的机器人仍能被「切换主模型」「PUT 槽位配置」「删除槽位」，接口返回成功。
+
+**机制**：软删只置 `accounts.deleted_at` 与 `bot_profiles.enabled`，`bot_profiles` / `bot_model_slots` 的行都还在。三处写路径各自只看自己的表，不看账号：
+
+- `SetPrimarySlot`：`SELECT primary_slot FROM bot_profiles WHERE account_id = $1 FOR UPDATE`，账号软删后该行仍在 → 能给下架机器人切主备指针；
+- `UpsertSlot`：事务里只有 `getSlotTx`（读 `bot_model_slots`）→ 能给下架机器人写入 `base_url` / `model` / **加密后的 API Key** / 自定义请求头；
+- `DeleteSlot`：裸 `s.db.Exec("DELETE FROM bot_model_slots ...")`，无事务、无校验 → 静默删掉并写一条审计。
+
+**修法**：三处都在事务内、任何写之前调用同一个存在性守卫；`DeleteSlot` 从裸 `Exec` 改为「断言 + DELETE 同一事务」，保持原子。
+
+### 设计：`requireActiveBot` —— 写路径的单一真源
+
+引入 `func (s *Store) requireActiveBot(ctx, q dbOps, id int64) error`，内部一条 SQL：`SELECT TRUE FROM accounts WHERE id = $1 AND account_kind = 'bot' AND deleted_at IS NULL`，`pgx.ErrNoRows` → `ErrBotNotFound`（沿用既有 404 语义，不新增错误码）。
+
+与 v0.19.1 的 `botAccountJoin` 形成对称分工，两条都在注释里写死了「新增…都必须走它」：
+
+- `botAccountJoin` 管**读**：`GetBot` / `ListBots` / `ResolveBotsByUsernames`；
+- `requireActiveBot` 管**写**：`UpdateBot` / `SetPrimarySlot` / `UpsertSlot` / `DeleteSlot`。
+
+参数取 `dbOps`（`*pgxpool.Pool` 与 `pgx.Tx` 的共同子集），事务内传 `tx`、事务外传 `s.db`，同一段 SQL 两种场景复用，避免三处各写一遍、将来又漏一处。守卫**故意不加 `FOR UPDATE`**：`DeleteBot` 需要行锁是因为它自己要翻那一行的 `deleted_at`；其余写路径只需存在性，并发软删的最坏后果是「守卫通过后账号被软删」，此时写入的是 `enabled` / `base_url` 一类配置列，不会产生消息归属错误。
+
+### 修复 3（B-2）：管理端「用户管理」列表只显示真人
+
+**现象**：`GET /admin/users` 会把机器人账号和真人一起列出来，`total` 也把机器人算进「用户总数」。管理员在用户页对机器人执行「禁用 / 重置密码 / 禁言 / 删除」，语义混乱。
+
+**机制**：`0018_ai_bot.sql` 给 `accounts` 增加了 `account_kind`，机器人也是 `accounts` 行，而 `ListAdminUsers` 的过滤条件首条是 `[]string{"TRUE"}`（等于不过滤）。
+
+**修法**：`where := []string{"a.account_kind = 'human'"}` —— 只改这一处。`count(*)` 与明细分页**共用同一个 `clause`**，两边口径天然一致，不会出现 total 与列表对不上。语义已确认：**在用的机器人也被排除**，不只是已软删的；机器人只在自己的机器人页管理。同文件审计日志列表（`ListAudit`）的 `[]string{"TRUE"}` 刻意不动。
+
+**调用方排查**：后端仅 `httpapi/admin_ext.go:34`（`GET /admin/users`）一处；前端四处消费（`UserListPage`、`UserDeletePage`、`UserPicker`（禁言目标选择）、`AdminToolsPage` 的「用户总数」指标），均无「依赖机器人出现在用户列表」的行为，无需改动。
+
+### 修复 4（B-1）：软删机器人占用同名时，409 文案不可辨识
+
+**现象**：删掉机器人后重建同名，管理员看到笼统的「该用户名已被占用」，但在机器人列表里根本找不到这个冲突对象（`b0234` 那次运维困惑的由来）。
+
+**机制**：`accounts_username_norm_uq` 是**全表无谓词**的唯一索引，已软删的机器人行仍然占着用户名，而它在管理端已经不可见（软删的读路径全部过滤）。
+
+**修法**：只在**冲突路径**上多做一次归类查询（`Store.UsernameConflict`），正常创建路径零开销：命中「`account_kind='bot'` 且 `deleted_at` 非空」→ 409 文案改为「该用户名已被已下架的机器人占用，请换一个名称」；真人占用 / 在用机器人占用 / 查不到 / 查询失败 → 保持原样「该用户名已被占用」。错误码仍是 409 `username_taken`，不新增。查询参数必须是 `normalize.Username()` 的结果（与 `accounts.username_norm` 同源），直接拿原始用户名会因大小写 / 下划线 / 连字符被剥离而对不上。查询失败一律降级为原样文案，绝不让「重名提示」变成 500。
+
+前端无需改动：`api.ts` 抛出的 `ApiError.message` 即后端 `error.message`，`BotEditPage` 的保存失败提示已经显示它。
+
+### 修复 5：槽位写接口的状态码纠正（400 / 500 → 404）
+
+修复 2 的直接后果：守卫让「对已下架机器人写槽位」从「204 假成功」变成 `ErrBotNotFound`，而这两个 handler 原本没有 404 分支 —— `PUT /admin/bots/{id}/slots/{slot}` 会把任何 store 错误映成 400 `invalid_slot`（参数其实合法），`DELETE` 会映成 500 `internal`（把「对象不存在」当服务端故障）。若不补，等于把一处错误码从「错」改成「更错」。
+
+两处都加 `errors.Is(err, bot.ErrBotNotFound) → 404 not_found`，并排在原兜底分支**之前**。参数校验优先级保持不变：`id <= 0` → 404、`slot` 越界 → 400、`slot 1 删除` → 422 均在调用 store 之前判定。
+
+### 已知边界
+
+- **`PUT /slots/{slot}` 的 `slot1_required`（422）分支实际不可达**：紧邻其前的 `validateSlotInput` 已把「`base_url` / `model` 为空」拦成 400 `invalid_slot`。属既有优先级问题，本版**未改**（改它会把现有的 400 变成 422，需与 QA 的优先级用例一并裁决）。`DELETE` 的 `slot 1 → 422` 是可达的，由 QA 用例覆盖。
+- **在用机器人也从「用户管理」列表消失**：这是 B-2 选定的口径（机器人只在自己的页面管理），不是漏过滤。
+- **`primary` / `slots` PUT/DELETE / `test` / `calls` 仍无「先查机器人是否存在」的前置检查**：写路径已被守卫拦住，但读类接口对不存在的 id 仍返回 200 + 空 / 未配置，属旧边界，本版未动。
+- v0.19.0 的 B2 / B4 / B5 / B6 仍成立，未在本版处理。
+
+### 影响面
+
+- `server/internal/bot/store.go`：新增 `requireActiveBot`、`UsernameConflict`；`UpdateBot` / `SetPrimarySlot` / `UpsertSlot` / `DeleteSlot` 加守卫；`botAccountJoin` 注释补交叉引用。
+- `server/internal/httpapi/bot.go`：槽位两接口的 404 分流；创建机器人的 409 文案分行。
+- `server/internal/store/admin_ext.go`：`ListAdminUsers` 的 where 首条改为 `a.account_kind = 'human'`。
+- 测试：新增 `bot/guard_test.go`、`bot/username_conflict_test.go`、`httpapi/bot_username_conflict_test.go`、`store/admin_users_human_test.go`，`httpapi/bot_bugfix_test.go` 追加槽位状态码用例。
+
+无迁移、无新依赖、前端零改动。
+
+### 验收
+
+- `go build -mod=vendor ./...` / `go vet -mod=vendor ./...` 无输出；`go test -mod=vendor ./... -count=1` 13 个测试包全绿，**513 条断言 0 失败**（v0.19.1 为 468，本版新增 45 条：写路径守卫 17、槽位状态码 11、用户列表真人 3、同名归类 14）。
+- QA 的 30 个独立用例（`bot/qa_v019_test.go` 21 + `httpapi/bot_qa_test.go` 9）全绿，其文件本版未随修复改动。
+- 守卫专项：四处写路径对软删机器人一律 `ErrBotNotFound` 且**一条写语句都不发**；守卫 SQL 同时含 `account_kind = 'bot'` 与 `deleted_at IS NULL`；正常机器人四条路径行为不变；源码级断言「`requireActiveBot` 调用点恰好 4 处」（将来有人复制 SQL 或漏一处会立刻红）。
+- 状态码专项：软删机器人 PUT/DELETE 槽位 → 404 `not_found`；参数非法（slot 越界 / slot 1 不可删）仍为 400 / 422，未被 404 分支抢先；正常机器人 PUT 200 / DELETE 204 不变。
+- 文案专项：软删机器人占用 → 含「已下架」；真人 / 在用机器人 / 查询失败 → 不含「已下架」且文案为原样；归属查询参数为归一化结果（`Bot_One` → `botone`）。
+
+### 部署提示
+
+本版**无前端改动**，`web/dist` 无需重建（如快照内 `dist` 缺失，仍需按常规 `cd web && npm ci && npm run build` 生成）。后端需重新编译（aarch64，`go build -mod=vendor`）。**无数据库迁移**，服务启动时 `latest_migration` 仍为 `0018_ai_bot.sql`。行为变化提醒：部署后「用户管理」列表与「用户总数」指标不再包含机器人，数量会下降，属预期。
+
+---
+
 ## v0.19.1 — 2026-11-09
 
 **性质：纯缺陷修复，无新功能、无数据库迁移。** 不动 `0001`–`0018` 任何迁移，不改 `messages_check`，无新增依赖，无 API 契约变更。本次未部署 Pi。

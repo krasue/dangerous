@@ -322,7 +322,14 @@ func (app *App) handleAdminCreateBot(w http.ResponseWriter, r *http.Request, adm
 	})
 	if err != nil {
 		if errors.Is(err, bot.ErrUsernameTaken) {
-			writeError(w, http.StatusConflict, "username_taken", "该用户名已被占用")
+			// B-1：唯一索引是全表无谓词的，已软删（下架）的机器人仍然占着用户名，
+			// 而它在管理端列表里已经看不到 —— 笼统的「已被占用」会让管理员找不到
+			// 冲突对象。这里只在冲突路径上多查一次归属（正常路径零开销）。
+			msg := "该用户名已被占用"
+			if bs.UsernameConflict(r.Context(), norm) == bot.UsernameConflictDeletedBot {
+				msg = "该用户名已被已下架的机器人占用，请换一个名称"
+			}
+			writeError(w, http.StatusConflict, "username_taken", msg)
 			return
 		}
 		// store 层兜底校验（正常不可达，handler 已先拦）。
@@ -676,6 +683,12 @@ func (app *App) handleAdminUpsertBotSlot(w http.ResponseWriter, r *http.Request,
 	}
 	saved, err := bs.UpsertSlot(r.Context(), up)
 	if err != nil {
+		// 已软删 / 不存在的机器人：store 写路径守卫返回 ErrBotNotFound。
+		// 必须先于下面的兜底分流，否则会误报 400 invalid_slot（参数其实合法）。
+		if errors.Is(err, bot.ErrBotNotFound) {
+			writeError(w, http.StatusNotFound, "not_found", "机器人不存在")
+			return
+		}
 		writeError(w, http.StatusBadRequest, "invalid_slot", "槽位配置不合法")
 		return
 	}
@@ -717,6 +730,12 @@ func (app *App) handleAdminDeleteBotSlot(w http.ResponseWriter, r *http.Request,
 		return
 	}
 	if err := bs.DeleteSlot(r.Context(), id, slot); err != nil {
+		// 已软删 / 不存在的机器人 → 404（改前一律 500，写路径守卫上线后必须分流，
+		// 否则「机器人不存在」被当成服务端故障）。
+		if errors.Is(err, bot.ErrBotNotFound) {
+			writeError(w, http.StatusNotFound, "not_found", "机器人不存在")
+			return
+		}
 		writeError(w, http.StatusInternalServerError, "internal", "服务端错误")
 		return
 	}

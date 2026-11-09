@@ -122,7 +122,12 @@ func (s *Store) ListAdminUsers(ctx context.Context, f AdminUserFilter) ([]AdminU
 	if page < 1 {
 		page = 1
 	}
-	where := []string{"TRUE"}
+	// B-2：用户管理只列真人。机器人在自己的机器人页管理，混进用户列表会让
+	// 「禁用 / 改密 / 禁言 / 删除」这些按账号操作的动作落到机器人身上（0018 之后
+	// accounts 里混着 account_kind='bot' 的行）。这一条是 count(*) 与明细分页
+	// **共用**的 clause 的公共前缀，两边口径因此天然一致，不会出现 total 与列表
+	// 对不上的情况。注意：在用的机器人也被排除，这是用户选定的口径。
+	where := []string{"a.account_kind = 'human'"}
 	args := make([]any, 0, 8)
 	if f.Q != "" {
 		args = append(args, "%"+escapeLike(f.Q)+"%")

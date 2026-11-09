@@ -172,6 +172,36 @@ func (s *Store) Cipher() *crypto.MessageCipher { return s.cipher }
 
 func (s *Store) available() bool { return s != nil && s.db != nil }
 
+// requireActiveBot 是机器人**所有写路径**的存在性守卫（单一真源，B-3 / B-4）。
+//
+// 与 botAccountJoin 的分工（不要混用、不要互相替代）：
+//   - botAccountJoin 管**读**：GetBot / ListBots / ResolveBotsByUsernames 共用；
+//   - requireActiveBot 管**写**：UpdateBot / SetPrimarySlot / UpsertSlot / DeleteSlot 共用。
+//
+// 为什么写路径必须单独断言：软删（deleted_at 非空）后账号行还在，UPDATE / DELETE
+// 撞不到行只是「静默 0 行」，不会报错 —— 于是脏写先被提交，错误延后到收尾的
+// GetBot 才以 404 冒出来（B-3：只提交 profile 字段的 PATCH 会写进已删机器人）；
+// 或者写入的机器人早已下架，管理端却显示「保存成功」（B-4：槽位 / 主备指针）。
+//
+// 三个条件必须同时满足：行存在、account_kind = 'bot'、deleted_at IS NULL。
+// 不满足 → ErrBotNotFound，沿用现有 404 语义，不新增错误码。
+//
+// q 取 dbOps：事务内传 tx、事务外传 s.db，两种调用共用同一段 SQL，避免三处
+// 各写一遍而将来又漏一处。⚠️ 新增任何机器人写路径都必须先调它。
+func (s *Store) requireActiveBot(ctx context.Context, q dbOps, id int64) error {
+	var ok bool
+	err := q.QueryRow(ctx, `
+		SELECT TRUE FROM accounts
+		 WHERE id = $1 AND account_kind = 'bot' AND deleted_at IS NULL`, id).Scan(&ok)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrBotNotFound
+	}
+	if err != nil {
+		return err
+	}
+	return nil
+}
+
 // ── bot_settings（单行）──
 
 // GetSettings 读取全局开关；无 DB 时返回缺省值（enabled=true, direct=false）。
@@ -256,6 +286,7 @@ func scanBotAccount(b *BotAccount) []any {
 // ResolveBotsByUsernames 共用），a.deleted_at IS NULL 是软删（BUG-04）的
 // 可读性保证：删除后详情 404、列表不显示、@ 不再解析。
 // 任何新增的机器人查询都必须走它，不要另写 FROM accounts。
+// 写路径的对应守卫是 requireActiveBot（本文件下方），两者分工见该函数注释。
 const botAccountJoin = ` FROM accounts a
 	JOIN bot_profiles p ON p.account_id = a.id
 	WHERE a.account_kind = 'bot' AND a.deleted_at IS NULL`
@@ -402,6 +433,52 @@ func (s *Store) CreateBot(ctx context.Context, p CreateBotParams) (BotAccount, e
 	return s.GetBot(ctx, accountID)
 }
 
+// UsernameConflictKind 是「用户名被占用」的归属分类（B-1）。
+type UsernameConflictKind int
+
+const (
+	// UsernameConflictUnknown 表示查不到占用者（并发删除 / 查询失败），走兜底文案。
+	UsernameConflictUnknown UsernameConflictKind = iota
+	// UsernameConflictHuman 表示占用者是真人账号。
+	UsernameConflictHuman
+	// UsernameConflictActiveBot 表示占用者是仍在用的机器人。
+	UsernameConflictActiveBot
+	// UsernameConflictDeletedBot 表示占用者是已软删（下架）的机器人。
+	UsernameConflictDeletedBot
+)
+
+// UsernameConflict 在 CreateBot 撞 accounts_username_norm_uq 之后，查一次占用者归属。
+//
+// 为什么需要（B-1）：唯一索引是全表无谓词的，已软删的机器人仍然占着用户名，而它
+// 在管理端列表里已经消失 —— 管理员再建同名只会看到笼统的「该用户名已被占用」，
+// 却找不到冲突对象（b0234 那次运维困惑）。这里只补一次归类查询，正常创建路径零开销。
+//
+// norm 必须是 normalize.Username() 的结果（与写入时的 accounts.username_norm 同源）：
+// 直接传原始 username 会因为大小写 / 空格 / 连字符等被剥离而对不上。
+//
+// 任何查询失败都归为 Unknown（文案退化成笼统版本），绝不让「重名提示」变成 500。
+func (s *Store) UsernameConflict(ctx context.Context, norm string) UsernameConflictKind {
+	if !s.available() || norm == "" {
+		return UsernameConflictUnknown
+	}
+	var kind string
+	var deleted bool
+	err := s.db.QueryRow(ctx, `
+		SELECT account_kind, deleted_at IS NOT NULL
+		  FROM accounts WHERE username_norm = $1`, norm).Scan(&kind, &deleted)
+	if err != nil {
+		return UsernameConflictUnknown
+	}
+	switch {
+	case kind != "bot":
+		return UsernameConflictHuman
+	case deleted:
+		return UsernameConflictDeletedBot
+	default:
+		return UsernameConflictActiveBot
+	}
+}
+
 // normalizeProfile 把零值补齐为 §11.2 缺省值，并钳制到 DDL CHECK 范围。
 func normalizeProfile(p BotProfile) BotProfile {
 	if p.PrimarySlot < 1 || p.PrimarySlot > MaxSlots {
@@ -466,6 +543,16 @@ func (s *Store) UpdateBot(ctx context.Context, id int64, patch BotPatch) (BotAcc
 		return BotAccount{}, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+
+	// B-3：事务开始、**任何写之前**先做存在性断言。
+	// 原实现只有账号分支的 UPDATE 带 deleted_at IS NULL，而账号分支仅在
+	// len(accountSets) > 0 时执行：一个只提交 profile 字段（enabled / 超时 /
+	// 频率 / 兜底文案…）的 PATCH 在已软删机器人上会把脏写提交进 bot_profiles，
+	// 直到收尾的 GetBot 才返回 ErrBotNotFound（404）—— 数据被改了，响应却是 404。
+	// 断言前置后：已软删 / 不存在 → 一条写语句都不发，直接 ErrBotNotFound。
+	if err := s.requireActiveBot(ctx, tx, id); err != nil {
+		return BotAccount{}, err
+	}
 
 	// 两条 UPDATE 各自独立编号（$1 起），绝不共用一套占位符编号：
 	// 共用会让第二条语句的参数错位，轻则写错列、重则 500。
@@ -659,6 +746,12 @@ func (s *Store) SetPrimarySlot(ctx context.Context, id int64, slot int) (int, er
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	// B-4①：已软删的机器人不得再改主备指针。
+	// 原实现只查 bot_profiles（账号软删时该行仍在），因此能给下架机器人切主模型。
+	if err := s.requireActiveBot(ctx, tx, id); err != nil {
+		return 0, err
+	}
+
 	var from int
 	if err := tx.QueryRow(ctx,
 		`SELECT primary_slot FROM bot_profiles WHERE account_id = $1 FOR UPDATE`, id,
@@ -840,6 +933,13 @@ func (s *Store) UpsertSlot(ctx context.Context, u SlotUpsert) (BotModelSlot, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	// B-4②：已软删的机器人不得再新增 / 修改槽位。
+	// 原事务里只有 getSlotTx（读 bot_model_slots），没有任何账号存在性校验：
+	// 给下架机器人 PUT 槽位会真的写入 base_url / model / 加密后的 API Key 与请求头。
+	if err := s.requireActiveBot(ctx, tx, u.BotID); err != nil {
+		return zero, err
+	}
+
 	existing, err := s.getSlotTx(ctx, tx, u.BotID, u.Slot)
 	hadExisting := err == nil
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
@@ -1013,6 +1113,10 @@ func (s *Store) upsertSlotTx(ctx context.Context, tx dbOps, slot BotModelSlot) e
 }
 
 // DeleteSlot 删除备用槽；槽 1 不可删（应用层先拦，这里再兜底）。
+//
+// B-4③：已软删的机器人不得再删槽位。原实现是裸 s.db.Exec（无事务、无账号
+// 存在性校验），删除一个下架机器人的槽位会静默成功并写一条审计。
+// 现在包成事务：「存在性断言 + DELETE」同一 tx，断言通过后不会被并发的软删插进来。
 func (s *Store) DeleteSlot(ctx context.Context, botID int64, slot int) error {
 	if !s.available() {
 		return ErrSlotUnconfigured
@@ -1020,9 +1124,20 @@ func (s *Store) DeleteSlot(ctx context.Context, botID int64, slot int) error {
 	if slot <= 1 {
 		return errors.New("slot 1 cannot be deleted")
 	}
-	_, err := s.db.Exec(ctx,
-		`DELETE FROM bot_model_slots WHERE bot_id = $1 AND slot = $2`, botID, slot)
-	return err
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if err := s.requireActiveBot(ctx, tx, botID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx,
+		`DELETE FROM bot_model_slots WHERE bot_id = $1 AND slot = $2`, botID, slot); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
 // ── bot_call_logs ──

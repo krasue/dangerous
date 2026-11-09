@@ -22,6 +22,12 @@
 单次触发恰好 1 条消息、R1 防风暴、failover 不改主槽、d: 私聊零调用、
 审计白名单 36 值不 500、API Key 零明文（响应 / DB / 审计 detail）。
 
+v0.19.2 追加（13f）：软删后的写路径守卫 —— 已下架机器人上 PATCH 档案字段 /
+切主备 / 写槽位 / 删槽位一律 404 且**库内零脏写**（直查 bot_profiles 与
+bot_model_slots 全字段指纹，含 updated_at 微秒）；参数校验优先级不回退；
+在用机器人四个接口行为不变；用户管理列表只列真人；占用文案区分「已下架的
+机器人」与普通占用。
+
 跑完自动清理测试数据（审计 → 消息 → 好友 → 房间 → 槽位 → 机器人 → 账号）。
 """
 import json
@@ -134,6 +140,42 @@ def call(method, path, token=None, body=None):
 def code_of(data):
     err = data.get("error") if isinstance(data, dict) else None
     return err.get("code") if isinstance(err, dict) else err
+
+
+def err_msg(data):
+    """取错误响应里的人话文案（B-1 要按文案区分「已下架」与否）。"""
+    err = data.get("error") if isinstance(data, dict) else None
+    msg = err.get("message") if isinstance(err, dict) else ""
+    return msg or ""
+
+
+def profile_fingerprint(bot_id):
+    """bot_profiles 一行**全部可写字段 + updated_at(微秒)** 的指纹。
+
+    为什么不能只看状态码（B-3）：旧实现在软删机器人上收到只含档案字段的 PATCH
+    时，先把 bot_profiles 写进事务、再在收尾的 GetBot 处返回 404 —— 响应是对的，
+    数据已经被改了。所以必须整行比对；带上 updated_at 的微秒部分，连「写入相同
+    值但 touch 了行」这种也能抓到（UPDATE 一定带 updated_at = now()）。
+    """
+    return sql(
+        "SELECT concat_ws('|', enabled, primary_slot, failover_enabled, context_turns,"
+        " timeout_ms, rate_per_min, room_rate_per_min, max_triggers, fallback_mode,"
+        " coalesce(fallback_text, '<null>'),"
+        " to_char(updated_at, 'YYYYMMDDHH24MISSUS'))"
+        " FROM bot_profiles WHERE account_id=%d" % bot_id)
+
+
+def slots_fingerprint(bot_id):
+    """bot_model_slots 按 slot 排序的指纹（model / base_url / last4 / enabled / updated_at）。
+
+    B-4 的 PUT 会真的写入 base_url、model 和加密后的 API Key，DELETE 会真的删行，
+    两者都可能「状态码 404、数据已变」，所以槽位断言一律配这条直查。
+    """
+    return sql(
+        "SELECT coalesce(string_agg(slot || ':' || model || ':' || base_url || ':' ||"
+        " coalesce(api_key_last4, '') || ':' || enabled::text || ':' ||"
+        " to_char(updated_at, 'YYYYMMDDHH24MISSUS'), ',' ORDER BY slot), '<none>')"
+        " FROM bot_model_slots WHERE bot_id=%d" % bot_id)
 
 
 def wait_until(pred, timeout=20.0, step=0.25):
@@ -625,15 +667,15 @@ def main():
           "bot_create" in (audit_actions or "") and "bot_primary_switch" in (audit_actions or ""),
           audit_actions)
 
-    # ── 13) 删除机器人（含 confirm_username 二次确认）────────────
+    # ── 13) 删除机器人 = 软删（停用 + 下架，账号行保留）──────────
     st, data = call("DELETE", "/admin/bots/%d" % BOT_ID, TK,
                     {"confirm_username": "wrong-name"})
     check("confirm_username 不一致 400 confirm_mismatch",
           st == 400 and code_of(data) == "confirm_mismatch", (st, data))
 
-    # 13a) 隔离测试：无任何消息引用的机器人 → 硬删应 204。
-    # 与 13b 配合可把「硬删机制本身坏」和「某个引用表挡住硬删」区分开，
-    # 避免一个 500 让人无从下手。
+    # 13a) 对照：另建一个没有任何消息引用的机器人，删除同样必须 204。
+    #      v0.19.0 硬删时代这条用来把「机制坏」与「某张引用表挡住」分开；
+    #      软删后保留它，证明删除路径不挑数据形状。
     solo = BOT_USER + "_solo"
     st, solo_bot = call("POST", "/admin/bots", TK, {
         "username": solo, "nickname": "无引用机器人", "primary_slot": 1,
@@ -642,37 +684,209 @@ def main():
     if st == 201:
         st2, d2 = call("DELETE", "/admin/bots/%d" % solo_bot["id"], TK,
                        {"confirm_username": solo})
-        check("无引用的机器人硬删 204（隔离引用表缺陷）", st2 == 204, (st2, d2))
+        check("无引用的机器人删除 204", st2 == 204, (st2, d2))
+        solo_soft = sql("SELECT count(*) FROM accounts WHERE id=%d AND deleted_at IS NOT NULL"
+                        % solo_bot["id"])
+        check("无引用的机器人同样是软删（行保留 + deleted_at）", solo_soft == "1", solo_soft)
     else:
         check("创建隔离用机器人（无引用）201", False, (st, solo_bot))
 
-    # 13b) 主角机器人：它被 @ 触发过、且是 direct 消息的 peer_id。
-    # BUG-01（第 1 轮）已修 admin_audit 的 NO ACTION：单事务内先
-    # `UPDATE admin_audit SET target_id=NULL` 再删账号，所以这里应 204。
+    # 13b) 主角机器人：被 @ 触发过、且是 direct 消息的 peer_id
+    #      —— 这正是 v0.19.0 硬删必然撞 messages_check(23514) 的形状。
     n_audit = int(sql("SELECT count(*) FROM admin_audit WHERE target_id=%d" % BOT_ID))
     st, data = call("DELETE", "/admin/bots/%d" % BOT_ID, TK, {"confirm_username": BOT_USER})
     check("删除机器人 204（当前 %d 条审计行引用它）" % n_audit,
           st == 204,
           (st, data,
-           "若 500 internal_error → 立刻看服务日志："
-           "`journalctl -n 200 --no-pager | grep 删除机器人失败`。"
-           "已知形态：messages_check 23514 —— 该机器人曾是 direct 消息的 peer_id，"
-           "ON DELETE SET NULL 把 peer_id 置 NULL 后违反 "
-           "CHECK((direct AND peer_id IS NOT NULL) OR (room AND peer_id IS NULL))，"
-           "硬删方案在此场景不可行，需改软删"))
-    left = sql("SELECT count(*) FROM accounts WHERE id=%d" % BOT_ID)
-    check("账号已从 accounts 删除", left == "0", "仍有 %s 行" % left)
-    # 审计行必须保留（只断引用），这是与 store/admin_ext.go HardDelete 的关键口径差异。
-    # 注意 detail 是 Go json.Marshal 的紧凑形式（冒号后无空格）：{"slots":1,"username":"…"}
-    pat = "%%\"username\":\"%s\"%%" % BOT_USER
-    kept = sql("SELECT count(*) FROM admin_audit WHERE action='bot_create' "
-               "AND detail LIKE '%s'" % pat)
-    nulled = sql("SELECT count(*) FROM admin_audit WHERE action='bot_create' "
-                 "AND detail LIKE '%s' AND target_id IS NULL" % pat)
-    check("删除后审计留痕仍在（行未删）", kept != "0", kept)
-    # 若删除失败事务回滚，target_id 不会被置 NULL —— 这条能抓住"假成功"。
-    check("删除后审计 target_id 已置 NULL", kept != "0" and nulled == kept,
-          "kept=%s nulled=%s" % (kept, nulled))
+           "若 500 internal_error → `journalctl -n 200 --no-pager | grep 删除机器人失败`；"
+           "若日志是 messages_check 23514，说明又走了物理 DELETE（软删只允许 UPDATE）"))
+
+    # ── 13c) 软删语义：行保留 + 停用，绝不是物理删行 ────────────
+    rows = sql_rows("SELECT account_status||'|'||coalesce(deleted_at::text,'')"
+                    " FROM accounts WHERE id=%d" % BOT_ID)
+    check("软删后账号行仍在（未物理删除）", len(rows) == 1, rows)
+    check("软删后 account_status='disabled'",
+          bool(rows) and rows[0].split("|")[0] == "disabled", rows)
+    check("软删后 deleted_at 已置（下架标记）",
+          bool(rows) and rows[0].split("|")[1] != "", rows)
+    prof_enabled = sql("SELECT enabled FROM bot_profiles WHERE account_id=%d" % BOT_ID)
+    check("软删后 bot_profiles.enabled=false", prof_enabled in ("f", "false"), prof_enabled)
+
+    # ── 13d) 审计：bot_delete 行存在且 target_id 仍指向机器人；旧行未被删 ──
+    del_audit = int(sql("SELECT count(*) FROM admin_audit "
+                        "WHERE action='bot_delete' AND target_id=%d" % BOT_ID))
+    check("bot_delete 审计已写且 target_id 指向机器人（不再置 NULL）",
+          del_audit >= 1, del_audit)
+    keep_actions = sql("SELECT string_agg(action, ',') FROM "
+                       "(SELECT DISTINCT action FROM admin_audit WHERE target_id=%d "
+                       " AND action LIKE 'bot\\_%%' ORDER BY action) t" % BOT_ID)
+    check("软删不级联删审计：bot_create / bot_update 旧行仍在",
+          "bot_create" in (keep_actions or "") and "bot_update" in (keep_actions or ""),
+          keep_actions)
+    # v0.19.0 硬删时期的「target_id 置 NULL」形态不应再出现（本轮管理员名下）。
+    nulled_del = int(sql("SELECT count(*) FROM admin_audit WHERE action='bot_delete' "
+                         "AND target_id IS NULL AND admin_id=%d" % ADMIN_ID))
+    check("bot_delete 不再出现 target_id=NULL 的旧形态", nulled_del == 0, nulled_del)
+
+    # ── 13e) 软删后的对外行为：详情 404 / 列表不含 / @ 不再触发 ──
+    st, detail = call("GET", "/admin/bots/%d" % BOT_ID, TK)
+    check("软删后 GET 详情 → 404 not_found",
+          st == 404 and code_of(detail) == "not_found", (st, detail))
+
+    st, lst = call("GET", "/admin/bots?page=1&limit=100", TK)
+    listed = [b.get("id") for b in (lst.get("bots") or [])]
+    check("软删后列表不含该机器人",
+          st == 200 and BOT_ID not in listed, (st, BOT_ID, listed[-5:]))
+
+    n_msg = bot_msg_count(BOT_ID)
+    n_log = call_log_count(BOT_ID)
+    send_room_text(TK, ROOM_ID, "@%s 软删后不应该再回答" % BOT_USER)
+    time.sleep(4)
+    check("软删后 @ 不再触发（零新增消息）", bot_msg_count(BOT_ID) == n_msg,
+          "%d → %d" % (n_msg, bot_msg_count(BOT_ID)))
+    check("软删后 @ 不再触发（零新增调用日志）", call_log_count(BOT_ID) == n_log,
+          "%d → %d" % (n_log, call_log_count(BOT_ID)))
+
+    # ── 13f) 软删后的写路径守卫（v0.19.2 · B-3 / B-4）────────────
+    #
+    # 此刻 BOT_ID 已经软删，正是守卫要拦的目标。**只看状态码不够**：
+    #   · B-3 旧实现先在事务里写 bot_profiles，再在收尾 GetBot 处返回 404；
+    #   · B-4 旧实现给下架机器人 PUT 槽位会真写 base_url / model / 加密 Key，
+    #     DELETE 槽位会真删行（或假成功 204），POST /primary 会真改指针。
+    # 所以每条守卫断言都配一条「整行指纹直查」，指纹含 updated_at 微秒。
+
+    # 13f-1 B-3：只提交档案字段（不含任何账号字段）的 PATCH
+    base_rate = int(sql("SELECT rate_per_min FROM bot_profiles WHERE account_id=%d" % BOT_ID))
+    # 取一个与现值不同、且落在 1..600 内的目标值：同值写入会被 clamp 掩盖成「没变」。
+    new_rate = base_rate + 1 if base_rate < 600 else base_rate - 1
+    prof_before = profile_fingerprint(BOT_ID)
+    st, data = call("PATCH", "/admin/bots/%d" % BOT_ID, TK, {"rate_per_min": new_rate})
+    check("B-3 软删后 PATCH 仅档案字段 → 404 not_found",
+          st == 404 and code_of(data) == "not_found", (st, data))
+    prof_after = profile_fingerprint(BOT_ID)
+    check("B-3 软删后 PATCH 零脏写（bot_profiles 全字段 + updated_at 指纹不变）",
+          prof_after == prof_before, (prof_before, prof_after))
+    check("B-3 rate_per_min 仍为 %d（未被写成 %d）" % (base_rate, new_rate),
+          sql("SELECT rate_per_min FROM bot_profiles WHERE account_id=%d" % BOT_ID)
+          == str(base_rate), prof_after)
+
+    # 13f-2 B-4①：主备指针
+    pri_before = sql("SELECT primary_slot FROM bot_profiles WHERE account_id=%d" % BOT_ID)
+    prof_before = profile_fingerprint(BOT_ID)
+    st, data = call("POST", "/admin/bots/%d/primary" % BOT_ID, TK, {"slot": 2})
+    check("B-4 软删后 POST /primary → 404 not_found",
+          st == 404 and code_of(data) == "not_found", (st, data))
+    pri_after = sql("SELECT primary_slot FROM bot_profiles WHERE account_id=%d" % BOT_ID)
+    check("B-4 软删后 primary_slot 仍为 %s（未被切到 2）" % pri_before,
+          pri_after == pri_before, pri_after)
+    check("B-4 软删后 POST /primary 零脏写（指纹不变）",
+          profile_fingerprint(BOT_ID) == prof_before, prof_before)
+
+    # 13f-3 B-4②：槽位写路径（PUT 会真写 Key，DELETE 会真删行）
+    slots_before = slots_fingerprint(BOT_ID)
+    # 前置：软删只改账号与 enabled，槽位行必须还在（3 条），否则下面的
+    # 「零脏写」在空表上恒真，等于没测。
+    check("前置：软删机器人仍保有 3 个槽位（零脏写断言才有意义）",
+          slots_before != "<none>" and len(slots_before.split(",")) == 3, slots_before)
+    st, data = call("PUT", "/admin/bots/%d/slots/2" % BOT_ID, TK,
+                    slot_body(2, "openai_chat", "qa19-guard-2"))
+    check("B-4 软删后 PUT /slots/2 → 404 not_found（不是 400 invalid_slot）",
+          st == 404 and code_of(data) == "not_found", (st, data))
+    st, data = call("DELETE", "/admin/bots/%d/slots/2" % BOT_ID, TK)
+    check("B-4 软删后 DELETE /slots/2 → 404 not_found（不是 500，也不是 204 假成功）",
+          st == 404 and code_of(data) == "not_found", (st, data))
+    slots_after = slots_fingerprint(BOT_ID)
+    check("B-4 软删后槽位表零脏写（三槽指纹不变）",
+          slots_after == slots_before, (slots_before, slots_after))
+
+    # 13f-4 参数校验优先级：越界 / 删槽 1 必须先命中，
+    #      否则运维看到 404「机器人不存在」会去查机器人，而真实错误是槽位号非法。
+    st, data = call("PUT", "/admin/bots/%d/slots/0" % BOT_ID, TK,
+                    slot_body(0, "openai_chat", "qa19-guard-0"))
+    check("B-4 优先级：软删 + PUT slot=0 → 仍 400 invalid_slot",
+          st == 400 and code_of(data) == "invalid_slot", (st, data))
+    st, data = call("PUT", "/admin/bots/%d/slots/4" % BOT_ID, TK,
+                    slot_body(4, "openai_chat", "qa19-guard-4"))
+    check("B-4 优先级：软删 + PUT slot=4 → 仍 400 invalid_slot",
+          st == 400 and code_of(data) == "invalid_slot", (st, data))
+    st, data = call("DELETE", "/admin/bots/%d/slots/1" % BOT_ID, TK)
+    check("B-4 优先级：软删 + DELETE slot=1 → 仍 422 slot1_required",
+          st == 422 and code_of(data) == "slot1_required", (st, data))
+
+    # 13f-5 反向：在用的机器人四个接口行为一个都不许变（守卫不得误伤）
+    live_name = BOT_USER + "_live"
+    st, live = call("POST", "/admin/bots", TK, {
+        "username": live_name, "nickname": "在用机器人", "primary_slot": 1,
+        "slots": [slot_body(1, "openai_chat", "qa19-live-1")], "rate_per_min": 20,
+    })
+    live_id = live.get("id") if st == 201 else 0
+    check("反向：创建在用机器人 201", st == 201 and live_id > 0, (st, live))
+    if live_id > 0:
+        st, data = call("PATCH", "/admin/bots/%d" % live_id, TK, {"rate_per_min": 33})
+        live_rate = sql("SELECT rate_per_min FROM bot_profiles WHERE account_id=%d" % live_id)
+        check("反向：在用机器人 PATCH → 200 且库内 rate_per_min 真变 33",
+              st == 200 and live_rate == "33", (st, live_rate, data))
+        st, data = call("PUT", "/admin/bots/%d/slots/2" % live_id, TK,
+                        slot_body(2, "openai_chat", "qa19-live-2"))
+        check("反向：在用机器人 PUT /slots/2 → 200", st == 200, (st, data))
+        st, data = call("POST", "/admin/bots/%d/primary" % live_id, TK, {"slot": 2})
+        check("反向：在用机器人 POST /primary slot=2 → 200 且 primary_slot=2",
+              st == 200 and str(data.get("primary_slot")) == "2", (st, data))
+        st, data = call("POST", "/admin/bots/%d/primary" % live_id, TK, {"slot": 1})
+        check("反向：在用机器人切回槽 1 → 200", st == 200, (st, data))
+        st, data = call("DELETE", "/admin/bots/%d/slots/2" % live_id, TK)
+        check("反向：在用机器人 DELETE /slots/2 → 204", st == 204, (st, data))
+        left_slot_live = sql("SELECT count(*) FROM bot_model_slots "
+                             "WHERE bot_id=%d AND slot=2" % live_id)
+        check("反向：在用机器人删槽后槽 2 确实消失（不是 204 假成功）",
+              left_slot_live == "0", left_slot_live)
+    else:
+        check("反向：在用机器人四个接口行为不变（前置创建失败，无法验证）", False, live)
+
+    # 13f-6 B-2：用户管理列表只列真人 —— 在用的和已软删的机器人都不得出现
+    st, lst = call("GET", "/admin/users?page=1&limit=50", TK)
+    users = lst.get("users") or []
+    uids = [u.get("id") for u in users]
+    total = int(lst.get("total") or 0)
+    check("B-2 GET /admin/users 200", st == 200, (st, lst))
+    check("B-2 已软删机器人不在用户列表", BOT_ID not in uids, (BOT_ID, len(uids)))
+    check("B-2 在用机器人也不在用户列表（account_kind='human' 口径）",
+          live_id > 0 and live_id not in uids, (live_id, len(uids)))
+    humans = int(sql("SELECT count(*) FROM accounts WHERE account_kind='human'"))
+    check("B-2 total 等于真人数 %d（机器人一个都没算进分页）" % humans,
+          total == humans, (total, humans))
+    if total <= 50:
+        check("B-2 列表条数与 total 一致（limit=50 装得下）",
+              total == len(users), (total, len(users)))
+
+    # 13f-7 B-1：占用文案必须区分「已下架的机器人」与普通占用
+    #      注意：同名判定走 normalize 后的 username_norm，所以请求里发**原始** username。
+    st, data = call("POST", "/admin/bots", TK, {
+        "username": BOT_USER, "nickname": "同名复用", "primary_slot": 1,
+        "slots": [slot_body(1, "openai_chat", "qa19-dup-1")],
+    })
+    msg = err_msg(data)
+    check("B-1 与已软删机器人同名 → 409 username_taken",
+          st == 409 and code_of(data) == "username_taken", (st, data))
+    check("B-1 软删占用的文案含「已下架」", "已下架" in msg, msg)
+
+    st, data = call("POST", "/admin/bots", TK, {
+        "username": ADMIN_USER, "nickname": "占真人名", "primary_slot": 1,
+        "slots": [slot_body(1, "openai_chat", "qa19-dup-2")],
+    })
+    msg = err_msg(data)
+    check("B-1 与真人同名 → 409 username_taken",
+          st == 409 and code_of(data) == "username_taken", (st, data))
+    check("B-1 真人占用的文案不含「已下架」", "已下架" not in msg, msg)
+
+    st, data = call("POST", "/admin/bots", TK, {
+        "username": live_name, "nickname": "占在用机器人名", "primary_slot": 1,
+        "slots": [slot_body(1, "openai_chat", "qa19-dup-3")],
+    })
+    msg = err_msg(data)
+    check("B-1 与在用机器人同名 → 409 username_taken",
+          st == 409 and code_of(data) == "username_taken", (st, data))
+    check("B-1 在用机器人占用的文案不含「已下架」", "已下架" not in msg, msg)
 
     # ── 14) 清理 ────────────────────────────────────────────
     srv.shutdown()
@@ -686,8 +900,9 @@ def clean():
     """按依赖顺序清理测试数据；即使中途失败也不会留下残留。
 
     注意 1：`admin_audit.admin_id / target_id` 是 NO ACTION 外键，必须先删审计行，
-    否则 DELETE FROM accounts 会被 23503 挡住（这正是 BUG-01 的成因；产品代码
-    DeleteBot 通过置 NULL 解决，而测试数据清理是全删，故此处直接删行）。
+    否则 DELETE FROM accounts 会被 23503 挡住（这正是 BUG-01 的成因；产品侧
+    DeleteBot 自 v0.19.1 起改成软删、审计 target_id 指向机器人，而测试数据清理
+    是全删，故此处直接删行）。
 
     注意 2：必须按**原始** `accounts.username` 匹配。`username_norm` 已被
     `normalize.Username()` 剥掉下划线（`qa_v19_admin` → `qav19admin`），
@@ -716,6 +931,13 @@ def clean():
     sql_try("DELETE FROM friendships WHERE owner_id IN (%s) OR friend_id IN (%s)"
             % (idlist, idlist))
     sql_try("DELETE FROM sessions WHERE account_id IN (%s)" % idlist)
+    sql_try("DELETE FROM message_deliveries WHERE account_id IN (%s)" % idlist)
+    # 前置断言：clean() 是**真删**测试数据（产品侧才是软删），所以删账号前必须
+    # 确认已无 messages 引用它 —— 否则 messages.sender_id / peer_id 的
+    # ON DELETE SET NULL 会撞 messages_check（23514），这正是 BUG-04 的机制。
+    msg_ref = sql("SELECT count(*) FROM messages WHERE sender_id IN (%s) OR peer_id IN (%s)"
+                  % (idlist, idlist))
+    check("清理前置：已无消息引用测试账号（否则真删撞 23514）", msg_ref == "0", msg_ref)
     sql_try("DELETE FROM accounts WHERE id IN (%s)" % idlist)
 
     # ── 残留断言：每类都必须为 0（主理人要求的 4 项 + 槽位/好友/session）──

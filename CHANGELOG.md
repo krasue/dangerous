@@ -2,7 +2,54 @@
 
 > 格式：每个发布版本一节，倒序。版本号真源在 `VERSION`；打 tag 前必须先更新本文件。
 
+## v0.24.2 — 2026-11-10
+
+**性质：修 bug（v0.24.1 修不彻底）+ 补占位符连续性守卫。服务端改动，需部署 Pi。无迁移。**
+
+v0.24.1 给 `enqueueOutboxSQL` 加了 `::text` 之后重跑，**同一条 42P18 又出现**：
+
+```
+WARN 联邦：消息入队失败 err="enqueue outbox: ERROR: could not determine data type
+     of parameter $2 (SQLSTATE 42P18)" node=1
+```
+
+### 真正的原因：占位符跳号
+
+```sql
+SELECT node, $3::text, $4::text, $5::text, now()   -- ← 没有 $2
+  FROM unnest($1::smallint[]) AS node
+```
+
+函数只有 4 个实参（targets, kind, messageID, convKey），而语句里的编号是
+**$1、$3、$4、$5 —— `$2` 从来没出现过**。Postgres 按「出现过的最大编号」建参数表，
+于是它认为存在一个 $2 却无法推断类型，直接 42P18 拒绝整条语句。
+
+**加类型标注治不了跳号。** v0.24.1 之所以看起来像「加了标注还是错」，
+是因为我把症状当成了原因：报错写着 parameter $2，而语句里根本没有 $2 ——
+这句话本身就是跳号的证据，我当时没读出来。
+
+改成连续编号即可：
+
+```sql
+SELECT node, $2::text, $3::text, $4::text, now()
+```
+
+### 补的守卫
+
+`TestOutboxSQLPlaceholdersAreContiguous`：抽出 SQL 里所有 `$N`，断言编号必须
+**从 1 连续排到 N**，覆盖 `enqueueOutboxSQL` / `enqueueFriendEventSQL` /
+`applyRemoteRecallSQL`。它不看语义、只看编号 —— 因为跳号本身就是错的。
+
+部署前另用 `PREPARE qa_enq(smallint[], text, text, text) AS ...` 在真库上
+先验了一遍语句形状与参数类型，避免再靠一轮发布来试。
+
+> 教训：**报错里的 `$N` 要先跟语句里的编号对一遍。** 报错说 $2、语句没有 $2，
+> 那不是类型问题，是编号问题。
+
 ## v0.24.1 — 2026-11-10
+
+> ⚠️ 本版的修法**不彻底**，真正原因见 v0.24.2（占位符跳号）。保留此节是为了留下
+> 「把症状当原因」的完整记录：加了类型标注，同一条语句照样 42P18。
 
 **性质：修 bug（跨节点消息一条都发不出去）+ 补一条守卫单测。服务端改动，需部署 Pi。无迁移。**
 

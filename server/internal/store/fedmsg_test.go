@@ -1,6 +1,9 @@
 package store
 
 import (
+	"regexp"
+	"sort"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -71,13 +74,64 @@ func TestEnqueueOutboxSQLKeepsBackoff(t *testing.T) {
 	}
 	// 🔴 INSERT ... SELECT 的 SELECT 列表里参数没有目标列可推断类型，
 	// 必须显式 ::text，否则运行期 42P18（could not determine data type）。
-	// 这条 v0.24.0 部署后真跑才暴露：消息一条都入不了队，单测全绿。
-	for _, ph := range []string{"$3::text", "$4::text", "$5::text"} {
+	for _, ph := range []string{"$2::text", "$3::text", "$4::text"} {
 		if !strings.Contains(sql, ph) {
 			t.Fatalf("🔴 缺少 %s：Postgres 推断不出参数类型，入队会直接失败（42P18）", ph)
 		}
 	}
 }
+
+// TestOutboxSQLPlaceholdersAreContiguous 占位符编号必须从 1 连续排到 N。
+//
+// 🔴 这条守的是一个真事故（v0.24.0）：语句写成 $1,$3,$4,$5，少了 $2。
+// Postgres 会按「出现的最大编号」建参数表，$2 从未出现 →
+// `could not determine data type of parameter $2`（42P18），整条语句直接失败，
+// **所有跨节点消息都进不了队列**。它不报语法错、不编译失败、不连库的单测全绿，
+// 只表现为「消息没发出去」加一行 warn。
+//
+// 所以这里不看语义，只看编号是否连续 —— 因为跳号本身就是错的，
+// 无论剩下的编号写得多漂亮。
+func TestOutboxSQLPlaceholdersAreContiguous(t *testing.T) {
+	cases := map[string]struct {
+		sql  string
+		want int
+	}{
+		"enqueueOutboxSQL":      {enqueueOutboxSQL, 4},
+		"enqueueFriendEventSQL": {enqueueFriendEventSQL, 3},
+		"applyRemoteRecallSQL":  {applyRemoteRecallSQL, 3},
+	}
+	for name, c := range cases {
+		got := placeholderNumbers(c.sql)
+		if len(got) != c.want {
+			t.Fatalf("%s：占位符编号 %v，期望恰好 %d 个（$1..$%d）", name, got, c.want, c.want)
+		}
+		for i, n := range got {
+			if n != i+1 {
+				t.Fatalf("🔴 %s：占位符编号 %v 有跳号，必须连续 $1..$%d", name, got, c.want)
+			}
+		}
+	}
+}
+
+// placeholderNumbers 提取 SQL 里出现的 $N 编号（去重、升序）。
+func placeholderNumbers(sql string) []int {
+	seen := map[int]bool{}
+	for _, m := range placeholderRE.FindAllStringSubmatch(sql, -1) {
+		n, err := strconv.Atoi(m[1])
+		if err != nil || n <= 0 {
+			continue
+		}
+		seen[n] = true
+	}
+	out := make([]int, 0, len(seen))
+	for n := range seen {
+		out = append(out, n)
+	}
+	sort.Ints(out)
+	return out
+}
+
+var placeholderRE = regexp.MustCompile(`\$(\d+)`)
 
 // TestOutboxKindsAreClosed 出站动作是闭集，新增必须同步改 CHECK 与这里。
 //

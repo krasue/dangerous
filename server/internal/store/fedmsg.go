@@ -197,15 +197,20 @@ type OutboxItem struct {
 // 冲突时**不重置** next_attempt_at —— 重试节奏由派发器说了算，
 // 反复入队不该把退避打回 0（那会让一个连不上的对端被高频重试）。
 //
-// 🔴 `$3::text` / `$4::text` / `$5::text` 的类型标注不是啰嗦：
-// `INSERT ... SELECT` 的 SELECT 列表里，参数**没有目标列**可以做类型推断，
-// Postgres 会直接报 `could not determine data type of parameter $2`（42P18）。
-// 少了这三个标注，消息一条都入不了队 —— 而现象只是「消息没过去」，
-// 日志里一行 warn，单测全绿（这个错在无库单测里根本触发不到）。
+// 🔴 两条铁律，两条都是 v0.24.0 真跑时才踩到的：
+//
+//  1. **占位符编号必须连续**（$1..$4）。这里的 `$2` 曾经是缺的
+//     （写法是 $1,$3,$4,$5）：Postgres 按「最大编号」推参数表，
+//     $2 从未出现 → `could not determine data type of parameter $2`（42P18），
+//     整条语句直接失败。**跳号不是省事，是让语句永远跑不起来。**
+//  2. **`INSERT ... SELECT` 的 SELECT 列表里参数要显式 `::text`**：
+//     这里没有目标列可做类型推断（不像 `INSERT ... VALUES`）。
+//
+// 这两条一起失效的现象是「消息一条都进不了队列」，而日志只有一行 warn。
 const enqueueOutboxSQL = `
 		INSERT INTO federation_outbox
 			(target_node, kind, message_id, conversation_key, next_attempt_at)
-		SELECT node, $3::text, $4::text, $5::text, now()
+		SELECT node, $2::text, $3::text, $4::text, now()
 		  FROM unnest($1::smallint[]) AS node
 		ON CONFLICT (target_node, kind, message_id) DO NOTHING`
 

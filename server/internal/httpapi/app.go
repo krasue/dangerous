@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/qclaw/dangerous/internal/bot"
 	"github.com/qclaw/dangerous/internal/config"
 	"github.com/qclaw/dangerous/internal/crypto"
 	"github.com/qclaw/dangerous/internal/limiter"
@@ -53,6 +54,10 @@ type App struct {
 	// v0.14.0：Web Push 派发器。未配 VAPID 时为 nil 或 Enabled()==false，
 	// 所有调用点都要按「可能不支持」处理，不得假设它一定发得出去。
 	Push *push.Dispatcher
+
+	// v0.19.0：服务端内置 AI 机器人服务。未装配（无 DB / kill switch 关闭）时为 nil，
+	// handleSendMessage 的旁路 Enqueue 与全部 /admin/bots 接口都按「可能不存在」处理。
+	Bot *bot.Service
 }
 
 // NewRouter 组装全部路由。
@@ -191,6 +196,24 @@ func NewRouter(app *App) http.Handler {
 	mux.HandleFunc("GET /api/v1/admin/audit", app.withAdmin(app.handleListAudit))
 	mux.HandleFunc("GET /api/v1/admin/messages", app.withAdmin(app.handleAdminMessages))
 	mux.HandleFunc("GET /api/v1/admin/images/{blob_id}", app.withAdmin(app.handleAdminGetImage))
+
+	// ── v0.19.0：服务端内置 AI 机器人（§7，14 个接口，全部 withAdmin）──
+	// 注意 /admin/bots/settings 必须注册在 /admin/bots/{id} 之前，
+	// Go 1.22 ServeMux 会优先匹配更具体的字面量段（settings 不会被当成 id）。
+	mux.HandleFunc("GET /api/v1/admin/bots/settings", app.withAdmin(app.handleAdminGetBotSettings))
+	mux.HandleFunc("PATCH /api/v1/admin/bots/settings", app.withAdmin(app.handleAdminPatchBotSettings))
+	mux.HandleFunc("GET /api/v1/admin/bots", app.withAdmin(app.handleAdminListBots))
+	mux.HandleFunc("POST /api/v1/admin/bots", app.withAdmin(app.handleAdminCreateBot))
+	mux.HandleFunc("GET /api/v1/admin/bots/{id}", app.withAdmin(app.handleAdminGetBot))
+	mux.HandleFunc("PATCH /api/v1/admin/bots/{id}", app.withAdmin(app.handleAdminUpdateBot))
+	mux.HandleFunc("DELETE /api/v1/admin/bots/{id}", app.withAdmin(app.handleAdminDeleteBot))
+	mux.HandleFunc("PUT /api/v1/admin/bots/{id}/slots/{slot}", app.withAdmin(app.handleAdminUpsertBotSlot))
+	mux.HandleFunc("DELETE /api/v1/admin/bots/{id}/slots/{slot}", app.withAdmin(app.handleAdminDeleteBotSlot))
+	mux.HandleFunc("POST /api/v1/admin/bots/{id}/primary", app.withAdmin(app.handleAdminBotPrimary))
+	mux.HandleFunc("POST /api/v1/admin/bots/{id}/enable", app.withAdmin(app.handleAdminBotEnable))
+	mux.HandleFunc("POST /api/v1/admin/bots/{id}/disable", app.withAdmin(app.handleAdminBotDisable))
+	mux.HandleFunc("POST /api/v1/admin/bots/{id}/slots/{slot}/test", app.withAdmin(app.handleAdminBotTestConnection))
+	mux.HandleFunc("GET /api/v1/admin/bots/{id}/calls", app.withAdmin(app.handleAdminBotCalls))
 
 	return mux
 }

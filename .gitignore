@@ -19,6 +19,10 @@ deploy/config/server.env
 keystore.properties
 !deploy/config/*.example
 
+# ── Python 字节码（deploy 下的验收脚本会产生）───────────────────
+__pycache__/
+*.pyc
+
 # ── 版本快照（由 git tag 可重建，不进仓库）──────────────────────
 # releases/ 保留在本机，供整体拷贝到其他服务器部署。
 releases/

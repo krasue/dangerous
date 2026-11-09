@@ -24,6 +24,8 @@ import UserDeletePage from './sub/admin/UserDeletePage';
 import MutePage from './sub/admin/MutePage';
 import SensitiveWordsPage from './sub/admin/SensitiveWordsPage';
 import AuditLogPage from './sub/admin/AuditLogPage';
+import BotListPage from './sub/admin/BotListPage';
+import BotEditPage from './sub/admin/BotEditPage';
 import RealtimeProvider, { useRealtime } from '../realtime';
 import { useWideLayout } from '../useViewport';
 import { PullToRefresh } from '../components/PullToRefresh';
@@ -195,6 +197,12 @@ function renderSub(key: SubPageKey, onBack: () => void): ReactNode {
       return <SensitiveWordsPage />;
     case 'admin_audit':
       return <AuditLogPage />;
+    case 'admin_bots':
+      return <BotListPage />;
+    case 'admin_bot_edit':
+      // 编辑页参数（bot_id）由 SubNavContext 的 current.params 传入，
+      // 与 ChatWindowPage 一致，renderSub 无需改签名。
+      return <BotEditPage />;
     default:
       return null;
   }

@@ -19,6 +19,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/qclaw/dangerous/internal/bot"
 	"github.com/qclaw/dangerous/internal/config"
 	"github.com/qclaw/dangerous/internal/crypto"
 	"github.com/qclaw/dangerous/internal/httpapi"
@@ -186,6 +187,31 @@ func main() {
 	app.Sync = syncer
 	wsServer.SetEventHandler(syncer)
 
+	// ── v0.19.0：服务端内置 AI 机器人 ─────────────────────────
+	// 必须在 app.Sync = syncer 之后装配（BotService 依赖 Sync / Hub / Store / MsgCipher）。
+	// 依赖注入避免 bot → httpapi 循环：Build 用 app.BuildMessageViews，Chat/Cipher/Hub
+	// 直接复用既有实例；http.Server 超时参数一律不动（N1 靠完全异步规避）。
+	var botService *bot.Service
+	if cfg.BotEnabled && db != nil && msgCipher != nil {
+		botStore := bot.NewStore(db.DB(), msgCipher)
+		botService = bot.NewService(bot.ServiceDeps{
+			Store:  botStore,
+			Chat:   db,
+			Cipher: msgCipher,
+			Sync:   syncer,
+			Hub:    hub,
+			Build:  app.BuildMessageViews,
+			Config: cfg,
+			Logger: slog.Default(),
+		})
+		app.Bot = botService
+		slog.Info("AI 机器人子系统已启用", "queue_size", cfg.BotQueueSize)
+	} else {
+		// kill switch / 无 DB / 未配消息 KEK：机器人完全停机，真人链路零影响。
+		slog.Info("AI 机器人子系统未启用",
+			"enabled", cfg.BotEnabled, "database", db != nil, "message_kek", msgCipher != nil)
+	}
+
 	// v0.14.0：Web Push。VAPID 未配置（或配置不合法）时 dispatcher 保持
 	// Enabled()==false，前端不展示开关、后端不派发，其余功能完全不受影响。
 	var webPush *push.Dispatcher
@@ -242,6 +268,10 @@ func main() {
 	// 先停推送派发器：它拿着 DB 连接，关库前必须等它把在途批次跑完。
 	if webPush != nil {
 		webPush.Close()
+	}
+	// v0.19.0：停机器人调度循环并 cancel 在途 AI 调用（独立 ctx，不碰真人请求）。
+	if botService != nil {
+		botService.Close()
 	}
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()

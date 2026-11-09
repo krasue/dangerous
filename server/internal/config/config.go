@@ -78,6 +78,26 @@ type Config struct {
 	VAPIDPrivateKey string
 	// VAPID 的 sub 声明（mailto: 或 https:），推送服务出问题时联系谁。
 	VAPIDSubject string
+
+	// ── v0.19.0 服务端内置 AI 机器人 ───────────────────────────
+	// 进程级总开关（kill switch）：false 时 bot.Service 完全不装配、不触发、零 AI 调用。
+	// 只影响「是否启用机器人子系统」，不影响真人消息链路与任何既有接口。
+	BotEnabled bool
+	// 进程级上限 / 缺省值：与 bot_profiles 的 per-bot 值取最小者（§11.2）。
+	// 出站 HTTP 超时钳制在 [1000, 120000] ms；上下文条数钳制在 [0, 50]。
+	// v2：BotMaxContextTurns 是「进程级硬上限」而非默认值。缺省 0 = 不额外钳制
+	//（沿用 DDL CHECK 0..50），仅 >0 时才对 per-bot 值再取最小者。
+	// 真正的 per-bot 默认值由 bot_profiles.context_turns DEFAULT 0 与
+	// bot.DefaultContextTurns 决定：0 = 默认不读历史（§2.6-D）。
+	BotDefaultTimeoutMS int
+	BotMaxContextTurns  int
+	BotMaxAnswerRunes   int
+	BotRatePerMin       int
+	BotRoomRatePerMin   int
+	// 出站 HTTP 客户端的进程级硬上限（毫秒），防止单 bot 把连接池拖死。
+	BotHTTPTimeoutCeilingMS int
+	// 有界队列容量（异步触发，N1：绝不阻塞真人发送）。
+	BotQueueSize int
 }
 
 // Load 从环境变量读取配置，缺省值适用于本机开发。
@@ -120,6 +140,28 @@ func Load() Config {
 		VAPIDPublicKey:  env("DANGEROUS_VAPID_PUBLIC_KEY", ""),
 		VAPIDPrivateKey: env("DANGEROUS_VAPID_PRIVATE_KEY", ""),
 		VAPIDSubject:    env("DANGEROUS_VAPID_SUBJECT", ""),
+
+		// v0.19.0 机器人：全部走 env/envBool/envInt，带 fallback + min/max 钳制。
+		BotEnabled:              envBool("DANGEROUS_BOT_ENABLED", true),
+		BotDefaultTimeoutMS:     envInt("DANGEROUS_BOT_DEFAULT_TIMEOUT_MS", 30000, 1000, 120000),
+		BotMaxContextTurns:      envInt("DANGEROUS_BOT_MAX_CONTEXT_TURNS", 0, 0, 50),
+		BotMaxAnswerRunes:       envInt("DANGEROUS_BOT_MAX_ANSWER_RUNES", 5000, 1, 50000),
+		BotRatePerMin:           envInt("DANGEROUS_BOT_RATE_PER_MIN", 10, 1, 600),
+		BotRoomRatePerMin:       envInt("DANGEROUS_BOT_ROOM_RATE_PER_MIN", 20, 1, 600),
+		BotHTTPTimeoutCeilingMS: envInt("DANGEROUS_BOT_HTTP_TIMEOUT_CEILING_MS", 120000, 1000, 600000),
+		BotQueueSize:            envInt("DANGEROUS_BOT_QUEUE_SIZE", 256, 1, 4096),
+	}
+}
+
+// envBool 读取布尔环境变量；非法/空值一律回退 fallback，绝不把 "是"/"on" 之类猜成 true。
+func envBool(key string, fallback bool) bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(key))) {
+	case "true", "1":
+		return true
+	case "false", "0":
+		return false
+	default:
+		return fallback
 	}
 }
 

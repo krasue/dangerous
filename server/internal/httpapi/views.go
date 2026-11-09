@@ -19,12 +19,14 @@ import (
 func viewPublicAccount(a store.PublicAccount) view.PublicUser {
 	return view.PublicUser{
 		ID: a.ID, Username: a.Username, Nickname: a.Nickname, AvatarObject: a.AvatarObject,
+		IsBot: a.AccountKind == "bot",
 	}
 }
 
 func publicUserFromAccount(a store.Account) view.PublicUser {
 	return view.PublicUser{
 		ID: a.ID, Username: a.Username, Nickname: a.Nickname, AvatarObject: a.AvatarObject,
+		IsBot: a.AccountKind == "bot",
 	}
 }
 

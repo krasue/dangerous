@@ -182,6 +182,12 @@ func (app *App) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, "bad_credentials", "用户名或密码错误")
 		return
 	}
+	// v0.19.0 / D1：机器人账号永不登录、无密码、不占登录态。
+	// 三处登录链早退之一；必须放在校验密码之前，杜绝任何以 bot 身份拿 token 的可能。
+	if a.AccountKind == "bot" {
+		writeError(w, http.StatusForbidden, "bot_no_login", "机器人账号不可登录")
+		return
+	}
 	ok, err := crypto.VerifyPassword(req.Password, a.PasswordHash)
 	if err != nil || !ok {
 		writeError(w, http.StatusUnauthorized, "bad_credentials", "用户名或密码错误")
@@ -248,6 +254,11 @@ type changePasswordRequest struct {
 
 // handleChangePassword 校验旧密码后更新，并清除首登改密标记。
 func (app *App) handleChangePassword(w http.ResponseWriter, r *http.Request, a store.Account) {
+	// v0.19.0 / D1：机器人账号没有登录主体，禁止改密（三处早退之一）。
+	if a.AccountKind == "bot" {
+		writeError(w, http.StatusForbidden, "bot_no_login", "机器人账号不可修改密码")
+		return
+	}
 	var req changePasswordRequest
 	if !decodeJSON(w, r, &req) {
 		return

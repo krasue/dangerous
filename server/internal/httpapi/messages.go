@@ -8,6 +8,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/qclaw/dangerous/internal/bot"
 	"github.com/qclaw/dangerous/internal/crypto"
 	"github.com/qclaw/dangerous/internal/push"
 	"github.com/qclaw/dangerous/internal/store"
@@ -279,6 +280,28 @@ func (app *App) handleSendMessage(w http.ResponseWriter, r *http.Request, a stor
 		})
 	}
 	writeJSON(w, http.StatusOK, mv)
+
+	// ── v0.19.0 唯一旁路（N1）─────────────────────────────────
+	// writeJSON 之后做「一行非阻塞旁路」投递机器人触发事件：
+	//   · 绝不持有 r.Context()（请求结束即取消），Enqueue 内部用独立 context.Background()；
+	//   · 有界队列 + 按 bot 单 worker，队列满静默丢弃，绝不阻塞真人发送响应；
+	//   · 不改上面任何分支 / 参数 / 返回值；机器人发消息走 sendAnswer，不经过本 handler。
+	// SenderKind 由账号种类硬带，Enqueue 入口按 "bot" 再硬过滤一次（R1，防死循环）。
+	if app.Bot != nil && req.Kind == "text" {
+		var peerIDVal, roomIDVal int64
+		if peerID != nil {
+			peerIDVal = *peerID
+		}
+		if roomID != nil {
+			roomIDVal = *roomID
+		}
+		app.Bot.Enqueue(bot.TriggerEvent{
+			SenderID: a.ID, SenderKind: a.AccountKind,
+			ConversationType: req.ConversationType, ConversationKey: conversationKey,
+			MessageID: messageID, Text: textToSeal,
+			PeerID: peerIDVal, RoomID: roomIDVal,
+		})
+	}
 }
 
 // recallWindow 是撤回的时间窗口。判定放在 SQL 里（RecallMessage），

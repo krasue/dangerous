@@ -2,6 +2,75 @@
 
 > 格式：每个发布版本一节，倒序。版本号真源在 `VERSION`；打 tag 前必须先更新本文件。
 
+## v0.19.0 — 2026-11-09
+
+**性质：服务端新增「内置 AI 机器人」角色——管理员在后台创建机器人账号，为其配置最多三个模型槽位（三协议族、可主备互切、失败自动降级），并在群里被 `@用户名` 时由服务端调用第三方 AI 生成回复；模型返回的 thinking / 推理过程在服务端剥离，用户只看到结论。服务端（Go + 迁移 + 14 个管理接口）与前端（4 个管理页 + 会话内 AI 标识）均有改动，本次未部署 Pi。**
+
+用户提出四条需求：「给机器人一个角色」「机器人资料与真人同构、可以给它设置 AI API」「支持三个模型、可以在后端主备切换」「前端要屏蔽模型返回的思考过程」。本版按这四条落地。
+
+### 需求 → 实现对应
+
+1. **机器人角色**：`accounts` 新增 `account_kind`（`human` / `bot`，默认 `human`）+ 部分索引；机器人是账号表里的真实行，能被搜到、能加好友、能进群、能收发消息，但**永不登录**（登录 / 改密 / 管理员重置密码三处硬拦）、不参与审批、无手机号（`phone_hash` 留 NULL 避开部分唯一索引）。
+2. **资料同构 + AI API 设置**：`bot_profiles`（启停、主槽指针、failover 开关、上下文条数、超时、双频限流、单条消息最多触发数、兜底策略）+ `bot_model_slots`（每槽独立的协议 / Base URL / 模型名 / API Key / 自定义请求头 / temperature / max_tokens / system_prompt / 流式开关 / 超时 / 上下文条数）。昵称、性别、头像与真人同构，另加恒定 AI 标识。
+3. **三模型主备互切**：手动互切（`POST /admin/bots/{id}/primary`）**只改 `bot_profiles.primary_slot` 指针**，三份槽位配置一个字段都不清空、前端零重填，写 `bot_primary_switch` 审计（from→to）；自动 failover 仅在 `timeout` / `network`（5xx）/ `rate_limit`（429）时触发，主槽 + 其余已配置且启用的槽按序尝试，**最多降级 2 次（3 次调用封顶）**，且**绝不回写持久化主槽**（用户手动设的主模型不会被一次故障悄悄改掉）。
+4. **屏蔽 thinking**：L2 白名单（OpenAI 兼容只取 `content` / `text`，Anthropic 只取 `text` 类型 content block，Gemini 只取非 `thought` 的 `parts`）+ L3 跨 chunk 标签状态机（`<think>` / `<thinking>` / `[THINKING]`，含跨 chunk 标签分段、UTF-8 多字节字符被切在 chunk 边界、`<` 悬空回填），畸形未闭合走 `ErrMalformedThinking`，**宁可一条不发也不发半成品**。system_prompt 末尾追加「直接给出结论，不要输出思考过程或推理步骤」。
+
+### 实现要点
+
+- 迁移 `0018_ai_bot.sql`（幂等，`IF NOT EXISTS` / `DROP CONSTRAINT IF EXISTS` + `ADD` / `ON CONFLICT DO NOTHING`，无 UPDATE 回填）：`accounts.account_kind` → `bot_profiles` → `bot_settings`（单行全局开关）→ `bot_model_slots` → `bot_call_logs`（`bot_id` 为 `SET NULL`，删机器人不丢调用留痕）。
+- `admin_audit_action_check` **整体重建为 36 值**：既有 24 值逐字保留 + 新增 12 个 `bot_*`（11 个实际写入 + `bot_test_connection` 预留）。测试连接刻意不写审计（避免噪声），但值留在白名单里。
+- A/B/C 三协议族：`openai_chat`（Chat Completions + Responses `output[]`）、`anthropic_messages`（`content` blocks + `text_delta`）、`gemini_generate`（`parts` + `thought` 标记）；SSE 解析走 `bufio.Scanner`（1 MiB 行上限，与 WS 帧上限一致），忽略 `event:` / `id:` / `retry:` 与注释行。
+- 三件套透传：自定义 Base URL（给了完整端点就原样用，否则拼接）、自定义模型名（自由文本）、自定义请求头 KV（覆盖默认鉴权头；禁改 `Host` / `Content-Length` / `Transfer-Encoding` / `Connection`）。
+- 单次触发**恰好写 1 条** `messages` 记录、1 次 WS 下发；回答落库走既有 `CreateMessage` + `crypto.MessageAAD` 命名空间，`hit_count = 0`。
+- 凭据纪律：API Key 与自定义头的值用 AES-256-GCM 加密，AAD 走新命名空间 `botcred:<botID>:<slot>:<field>`（跨机器人 / 槽位 / 字段解密必然失败）；接口只回显 `api_key_set` 与后四位掩码，提交留空 = 不修改；`api_key_version` / `headers_key_version` 支持 KEK 轮换。Key 明文零进 DB 明文列、日志、`admin_audit.detail`、错误详情、响应体。
+- `context_turns` 默认 **0**：默认不读历史、只带本次触发消息（`ListHistory` 与 `BuildMessageViews` 都不调用），管理员可配 1–50。这是产品隐私最小化选择，与密码学能力无关。
+- `direct_chat_enabled` 默认 `false`，P0 不承载 1:1 会话：即使管理员打开开关，`d:` 会话仍零调用（开关只作为后续能力的预留位）。
+- 全链路异步（N1）：REST 响应先 `writeJSON` 返回，机器人在 `Enqueue` 旁路入有界队列，worker 用独立 `context.Background()` + 独立超时，绝不复用请求 ctx、绝不阻塞真人发消息（`http.Server` 的 15s `WriteTimeout` 与 30s+ 的 AI 调用天然冲突）。
+- 防风暴：R1 服务端硬过滤（机器人发的消息不得触发任何机器人，防死循环根本，不只靠前端）、`@<用户名>` 精确匹配（不认昵称）、`max_triggers` 默认 1、每机器人并发上限 1、双键限流（机器人维度 + 机器人 × 会话维度）、失败静默或兜底话术（绝不无限重试）。
+- 用户名「@ 提及安全字符集」校验：含标点或空格的用户名能创建却永远 `@` 不到（会被提及正则截断，然后静默丢弃 —— 零调用、零日志、零报错），因此在创建与更新时直接拒绝，错误码 `invalid_username_charset`。
+- 管理后台：机器人列表页 / 编辑页（基础资料、三张模型卡片、运行策略、测试连接与开关、最近调用只读折叠区）/ 详情路由 / 我的 → 管理工具入口；会话内机器人消息带 AI 标识，会话顶部展示统一隐私话术。
+
+### 安全边界更正（重要，如实记录）
+
+代码核实：`server/internal/crypto/message.go:20` 的注释与 `httpapi/views.go` 中 `MsgCipher.Open` 的调用链证明，**本产品当前没有端到端加密**——消息为服务端加密存储、服务端可解密。因此本次新增的全部 UI 统一采用如下话术（逐字、全局一致，不做例外式表述）：
+
+> 本产品消息为服务端加密存储、非端到端加密；与机器人对话的内容将发送给第三方 AI 服务处理
+
+**存量的对外隐私文案本次未修改**（不在本版范围内，避免一次性扩大改动面），已列为后续独立事项。
+
+### 验收
+
+- `go build -mod=vendor ./...`、`go vet -mod=vendor ./...` 无输出；`go test -mod=vendor ./... -count=1` 13 个测试包全绿，**464 条断言 0 失败**。
+- `npm run typecheck` 干净；`npm run build` 通过（136 modules transformed）。
+- QA 的 30 个独立验收用例（`server/internal/bot/qa_v019_test.go` 21 个 + `server/internal/httpapi/bot_qa_test.go` 9 个）全绿，且**第三方独立编写、未随修复改动**。
+- 两轮 QA：第 1 轮 FAIL（抓到删除机器人外键 23503 恒失败且伪装 404、`elapsed_ms` 恒 0、标点用户名能建不能 @ 三个真实缺陷）→ 修复 → 第 2 轮 PASS。
+- 白名单核对：36 值 / 去重 36 / `bot_*` 12 个，逐字比对通过；回滚脚本可还原为 24 值。
+- 凭据检查：响应体 / 审计 detail / 日志中无 Key 明文，只有掩码后四位与 `value_set` 布尔。
+
+### 已知边界（低危，不阻塞发布）
+
+- **B1** `bot_delete` 审计写在删除之前（删除后账号行已不存在，无法再指向它），因此删除失败时也会留下一条「删除机器人」记录；建议下一版改为删除成功后写。
+- **B2** U+200B / U+200D / U+FEFF 等零宽字符可通过用户名校验且能 `@` 往返，但视觉上不可见；建议下一版加入拒绝集。
+- **B3** 硬删机器人后，其历史消息 `sender_id` 置 NULL（既有「硬删后墓碑展示」语义），界面显示「已注销用户」且 AI 标识消失；`content_cipher` 与 `key_version` 原样保留，不影响可解密性。
+- **B4** `elapsed_ms` 的实际口径是「到回答落库完成」，代码注释写的是「到调用日志落库完成」，两者有毫秒级差异；统计趋势不受影响。
+- **B5** `REFERENCES accounts` 的 `CASCADE` 引用实际为 **20 处**（早期报告中按表归并写成 18 处，属计数口径错误，非代码问题）。
+- **B6** `handleAdminCreateBot` 中 store 层兜底分支的错误码为 `internal`，与其余接口的 `internal_error` 不一致（该分支正常不可达，handler 已先拦截）。
+
+### 基线说明（如实记录）
+
+发布前 `VERSION` 文件停在 `v0.18.1`，而 git tag 已到 `v0.18.4`；`v0.18.2`–`v0.18.4` 只有 tag、没有 CHANGELOG 节（那三次是 Skill 侧热修，未走发布流程）。本次把 `VERSION` 一并对齐到 `v0.19.0`，发布基线 tag 取 **`v0.18.4`（commit `c845e77`）**。
+
+### 回滚
+
+- 代码：按 `ROLLBACK.md` 路径 B，把软链切回 `releases/PREVIOUS` 指向的快照并重启，旧快照不删除。
+- 数据层：`deploy/sql/0018_ai_bot_rollback.sql`（逆序 DROP `bot_call_logs` → `bot_model_slots` → `bot_profiles` → `bot_settings` → 索引 → `accounts.account_kind` → 审计白名单回 24 值）。**注意**：回滚 SQL 会丢弃机器人配置与调用日志；已有机器人发出的历史消息不受影响。
+
+### 部署提示
+
+本版含前端改动：部署时需在快照内 `cd web && npm ci && npm run build` 生成 `dist`（快照与 Git 均不含 `dist`）；后端 `cd server && go build -mod=vendor`。服务启动时自动执行迁移 `0018`。**本次未部署 Pi**，是否部署需用户另行确认。
+
+---
+
 ## v0.18.1 — 2026-11-08
 
 **性质：dangerous-im Skill 的「一步式账号申请」与「多空间独立身份」。服务端、前端 dist、安卓客户端仍为零改动，无需部署 Pi。**

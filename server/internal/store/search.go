@@ -110,7 +110,7 @@ func (s *Store) SearchInviteCandidates(ctx context.Context, q string, viewerID i
 	// 空查询只列好友：邀请的第一选择永远是熟人，不必先打字。
 	if q == "" {
 		rows, err := s.pool.Query(ctx, `
-			SELECT a.id, a.username, a.nickname, a.avatar_object, TRUE AS is_friend, fr.alias
+			SELECT a.id, a.username, a.nickname, a.avatar_object, a.account_kind, TRUE AS is_friend, fr.alias
 			  FROM friendships fr
 			  JOIN accounts a ON a.id = fr.friend_id
 			 WHERE fr.owner_id = $1 AND fr.status = 'active'
@@ -132,7 +132,7 @@ func (s *Store) SearchInviteCandidates(ctx context.Context, q string, viewerID i
 		userLike = "%" + escapeLike(normUser) + "%"
 	}
 	rows, err := s.pool.Query(ctx, `
-		SELECT a.id, a.username, a.nickname, a.avatar_object,
+		SELECT a.id, a.username, a.nickname, a.avatar_object, a.account_kind,
 		       (fr.owner_id IS NOT NULL) AS is_friend,
 		       COALESCE(fr.alias, '') AS alias
 		  FROM accounts a

@@ -15,7 +15,7 @@ import { roleLabel } from '../../types';
 import { useSubNav } from '../SubPage';
 import SubPage from '../SubPage';
 import { Avatar } from '../../components/Avatar';
-import { IconUsers, IconMute, IconTerms, IconLog, IconShield } from '../../components/UiIcons';
+import { IconUsers, IconMute, IconTerms, IconLog, IconShield, IconChat } from '../../components/UiIcons';
 import { fmtDateTime } from '../../format';
 
 export default function AdminToolsPage({ onBack }: { onBack: () => void }) {
@@ -145,6 +145,14 @@ export default function AdminToolsPage({ onBack }: { onBack: () => void }) {
             <button type="button" className="ui-row ui-row--tap" onClick={() => nav.push('admin_audit')}>
               <span className="ui-ico" data-tone="gray"><IconLog /></span>
               <span className="ui-main"><span className="ui-title">操作日志</span></span>
+              <span className="ui-arrow">›</span>
+            </button>
+            <button type="button" className="ui-row ui-row--tap" onClick={() => nav.push('admin_bots')}>
+              <span className="ui-ico" data-tone="blue"><IconChat /></span>
+              <span className="ui-main">
+                <span className="ui-title">机器人</span>
+                <span className="ui-sub">AI 机器人 · 模型配置与启停</span>
+              </span>
               <span className="ui-arrow">›</span>
             </button>
           </>

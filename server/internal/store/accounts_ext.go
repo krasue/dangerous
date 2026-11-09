@@ -8,7 +8,19 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
+
+// DB 暴露底层连接池，供同进程内受信任的子包（v0.19.0 的 bot）复用同一连接池，
+// 避免为新功能再开一套连接 / 事务边界。无数据库模式下返回 nil，调用方须判空降级。
+//
+// 🔴 只供服务端内部装配使用，绝不向 HTTP 层或任何响应体暴露。
+func (s *Store) DB() *pgxpool.Pool {
+	if s == nil || s.pool == nil {
+		return nil
+	}
+	return s.pool
+}
 
 // PublicAccount 是只读的公开账号字段（白名单：id / username / nickname / avatar_object）。
 // 任何对外视图都必须由它构造，杜绝把 phone_* / password_hash / role / status 带出去。
@@ -17,9 +29,12 @@ type PublicAccount struct {
 	Username     string
 	Nickname     string
 	AvatarObject *string
+	// AccountKind 是 v0.19.0 账号种类（human / bot）；只用于视图层判定 is_bot，
+	// 不属于「公开敏感字段」，绝不带出 password_hash / phone_* / role / status。
+	AccountKind string
 }
 
-const publicAccountColumns = `id, username, nickname, avatar_object`
+const publicAccountColumns = `id, username, nickname, avatar_object, account_kind`
 
 func publicAccountColumnsAliased(alias string) string {
 	fields := strings.Fields(publicAccountColumns)
@@ -31,7 +46,7 @@ func publicAccountColumnsAliased(alias string) string {
 }
 
 func scanPublicAccount(p *PublicAccount) []any {
-	return []any{&p.ID, &p.Username, &p.Nickname, &p.AvatarObject}
+	return []any{&p.ID, &p.Username, &p.Nickname, &p.AvatarObject, &p.AccountKind}
 }
 
 // appendScan 把额外扫描目标追加到基础列清单之后（Go 不支持 f()..., x 混写）。

@@ -87,14 +87,15 @@ func TestQAAccountColumnsMatchScanAccount(t *testing.T) {
 		t.Fatalf("列数 = %d，scanAccount 目标数 = %d，不对齐", len(cols), len(dst))
 	}
 	// v0.8.0 / 0004 A 段新增 4 列（deleted_at + 三个 searchable_*），
-	// v0.9.3 / 0009 新增 1 列 apply_note：17 → 21 → 22（D9）。
-	if len(cols) != 22 {
-		t.Fatalf("列数 = %d，期望 22（v0.7.0 的 17 列 + 0004 新增 4 列 + 0009 新增 1 列）", len(cols))
+	// v0.9.3 / 0009 新增 1 列 apply_note，v0.19.0 / 0018 新增 1 列 account_kind：
+	// 17 → 21 → 22 → 23（D9 / D1）。
+	if len(cols) != 23 {
+		t.Fatalf("列数 = %d，期望 23（17 + 0004 的 4 列 + 0009 的 apply_note + 0018 的 account_kind）", len(cols))
 	}
 	must := []string{"id", "username", "nickname", "gender", "avatar_object",
 		"account_status", "role", "approved_at", "last_seen_at", "updated_at",
 		"deleted_at", "searchable_by_username", "searchable_by_nickname", "searchable_by_phone",
-		"apply_note"}
+		"apply_note", "account_kind"}
 	for _, c := range must {
 		found := false
 		for _, x := range cols {

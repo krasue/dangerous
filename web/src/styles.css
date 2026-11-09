@@ -2064,3 +2064,129 @@ textarea.ui-input { height: auto; min-height: 84px; padding: 11px 12px; line-hei
   background: var(--panel-2); border-radius: 10px;
   font-size: 13px; line-height: 1.6; color: var(--text-2); text-align: left;
 }
+
+/* ── v0.19.0 服务端内置 AI 机器人 ─────────────────────────────
+   沿用 .ui-* 面板与既有色板；宽屏限宽由 .sub-inner / .content-inner
+   的 max-width:720 保证，这里不改全局布局。
+   CSS 兼容：不使用 inset 简写（需四边双写）；不引入新色板变量。 */
+
+/* 恒定「AI」标识（消息气泡 / 列表页），不可关闭。 */
+.bot-ai-chip {
+  display: inline-flex; align-items: center; justify-content: center;
+  height: 18px; line-height: 18px; padding: 0 6px; margin-left: 6px;
+  border-radius: 4px;
+  font-size: 10px; font-weight: 600; letter-spacing: 0.04em;
+  color: #fff; background: var(--icon-blue, #3b8eea);
+  vertical-align: middle; white-space: nowrap;
+}
+.msg-sender .bot-ai-chip { margin-left: 6px; }
+
+/* 机器人槽位卡片 */
+.bot-slot-card { margin-bottom: 10px; }
+.bot-slot-card + .bot-slot-card { margin-top: 0; }
+.bot-slot-head {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  padding: 12px 14px; border-bottom: 1px solid var(--ui-card-line);
+}
+.bot-slot-head .ui-title { font-size: 15px; font-weight: 600; }
+.bot-slot-primary-tag {
+  margin-left: auto; font-size: 12px; color: var(--text-3);
+}
+.bot-slot-seg { flex-wrap: wrap; }
+.bot-slot-seg .ui-seg-item {
+  min-width: 0; padding: 0 10px; font-size: 12px;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.bot-key-mask {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  margin-bottom: 6px;
+}
+.bot-key-mask .ui-val {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  letter-spacing: 1px;
+}
+.bot-key-clear { margin-top: 8px; }
+.bot-header-row {
+  display: flex; gap: 6px; align-items: center; margin-bottom: 6px;
+  flex-wrap: wrap;
+}
+.bot-header-row .ui-input { flex: 1 1 140px; min-width: 0; }
+.bot-header-row .ui-btn { flex: 0 0 auto; }
+.bot-slot-num-row {
+  display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0 10px;
+}
+.bot-slot-switches {
+  display: flex; flex-direction: column; gap: 8px;
+  margin-top: 4px;
+}
+.bot-check {
+  display: flex; align-items: center; gap: 8px;
+  font-size: 13px; line-height: 1.5; color: var(--text-2);
+}
+.bot-check input[type="checkbox"] { flex: 0 0 auto; }
+.bot-slot-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 12px; }
+.bot-test-result {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  margin-top: 10px; padding: 8px 10px; border-radius: 8px;
+  font-size: 12px; color: var(--text-2);
+  background: var(--panel-2);
+}
+.bot-test-msg { flex: 1 1 100%; }
+
+/* 第三方 AI 内容提示（D8 全局性话术，不暗示其他会话是 E2EE）。 */
+.bot-warn {
+  margin-top: 12px; padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--panel-2);
+  font-size: 12px; line-height: 1.6; color: var(--text-2);
+  word-break: break-word;
+}
+.bot-warn--chat {
+  margin: 0; border-radius: 0;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--ui-card-line);
+  font-size: 12px; text-align: left;
+}
+.bot-identity { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.bot-list-row { padding: 14px; }
+.bot-list-row + .bot-list-row { border-top: 1px solid var(--ui-card-line); }
+.bot-list-head { display: flex; align-items: center; gap: 10px; }
+.bot-list-meta {
+  display: flex; flex-wrap: wrap; gap: 12px;
+  margin-top: 8px; font-size: 12px; color: var(--text-3);
+}
+.bot-list-actions { margin-top: 10px; }
+.bot-list-actions .ui-btn { flex: 0 1 auto; }
+.bot-edit-actions { flex-wrap: wrap; }
+.bot-edit-actions .ui-btn { flex: 1 1 auto; }
+.bot-direct-toggle { margin-top: 12px; }
+
+/* 最近调用（只读、可折叠）：零正文 / 零 thinking / 零凭据。 */
+.bot-calls-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  width: 100%; padding: 0 0 10px;
+  background: none; border: 0; color: inherit;
+  font-size: 14px; text-align: left; cursor: pointer;
+}
+.bot-calls-list { overflow-x: auto; border-top: 1px solid var(--ui-card-line); }
+.bot-calls-row {
+  display: grid;
+  grid-template-columns: 1.5fr 1fr 0.9fr 1fr 0.8fr 0.6fr;
+  gap: 8px; padding: 8px 0; min-width: 460px;
+  font-size: 12px; color: var(--text-2);
+  border-bottom: 1px solid var(--ui-card-line);
+}
+.bot-calls-row > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bot-calls-row--head { font-size: 11px; color: var(--text-3); }
+.bot-calls-msg { padding: 10px 0 0; }
+/* 用户名 @ 提及字符集即时校验提示。 */
+.bot-hint-error { color: var(--red); }
+
+/* 老手机单列：数值两列合并为单列，KV 请求头上下排列。 */
+@media (max-width: 480px) {
+  .bot-slot-num-row { grid-template-columns: minmax(0, 1fr); }
+  .bot-header-row { flex-direction: column; align-items: stretch; }
+  .bot-header-row .ui-input { flex: 1 1 auto; width: 100%; }
+  .bot-header-row .ui-btn { align-self: flex-start; }
+}

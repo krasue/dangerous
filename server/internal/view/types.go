@@ -10,6 +10,9 @@ type PublicUser struct {
 	Username     string  `json:"username"`
 	Nickname     string  `json:"nickname"`
 	AvatarObject *string `json:"avatar_object"`
+	// IsBot 为 true 表示该 sender 是 v0.19.0 服务端内置机器人；前端恒定展示「AI」标识。
+	// omitempty 保证存量真人账号的下发 JSON 逐字不变（向后兼容旧前端）。
+	IsBot bool `json:"is_bot,omitempty"`
 }
 
 // SearchUser 仅用于 POST /users/search 结果：PublicUser + relationship + can_apply。

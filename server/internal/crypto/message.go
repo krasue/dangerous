@@ -170,3 +170,13 @@ func MomentAAD(momentID string) []byte {
 func MomentCommentAAD(commentID string) []byte {
 	return []byte("comment:" + commentID)
 }
+
+// BotCredentialAAD 生成机器人凭据密文的上下文绑定串：
+// botcred:<bot_id>:<slot>:<field>（v0.19.0 / D9）。
+//
+// 与 MessageAAD / MomentAAD 用同一套 MessageCipher 与 KEK，只是 AAD 命名空间不同：
+// 机器人 API Key / 自定义请求头的密文无法搬到消息、朋友圈，也无法跨机器人 / 跨槽位 /
+// 跨字段互换（GCM 认证会失败）。field 取 "api_key" / "headers"。
+func BotCredentialAAD(botID int64, slot int, field string) []byte {
+	return []byte(fmt.Sprintf("botcred:%d:%d:%s", botID, slot, field))
+}

@@ -52,13 +52,18 @@ type Account struct {
 	// ApplyNote 是注册时的申请留言（v0.9.3）：只在管理端审批列表展示，
 	// 绝不进入 accountView 等公开视图。
 	ApplyNote string
+
+	// AccountKind 是 v0.19.0 的账号种类枚举（human / bot）。
+	// bot 账号永不登录、不进注册审批状态机；登录 / 改密 / 重置密码三处按它早退。
+	// 默认 'human' 保证全部存量账号零影响。
+	AccountKind string
 }
 
 const accountColumns = `id, username, username_norm, password_hash, phone_cipher, phone_hash,
 	nickname, gender, avatar_object, account_status, role, must_change_password,
 	approved_at, approved_by, last_seen_at, created_at, updated_at,
 	deleted_at, searchable_by_username, searchable_by_nickname, searchable_by_phone,
-	apply_note`
+	apply_note, account_kind`
 
 // IsAdmin 判断是否管理员（拥有全部权限）。
 func (a Account) IsAdmin() bool { return a.Role == "admin" }
@@ -101,6 +106,9 @@ type CreateAccountParams struct {
 	MustChangePassword bool
 	// ApplyNote 是注册申请留言（v0.9.3），可为空。
 	ApplyNote string
+	// AccountKind 是账号种类（human / bot）。空串在 CreateAccount 内按 'human' 兜底，
+	// 保证全部既有调用方（注册 / seedAdmin）零改动；只有创建机器人时显式传 'bot'。
+	AccountKind string
 }
 
 // CreateAccount 插入账号；用户名/手机号冲突转成业务错误，其余唯一冲突原样返回。
@@ -109,15 +117,20 @@ func (s *Store) CreateAccount(ctx context.Context, p CreateAccountParams) (Accou
 	if role == "" {
 		role = "user"
 	}
+	// account_kind 只允许 human / bot；空串按 human 兜底，存量调用方零改动（0018 CHECK）。
+	kind := p.AccountKind
+	if kind != "bot" {
+		kind = "human"
+	}
 	var a Account
 	err := s.pool.QueryRow(ctx, `
 		INSERT INTO accounts
 			(username, username_norm, password_hash, phone_cipher, phone_hash,
-			 nickname, gender, account_status, role, must_change_password, apply_note)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+			 nickname, gender, account_status, role, must_change_password, apply_note, account_kind)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
 		RETURNING `+accountColumns,
 		p.Username, p.UsernameNorm, p.PasswordHash, p.PhoneCipher, p.PhoneHash,
-		p.Nickname, p.Gender, p.Status, role, p.MustChangePassword, p.ApplyNote,
+		p.Nickname, p.Gender, p.Status, role, p.MustChangePassword, p.ApplyNote, kind,
 	).Scan(scanAccount(&a)...)
 	if err != nil {
 		return Account{}, mapUniqueErr(err)
@@ -399,6 +412,6 @@ func scanAccount(a *Account) []any {
 		&a.Nickname, &a.Gender, &a.AvatarObject, &a.Status, &a.Role, &a.MustChangePassword,
 		&a.ApprovedAt, &a.ApprovedBy, &a.LastSeenAt, &a.CreatedAt, &a.UpdatedAt,
 		&a.DeletedAt, &a.SearchableByUsername, &a.SearchableByNickname, &a.SearchableByPhone,
-		&a.ApplyNote,
+		&a.ApplyNote, &a.AccountKind,
 	}
 }

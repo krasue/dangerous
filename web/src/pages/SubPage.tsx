@@ -27,7 +27,10 @@ export type SubPageKey =
   | 'admin_user_delete'
   | 'admin_mute'
   | 'admin_terms'
-  | 'admin_audit';
+  | 'admin_audit'
+  // v0.19.0：服务端内置 AI 机器人
+  | 'admin_bots'
+  | 'admin_bot_edit';
 
 export interface SubPageStackItem {
   key: SubPageKey;

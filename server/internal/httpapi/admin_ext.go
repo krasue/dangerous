@@ -158,6 +158,12 @@ func (app *App) handleAdminResetPassword(w http.ResponseWriter, r *http.Request,
 		writeError(w, http.StatusNotFound, "not_found", "用户不存在")
 		return
 	}
+	// v0.19.0 / D1：机器人账号不可被管理员重置密码（三处早退之一）。
+	// 重置密码会生成临时口令并写 sessions，等于给无登录主体的 bot 开后门。
+	if target.AccountKind == "bot" {
+		writeError(w, http.StatusForbidden, "bot_no_login", "机器人账号不可重置密码")
+		return
+	}
 	if target.DeletedAt != nil {
 		writeError(w, http.StatusConflict, "user_deleted", "该账号已被封禁，请先恢复再重置密码")
 		return

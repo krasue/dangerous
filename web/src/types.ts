@@ -97,6 +97,8 @@ export interface PublicUser {
   username: string;
   nickname: string;
   avatar_object: string | null;
+  /** v0.19.0：机器人 sender 的恒定 AI 标识；可选以兼容旧后端。 */
+  is_bot?: boolean;
 }
 
 /** POST /users/search 结果：PublicUser + 关系 + 是否可申请。 */

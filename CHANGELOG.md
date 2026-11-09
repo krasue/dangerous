@@ -2,6 +2,98 @@
 
 > 格式：每个发布版本一节，倒序。版本号真源在 `VERSION`；打 tag 前必须先更新本文件。
 
+## v0.25.0 — 2026-11-10
+
+**性质：P3 节点选点与跨节点会话交接。服务端 + 前端都有改动，需要部署 Pi 并重新构建 dist。**
+**新迁移 `0027`。**
+
+目标（用户原话）：「客户端加载文件后就能根据服务器的繁忙程度来自动选择登录哪个服务器」；
+「如果一个服务器掉线，用户可以自动连接到其他服务器」。
+
+### 一、先补上一个 P0 就该有的头：CORS
+
+`/federation/manifest` 与 `/federation/status` 从 P0 起就是匿名只读的，但**没有 CORS 头**。
+浏览器在 A 的页面上要探测 B，同源策略会直接拦掉 —— 现象是「客户端永远只看得见自己这一个节点」，
+而且没有任何报错，只有控制台一行被折叠的跨源提示。
+
+现在两条接口都返回 `Access-Control-Allow-Origin: *`，并额外给了
+`Access-Control-Expose-Headers: ETag, X-Fed-Version`（否则跨源读不到 ETag，
+清单的条件请求白做）。另加 `OPTIONS` 路由：正常路径不会触发预检，
+但一旦有人给这两条请求加自定义头，没有这条路就会变成 405 —— 而 405 在前端看起来
+和「节点挂了」一模一样。
+
+敢用 `*` 的理由写在 handler 注释里：响应体只有公钥、URL、节点名和聚合负载，
+且**不带 `Allow-Credentials`**，浏览器不会替调用方带任何 cookie。
+目录 / 好友 / 消息那几个接口一个字都不能沾这个头，它们必须签名。
+
+### 二、跨节点会话交接票（新）
+
+换节点 = 换 origin，localStorage 里的 token 带不过去（同源策略）。
+所以由原节点签一张一次性票据，目标节点用**清单里原节点的公钥**验 —— 不共享密钥、
+不建会话共享库，也就没有多一个被攻破的面。
+
+```
+ticket = "v1." + base64url(payload) + "." + base64url(ed25519_sig)
+payload = {v, jti, acc, from, to, realm, exp}
+canonical = "dangerous-switch-v1\n<jti>\n<acc>\n<from>\n<to>\n<realm>\n<exp>"
+```
+
+- `POST /api/v1/session/switch-ticket`（登录态，`{to_node}`）→ `{ticket, target, expires_in}`
+  - 拒：自己（400 `same_node`）、清单里没有（404）、已吊销（409）、无对外地址（409）、
+    **跨 realm（403 `cross_realm_switch_unsupported`，签也不签）**。
+- `POST /api/v1/session/switch`（匿名，`{ticket}`）→ 正常登录响应
+  - 验签用清单里 `from` 的公钥；**已吊销节点签的票一律不认**（它可能还在跑，也可能已经换人）。
+  - 依次判：验签 → `to == self`（409 `wrong_node`，带 `X-Fed-Node` 便于客户端自纠）→
+    realm 相同（403）→ 未过期（401）→ 账号副本存在且 active（404 `account_not_synced`）→
+    抢 jti（401 `ticket_used`）。
+  - **封禁传播才是权威**：票据只证明「我是 n0 上的 242 号」，能不能落地由本地副本状态决定。
+- `0027_switch_tickets.sql`：`switch_ticket_uses(jti PK, account_id, from_node, to_node, used_at)`。
+  一次性靠 `INSERT ... ON CONFLICT (jti) DO NOTHING` 的 `RowsAffected`，落库与建 session **同一事务**。
+  🔴 `from_node` / `to_node` 的 CHECK 写 `BETWEEN 0 AND 1023` —— n0 是合法节点号（第六次提醒）。
+- 票据 TTL **60 秒**，整串 URL-safe（不含 `+ / =`），前端只搬运不解析。
+  `acc` 用十进制字符串而不是整数：前端万一哪天 `JSON.parse` 了，int64 在 JS 里会掉精度，
+  而掉精度的表现是「验签失败」，排查会一路怀疑到签名实现上去。
+
+### 三、客户端：发现 → 探测 → 选点 → 切换
+
+前端 P0 就有 `federation.ts`（清单验签 + 打分，`FF_FEDERATION=false` 被 tree-shake 掉）。
+本版只**接线**，打分逻辑一行没改：
+
+- 新增 `web/src/nodes.ts`：`discover()`（清单 + localStorage 缓存）、`survey()`（并发探测 + rankNodes）、
+  `switchToNode()`、`redeemSwitch()`、`describe()`。
+- **缓存是必需不是优化**：用户此刻需要切节点，十有八九就是因为当前节点已经挂了，
+  而挂掉的节点给不出清单。没有缓存，「掉线自动切走」第一次就断在路上。
+- 登录页：网络里多于一台时出现「服务器」选择器（名称 / 在线数 / 负载 / 延迟 /
+  当前 / 推荐 / 离线）。**单节点部署整块不渲染**，界面与 v0.24 一致。
+  登录请求连不上且有多台时，自动展开选择器并给出提示。
+- 启动时处理 `?switch=<ticket>`：兑换 → 存 token → `history.replaceState` 抹掉参数。
+  票据取出即抹，因为它会进 nginx access log、浏览器历史、用户截图。
+- 登录后挂 `NodeGuard`：连续 **3 次**请求都连不上（单次抖动不算）才动，
+  找一台探测通的其他节点跳过去。
+
+### 四、为什么「掉线切换」不做到无缝（明确的技术取舍）
+
+票据必须由**当前节点**签发，而掉线时当前节点正是那台挂掉的机器 —— 请求发不出去，
+票就签不出来。所以：
+
+- **主动切换**（服务器还活着，比如要排空维护）：走票据，用户无感；
+- **掉线切换**：跳到可达节点 + 重新登录，登录页会解释「原来的服务器连不上了」。
+
+真要做无缝，只能提前签发长有效期票据，那等于在客户端多存一份会话凭证，
+和「token 只存服务端 SHA-256、会话可随时吊销」的设计直接冲突，不做。
+
+### 五、验收
+
+`deploy/qa-v025.py`：清单/状态的匿名可读与 CORS、预检、签票（含四种拒绝）、
+兑换、重放、篡改、走错节点、反方向、原会话不受影响、已吊销节点签的票被拒。
+
+### 六、后端 6 条新单测（无库可跑）
+
+`federation/ticket_test.go`：往返、逐字段篡改（**这条专门盯「加了字段却忘了写进
+Canonical()」**）、畸形串、未知字段、`n0` 合法、有效期边界与时钟宽容。
+`store/switch_test.go`：一次性只能靠 `ON CONFLICT`（不许退化成先查后插，那是 TOCTOU）、
+占位符连续、迁移 CHECK 含 0、入参校验在 pool 判空之前。
+
 ## v0.24.4 — 2026-11-10
 
 **性质：修 bug（路径 id 只认 32 位，跨节点实体全被拒）+ 静态守卫。服务端改动，需部署 Pi。无迁移。**

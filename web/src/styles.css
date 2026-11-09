@@ -2495,3 +2495,103 @@ textarea.ui-input { height: auto; min-height: 84px; padding: 11px 12px; line-hei
   margin: 1px 0 0;
   accent-color: var(--green);
 }
+
+/* ── 登录页节点选择（v0.25.0 / P3）────────────────────────
+   只在「网络里不止一台服务器」时出现（单节点部署整块不渲染）。
+   颜色全部走已有令牌，浅/深两套主题自动跟随。 */
+.nodepick {
+  margin: 2px 0 10px;
+  border-radius: var(--radius);
+  background: var(--panel-2);
+  overflow: hidden;
+}
+.nodepick-current {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 44px;
+  padding: 0 12px;
+  background: none;
+  border: 0;
+  font: inherit;
+  color: var(--text);
+  cursor: pointer;
+  text-align: left;
+}
+.nodepick-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--text-3);
+  flex: 0 0 auto;
+}
+.nodepick-dot[data-ok='true'] { background: var(--green); }
+.nodepick-name { font-size: 14px; flex: 0 0 auto; }
+.nodepick-meta {
+  font-size: 12px;
+  color: var(--text-2);
+  margin-left: auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.nodepick-caret { font-size: 12px; color: var(--text-3); flex: 0 0 auto; }
+.nodepick-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  border-top: 1px solid var(--line);
+}
+.nodepick-list li + li { border-top: 1px solid var(--line); }
+.nodepick-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 48px;
+  padding: 6px 12px;
+  background: none;
+  border: 0;
+  font: inherit;
+  color: var(--text);
+  cursor: pointer;
+  text-align: left;
+}
+.nodepick-item[aria-current='true'] { color: var(--text-2); }
+.nodepick-tag {
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 9px;
+  background: var(--line);
+  color: var(--text-2);
+  flex: 0 0 auto;
+}
+.nodepick-tag[data-tone='rec'] { background: rgba(7, 193, 96, 0.14); color: var(--green); }
+.nodepick-tag[data-tone='off'] { background: rgba(250, 81, 81, 0.14); color: var(--red); }
+.nodepick-note {
+  margin: 0;
+  padding: 0 12px 10px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-3);
+}
+
+/* ── 掉线守卫提示条（v0.25.0 / P3）────────────────────────
+   固定贴顶，不占布局高度：出现时不该把整个聊天界面往下推一截。 */
+.node-guard {
+  position: fixed;
+  left: 0;
+  right: 0;
+  top: 0;
+  z-index: 60;
+  padding: 8px 14px;
+  padding-top: calc(8px + var(--safe-top, 0px));
+  background: rgba(17, 17, 17, 0.9);
+  color: #ffffff;
+  font-size: 13px;
+  line-height: 1.4;
+  text-align: center;
+}
+.node-guard-text { display: inline-block; max-width: 100%; }

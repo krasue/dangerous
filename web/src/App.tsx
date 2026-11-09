@@ -5,6 +5,7 @@ import Register from './pages/Register';
 import Pending from './pages/Pending';
 import ChangePassword from './pages/ChangePassword';
 import MainLayout from './pages/MainLayout';
+import { NodeGuard } from './components/NodeGuard';
 
 function Loading() {
   return (
@@ -19,7 +20,14 @@ function RequireAuth() {
   if (loading) return <Loading />;
   if (!account) return <Navigate to="/login" replace />;
   if (mustChangePassword) return <Navigate to="/change-password" replace />;
-  return <Outlet />;
+  // NodeGuard 只在登录后挂载：登录页自己有一套「换一台试试」的入口，
+  // 两边逻辑不同（那边还没有会话，谈不上交接）。
+  return (
+    <>
+      <NodeGuard />
+      <Outlet />
+    </>
+  );
 }
 
 export default function App() {

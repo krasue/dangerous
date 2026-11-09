@@ -111,6 +111,9 @@ func NewRouter(app *App) http.Handler {
 	// 它们只暴露公钥 / URL / 聚合负载，不含任何账号与会话信息。
 	mux.HandleFunc("GET /api/v1/federation/manifest", app.handleFederationManifest)
 	mux.HandleFunc("GET /api/v1/federation/status", app.handleFederationStatus)
+	// 选点探测的预检（跨源 GET 本不该预检，但自定义头一出现就会，见 handler 注释）。
+	mux.HandleFunc("OPTIONS /api/v1/federation/manifest", app.handleFederationPreflight)
+	mux.HandleFunc("OPTIONS /api/v1/federation/status", app.handleFederationPreflight)
 
 	// v0.23.0：节点间目录同步。🔴 **必须签名**：响应体里含全部账号的密码哈希。
 	// 匿名化它等于把整站的离线爆破素材放到公网上。
@@ -130,6 +133,12 @@ func NewRouter(app *App) http.Handler {
 	// 没有它，两个节点上的人永远加不上好友 —— 而"加不上好友"会让整套
 	// 消息互通变成没用的东西（消息通道只在好友之间才开）。
 	mux.HandleFunc("POST /api/v1/federation/friend-event", app.handleFederationFriendEvent)
+
+	// v0.25.0：跨节点会话交接。签发要登录态（我得知道你是谁），
+	// 兑换必须匿名（兑换发生在**另一个 origin**，那里没有本节点的 token）。
+	// 🔴 兑换的安全性全部来自票上的节点签名 + jti 一次性，不来自「谁知道票」。
+	mux.HandleFunc("POST /api/v1/session/switch-ticket", app.withAccount(app.handleIssueSwitchTicket))
+	mux.HandleFunc("POST /api/v1/session/switch", app.handleRedeemSwitchTicket)
 
 	// 认证。
 	mux.HandleFunc("POST /api/v1/register", app.handleRegister)

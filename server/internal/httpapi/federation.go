@@ -44,6 +44,7 @@ func (app *App) handleFederationManifest(w http.ResponseWriter, r *http.Request)
 			"联邦清单暂不可用（节点密钥未加载）")
 		return
 	}
+	setFedCORS(w)
 	etag := `"` + strconv.FormatInt(m.Rev, 10) + `"`
 	w.Header().Set("ETag", etag)
 	// no-cache：可以缓存但每次必须回源校验。清单变了客户端要立刻知道，
@@ -160,6 +161,7 @@ func (app *App) handleFederationStatus(w http.ResponseWriter, r *http.Request) {
 	out["load1"] = readLoad1()
 	out["mem_used_ratio"] = readMemUsedRatio()
 
+	setFedCORS(w)
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Fed-Version", federationProtocolVersion)
 	writeJSON(w, http.StatusOK, out)
@@ -391,4 +393,32 @@ func (app *App) handleFederationDirectory(w http.ResponseWriter, r *http.Request
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, out)
+}
+
+// setFedCORS 允许**任何源**读取这两个匿名只读接口。
+//
+// 🔴 没有它，P3 的选点根本不成立：客户端在 A 的页面上要探测 B、C，
+// 浏览器的同源策略会直接拦掉 fetch，现象是「永远只看得见自己这一个节点」。
+//
+// 为什么敢用 `*`：响应体只有公钥、URL、节点名和聚合负载，本来就要给
+// 每个陌生人看；而且**不带 Access-Control-Allow-Credentials**，
+// 浏览器不会替调用方带上任何 cookie 或 Basic 凭据，`*` 在这里不等于「开大门」。
+// 目录 / 好友 / 消息那几个接口必须签名，它们一个字都不能沾这个头。
+func setFedCORS(w http.ResponseWriter) {
+	w.Header().Set("Access-Control-Allow-Origin", "*")
+	w.Header().Set("Access-Control-Allow-Methods", "GET, OPTIONS")
+	w.Header().Set("Access-Control-Allow-Headers", "Accept, Content-Type, If-None-Match")
+	w.Header().Set("Access-Control-Max-Age", "600")
+	// ETag 要能被跨源读到，否则前端拿不到 If-None-Match 的条件请求能力。
+	w.Header().Set("Access-Control-Expose-Headers", "ETag, X-Fed-Version")
+}
+
+// handleFederationPreflight 处理选点探测的预检请求。
+//
+// 正常路径上不该走到这里：fetch 这两条接口只带 Accept（属于 safelisted），
+// 不会触发预检。但只要哪天有人加了自定义头（比如带 If-None-Match 的显式写法），
+// 没有这条路就会变成 405，而 405 在前端看起来和「节点挂了」一模一样。
+func (app *App) handleFederationPreflight(w http.ResponseWriter, r *http.Request) {
+	setFedCORS(w)
+	w.WriteHeader(http.StatusNoContent)
 }

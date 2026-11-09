@@ -10,9 +10,18 @@ interface ApiErrorBody {
 
 export class ApiError extends Error {
   code: string;
-  constructor(code: string, message: string) {
+  /**
+   * 网络层失败（连不上 / 网关错误），而不是业务拒绝。
+   *
+   * 单独一个字段而不是多写一个 code，是因为上层对这两种的处置完全不同：
+   * 业务拒绝要展示给用户，网络失败则要考虑「换一台服务器」（P3）。
+   * 混在 code 里会让每个调用点都得记一遍「哪几个 code 算连不上」。
+   */
+  unreachable: boolean;
+  constructor(code: string, message: string, unreachable = false) {
     super(message);
     this.code = code;
+    this.unreachable = unreachable;
   }
 }
 
@@ -34,16 +43,54 @@ export function setToken(t: string | null): void {
   nativeSetToken(t);
 }
 
+// ── 节点不可达的连续计数（v0.25.0 / P3）────────────────────
+//
+// 单次失败不能当作「服务器挂了」：手机切网、进电梯、cpolar 抖动都会失败一次。
+// 连续 3 次 + 每次都真的没连上，才值得把用户送到另一台服务器。
+//
+// 阈值放在这里而不是各调用点，是因为「连续」这个状态只有请求层看得见；
+// 放到 UI 层就变成了每个组件各自数数，最后没人说得清到底几次算挂。
+const UNREACHABLE_THRESHOLD = 3;
+let unreachableStreak = 0;
+let unreachableHandler: (() => void) | null = null;
+
+/** 注册「连续不可达」回调（由 NodeGuard 挂载）。传 null 注销。 */
+export function onNodeUnreachable(cb: (() => void) | null): void {
+  unreachableHandler = cb;
+  unreachableStreak = 0;
+}
+
+function noteUnreachable(): void {
+  unreachableStreak += 1;
+  if (unreachableStreak < UNREACHABLE_THRESHOLD) {
+    return;
+  }
+  // 先清零再回调：回调里多半会跳页，不清零会在跳转前再触发两次。
+  unreachableStreak = 0;
+  if (unreachableHandler) {
+    const h = unreachableHandler;
+    h();
+  }
+}
+
 export async function api<T>(path: string, opts: RequestInit = {}): Promise<T> {
   const t = getToken();
-  const res = await fetch('/api/v1' + path, {
-    ...opts,
-    headers: {
-      'Content-Type': 'application/json',
-      ...(t ? { Authorization: `Bearer ${t}` } : {}),
-      ...(opts.headers || {}),
-    },
-  });
+  let res: Response;
+  try {
+    res = await fetch('/api/v1' + path, {
+      ...opts,
+      headers: {
+        'Content-Type': 'application/json',
+        ...(t ? { Authorization: `Bearer ${t}` } : {}),
+        ...(opts.headers || {}),
+      },
+    });
+  } catch {
+    // fetch 只在「请求根本没发出去」或「连接被切断」时抛：DNS、TLS、
+    // 服务器进程没了、超时都会走到这里。这正是「这台节点挂了」的定义。
+    noteUnreachable();
+    throw new ApiError('node_unreachable', '无法连接服务器', true);
+  }
   if (res.status === 204) {
     return undefined as T;
   }
@@ -51,8 +98,16 @@ export async function api<T>(path: string, opts: RequestInit = {}): Promise<T> {
   if (!res.ok) {
     const code = data.error?.code ?? 'http_error';
     const message = data.error?.message ?? `HTTP ${res.status}`;
-    throw new ApiError(code, message);
+    // 502/504 是**网关**给的，说明请求到了前面但没到后端（或后端超时），
+    // 对客户端而言等价于「这台节点不可用」。503 不在此列：它有明确业务码
+    // （db_unavailable 等），是否换节点应交由上层按语义决定。
+    if (res.status === 502 || res.status === 504) {
+      noteUnreachable();
+    }
+    throw new ApiError(code, message, res.status === 502 || res.status === 504);
   }
+  // 有任何一次成功就归零：抖动的网络里偶尔通一次，说明节点还活着。
+  unreachableStreak = 0;
   return data as T;
 }
 

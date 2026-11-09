@@ -148,6 +148,45 @@ var ErrRemoteOwnership = errors.New("store: 对端试图改写不属于自己的
 // 都有一个人的账号历史会消失。只能记录下来让人处理。
 var ErrDirectoryConflict = errors.New("store: 用户名与本节点已有账号冲突")
 
+// dropStaleTombstoneSQL 删掉「同一个对端留下的、仍占着这个用户名的墓碑」。
+//
+// 🔴 为什么必须删：realm 内用户名唯一（`accounts_realm_username_uq`），
+// 而用户名唯一索引对墓碑（deleted_at 非空）同样生效。于是这条链路会死锁：
+//
+//	n0 硬删 alice → n1 的副本被 demote 成墓碑（仍占名）
+//	→ 同一个人在 n0 重新注册 alice（新 id）
+//	→ n1 插入撞用户名 → 冲突跳过 → 这个人在 n1 上永远登不上，
+//	  而 n1 上那条墓碑的密码哈希还是旧的（老口令还能用，安全上更糟）。
+//
+// 判定条件必须同时满足，少一条都会删错人：
+//   - home_node = $1：只动**这个对端**的副本，本地真人在册账号绝不在此列；
+//   - deleted_at IS NOT NULL：只删墓碑。在册副本即使同名也不删 —— 那说明
+//     对端还没把旧账号下架，此时「谁是真的」需要人判断；
+//   - id <> $2：不是即将写入的那一行；
+//   - 用户名或归一化名命中：与唯一索引的两个分支一一对应。
+//
+// 删不掉（被消息 / 好友关系外键挡住）时不强来：退回「记一次冲突」，
+// 因为硬删一条仍被引用的账号会连带毁掉本地的历史数据。
+const dropStaleTombstoneSQL = `
+		DELETE FROM accounts
+		 WHERE home_node = $1
+		   AND id <> $2
+		   AND deleted_at IS NOT NULL
+		   AND (username = $3 OR username_norm = $4)`
+
+// dropStaleTombstone 返回 true 表示确实删掉了一条占名的墓碑，值得重试一次写入。
+func (s *Store) dropStaleTombstone(ctx context.Context, peerNode int16, a DirectoryAccount) (bool, error) {
+	if s == nil || s.pool == nil {
+		return false, ErrDisabled
+	}
+	tag, err := s.pool.Exec(ctx, dropStaleTombstoneSQL,
+		peerNode, a.ID, a.Username, a.UsernameNorm)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() > 0, nil
+}
+
 // UpsertRemoteAccount 把对端的一条账号写成本地副本。
 //
 // 三条安全闸门，每一条都对应一个具体的攻击/故障：
@@ -166,19 +205,32 @@ func (s *Store) UpsertRemoteAccount(ctx context.Context, peerNode int16, a Direc
 	if s == nil || s.pool == nil {
 		return ErrDisabled
 	}
-	firstErr := s.upsertRemoteAccount(ctx, peerNode, a, a.ApprovedBy)
-	if firstErr == nil {
+	err := s.upsertRemoteAccount(ctx, peerNode, a, a.ApprovedBy)
+
+	// 同名墓碑占位：对端已经把旧的那个下架了，只是我们这边的副本还在。
+	// 删掉墓碑再写一次，而不是把新账号丢掉（详见 dropStaleTombstoneSQL 的注释）。
+	if errors.Is(err, ErrDirectoryConflict) {
+		freed, ferr := s.dropStaleTombstone(ctx, peerNode, a)
+		switch {
+		case ferr != nil:
+			// 删不掉（典型是被外键挡住）：保留冲突语义，让调用方记录并跳过。
+			return fmt.Errorf("%w（同名墓碑清理失败：%v）", ErrDirectoryConflict, ferr)
+		case freed:
+			err = s.upsertRemoteAccount(ctx, peerNode, a, a.ApprovedBy)
+		}
+	}
+	if err == nil {
 		return nil
 	}
-	if !isForeignKeyErr(firstErr) {
-		return firstErr
+	if !isForeignKeyErr(err) {
+		return err
 	}
 
 	// approved_by 指向的账号还没同步过来（或已被硬删）。审计里保留一个
 	// 悬空外键不如让这一行先落进来 —— 审批人信息丢了是可接受的，
 	// 账号本身同步不过来是不可接受的（这个人会在对端彻底登不上）。
 	if a.ApprovedBy == nil {
-		return firstErr
+		return err
 	}
 	return s.upsertRemoteAccount(ctx, peerNode, a, nil)
 }

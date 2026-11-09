@@ -142,7 +142,10 @@ def wait_for(fn, timeout=40, every=1.5):
 
 
 def cleanup():
-    for dsn, users in ((DSN0, (ADM0, ALICE)), (DSN1, (ADM1,))):
+    # 两边都要清：临时账号在 n0 上硬删后，n1 上的副本会变成墓碑，
+    # 而墓碑仍然占着用户名（realm 内唯一索引对墓碑同样生效）。
+    # 只清一侧的话，下次跑「同名重新注册」会撞上自己上次留下的墓碑。
+    for dsn, users in ((DSN0, (ADM0, ALICE)), (DSN1, (ADM1, ADM0, ALICE))):
         for u in users:
             try:
                 ids = rows(dsn, "SELECT id FROM accounts WHERE username = '%s'" % u)

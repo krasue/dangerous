@@ -216,6 +216,47 @@ func TestDemoteTreatsNodeZeroAsPeer(t *testing.T) {
 	}
 }
 
+// TestDropStaleTombstoneGuards SQL 层面的四条不变式，少一条就会删错人。
+//
+// 这条语句是**唯一**会物理删账号的同步路径。它跑在「对端送来一个与本机同名副本
+// 冲突的账号」这个分支上，也就是最容易被数据异常触发的地方。
+func TestDropStaleTombstoneGuards(t *testing.T) {
+	sql := dropStaleTombstoneSQL
+
+	// ① 只删对端的副本。有这一条，本地真人在册账号永远不可能被它删掉。
+	if !strings.Contains(sql, "home_node = $1") {
+		t.Fatalf("🔴 缺少 home_node = $1：会删到本节点自己的账号")
+	}
+	// ② 只删墓碑。在册副本同名时不删 —— 那种情况必须留给人判断。
+	if !strings.Contains(sql, "deleted_at IS NOT NULL") {
+		t.Fatalf("🔴 缺少 deleted_at IS NOT NULL：会把在册的同名副本删掉")
+	}
+	// ③ 不删即将写入的那一行。
+	if !strings.Contains(sql, "id <> $2") {
+		t.Fatalf("缺少 id <> $2：可能删掉刚写进去的那条")
+	}
+	// ④ 两个唯一索引分支都要覆盖，只写 username 会漏掉归一化同名的冲突。
+	if !strings.Contains(sql, "username = $3") || !strings.Contains(sql, "username_norm = $4") {
+		t.Fatalf("用户名匹配必须同时覆盖 username 与 username_norm")
+	}
+	// ⑤ 参数顺序与 dropStaleTombstone 传参必须一致（4 个参数）。
+	if n := strings.Count(sql, "$"); n != 4 {
+		t.Fatalf("占位符个数 = %d，期望 4（peerNode, id, username, usernameNorm）", n)
+	}
+	// ⑥ 绝不许出现「无条件删」的形状。
+	if strings.Contains(strings.ToUpper(sql), "TRUNCATE") || !strings.Contains(sql, "WHERE") {
+		t.Fatalf("🔴 语句不是带条件的 DELETE")
+	}
+}
+
+// TestDropStaleTombstoneNoopWithoutDB 无库时安全返回，不 panic。
+func TestDropStaleTombstoneNoopWithoutDB(t *testing.T) {
+	var s *Store
+	if _, err := s.dropStaleTombstone(t.Context(), 0, DirectoryAccount{ID: 1, Username: "a"}); err != ErrDisabled {
+		t.Fatalf("无库时应返回 ErrDisabled，实际 %v", err)
+	}
+}
+
 // TestDirectoryNoopWhenNoDB 无库模式下全部方法安全返回，不 panic。
 // main.go 在 DANGEROUS_DB_DSN 缺失时仍会把这些方法挂上路由。
 func TestDirectoryNoopWhenNoDB(t *testing.T) {

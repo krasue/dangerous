@@ -862,7 +862,7 @@ func (app *App) handleListDevices(w http.ResponseWriter, r *http.Request, a stor
 }
 
 func (app *App) handleDeleteDevice(w http.ResponseWriter, r *http.Request, a store.Account) {
-	deviceID := int64(parseQueryInt(r.PathValue("id"), 0))
+	deviceID := pathID(r, "id")
 	if deviceID <= 0 {
 		writeError(w, http.StatusNotFound, "not_found", "设备不存在")
 		return

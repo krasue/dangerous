@@ -221,6 +221,13 @@ def main():
     check("0b. 节点号不同（%s / %s）" % (id0, id1),
           id0 != "?" and id1 != "?" and id0 != id1)
 
+    # 🔴 开跑前先清场。只在收尾 finally 里清是不够的：上一次跑到一半失败、
+    # 被 Ctrl-C、或中途改脚本重跑，残留的好友关系会让第 4 项直接
+    # 「already_friends」，残留的远端账号副本会让第 3 项**假通过**
+    # （n0 上那个 bob 是上次的旧 id，脚本按它去建申请就 user_not_found）。
+    # 这两种失败长得像产品 bug，其实是跑道没扫干净。
+    cleanup()
+
     tok0 = mint_admin(N0, DSN0, ADM0)
     tok1 = mint_admin(N1, DSN1, ADM1)
     if not tok0 or not tok1:
@@ -237,11 +244,19 @@ def main():
     check("2. 三个账号就绪（alice/carol@%s，bob@%s）" % (id0, id1), True)
 
     def peer_visible():
-        a = one(DSN1, "SELECT count(*) FROM accounts WHERE username='%s' AND home_node=%s"
-                % (ALICE, id0[1:]))
-        b = one(DSN0, "SELECT count(*) FROM accounts WHERE username='%s' AND home_node=%s"
-                % (BOB, id1[1:]))
-        return a == "1" and b == "1", {"n1 有 alice": a, "n0 有 bob": b}
+        # 🔴 必须按 **id** 判，不能按用户名判。同名账号在对面可能有两行：
+        # 一行是上次跑剩的（对端早已删掉，这边被 DemoteMissingRemoteAccounts
+        # 降级成 disabled 的墓碑），一行是本次真正同步过来的。
+        # 只数用户名的话墓碑就能让这一项**假通过**，然后第 4 项拿着旧 id
+        # 去建申请，报一个 `user_not_found` —— 看着像产品 bug，其实是跑道没清。
+        a = one(DSN1, """SELECT count(*) FROM accounts
+                          WHERE id=%s AND home_node=%s AND account_status='active'"""
+                % (alice_id, id0[1:]))
+        b = one(DSN0, """SELECT count(*) FROM accounts
+                          WHERE id=%s AND home_node=%s AND account_status='active'"""
+                % (bob_id, id1[1:]))
+        return a == "1" and b == "1", {"n1 有 alice(id=%s)" % alice_id: a,
+                                       "n0 有 bob(id=%s)" % bob_id: b}
 
     ok, last = wait_for(peer_visible, timeout=60)
     check("3. 目录同步：两边都能看到对方的账号", ok, last)

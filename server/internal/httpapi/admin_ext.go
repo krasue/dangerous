@@ -68,7 +68,7 @@ func (app *App) validateUserOperation(w http.ResponseWriter, r *http.Request,
 }
 
 func (app *App) handleSoftDeleteUser(w http.ResponseWriter, r *http.Request, operator store.Account) {
-	id := int64(parseQueryInt(r.PathValue("id"), 0))
+	id := pathID(r, "id")
 	if !app.validateUserOperation(w, r, operator, id) {
 		return
 	}
@@ -89,7 +89,7 @@ func (app *App) handleSoftDeleteUser(w http.ResponseWriter, r *http.Request, ope
 }
 
 func (app *App) handleRestoreUser(w http.ResponseWriter, r *http.Request, operator store.Account) {
-	id := int64(parseQueryInt(r.PathValue("id"), 0))
+	id := pathID(r, "id")
 	if id == operator.ID {
 		writeError(w, http.StatusBadRequest, "self_operation", "不能操作自己")
 		return
@@ -106,7 +106,7 @@ func (app *App) handleRestoreUser(w http.ResponseWriter, r *http.Request, operat
 }
 
 func (app *App) handleHardDeleteUser(w http.ResponseWriter, r *http.Request, operator store.Account) {
-	id := int64(parseQueryInt(r.PathValue("id"), 0))
+	id := pathID(r, "id")
 	if !app.validateUserOperation(w, r, operator, id) {
 		return
 	}
@@ -148,7 +148,7 @@ func (app *App) handleHardDeleteUser(w http.ResponseWriter, r *http.Request, ope
 // 故意**允许重置自己**：小社区可能只有一名管理员，而他恰恰是最可能忘密码的人。
 // 代价是重置自己会立刻顶掉自己的登录态，所以前端会二次确认并把临时口令显示出来。
 func (app *App) handleAdminResetPassword(w http.ResponseWriter, r *http.Request, operator store.Account) {
-	id := int64(parseQueryInt(r.PathValue("id"), 0))
+	id := pathID(r, "id")
 	if id <= 0 {
 		writeError(w, http.StatusNotFound, "not_found", "用户不存在")
 		return
@@ -302,7 +302,7 @@ func (app *App) handleCreateMute(w http.ResponseWriter, r *http.Request, operato
 }
 
 func (app *App) handleDeleteMute(w http.ResponseWriter, r *http.Request, operator store.Account) {
-	id := int64(parseQueryInt(r.PathValue("id"), 0))
+	id := pathID(r, "id")
 	accountID, err := app.Store.Unmute(r.Context(), id)
 	if err != nil {
 		writeError(w, http.StatusNotFound, "not_found", "禁言记录不存在")
@@ -500,7 +500,7 @@ func (app *App) handleCreateTerm(w http.ResponseWriter, r *http.Request, admin s
 }
 
 func (app *App) handleUpdateTerm(w http.ResponseWriter, r *http.Request, admin store.Account) {
-	id := int64(parseQueryInt(r.PathValue("id"), 0))
+	id := pathID(r, "id")
 	var req termRequest
 	if !decodeJSON(w, r, &req) {
 		return
@@ -520,7 +520,7 @@ func (app *App) handleUpdateTerm(w http.ResponseWriter, r *http.Request, admin s
 }
 
 func (app *App) handleToggleTerm(w http.ResponseWriter, r *http.Request, admin store.Account) {
-	id := int64(parseQueryInt(r.PathValue("id"), 0))
+	id := pathID(r, "id")
 	var req struct {
 		Enabled bool `json:"enabled"`
 	}
@@ -537,7 +537,7 @@ func (app *App) handleToggleTerm(w http.ResponseWriter, r *http.Request, admin s
 }
 
 func (app *App) handleDeleteTerm(w http.ResponseWriter, r *http.Request, admin store.Account) {
-	id := int64(parseQueryInt(r.PathValue("id"), 0))
+	id := pathID(r, "id")
 	if err := app.Store.DeleteTerm(r.Context(), id, admin.ID); err != nil {
 		writeError(w, http.StatusNotFound, "not_found", "词条不存在")
 		return

@@ -2,6 +2,69 @@
 
 > 格式：每个发布版本一节，倒序。版本号真源在 `VERSION`；打 tag 前必须先更新本文件。
 
+## v0.24.4 — 2026-11-10
+
+**性质：修 bug（路径 id 只认 32 位，跨节点实体全被拒）+ 静态守卫。服务端改动，需部署 Pi。无迁移。**
+
+v0.24.3 之后 `qa-v024.py` 只剩两项红：第 24、25 项「删除跨节点好友」。
+现象很迷惑 —— 接口回 404 `not_found`「好友不存在」，但库里明明是好友：
+
+```
+242          | qa24_alice | 8796093022233 | qa24_bob | active
+8796093022233| qa24_bob   | 242           | qa24_alice | active
+```
+
+### 原因：`parseQueryInt` 的 `> 1<<31` 守卫
+
+```go
+n = n*10 + int(c-'0')
+if n > 1<<31 {          // ← 防溢出的好意，联邦之后成了硬伤
+    return fallback     //   fallback 传的是 0 → handler 判 id<=0 → 404
+}
+```
+
+所有 handler 都用 `int64(parseQueryInt(r.PathValue("id"), 0))` 取路径 id。
+单机时代 id 是自增小整数，64 位是白搭；**联邦之后远端 id 的形态是
+`(node_id << 43) | seq`，最小的也有 8.8e12**，一律被判成非法。
+于是「删远端好友」「设远端好友备注」「房间成员操作」「管理员对远端账号的
+操作」全部静默 404，而且文案是「好友不存在」—— 看着像关系本来就没有，
+排查方向会被带偏到同步/落库上去（本次先怀疑了 prune、又怀疑 purge，
+最后才去看解析函数）。
+
+### 改法
+
+新增两个 64 位解析器（`httpapi/views.go`）：
+
+```go
+func parsePathID(raw string) (int64, bool)   // strconv.ParseInt(raw, 10, 64)；<=0 视为非法
+func pathID(r *http.Request, name string) int64  // 拿不到就给 0，沿用既有 id<=0 → 404
+```
+
+**27 处** `int64(parseQueryInt(r.PathValue(...), 0))` 全部换成 `pathID(r, ...)`
+（`rooms.go` 14、`admin_ext.go` 8、`friends.go` 3、`bot.go`/`messages.go`/
+`room_members.go` 各 1）。`bot.go` 的 `slot`（0..2 槽位）保留 `parseQueryInt`：
+它不是实体 id。
+
+### 补的守卫
+
+- `TestPathIDsUseInt64`：扫包内所有非测试源码，出现
+  `parseQueryInt(r.PathValue(` 就报错（只放行 `slot`）。
+- `TestParsePathID`：11 个用例，含 `8796093022233`（n1 的账号 id，正是被
+  旧实现判死的那个）、`9223372036854775808`（超 int64 必拒）、`0`/`-1`/`"12abc"`。
+- `TestPathIDsGuardSeesSource`：确认守卫真的扫到了源码，避免「目录读不到 →
+  零命中 → 静默通过」。这是本项目的常见假绿形态。
+
+### 验收
+
+`deploy/qa-v024.py` 36 项全绿（第 24、25 项由红转绿）。
+
+### 说明：这一版与 v0.24.3 是同一轮验收里发现的两个独立缺陷
+
+- v0.24.3：**入站**方向的 0 号节点被当成「未设置」（消息落不了库）
+- v0.24.4：**出站**方向的跨节点 id 被 32 位守卫拒掉（删好友做不到）
+
+两个都只在双节点真跑时暴露，都不需要改数据库。
+
 ## v0.24.3 — 2026-11-10
 
 **性质：修 bug（P2 消息链路最后一项红）+ 补日志与节点 0 守卫。服务端改动，需部署 Pi。无迁移。**

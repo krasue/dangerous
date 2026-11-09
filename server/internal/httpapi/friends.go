@@ -305,7 +305,7 @@ func (app *App) remoteHomeNode(ctx context.Context, id int64) (int16, bool) {
 
 // handleFriendRequestAction 是 accept / reject / cancel 的公共入口。
 func (app *App) handleFriendRequestAction(w http.ResponseWriter, r *http.Request, a store.Account, action string) {
-	id := parseQueryInt(r.PathValue("id"), 0)
+	id := pathID(r, "id")
 	if id <= 0 {
 		writeError(w, http.StatusNotFound, "not_found", "申请不存在")
 		return
@@ -314,11 +314,11 @@ func (app *App) handleFriendRequestAction(w http.ResponseWriter, r *http.Request
 	var err error
 	switch action {
 	case "accepted":
-		fromID, toID, err = app.Store.AcceptFriendRequest(r.Context(), int64(id), a.ID)
+		fromID, toID, err = app.Store.AcceptFriendRequest(r.Context(), id, a.ID)
 	case "rejected":
-		fromID, toID, err = app.Store.RejectFriendRequest(r.Context(), int64(id), a.ID)
+		fromID, toID, err = app.Store.RejectFriendRequest(r.Context(), id, a.ID)
 	default:
-		fromID, toID, err = app.Store.CancelFriendRequest(r.Context(), int64(id), a.ID)
+		fromID, toID, err = app.Store.CancelFriendRequest(r.Context(), id, a.ID)
 	}
 	if err != nil {
 		switch {
@@ -372,7 +372,7 @@ func (app *App) handleCancelFriendRequest(w http.ResponseWriter, r *http.Request
 }
 
 func (app *App) handleDeleteFriend(w http.ResponseWriter, r *http.Request, a store.Account) {
-	friendID := int64(parseQueryInt(r.PathValue("id"), 0))
+	friendID := pathID(r, "id")
 	if friendID <= 0 {
 		writeError(w, http.StatusNotFound, "not_found", "好友不存在")
 		return
@@ -403,7 +403,7 @@ const maxFriendAliasRunes = 32
 //   - 备注名不进搜索索引（搜索只覆盖 accounts 的 username / nickname）；
 //   - 非好友返回 404（不区分「不存在」与「已解除」，防关系探测）。
 func (app *App) handleSetFriendAlias(w http.ResponseWriter, r *http.Request, a store.Account) {
-	friendID := int64(parseQueryInt(r.PathValue("id"), 0))
+	friendID := pathID(r, "id")
 	if friendID <= 0 {
 		writeError(w, http.StatusNotFound, "not_found", "好友不存在")
 		return

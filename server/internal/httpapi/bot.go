@@ -178,7 +178,7 @@ func (app *App) audit(r *http.Request, adminID int64, targetID *int64, action, n
 }
 
 func pathBotID(r *http.Request) int64 {
-	return int64(parseQueryInt(r.PathValue("id"), 0))
+	return pathID(r, "id")
 }
 
 func pathSlot(r *http.Request) int {

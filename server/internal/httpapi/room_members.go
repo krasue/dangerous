@@ -35,7 +35,7 @@ const (
 //   - q 非空 → nickname / username 的 ILIKE 子串匹配；
 //   - limit 缺省 30、上限 50（服务端钳制，不信客户端）。
 func (app *App) handleSearchRoomMembers(w http.ResponseWriter, r *http.Request, a store.Account) {
-	roomID := int64(parseQueryInt(r.PathValue("id"), 0))
+	roomID := pathID(r, "id")
 	if roomID <= 0 {
 		writeError(w, http.StatusNotFound, "room_not_found", "聊天群不存在")
 		return

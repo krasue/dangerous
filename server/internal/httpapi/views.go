@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -289,6 +290,31 @@ func parseQueryInt(raw string, fallback int) int {
 		}
 	}
 	return n
+}
+
+// parsePathID 解析路径段里的实体 id（账号 / 房间 / 消息 / 设备）。
+//
+// 🔴 绝不能用 parseQueryInt 代劳：那里有一条 `n > 1<<31 → 非法` 的守卫，
+// 单机时代是防溢出的好意，联邦之后就成了硬伤 —— 跨节点 id 的形态是
+// `(node_id << 43) | seq`，最小的远端 id 也有 8.8e12，一律被判成非法，
+// 于是「删除远端好友」永远 404 not_found，现象看着像「关系本来就不存在」。
+// 实测：n0 上 alice 删 bob（id=8796093022233）恒 404，而库里两行 friendships
+// 都是 active —— 这条只有真跑双节点才会暴露，无库单测抓不到。
+//
+// 返回 false 表示这一段根本不是合法 id，调用方统一按 404 处理（防探测）。
+func parsePathID(raw string) (int64, bool) {
+	v, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || v <= 0 {
+		return 0, false
+	}
+	return v, true
+}
+
+// pathID 是 parsePathID 的「拿不到就给 0」版本：配合 handler 里既有的
+// `id <= 0 → 404` 判断，改动面最小，也不会改变任何错误语义。
+func pathID(r *http.Request, name string) int64 {
+	v, _ := parsePathID(r.PathValue(name))
+	return v
 }
 
 // decodeOptionalJSON 解析「可缺省请求体」的 JSON（用于只提交部分字段的 PATCH）。

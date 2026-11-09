@@ -110,7 +110,7 @@ func (app *App) handleListRooms(w http.ResponseWriter, r *http.Request, a store.
 }
 
 func (app *App) handleGetRoom(w http.ResponseWriter, r *http.Request, a store.Account) {
-	roomID := int64(parseQueryInt(r.PathValue("id"), 0))
+	roomID := pathID(r, "id")
 	if roomID <= 0 {
 		writeError(w, http.StatusNotFound, "room_not_found", "聊天群不存在")
 		return
@@ -150,7 +150,7 @@ func (app *App) handleGetRoom(w http.ResponseWriter, r *http.Request, a store.Ac
 //
 // 已在群里的仍然返回（前端置灰显示「已在群聊」），比默默过滤更能说明"人找到了、只是不用邀请"。
 func (app *App) handleRoomInviteSearch(w http.ResponseWriter, r *http.Request, a store.Account) {
-	roomID := int64(parseQueryInt(r.PathValue("id"), 0))
+	roomID := pathID(r, "id")
 	var req searchRequest
 	if !decodeJSON(w, r, &req) {
 		return
@@ -215,7 +215,7 @@ func (app *App) handleRoomInviteSearch(w http.ResponseWriter, r *http.Request, a
 }
 
 func (app *App) handleInviteRoom(w http.ResponseWriter, r *http.Request, a store.Account) {
-	roomID := int64(parseQueryInt(r.PathValue("id"), 0))
+	roomID := pathID(r, "id")
 	var req struct {
 		InviteeIDs []int64 `json:"invitee_ids"`
 	}
@@ -294,7 +294,7 @@ func (app *App) handleListRoomInvitations(w http.ResponseWriter, r *http.Request
 }
 
 func (app *App) handleAcceptRoomInvitation(w http.ResponseWriter, r *http.Request, a store.Account) {
-	id := int64(parseQueryInt(r.PathValue("id"), 0))
+	id := pathID(r, "id")
 	if id <= 0 {
 		writeError(w, http.StatusNotFound, "not_found", "邀请不存在")
 		return
@@ -317,7 +317,7 @@ func (app *App) handleAcceptRoomInvitation(w http.ResponseWriter, r *http.Reques
 }
 
 func (app *App) handleRejectRoomInvitation(w http.ResponseWriter, r *http.Request, a store.Account) {
-	id := int64(parseQueryInt(r.PathValue("id"), 0))
+	id := pathID(r, "id")
 	if err := app.Store.RejectRoomInvitation(r.Context(), id, a.ID); err != nil {
 		writeError(w, http.StatusConflict, "already_handled", "邀请已处理")
 		return
@@ -326,7 +326,7 @@ func (app *App) handleRejectRoomInvitation(w http.ResponseWriter, r *http.Reques
 }
 
 func (app *App) handleLeaveRoom(w http.ResponseWriter, r *http.Request, a store.Account) {
-	roomID := int64(parseQueryInt(r.PathValue("id"), 0))
+	roomID := pathID(r, "id")
 	err := app.Store.LeaveRoom(r.Context(), roomID, a.ID)
 	if err != nil {
 		switch {
@@ -347,8 +347,8 @@ func (app *App) handleLeaveRoom(w http.ResponseWriter, r *http.Request, a store.
 // 该辅助函数已删除，避免后续新接口再次误用它放大权限。
 
 func (app *App) handleRemoveRoomMember(w http.ResponseWriter, r *http.Request, a store.Account) {
-	roomID := int64(parseQueryInt(r.PathValue("id"), 0))
-	targetID := int64(parseQueryInt(r.PathValue("account_id"), 0))
+	roomID := pathID(r, "id")
+	targetID := pathID(r, "account_id")
 	if roomID <= 0 || targetID <= 0 {
 		writeError(w, http.StatusNotFound, "not_room_member", "成员不存在")
 		return
@@ -381,7 +381,7 @@ func (app *App) handleRemoveRoomMember(w http.ResponseWriter, r *http.Request, a
 }
 
 func (app *App) handleTransferRoom(w http.ResponseWriter, r *http.Request, a store.Account) {
-	roomID := int64(parseQueryInt(r.PathValue("id"), 0))
+	roomID := pathID(r, "id")
 	var req struct {
 		ToAccountID int64 `json:"to_account_id"`
 	}
@@ -397,7 +397,7 @@ func (app *App) handleTransferRoom(w http.ResponseWriter, r *http.Request, a sto
 }
 
 func (app *App) handleDissolveRoom(w http.ResponseWriter, r *http.Request, a store.Account) {
-	roomID := int64(parseQueryInt(r.PathValue("id"), 0))
+	roomID := pathID(r, "id")
 	if roomID <= 0 {
 		writeError(w, http.StatusNotFound, "room_not_found", "聊天群不存在")
 		return
@@ -434,7 +434,7 @@ func (app *App) handleDissolveRoom(w http.ResponseWriter, r *http.Request, a sto
 // 管理员补齐了，一个 2000 人上限的群再让群主一个人改资料就不合逻辑了。
 // 成员仍然只能看不能改。
 func (app *App) handlePatchRoom(w http.ResponseWriter, r *http.Request, a store.Account) {
-	roomID := int64(parseQueryInt(r.PathValue("id"), 0))
+	roomID := pathID(r, "id")
 	if roomID <= 0 {
 		writeError(w, http.StatusNotFound, "room_not_found", "聊天群不存在")
 		return
@@ -529,8 +529,8 @@ func (app *App) canEditRoomProfile(r *http.Request, a store.Account, room store.
 //
 // 权限：仅群主（群管理员不能任命其它管理员，避免互相提权）与站点管理员。
 func (app *App) handleSetRoomMemberRole(w http.ResponseWriter, r *http.Request, a store.Account) {
-	roomID := int64(parseQueryInt(r.PathValue("id"), 0))
-	targetID := int64(parseQueryInt(r.PathValue("account_id"), 0))
+	roomID := pathID(r, "id")
+	targetID := pathID(r, "account_id")
 	if roomID <= 0 || targetID <= 0 {
 		writeError(w, http.StatusNotFound, "not_room_member", "成员不存在")
 		return
@@ -578,7 +578,7 @@ func (app *App) handleSetRoomMemberRole(w http.ResponseWriter, r *http.Request, 
 // handleUploadRoomAvatar 设置 / 替换群头像（群主、群管理员或站点管理员）。
 // 与个人头像同一条路径：明文 JPEG 存对象存储，不进 MessageCipher。
 func (app *App) handleUploadRoomAvatar(w http.ResponseWriter, r *http.Request, a store.Account) {
-	roomID := int64(parseQueryInt(r.PathValue("id"), 0))
+	roomID := pathID(r, "id")
 	if roomID <= 0 {
 		writeError(w, http.StatusNotFound, "room_not_found", "聊天群不存在")
 		return

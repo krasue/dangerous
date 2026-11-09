@@ -6,6 +6,11 @@
 //      drawImage 到小画布上会得到一张空白图 —— 必须分步减半降采样；
 //   3. iPhone 竖拍照片的方向写在 EXIF 里，不按 EXIF 解码就会躺倒。
 //
+// v0.20.1 再加两层，都是被真机打回来的：
+//   - 按**魔数**嗅探真实格式，不再信 `file.type`（安卓常给空串，HEIC 常被改名 .jpg）；
+//   - 浏览器解不了的，若服务端能解（TIFF / BMP / 超大图 OOM）就**原样上传**兜底，
+//     别替服务端做它本来做得更好的决定；真 HEIC 则用懒加载的 wasm 在本地转 JPEG。
+//
 // v0.20.0 把「压缩」升级成「归一化」：不再是「一律压成 JPEG」，而是按格式
 // 分三路走，因为「统一 JPEG」会毁掉两类图：
 //   - GIF 动图：任何重编码都只剩第一帧，动图变静图；
@@ -128,10 +133,185 @@ interface DecodedSource {
 }
 
 /**
- * 解码图片。优先 createImageBitmap（带 EXIF 方向），失败退回 <img>（老 Safari）。
- * 两条路都失败时抛出可读的中文错误——最常见的是 Chrome 不认 HEIC。
+ * 按**魔数**嗅探真实格式，不信 `file.type`。
+ *
+ * v0.20.1 加这一层是被真机打回来的：安卓部分机型的文件选择器给的 `type` 是空串，
+ * 而 HEIC 又常被改名为 .jpg，只看 MIME 会把「能处理的」当「不能处理的」。
+ * 只读前 32 字节，不解码，代价可以忽略。
  */
-async function decodeImage(file: Blob): Promise<DecodedSource> {
+export type ImageFormat =
+  | 'jpeg'
+  | 'png'
+  | 'gif'
+  | 'webp'
+  | 'bmp'
+  | 'tiff'
+  | 'heic'
+  | 'avif'
+  | 'unknown';
+
+const FORMAT_MIME: Record<ImageFormat, string> = {
+  jpeg: 'image/jpeg',
+  png: 'image/png',
+  gif: 'image/gif',
+  webp: 'image/webp',
+  bmp: 'image/bmp',
+  tiff: 'image/tiff',
+  heic: 'image/heic',
+  avif: 'image/avif',
+  unknown: '',
+};
+
+/** 格式的中文名，用于错误提示（不写「可能是 HEIC」这种猜测）。 */
+const FORMAT_LABEL: Record<ImageFormat, string> = {
+  jpeg: 'JPEG',
+  png: 'PNG',
+  gif: 'GIF',
+  webp: 'WebP',
+  bmp: 'BMP',
+  tiff: 'TIFF',
+  heic: 'HEIC/HEIF',
+  avif: 'AVIF',
+  unknown: '未知格式',
+};
+
+/** 用 FileReader 而不是 `blob.arrayBuffer()`：iOS 11/12 没有后者。 */
+function readHead(blob: Blob, size: number): Promise<Uint8Array> {
+  return new Promise((resolve) => {
+    const fail = () => resolve(new Uint8Array(0));
+    if (typeof FileReader === 'undefined') {
+      fail();
+      return;
+    }
+    try {
+      const fr = new FileReader();
+      fr.onload = () => {
+        const buf = fr.result;
+        resolve(buf instanceof ArrayBuffer ? new Uint8Array(buf) : new Uint8Array(0));
+      };
+      fr.onerror = fail;
+      fr.onabort = fail;
+      fr.readAsArrayBuffer(blob.slice(0, size));
+    } catch {
+      fail();
+    }
+  });
+}
+
+function matchesAt(head: Uint8Array, offset: number, ascii: string): boolean {
+  if (head.length < offset + ascii.length) return false;
+  for (let i = 0; i < ascii.length; i += 1) {
+    if (head[offset + i] !== ascii.charCodeAt(i)) return false;
+  }
+  return true;
+}
+
+/** ISO-BMFF（HEIC/AVIF）在偏移 4 是 "ftyp"，偏移 8 是 brand（4 字节）。 */
+const HEIF_BRANDS = ['heic', 'heix', 'hevc', 'hevx', 'heim', 'heis', 'hevm', 'hevs', 'heif', 'mif1', 'msf1'];
+const AVIF_BRANDS = ['avif', 'avis'];
+
+export async function sniffImageFormat(blob: Blob): Promise<ImageFormat> {
+  const head = await readHead(blob, 32);
+  if (head.length < 4) return 'unknown';
+  if (head[0] === 0xff && head[1] === 0xd8 && head[2] === 0xff) return 'jpeg';
+  if (head[0] === 0x89 && matchesAt(head, 1, 'PNG')) return 'png';
+  if (matchesAt(head, 0, 'GIF8')) return 'gif';
+  if (matchesAt(head, 0, 'BM')) return 'bmp';
+  if ((head[0] === 0x49 && head[1] === 0x49 && head[2] === 0x2a) || (head[0] === 0x4d && head[1] === 0x4d && head[3] === 0x2a))
+    return 'tiff';
+  if (matchesAt(head, 0, 'RIFF') && matchesAt(head, 8, 'WEBP')) return 'webp';
+  if (matchesAt(head, 4, 'ftyp')) {
+    for (const b of HEIF_BRANDS) if (matchesAt(head, 8, b)) return 'heic';
+    for (const b of AVIF_BRANDS) if (matchesAt(head, 8, b)) return 'avif';
+    // 只认到 ftyp 但 brand 不认识：多半仍是 HEIF 家族（如 heim/msf1 的变体），
+    // 交给 HEIC 转换器试一次，比直接判死更有利于用户。
+    return 'heic';
+  }
+  return 'unknown';
+}
+
+/**
+ * 服务端（`server/internal/media`）能解的格式。
+ *
+ * 这张表是「客户端解不了就原样上传」的白名单：TIFF / BMP 浏览器普遍解析不出来，
+ * 但 Go 侧有解码器 —— 旧实现直接在客户端判死，等于把服务端本来能做的事挡在门外。
+ */
+function serverCanDecode(format: ImageFormat): boolean {
+  return (
+    format === 'jpeg' ||
+    format === 'png' ||
+    format === 'gif' ||
+    format === 'webp' ||
+    format === 'bmp' ||
+    format === 'tiff'
+  );
+}
+
+/** 原样上传的体积上限，与服务端单文件 10MiB 留出余量（multipart 包头几百字节）。 */
+const PASSTHROUGH_MAX_BYTES = 8 * 1024 * 1024;
+
+type Heic2Any = (opts: {
+  blob: Blob;
+  toType?: string;
+  quality?: number;
+  multiple?: boolean;
+}) => Promise<Blob | Blob[]>;
+
+let heicLoader: Promise<Heic2Any | null> | null = null;
+
+/**
+ * 懒加载 HEIC 解码器（libheif 的 wasm 包，约 1.35MB）。
+ *
+ * 为什么不放进主包：绝大多数用户一辈子传不到 HEIC，没必要为它拖慢首屏。
+ * 动态 import 让 Vite 单独切一个 chunk，只有真的遇到 HEIC 才去下。
+ * 加载失败（老内核无 WASM / 离线）返回 null，由调用方给出可操作的中文提示。
+ */
+function loadHeicDecoder(): Promise<Heic2Any | null> {
+  if (!heicLoader) {
+    heicLoader = import('heic2any')
+      .then((mod) => {
+        const fn = (mod as unknown as { default?: Heic2Any }).default || (mod as unknown as Heic2Any);
+        return typeof fn === 'function' ? fn : null;
+      })
+      .catch(() => null);
+  }
+  return heicLoader;
+}
+
+async function heicToJpeg(file: Blob): Promise<Blob> {
+  if (typeof WebAssembly === 'undefined') {
+    throw new CompressError(
+      'decode_failed',
+      '这张图是 HEIC/HEIF 格式，当前浏览器不支持转换，请升级浏览器或另存为 JPG 后再试',
+    );
+  }
+  const decode = await loadHeicDecoder();
+  if (!decode) {
+    throw new CompressError(
+      'decode_failed',
+      '这张图是 HEIC/HEIF 格式，解码组件加载失败（可检查网络后重试），或另存为 JPG 后再试',
+    );
+  }
+  try {
+    const out = await decode({ blob: file, toType: 'image/jpeg', quality: 0.92, multiple: false });
+    const blob = Array.isArray(out) ? out[0] : out;
+    if (!blob || !blob.size) throw new Error('empty');
+    return blob;
+  } catch {
+    throw new CompressError(
+      'decode_failed',
+      '这张 HEIC/HEIF 图片转换失败（可能是损坏或非标准编码），请另存为 JPG 后再试',
+    );
+  }
+}
+
+/**
+ * 解码图片。优先 createImageBitmap（带 EXIF 方向），失败退回 <img>（老 Safari）。
+ *
+ * 四条路都失败才报错 —— 报错信息必须带真实格式，不许再写「可能是 HEIC」：
+ * 上一版就是因为这句猜测性文案，把一个普通图片的问题误导向了「换格式」。
+ */
+async function decodeImage(file: Blob, format: ImageFormat): Promise<DecodedSource> {
   try {
     const bitmap = await createImageBitmap(file, { imageOrientation: 'from-image' });
     return {
@@ -168,9 +348,10 @@ async function decodeImage(file: Blob): Promise<DecodedSource> {
     return { source: img, width, height, release: () => URL.revokeObjectURL(url) };
   } catch {
     URL.revokeObjectURL(url);
+    const label = FORMAT_LABEL[format] || '未知格式';
     throw new CompressError(
       'decode_failed',
-      '这张图片无法识别，可能是 HEIC 等特殊格式，请另存为 JPG/PNG 后再试',
+      `这张 ${label} 图片解码失败（${sizeText(file.size)}）。浏览器无法解析，请另存为 JPG/PNG 后再试`,
     );
   }
 }
@@ -244,6 +425,22 @@ function sizeText(bytes: number): string {
 }
 
 /**
+ * 给透传的 blob 补上正确的 MIME。
+ *
+ * 为什么要包一层：`File.type` 是只读的，而安卓文件选择器经常给空串。空串一路传到
+ * `fileForUpload` 会被当成 .jpg 命名（服务端靠嗅探字节不受伤，但抓包/日志会骗人，
+ * 排查问题时非常误导）。这里只在类型不一致时才复制，正常情况零开销。
+ */
+function withType(blob: Blob, mime: string): Blob {
+  if (!mime || blob.type === mime) return blob;
+  try {
+    return new Blob([blob], { type: mime });
+  } catch {
+    return blob;
+  }
+}
+
+/**
  * 归一化图片。返回的 blob 可直接上传，也可直接 createObjectURL 预览。
  *
  * 三路分支（顺序不能乱，见文件头注释）：
@@ -260,24 +457,36 @@ function sizeText(bytes: number): string {
  * 透传分支的 blob 就是入参 File 本身（不是拷贝），调用方可以照常建 objectURL。
  */
 export async function compressImage(file: Blob, opts: CompressOptions): Promise<CompressedImage> {
-  const type = (file.type || '').toLowerCase();
+  // 先按魔数认格式，再决定走哪条路。**不要**用 file.type 判断：
+  // 安卓部分机型给空串，HEIC 又常被改名 .jpg，只看 MIME 会误判。
+  const sniffed = await sniffImageFormat(file);
+
+  // ── 0. HEIC/HEIF：浏览器三家全解不了，先本地转 JPEG 再走正常流程 ──
+  // 转出来的 blob type 已是 image/jpeg，后面的透传判断因此不会误判成原格式。
+  let source: Blob = file;
+  let format = sniffed;
+  if (format === 'heic') {
+    source = await heicToJpeg(file);
+    format = 'jpeg';
+  }
+
   const preserveGif = opts.preserveGif !== false;
 
   // ── 1. GIF：只校验，不处理 ────────────────────────────────
   // 体积闸门用 GIF_MAX_BYTES（5MB）而不是 opts.maxBytes（900KB）：GIF 不能压，
   // 拿静态图的目标体积去卡会把绝大多数表情包直接拒掉。见常量上的注释。
-  if (type === 'image/gif' && preserveGif) {
-    if (file.size > GIF_MAX_BYTES) {
+  if (format === 'gif' && preserveGif) {
+    if (source.size > GIF_MAX_BYTES) {
       throw new CompressError(
         'gif_too_large',
         `GIF 动图不能超过 ${sizeText(GIF_MAX_BYTES)}，请换个更小的动图，或另存为 JPG/PNG`,
       );
     }
     // 仍然解一次拿真实宽高：一来校验它确实是图片，二来调用方要用尺寸排版。
-    const probe = await decodeImage(file);
+    const probe = await decodeImage(source, format);
     try {
       return {
-        blob: file,
+        blob: withType(source, FORMAT_MIME.gif),
         width: probe.width,
         height: probe.height,
         originalWidth: probe.width,
@@ -288,21 +497,39 @@ export async function compressImage(file: Blob, opts: CompressOptions): Promise<
     }
   }
 
-  const decoded = await decodeImage(file);
+  let decoded: DecodedSource;
+  try {
+    decoded = await decodeImage(source, format);
+  } catch (err) {
+    // ── 关键兜底：浏览器解不了，但服务端能解（TIFF / BMP / 超大图 OOM 等）──
+    // 旧实现在这里直接判死，等于替服务端做了它本来做得更好的决定
+    // （Go 侧 media.DecodeAutoOrient 支持 jpeg/png/gif/webp/bmp/tiff）。
+    // 原样上传的代价只是流量，换来的是「本来能发出去的图现在能发」。
+    if (serverCanDecode(format) && source.size <= PASSTHROUGH_MAX_BYTES) {
+      return {
+        blob: withType(source, FORMAT_MIME[format]),
+        width: 0,
+        height: 0,
+        originalWidth: 0,
+        originalHeight: 0,
+      };
+    }
+    throw err;
+  }
   try {
     const { width: sw, height: sh } = decoded;
     const longEdge = Math.max(sw, sh);
 
     // ── 2. PNG：达标就透传，转 JPEG 会把透明区刷成白底 ──────────
-    if (type === 'image/png' && file.size <= opts.maxBytes && longEdge <= opts.maxEdge) {
-      return { blob: file, width: sw, height: sh, originalWidth: sw, originalHeight: sh };
+    if (format === 'png' && source.size <= opts.maxBytes && longEdge <= opts.maxEdge) {
+      return { blob: withType(source, FORMAT_MIME.png), width: sw, height: sh, originalWidth: sw, originalHeight: sh };
     }
 
     // ── 3. 已经是 JPEG、尺寸和体积都达标：原样直传 ─────────────
     // 再走一遍 canvas 等于花钱把图弄糊（重编码只掉质量不涨信息），
     // 而服务端本来还会按自己的上限统一处理一次。
-    if (type === 'image/jpeg' && file.size <= opts.maxBytes && longEdge <= opts.maxEdge) {
-      return { blob: file, width: sw, height: sh, originalWidth: sw, originalHeight: sh };
+    if (format === 'jpeg' && source.size <= opts.maxBytes && longEdge <= opts.maxEdge) {
+      return { blob: withType(source, FORMAT_MIME.jpeg), width: sw, height: sh, originalWidth: sw, originalHeight: sh };
     }
 
     let edge = Math.min(opts.maxEdge, longEdge);

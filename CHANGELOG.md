@@ -2,6 +2,50 @@
 
 > 格式：每个发布版本一节，倒序。版本号真源在 `VERSION`；打 tag 前必须先更新本文件。
 
+## v0.20.1 — 2026-11-09
+
+**性质：修复「HEIC 等浏览器解不了的图片在客户端就被判死」+ 客户端解码不再替服务端做决定 + 错误文案精准化。纯前端改动，服务端 / 数据库零改动、无新迁移。新增前端依赖 `heic2any@0.0.4`（libheif 的 wasm 包，懒加载，不打进主包）。**
+
+### 现象
+
+v0.20.0 上线后用户传群头像仍报「这张图片无法识别，可能是 HEIC 等特殊格式，请另存为 JPG/PNG 后再试」。这条提示来自客户端 `decodeImage` —— **服务端根本没收到请求**，说明卡在浏览器解码，不是格式白名单。
+
+### 两个真因（都在客户端）
+
+1. **HEIC/HEIF 浏览器三家全解不了**，而 v0.20.0 只把「服务端」扩到 webp/bmp/tiff，客户端遇到 HEIC 依旧三次解码全失败后直接抛错。安卓部分机型（三星/小米/OPPO）默认「高效图片格式」就产出 HEIF，iPhone 则会在上传时由系统转成 JPEG，所以这个坑主要在安卓侧暴露。
+2. **客户端先解码，等于把服务端本来支持的格式挡在门外**。TIFF 浏览器普遍解不出来，而 Go 侧 `media.DecodeAutoOrient` 有解码器 —— v0.20.0 的服务端扩展因此**在 TIFF 上完全没生效**。同理，超大分辨率照片在手机上解码 OOM 时，服务端其实能处理，客户端却先判死。
+
+另外发现 v0.20.0 的文案有罪：那句「可能是 HEIC」是**猜测**，会把「解码失败」的一切原因（OOM、损坏、真特殊格式）统统误导成「换格式」。
+
+### 三处改动（`web/src/upload.ts`）
+
+1. **按魔数嗅探真实格式**（`sniffImageFormat`，只读前 32 字节，用 `FileReader` 而非 `blob.arrayBuffer()` 以兼容 iOS 11/12）。不再信 `file.type` —— 安卓文件选择器常给空串，HEIC 又常被改名 `.jpg`。识别 jpeg/png/gif/webp/bmp/tiff/heic/avif。
+2. **HEIC/HEIF → 本地转 JPEG**：动态 `import('heic2any')` 懒加载（1.35MB，gzip 341KB，单独 chunk），只有真的选到 HEIC 才下。转完照常走归一化与压缩，后续分支完全复用。无 `WebAssembly`（老内核）或加载失败时给出可操作的中文提示，不静默。
+3. **解码失败 → 原样上传兜底**：若格式属于服务端能解的白名单（jpeg/png/gif/webp/bmp/tiff）且 ≤8MiB，直接上传原始字节，由服务端解码与缩放。这条同时覆盖 TIFF 透传与手机端 OOM 两种场景。
+4. **文案改成陈述句**：带真实格式名与体积（如「这张 TIFF 图片解码失败（148KB）」），不再猜「可能是 HEIC」。
+5. 透传的 blob 补 `withType()`：`File.type` 只读且可能为空，空类型会让上传文件名被硬写成 `.jpg`（服务端靠嗅探不受伤，但抓包/日志会骗人）。
+
+### 验证（Chrome headless 实跑，7 个真实样本，MIME 全部留空模拟安卓）
+
+| 样本 | 嗅探 | 头像（256/120KB） | 聊天（1600/900KB） |
+|---|---|---|---|
+| sample.heic（pillow-heif 生成的真 HEVC 容器） | heic | JPEG 9.2KB 256×192 | JPEG 103KB 1200×900 |
+| sample.tiff | tiff | 原样透传（`49 49 2a 00`） | 原样透传 |
+| sample.bmp (3.2MB) | bmp | JPEG 8.9KB | JPEG 72KB |
+| sample.webp | webp | JPEG 8.9KB | JPEG 73KB |
+| sample-alpha.png | png | JPEG | PNG 透传（`89 50 4e 47`） |
+| sample.jpg | jpeg | JPEG | JPEG 透传 |
+| sample.gif | gif | JPEG（取首帧） | GIF 透传（`47 49 46 38`） |
+
+HEIC 首次解码 3.0 秒（含 wasm 编译与实例化），同会话第二次 1.75 秒。
+
+### 已知边界
+
+- **HEIC 解码在客户端完成**，服务端仍不收 `image/heic`（直接打接口会 400 `unsupported_image_format`）。好处是服务端零依赖、快照即完整；代价是老内核无 WASM 的用户仍传不了 HEIC。
+- **AVIF** 依赖浏览器原生解码（Chrome 85+ / Safari 16+），Go 侧同样没有解码器，解不了时按格式名报错。
+- **原样透传上限 8MiB**，与服务端单文件 10MiB 留出 multipart 包头余量。
+- **公网 cpolar 链路对 >2MB 的请求体间歇性断连**（3MB 约 1/5 成功），与本版无关、未修；因此大图透传在公网仍可能失败，只是不再被客户端误判成「格式不支持」。
+
 ## v0.20.0 — 2026-11-09
 
 **性质：三个新功能（图片全格式支持、群聊 @ 提及、消息引用）+ 两处用户可见缺陷修复 + 一处部署配置修正。** 新增迁移 `0019_mentions_and_quote.sql`（只加表 / 加列 / 加索引，无 UPDATE 回填）；新增依赖 `golang.org/x/image v0.23.0`（为 WebP 解码，从 2019 年版本升级，其它模块未动）。API 增量：`GET /rooms/{id}/members`、`POST /messages` 的 `quoted_message_id`、`MessageView.mentions` / `quoted`、`ConversationView.mention_unread`、新错误码 `unsupported_image_format`。

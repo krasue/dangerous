@@ -2,6 +2,26 @@
 
 > 格式：每个发布版本一节，倒序。版本号真源在 `VERSION`；打 tag 前必须先更新本文件。
 
+## v0.22.1 — 2026-11-09
+
+**性质：缺陷修复。服务端 + 数据库（迁移 `0022`）+ 前端仅版本号变化，需部署 Pi。**
+
+v0.22.0 把用户名唯一性从 `accounts(username_norm)` 改成 `accounts(home_realm, username_norm)` 之后，
+**登录查账号再也用不上那个索引** —— `home_realm` 是前导列，缺了它就退化成全索引扫描。
+在 Pi 上用 `EXPLAIN` 实测：计划从 `Index Scan` 变成 `Seq Scan on accounts`。
+
+现在只有 8 个账号，当然无感；但这类退化**不报错、不告警，只会随账号数线性变慢**，
+等到几千人时表现成「登录偶尔卡一下」，几乎不可能倒查到是三个月前一次索引改名引起的。
+
+修法：补一条 `accounts_username_norm_lookup_idx ON accounts (username_norm text_pattern_ops)`。
+
+用 `text_pattern_ops` 而不是默认操作符类，是因为同一个索引要同时服务两种查法：
+等值（登录 / 注册查重 / 机器人冲突归类）与前缀 `LIKE 'abc%'`（用户搜索的账号通道）。
+默认操作符类在非 C collation 下无法为 `LIKE` 前缀做范围扫描，`text_pattern_ops` 可以，
+且同样支持等值 —— 一个索引顶两个用。
+
+其余与 v0.22.0 完全一致，验收仍跑 `deploy/qa-v022.py`（39 项）。
+
 ## v0.22.0 — 2026-11-09
 
 **性质：地基改造（联邦 P0）。服务端 + 数据库（迁移 `0021`）+ 前端新增一个**未启用**的模块。

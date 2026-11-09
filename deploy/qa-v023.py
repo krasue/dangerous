@@ -45,7 +45,25 @@ import urllib.request
 BASE = os.environ.get("BASE", "http://127.0.0.1:8081/api/v1")
 ENV = os.environ.get("ENV", os.path.expanduser("~/.config/dangerous/server.env"))
 PROBE_URL = os.environ.get("PROBE_URL", "http://127.0.0.1:8081")
-EXPECT_VERSION = os.environ.get("EXPECT_VERSION", "v0.23.0")
+
+
+def _expect_version():
+    """期望版本：优先环境变量，其次读脚本旁边的 VERSION 文件。
+
+    不把版本号写死在脚本里：写死的话每发一版 script 都会「预期 v0.23.0、实际 v0.23.1」
+    而红一项 —— 这种失败与代码无关，却会训练人忽略红色的 FAIL。
+    """
+    v = os.environ.get("EXPECT_VERSION", "")
+    if v:
+        return v
+    p = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "VERSION")
+    try:
+        return open(p, encoding="utf-8").read().strip()
+    except OSError:
+        return ""
+
+
+EXPECT_VERSION = _expect_version()
 
 KEY_PATH = os.environ.get("NODE_KEY", os.path.expanduser("~/.config/dangerous/node.key"))
 KEY_HEADER = "dangerous-node-key-v1-ed25519:"

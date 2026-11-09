@@ -14,6 +14,7 @@ import android.os.Bundle
 import android.provider.MediaStore
 import android.util.Base64
 import android.view.View
+import android.webkit.MimeTypeMap
 import android.webkit.SslErrorHandler
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
@@ -62,30 +63,246 @@ class MainActivity : AppCompatActivity() {
 
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
     private var cameraUri: Uri? = null
+
+    /**
+     * 本次选图预分配的相机输出文件。
+     *
+     * 🔴 v0.20.4 为什么要单独存它：旧实现只记 `cameraUri`，结果回调里
+     * `cameraUri != null -> arrayOf(cameraUri!!)` 是**无条件**兜底。而
+     * `createCameraIntent()` 对每一次图片选择都会预先发一个 URI（为了在
+     * 选择器里多给一个「相机」入口），那个文件**可能从未被写入**——用户
+     * 其实是从相册选的，只是该 ROM 返回的结果结构 `parseResult` 解析不出来。
+     * 于是网页拿到一个 0 字节的 `photo_<毫秒>.jpg`，前端只能报
+     * 「选中的「photo_...jpg」是空的（0 字节）」，把原生层的锅算到了网页头上。
+     * 现在必须用 length() > 0 证明「真的拍了照」才认。
+     */
+    private var cameraFile: File? = null
+
+    /** 本次选图网页允许的 MIME（重试单选时要用）。 */
+    private var pendingAccept: Array<String> = arrayOf("image/*")
+
+    /** 网页这次要的是不是多选（朋友圈九图）。 */
+    private var pendingMultiple = false
+
+    /** 单选重试只能用一次，避免「选不到 → 重开 → 又选不到」无限循环。 */
+    private var singleRetryUsed = false
+
     private var lastBackAt = 0L
 
     private val fileLauncher =
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
-            val cb = filePathCallback
-            filePathCallback = null
-            val uris: Array<Uri>? = if (result.resultCode == RESULT_OK) {
-                val parsed = try {
-                    WebChromeClient.FileChooserParams.parseResult(result.resultCode, result.data)
-                } catch (e: Exception) {
-                    null
-                }
-                when {
-                    !parsed.isNullOrEmpty() -> parsed
-                    cameraUri != null -> arrayOf(cameraUri!!)
-                    else -> null
-                }
-            } else {
-                null
-            }
-            // 取消 / 失败也必须回调，否则下一次点上传会毫无反应。
-            cb?.onReceiveValue(uris)
+            val camFile = cameraFile
+            val data = result.data
             cameraUri = null
+            cameraFile = null
+
+            if (result.resultCode != RESULT_OK) {
+                // 用户取消 / 返回键：必须回调 null，否则下一次点上传毫无反应。
+                finishFilePick(null)
+                return@registerForActivityResult
+            }
+
+            // 复制 + 校验要读全量字节，九张图可能几十 MB，不能压在主线程上（ANR）。
+            Thread {
+                val uris = resolvePickedUris(data, camFile)
+                runOnUiThread {
+                    when {
+                        uris != null -> finishFilePick(uris)
+                        !singleRetryUsed -> {
+                            // 🔴 v0.20.4 的关键兜底：这一轮一张都读不出来，
+                            // 就退回**单选相册**——那是聊天图片走的路径，已验证在
+                            // 这台机器上可用。宁可让用户一张一张加，也不能让他
+                            // 对着「传不了照片」束手无策。
+                            singleRetryUsed = true
+                            Toast.makeText(
+                                this,
+                                if (pendingMultiple) "没读到图片内容，换单选再试一次"
+                                else "没读到图片内容，请重新选择",
+                                Toast.LENGTH_LONG,
+                            ).show()
+                            if (!launchSinglePicker()) {
+                                Toast.makeText(this, "没有可用的图片选择器", Toast.LENGTH_LONG).show()
+                                finishFilePick(null)
+                            }
+                        }
+                        else -> {
+                            Toast.makeText(this, "没读到图片内容，请重新选择", Toast.LENGTH_LONG).show()
+                            finishFilePick(null)
+                        }
+                    }
+                }
+            }.start()
         }
+
+    /** 把结果交回 WebView。只能调用一次。 */
+    private fun finishFilePick(uris: Array<Uri>?) {
+        val cb = filePathCallback
+        filePathCallback = null
+        singleRetryUsed = false
+        cb?.onReceiveValue(uris)
+    }
+
+    /**
+     * 单选相册兜底（与聊天图片完全相同的请求形态：ACTION_GET_CONTENT + type=image）。
+     *
+     * 刻意**不带**相机入口：相机那条路依赖「外部应用真的把字节写进我们的
+     * FileProvider」，写不成就只剩空文件；兜底的意义是给一条确定能读到东西的路。
+     */
+    private fun launchSinglePicker(): Boolean {
+        val types = pendingAccept.filter { it.contains("/") }
+            .ifEmpty { listOf("*/*") }
+        val base = Intent(Intent.ACTION_GET_CONTENT).apply {
+            type = if (types.size == 1) types[0] else "*/*"
+            if (types.size > 1) putExtra(Intent.EXTRA_MIME_TYPES, types.toTypedArray())
+            addCategory(Intent.CATEGORY_OPENABLE)
+        }
+        val chooser = Intent(Intent.ACTION_CHOOSER).apply {
+            putExtra(Intent.EXTRA_INTENT, base)
+            putExtra(Intent.EXTRA_TITLE, "选择图片")
+        }
+        return try {
+            fileLauncher.launch(chooser)
+            true
+        } catch (e: Exception) {
+            false
+        }
+    }
+
+    /**
+     * 把选择器结果整理成可以交给 WebView 的 URI 列表；一张都读不出来返回 null。
+     *
+     * 三条硬规则，每条都对应一次真实故障：
+     *   1. **不再无条件兜底相机文件**（v0.20.4 的核心修复）；
+     *   2. 相册来的 content:// 一律复制成本地副本，复制过程就是「强制读出字节」；
+     *   3. 读到的字节数为 0 一律丢弃 —— 宁可报「没读到」也不把空文件骗给网页。
+     */
+    private fun resolvePickedUris(data: Intent?, camFile: File?): Array<Uri>? {
+        val out = ArrayList<Uri>()
+        for (raw in extractResultUris(data)) {
+            // 相机输出的 URI 本来就是我们自己的 FileProvider，无需复制，
+            // 但同样要校验文件真有内容。
+            if (raw.authority == "$packageName.fileprovider") {
+                if (camFile != null && camFile.exists() && camFile.length() > 0L) {
+                    if (!out.contains(raw)) out.add(raw)
+                }
+                continue
+            }
+            importPickedUri(raw)?.let { if (!out.contains(it)) out.add(it) }
+        }
+        // 部分相机把结果写在 EXTRA_OUTPUT 里、data 为空：只有照片真落盘才认。
+        if (out.isEmpty() && camFile != null && camFile.exists() && camFile.length() > 0L) {
+            try {
+                out.add(FileProvider.getUriForFile(this, "$packageName.fileprovider", camFile))
+            } catch (ignored: Exception) {
+            }
+        }
+        return if (out.isEmpty()) null else out.toTypedArray()
+    }
+
+    /**
+     * 从选择器结果里尽可能把 URI 挖出来。
+     *
+     * `WebChromeClient.FileChooserParams.parseResult` 只认 `data.clipData` 与
+     * `data.data` 两种形态；部分 ROM 的「文件」类应用（尤其是多选、也就是
+     * `EXTRA_ALLOW_MULTIPLE=true` 的场景）会把真正结果塞进 `EXTRA_INTENT`
+     * 里，parseResult 拿不到就返回空 —— 旧实现于是退到相机兜底，把「从未
+     * 写入的 photo_xxx.jpg」交给网页。这就是「聊天能传、朋友圈不能传」的
+     * 由来：聊天图片是单选，朋友圈九图是多选。
+     */
+    private fun extractResultUris(data: Intent?): List<Uri> {
+        if (data == null) return emptyList()
+        val out = ArrayList<Uri>()
+        fun take(intent: Intent) {
+            intent.clipData?.let { cd ->
+                for (i in 0 until cd.itemCount) cd.getItemAt(i)?.uri?.let { out.add(it) }
+            }
+            if (out.isEmpty()) intent.data?.let { out.add(it) }
+        }
+        take(data)
+        if (out.isEmpty()) {
+            @Suppress("DEPRECATION")
+            val inner = data.getParcelableExtra<Intent>(Intent.EXTRA_INTENT)
+            if (inner != null) take(inner)
+        }
+        return out.filter { it.scheme != null }
+    }
+
+    /**
+     * 把选到的 `content://` 复制进自己的缓存，再交给 WebView。
+     *
+     * 为什么不直接把原 URI 交出去：
+     *   1. 外部 URI 的读授权只在本次回调期间可靠，WebView 稍后真正读取时可能已失效；
+     *   2. 相册/网盘里的「懒加载」素材直接读可能拿到 0 字节，复制会强制它把字节
+     *      吐出来 —— 真读不到就是真空，不再把一个 size=0 的 File 骗给网页；
+     *   3. 复制后大小是确定的，网页侧 `File.size` 才是真的，不再需要猜。
+     *
+     * 读不到内容（异常 / 0 字节）→ 返回 null，上层按「这张没选上」处理。
+     */
+    private fun importPickedUri(src: Uri): Uri? {
+        when (src.scheme) {
+            "file" -> {
+                val f = File(src.path ?: return null)
+                if (!f.exists() || f.length() <= 0L) return null
+                try {
+                    return FileProvider.getUriForFile(this, "$packageName.fileprovider", f)
+                } catch (e: Exception) {
+                    return null
+                }
+            }
+            "content" -> Unit
+            else -> return null
+        }
+        val dir = File(cacheDir, "picked")
+        if (!dir.exists()) dir.mkdirs()
+        sweepDir(dir)
+        val dest = File(dir, "pick_${System.currentTimeMillis()}_${(0..999).random()}.${extForUri(src)}")
+        val copied = try {
+            contentResolver.openInputStream(src)?.use { input ->
+                FileOutputStream(dest).use { output -> input.copyTo(output) }
+            }
+            dest.length()
+        } catch (e: Exception) {
+            -1L
+        }
+        if (copied <= 0L) {
+            dest.delete()
+            return null
+        }
+        return try {
+            FileProvider.getUriForFile(this, "$packageName.fileprovider", dest)
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    /** 推断扩展名：优先用 ContentResolver 给的 MIME，其次用原文件名，最后回落 jpg。 */
+    private fun extForUri(uri: Uri): String {
+        val mime = try {
+            contentResolver.getType(uri)
+        } catch (e: Exception) {
+            null
+        }
+        val byMime = mime?.let { MimeTypeMap.getSingleton().getExtensionFromMimeType(it) }
+        if (!byMime.isNullOrBlank()) return byMime.lowercase()
+        val name = uri.lastPathSegment.orEmpty()
+        val dot = name.lastIndexOf('.')
+        if (dot in 1 until name.length - 1) {
+            val cand = name.substring(dot + 1).lowercase()
+            if (cand.length <= 5 && cand.all { it.isLetterOrDigit() }) return cand
+        }
+        return "jpg"
+    }
+
+    /** 清掉两小时前的临时产物，避免 cache 无限增长（不影响正在上传的文件）。 */
+    private fun sweepDir(dir: File) {
+        val cutoff = System.currentTimeMillis() - 2L * 60 * 60 * 1000
+        try {
+            dir.listFiles()?.forEach { f ->
+                if (f.isFile && f.lastModified() < cutoff) f.delete()
+            }
+        } catch (ignored: Exception) {
+        }
+    }
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -257,6 +474,14 @@ class MainActivity : AppCompatActivity() {
                 filePathCallback?.onReceiveValue(null)
                 filePathCallback = callback
                 cameraUri = null
+                cameraFile = null
+
+                // 记下网页这次的诉求：接受哪些 MIME、要不要多选。
+                // 单选兜底（launchSinglePicker）要用它重建一个等价的请求。
+                val wanted = params.acceptTypes?.filter { it.isNotBlank() } ?: emptyList()
+                pendingAccept = if (wanted.isEmpty()) arrayOf("*/*") else wanted.toTypedArray()
+                pendingMultiple = params.mode == WebChromeClient.FileChooserParams.MODE_OPEN_MULTIPLE
+                singleRetryUsed = false
 
                 val baseIntent = try {
                     params.createIntent()
@@ -431,9 +656,18 @@ class MainActivity : AppCompatActivity() {
         return try {
             val dir = File(cacheDir, "camera")
             if (!dir.exists()) dir.mkdirs()
+            sweepDir(dir)
             val file = File(dir, "photo_${System.currentTimeMillis()}.jpg")
+            // 预创建：部分相机应用要求 EXTRA_OUTPUT 指向的文件已存在才肯写。
+            // 它写不成时**仍可能回 RESULT_OK**，所以结果回调里必须靠 length()>0
+            // 判定，绝不能把空文件交给网页（v0.20.4 修的正是这个）。
+            try {
+                if (!file.exists()) file.createNewFile()
+            } catch (ignored: Exception) {
+            }
             val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
             cameraUri = uri
+            cameraFile = file
             val i = Intent(MediaStore.ACTION_IMAGE_CAPTURE)
             i.putExtra(MediaStore.EXTRA_OUTPUT, uri)
             i.addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
@@ -448,6 +682,7 @@ class MainActivity : AppCompatActivity() {
             i
         } catch (e: Exception) {
             cameraUri = null
+            cameraFile = null
             null
         }
     }

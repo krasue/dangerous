@@ -2,6 +2,74 @@
 
 > 格式：每个发布版本一节，倒序。版本号真源在 `VERSION`；打 tag 前必须先更新本文件。
 
+## v0.20.4 — 2026-11-09
+
+**性质：安卓客户端原生层修缺陷。服务端 / 数据库 / 前端零改动、无新迁移，故本版不部署 Pi。**
+
+### 现象
+
+用户在**安卓客户端**里发朋友圈，选好照片后报：`选中的「photo_1794223531420.jpg」是空的（0 字节）：系统没有把图片数据交给网页…`；同一台手机上**聊天里发照片完全正常**。
+
+v0.20.1 / v0.20.2 / v0.20.3 三版都是改前端（魔数嗅探、体积文案、0 字节自救），用户的结论始终是「还是不对」。
+
+### 根因（前三版为什么白改）
+
+**报错里的文件名就是证据**：`photo_<13 位毫秒时间戳>.jpg` 只有一处会生成 —— `MainActivity.createCameraIntent()`（`android/.../MainActivity.kt:434`）。网页永远造不出这种名字，所以「0 字节」是**原生层交给网页的**，前端再怎么改也只能如实报错。
+
+链路复现（旧代码）：
+
+```kotlin
+// 旧 onShowFileChooser：为了在选择器里多给一个「相机」入口，
+// 对**每一次**图片选择都预先发一个相机输出 URI
+if (params.isCaptureEnabled || accepts.contains("image")) {
+    createCameraIntent()?.let { chooser.putExtra(EXTRA_INITIAL_INTENTS, arrayOf(it)) }
+}
+
+// 旧结果回调：这个分支是**无条件**兜底
+val parsed = WebChromeClient.FileChooserParams.parseResult(...)
+when {
+    !parsed.isNullOrEmpty() -> parsed
+    cameraUri != null -> arrayOf(cameraUri!!)   // ← 文件可能从未被写入
+    else -> null
+}
+```
+
+三个缺陷叠在一起：
+
+1. **无条件兜底**：只要系统没解析出相册 URI，就把相机那个 URI 交出去 —— 而那个文件**根本没有内容**（用户压根没拍照，只是从相册选的）。
+2. **`parseResult` 只认两种形态**（`data.clipData` / `data.data`）：朋友圈九图是 `EXTRA_ALLOW_MULTIPLE=true`，部分 ROM 的「文件」类应用把结果塞在 `EXTRA_INTENT` 里，`parseResult` 取不到就返回空 → 正好走进缺陷 1。
+3. **相机输出从不校验**：相机写入失败/未写入时仍会回 `RESULT_OK`，旧代码照样把空文件交出去。
+
+**这解释了「聊天能传、朋友圈不能传」**：聊天图片是单选，返回值干净、走 `parsed` 分支；朋友圈九图是多选，落进兜底分支。
+
+### 改动（`android/`）
+
+- **不再无条件兜底**：相机文件必须 `exists() && length() > 0` 才认；`cameraFile` 单独记录，结果回调里逐条校验。
+- **新增 `extractResultUris()`**：依次尝试 `data.clipData` → `data.data` → `EXTRA_INTENT` 里的 `clipData` / `data`，把多选场景的三种返回形态都覆盖。
+- **新增 `importPickedUri()`**：把选到的 `content://` **复制进 `cache/picked/`** 再交给 WebView。复制过程本身就是「强制读出字节」——懒加载素材会老实吐数据，真读不到就是真空；复制后 `File.size` 才是真的。读不到（异常 / 0 字节）→ 丢弃该张。
+- **扩展名按 MIME 推断**（`extForUri()`），`file_paths.xml` 增加 `picked/` 路径。
+- **新增单选兜底 `launchSinglePicker()`**：这一轮一张都读不出来时，自动退回「单选相册」——即聊天图片走的那条**本机已验证可用**的路。只重试一次，避免死循环。
+- **移到后台线程**：九图可能有几十 MB，复制+校验不能压在主线程（否则 ANR）。
+- 相机输出改为**预创建文件**（部分相机要求目标文件已存在），并加 `sweepDir()` 清理两小时前的临时产物。
+- `versionCode 5 → 6`，`versionName 0.17.0 → 0.20.4`（此前一直没跟着发版号走）。
+
+### 验证（Android 15 模拟器，实测通过）
+
+用一个把 App 临时指向本机测试页的办法验证原生链路（测试页 `<input type="file" accept="image/*" multiple>`，选中后打印 `File.size` 并用 `FileReader` 实读字节）：
+
+| 用例 | 结果 |
+|---|---|
+| 单选相册 | `pick_…jpg` / 279295 字节 / 实读 279295 / 头 `ff d8 ff e0` ✅ |
+| 多选两张 | 2 个，279295 字节（JPEG，头 `ff d8 ff e0`）+ 296992 字节（PNG，头 `89 50 4e 47`，扩展名正确推断为 `.png`）✅ |
+| 拍照 | `photo_<毫秒>.jpg` / 72676 字节 / 实读 72676 / 头 `ff d8 ff e1` ✅ |
+
+另核对：release 包已签名，证书 SHA-256 仍为 `13139c35…2319`（与已装机版本同钥，可覆盖安装）。
+
+### 影响面与注意
+
+- 只影响安卓客户端。**用户必须装新 APK 才生效**（前端修不了这一步）。
+- Web 端浏览器路径不受影响；服务端零改动，Pi 仍停在 v0.20.3。
+
 ## v0.20.3 — 2026-11-09
 
 **性质：给「系统报 0 字节」补一条自救路径 + 把空文件文案改成可操作的说明。纯前端改动，服务端 / 数据库零改动、无新迁移。**

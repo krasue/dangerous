@@ -119,6 +119,27 @@ appcompat 也没有对应属性。**⇒ 直接不用这个属性。**
 ### 10. macOS 无 `setsid`
 后台起模拟器用 `run_in_background` 方式，`nohup ... &` 会随 shell 结束被杀。
 
+### 11. 🔴 文件选择器绝不能「无条件兜底相机文件」（v0.20.4）
+症状：朋友圈选图报「选中的「photo_1794223531420.jpg」是空的（0 字节）」，而聊天发图正常。
+
+`photo_<毫秒>.jpg` 只由 `createCameraIntent()` 生成，网页造不出来 —— 说明空文件是**原生层**交出去的。
+旧 `onShowFileChooser` 为了让选择器多一个「相机」入口，对每次图片选择都预先发一个相机输出 URI，
+结果回调里又写了 `cameraUri != null -> arrayOf(cameraUri!!)` 的**无条件**兜底：只要
+`FileChooserParams.parseResult()` 解析不出相册 URI（多选 + 部分 ROM 把结果塞在 `EXTRA_INTENT` 时就会），
+就把那个**从未写入**的文件交给网页。单选（聊天）返回值干净，所以只有多选（朋友圈九图）中招。
+
+现在的规矩：
+
+- 相机文件必须 `exists() && length() > 0` 才认，其它一律丢弃；
+- URI 提取要覆盖 `clipData` / `data` / `EXTRA_INTENT` 三种形态；
+- 相册来的 `content://` **复制进 `cache/picked/`** 再交出去（复制即强制读出字节，`File.size` 才是真的）；
+- 一张都读不出来时退回**单选相册**重试一次（那是已验证可用的路），而不是把空文件骗给网页。
+
+### 12. Kotlin 块注释会嵌套，注释里别写 `/*`
+在 KDoc 里写 `type=image/*）` 会多开一层嵌套注释，把后面的代码整段吞掉，
+报错却是几十行「Syntax error: Expecting member declaration」在别处。写 `image/…` 或 `type=image`。
+
+
 ---
 
 ## 四、与后端的约定（后端零改动的前提）

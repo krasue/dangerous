@@ -160,6 +160,28 @@ curl -s http://127.0.0.1:8081/api/v1/federation/manifest \
 `revoked` 里留着 `n1` 是对的：吊销记录要留痕，下次再把它加回来会重新走一遍
 probe + 指纹核对，而不是「悄悄复联」。
 
+### 还要手动清两样东西（没有自动化，2026-11-10 验证过）
+
+```sql
+-- 1) n1 的同步进度行。留着会在**重新加回来**时变成坑：游标停在 679、
+--    digest 是旧的，n1 重新上线后 n0 会认为「已经同步过」，从此新账号不再拉取。
+DELETE FROM federation_peers WHERE node_id = 1;
+
+-- 2) n1 账号在 n0 上的副本。吊销清单不等于删账号：远端账号在源节点删掉后，
+--    本节点走的只是「置为停用」（日志：对端已无这些账号，本地副本置为停用），
+--    行还在库里、还会出现在同名冲突与搜索里。要清就得照 QA 脚本 purge 的顺序来：
+--    outbox → messages → friendships → friend_requests → sessions →
+--    admin_audit（先 DELETE 自己当 admin 的行，再 UPDATE target_id=NULL）→ accounts
+```
+
+`federation_outbox` 里 `target_node = 1` 的已完成行也一并删掉：队列是瞬时状态，
+不是审计流水（真要留痕在 `admin_audit`）。
+
+> 🔴 **已知缺口（v0.24.4）**：账号的**删除**没有跨节点传播，只有新增/改属性传播
+> （`DemoteMissingRemoteAccounts` 会把对端不再提供的账号置为 `disabled`）。
+> 生产上管理员硬删一个账号后，其他节点会长期留一条 disabled 墓碑，
+> 出现在昵称冲突检测与搜索结果里。工单已记在 P4（扩展治理）。
+
 ## 六、销毁与重建
 
 ```bash

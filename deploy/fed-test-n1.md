@@ -209,10 +209,53 @@ DELETE FROM federation_peers WHERE node_id = 1;
 `federation_outbox` 里 `target_node = 1` 的已完成行也一并删掉：队列是瞬时状态，
 不是审计流水（真要留痕在 `admin_audit`）。
 
-> 🔴 **已知缺口（v0.24.4）**：账号的**删除**没有跨节点传播，只有新增/改属性传播
-> （`DemoteMissingRemoteAccounts` 会把对端不再提供的账号置为 `disabled`）。
-> 生产上管理员硬删一个账号后，其他节点会长期留一条 disabled 墓碑，
-> 出现在昵称冲突检测与搜索结果里。工单已记在 P4（扩展治理）。
+> ~~🔴 **已知缺口（v0.24.4）**：账号的**删除**没有跨节点传播~~ —— **v0.26.0 已补**：
+> 删除靠「源节点行消失 → 摘要漂移 → 全量对账 → 降级成墓碑」传播，
+> 守卫在 `qa-v026-paging.py`（600 个账号跨 2 页，删 5 个，接收端必须正好降级这 5 个）。
+> 墓碑自 v0.26.0（迁移 0028）起不再占用用户名。
+
+## 八、第二个测试节点 n2（v0.26.0 起）
+
+`qa-v026-paging.py` 需要「源节点账号数超过一页」才能触发对账分页缺陷，
+所以再起一个 n2 当下拉端。**同一个 5433 集群，另一个库**，不另开会话：
+
+| 节点 | 地址 | 库 | 角色 |
+|------|------|-----|------|
+| `n1` | `127.0.0.1:8082` | `dangerous_n1` | 源（600 个种子账号） |
+| `n2` | `127.0.0.1:8083` | `dangerous_n2` | 接收端（从零拉） |
+
+```bash
+psql -h 127.0.0.1 -p 5433 -U fedtest -d postgres -c "CREATE DATABASE dangerous_n2"
+mkdir -p ~/fed-test/n2/objects
+# env 同第一节 n1 的模板，改四处：ADDR=:8083 / DSN=dangerous_n2 / NODE_ID=2 / API_BASE=:8083
+# 🔴 KEK 必须与 n1 不同（这是验证点，不是疏忽）
+cp ~/.config/systemd/user/dangerous-n1.service ~/.config/systemd/user/dangerous-n2.service
+sed -i 's|/fed-test/n1|/fed-test/n2|g; s|dangerous-n1|dangerous-n2|g; s|8082|8083|g' \
+  ~/.config/systemd/user/dangerous-n2.service
+systemctl --user daemon-reload && systemctl --user start dangerous-n2
+```
+
+### 🔴 跑之前必须清两个节点的联邦状态
+
+```sql
+-- 对 n1 与 n2 各执行一次，然后重启两个服务
+DELETE FROM federation_outbox; DELETE FROM federation_peers; DELETE FROM federation_manifest;
+```
+
+不清会踩这个（2026-11-10 实际踩到过）：清单会被对端**采纳**，谁 rev 大听谁的。
+上一轮在生产上把 n1 摘掉后 n0 的清单里 `revoked=['n1']`，n1 采纳了它，
+于是 **n1 把自己吊销了** → `联邦：本节点已被列入吊销名单，停止同步`，
+n2 又把这份清单采纳过去 → 直接跳过 n1 → 「同步 0 条」，而两边日志都没有报错。
+
+`qa-v026-paging.py` 的第 3、4 项就是盯这个：清单里必须同时有 n1/n2，且 n1 不在
+`revoked` 里。红了就按上面三行清一次。
+
+### 已知问题：强制同步接口拉不完会被切断
+
+`POST /admin/federation/sync` 是**同步执行**的，而 `http.Server.WriteTimeout = 15s`。
+目录一大（600 个账号就够）客户端只会看到「连接被关闭」，而后台其实在同步。
+验收脚本因此不看它的响应，一律「点一下 + 轮询到预期状态」——走的正是生产的
+后台循环（10 秒一轮）。接口本身待改成异步（P4 后续）。
 
 ## 六、销毁与重建
 

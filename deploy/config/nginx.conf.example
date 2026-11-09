@@ -73,15 +73,17 @@ server {
         root /opt/dangerous/current/web/dist;
         expires 1d;
         add_header X-Content-Type-Options nosniff always;
+        add_header Referrer-Policy no-referrer always;
         access_log off;
     }
 
     # 带 hash 的构建产物：内容变则文件名变，可长期 immutable 缓存。
+    # 注意：不要再写 expires —— 它会与下面 add_header 叠加成两条 Cache-Control。
     location /assets/ {
         root /opt/dangerous/current/web/dist;
-        expires 365d;
         add_header Cache-Control "public, max-age=31536000, immutable" always;
         add_header X-Content-Type-Options nosniff always;
+        add_header Referrer-Policy no-referrer always;
         access_log off;
     }
 
@@ -91,6 +93,7 @@ server {
         root /opt/dangerous/current/web/dist;
         add_header Cache-Control "no-cache, must-revalidate" always;
         add_header X-Content-Type-Options nosniff always;
+        add_header Referrer-Policy no-referrer always;
         access_log off;
     }
 
@@ -98,6 +101,7 @@ server {
         root /opt/dangerous/current/web/dist;
         add_header Cache-Control "no-cache, must-revalidate" always;
         add_header X-Content-Type-Options nosniff always;
+        add_header Referrer-Policy no-referrer always;
         access_log off;
     }
 

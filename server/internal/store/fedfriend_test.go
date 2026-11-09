@@ -1,0 +1,179 @@
+package store
+
+import (
+	"strings"
+	"testing"
+)
+
+// 这一组守的是「好友关系同步」上的三条越权路径。它们的共同点是：
+// 错了不会编译失败、不会让任何不连库的行为测试变红、甚至不会立刻报错 ——
+// 只会在某天变成「好友全没了」或者「别人能替我加好友」。
+//
+// 所以全部在源码层面钉死，跟 fedmsg_test.go / directory_test.go 一个路子。
+
+// TestUpsertRemoteFriendshipSQLGuardsOwnerHome 落库时必须确认 owner 属于对端。
+//
+// 少了 WHERE EXISTS … home_node = $5，n1 就能给 n0 的任意用户凭空加好友 ——
+// 而好友关系是所有私聊权限的根：加完就能发消息，接收端的第 ⑥ 步还会
+// 因为这条伪造的行而放行。这是本文件里最贵的一条。
+func TestUpsertRemoteFriendshipSQLGuardsOwnerHome(t *testing.T) {
+	sql := upsertRemoteFriendshipSQL
+	if !strings.Contains(sql, "WHERE EXISTS") {
+		t.Fatalf("🔴 缺少归属守卫 WHERE EXISTS：对端可以替别人的用户加好友")
+	}
+	if !strings.Contains(sql, "home_node = $5") {
+		t.Fatalf("🔴 归属守卫没有比对 home_node = $5：守卫形同虚设")
+	}
+	// 必须只守卫 owner（$1），不能顺手把 friend 也限制成对端的 ——
+	// friend 恰恰应该是本节点的用户，那是这条关系存在的唯一理由。
+	if strings.Contains(sql, "home_node = $2") {
+		t.Fatalf("🔴 别把 friend 也限制成对端账号：跨节点好友关系正是要 friend 在本地")
+	}
+	// 状态会变（active → dissolved），所以必须是 upsert，不能 DO NOTHING：
+	// DO NOTHING 会让「解除好友」这个状态永远传不过来，表现为「拉黑了还在收消息」。
+	if !strings.Contains(sql, "ON CONFLICT (owner_id, friend_id) DO UPDATE") {
+		t.Fatalf("🔴 必须 ON CONFLICT DO UPDATE：否则解除好友无法跨节点生效")
+	}
+	if !strings.Contains(sql, "SET status = EXCLUDED.status") {
+		t.Fatalf("冲突时至少要更新 status")
+	}
+	// 五个不同的占位符（owner, friend, status, created, peerNode）。
+	// $1 在 SELECT 与 WHERE EXISTS 里各出现一次，所以数出现次数 = 6。
+	if strings.Contains(sql, "$6") {
+		t.Fatalf("出现了 $6：参数多于 5 个，与函数实参不一致")
+	}
+	if !strings.Contains(sql, "SELECT $1, $2, $3, $4") {
+		t.Fatalf("INSERT ... SELECT 的四个值必须是 $1..$4")
+	}
+}
+
+// TestPruneRemoteFriendshipsScopedToPeer 对账只许删「owner 属于对端」的行。
+//
+// 这是全项目唯一一条会**物理删除** friendships 行的同步路径。
+// 少一个 a.home_node = $1，一次不完整的拉取就会把所有人（包括本节点用户）
+// 的好友列表清空 —— 现象是「好友全没了」，比「同步不到」严重一个量级。
+func TestPruneRemoteFriendshipsScopedToPeer(t *testing.T) {
+	sql := pruneRemoteFriendshipsSQL
+	if !strings.Contains(sql, "USING accounts a") {
+		t.Fatalf("🔴 必须 JOIN accounts 才能判断归属")
+	}
+	if !strings.Contains(sql, "a.home_node = $1") {
+		t.Fatalf("🔴 缺少 a.home_node = $1：会把本节点用户自己的好友关系一起删掉")
+	}
+	if !strings.Contains(sql, "NOT EXISTS") || !strings.Contains(sql, "unnest($2::bigint[], $3::bigint[])") {
+		t.Fatalf("必须用 NOT EXISTS + unnest 保留本轮拉到的键")
+	}
+	// 三个占位符（peerNode, owners[], friends[]）。$1 在 USING 与 WHERE 各一次。
+	if strings.Contains(sql, "$4") {
+		t.Fatalf("出现了 $4：参数多于 3 个，与函数实参不一致")
+	}
+	// 删除语句必须带 alias 走 accounts 关联，不能是裸的 DELETE FROM friendships。
+	if !strings.Contains(sql, "DELETE FROM friendships f") {
+		t.Fatalf("🔴 删除语句形状变了，重新确认它仍然经 accounts 限定归属范围")
+	}
+}
+
+// TestListFriendshipsScopedToNode 导出侧同样只出自己用户的行。
+//
+// 导出多了不只是流量问题：对端据此能拼出**别的节点**用户的社交图谱，
+// 而这正是我们要保护的明文数据。
+func TestListFriendshipsScopedToNode(t *testing.T) {
+	sql := listFriendshipsForNodeSQL
+	if !strings.Contains(sql, "a.home_node = $1") {
+		t.Fatalf("🔴 缺少 a.home_node = $1：会导出别的节点用户的好友关系")
+	}
+	// 键集分页：同步期间对方随时会加/删好友，OFFSET 会漏行或重复行。
+	if strings.Contains(sql, "OFFSET") {
+		t.Fatalf("🔴 不能用 OFFSET 分页：关系增删会导致漏行/重复行")
+	}
+	if !strings.Contains(sql, "f.owner_id > $2") || !strings.Contains(sql, "f.friend_id > $3") {
+		t.Fatalf("必须是 (owner_id, friend_id) 键集分页")
+	}
+	if !strings.Contains(sql, "ORDER BY f.owner_id, f.friend_id") {
+		t.Fatalf("键集分页必须按同一个键序排序，否则会漏行")
+	}
+	// 四个不同的占位符（node, afterOwner, afterFriend, limit）。
+	// $2 在 `> $2` 与 `= $2` 里各出现一次，所以数出现次数 = 5。
+	if strings.Contains(sql, "$5") {
+		t.Fatalf("出现了 $5：参数多于 4 个，与函数实参不一致")
+	}
+}
+
+// TestFriendshipStatusIsClosed 状态是闭集，新值必须同步改库里的 CHECK。
+//
+// 这与 admin_audit.action 白名单是同款事故：代码加了新状态，迁移没改，
+// 运行期 23514 直接 500，而单测全绿。
+func TestFriendshipStatusIsClosed(t *testing.T) {
+	allowed := map[string]bool{"active": true, "dissolved": true}
+	if len(allowed) != 2 {
+		t.Fatalf("好友状态集合变了，必须同步迁移 0004 的 CHECK 约束与这里")
+	}
+	raw := mustReadMigration(t, "0004_im.sql")
+	if !strings.Contains(raw, "status IN ('active','dissolved')") {
+		t.Fatalf("迁移 0004 里的 friendships.status CHECK 与代码不一致")
+	}
+}
+
+// TestUpsertRejectsImpossibleRows 明显不可能的行必须在碰库之前就被扔掉。
+//
+// 理由是「别让脏数据变成 500」：库里 CHECK 会拦，但拦在事务里就是 500，
+// 而对端的重试队列会因此永远卡在这一行上（它看到的是 5xx = 可重试）。
+func TestUpsertRejectsImpossibleRows(t *testing.T) {
+	s := &Store{} // 没连库：只要走进 SQL 就会因为 pool==nil 报错
+	cases := []struct {
+		name string
+		row  FriendshipRow
+	}{
+		{"自己加自己", FriendshipRow{OwnerID: 5, FriendID: 5, Status: "active"}},
+		{"owner 为 0", FriendshipRow{OwnerID: 0, FriendID: 5, Status: "active"}},
+		{"friend 为负", FriendshipRow{OwnerID: 5, FriendID: -1, Status: "active"}},
+		{"状态不在闭集", FriendshipRow{OwnerID: 5, FriendID: 6, Status: "blocked"}},
+		{"状态为空", FriendshipRow{OwnerID: 5, FriendID: 6}},
+	}
+	for _, c := range cases {
+		ok, err := s.UpsertRemoteFriendship(t.Context(), 1, c.row)
+		if err != nil {
+			t.Fatalf("%s：应在碰库前返回 (false,nil)，实际 err=%v", c.name, err)
+		}
+		if ok {
+			t.Fatalf("%s：不该被写入", c.name)
+		}
+	}
+}
+
+// TestFriendshipSyncIndexIsCovering 0026 的索引必须真能服务导出查询。
+//
+// 曾经写成 `WHERE status = 'active'` 的部分索引 —— 而导出查询**不带**
+// 这个谓词（要把 dissolved 行也带走，下游靠它删掉已解除的关系），
+// 于是索引一次都用不上，白付写入代价。这里把形状钉住。
+func TestFriendshipSyncIndexIsCovering(t *testing.T) {
+	// 只看非注释行：迁移的注释里**故意**提到了那个错误写法（解释为什么不用它），
+	// 直接 Contains 整个文件会被自己的说明文字绊倒。
+	sql := stripSQLLineComments(mustReadMigration(t, "0026_federation_friendships.sql"))
+	if !strings.Contains(sql, "INCLUDE (status, created_at)") {
+		t.Fatalf("缺少 INCLUDE：导出查询要回表取 status/created_at")
+	}
+	if strings.Contains(sql, "WHERE status = 'active'") {
+		t.Fatalf("🔴 不要建带 status 谓词的部分索引：导出查询不带该谓词，索引永远用不上")
+	}
+	if !strings.Contains(sql, "ON friendships (owner_id, friend_id)") {
+		t.Fatalf("索引键必须是 (owner_id, friend_id)，与键集分页同序")
+	}
+}
+
+// stripSQLLineComments 去掉 `--` 整行注释。
+//
+// 只去整行、不去行尾：项目里的迁移全是「注释写整块、语句单独成行」的风格，
+// 而处理行尾注释要判断字符串字面量里的 `--`，为测试脚本引一套半吊子 SQL 词法
+// 反而是新的风险源。
+func stripSQLLineComments(raw string) string {
+	var b strings.Builder
+	for _, line := range strings.Split(raw, "\n") {
+		if strings.HasPrefix(strings.TrimSpace(line), "--") {
+			continue
+		}
+		b.WriteString(line)
+		b.WriteString("\n")
+	}
+	return b.String()
+}

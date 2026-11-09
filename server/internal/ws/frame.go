@@ -53,6 +53,10 @@ const (
 	NoticeMessageRecalled = "message_recalled"
 	// v0.13.0：群成员角色变更（设/取消管理员）。payload 带 room_id + role。
 	NoticeRoomRoleChanged = "room_role_changed"
+	// v0.24.0：对方把我删了（跨节点解除好友时由本节点替对方落库）。
+	// payload 带 account_id —— 客户端据此把这个人从好友列表里去掉，
+	// 不必等下一次全量刷新。
+	NoticeFriendRemoved = "friend_removed"
 )
 
 // 帧级 / 握手级错误码（§8.1）。错误体形状沿用 httpapi.writeError：

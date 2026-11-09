@@ -269,12 +269,17 @@ func main() {
 			Config: cfg,
 			Priv:   nodePriv,
 			Logger: slog.Default(),
+			// v0.24.0：出站派发要把本机密文解开再发给对端。
+			// msgCipher 为 nil 时目录同步照常，只有出站不启动。
+			Cipher: msgCipher,
 		})
 		if syncer == nil {
 			slog.Warn("联邦目录同步未启用（节点密钥未加载）")
 		} else {
 			app.FedSync = syncer
 			go syncer.Run(ctx)
+			// 出站派发用独立循环：目录是分钟级，消息是秒级，节奏差两个数量级。
+			go syncer.RunOutbox(ctx)
 		}
 	} else {
 		slog.Info("联邦目录同步未启用", "database", db != nil, "enabled", cfg.FedSyncEnabled)

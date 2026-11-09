@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/qclaw/dangerous/internal/bot"
@@ -77,6 +78,12 @@ type App struct {
 	// 用具体类型而不是接口：fedsync 不依赖 httpapi，引用它不会成环；
 	// 而 nil 接口值的坑（存了一个 nil 指针但接口不等于 nil）不值得踩一次。
 	FedSync *fedsync.Syncer
+
+	// v0.24.0：群消息跨节点的告警去重。
+	// 群消息在 v0.24.0 还不做跨节点扇出（需要房间成员联邦），但「群里有人的
+	// 归属节点不是本机」这件事必须让人看见一次 —— 每次发消息都 Warn 会把日志刷满，
+	// 一次不说则等于静默丢消息。所以按群 id 只报第一次。
+	fedRoomWarned sync.Map
 }
 
 // NewRouter 组装全部路由。
@@ -108,6 +115,21 @@ func NewRouter(app *App) http.Handler {
 	// v0.23.0：节点间目录同步。🔴 **必须签名**：响应体里含全部账号的密码哈希。
 	// 匿名化它等于把整站的离线爆破素材放到公网上。
 	mux.HandleFunc("GET /api/v1/federation/directory", app.handleFederationDirectory)
+
+	// v0.24.0：跨节点消息投递。🔴 同样必须签名 —— 请求体里是**明文正文**。
+	// 这也是本方案里唯一一处「正文离开源节点」的地方：TLS 之内是明文，
+	// 落库前后两端都只存各自 KEK 加密的密文（详见 federation/wire.go 的说明）。
+	mux.HandleFunc("POST /api/v1/federation/message", app.handleFederationMessage)
+	mux.HandleFunc("POST /api/v1/federation/recall", app.handleFederationRecall)
+
+	// v0.24.0：好友关系导出。🔴 也必须签名 —— 好友图谱是明文，
+	// 而"谁能和谁说话"本身比消息内容更敏感（内容是密文，图谱不是）。
+	mux.HandleFunc("GET /api/v1/federation/friendships", app.handleFederationFriendships)
+
+	// v0.24.0：好友事件（申请 / 同意 / 拒绝 / 撤销 / 解除）。同样必须签名。
+	// 没有它，两个节点上的人永远加不上好友 —— 而"加不上好友"会让整套
+	// 消息互通变成没用的东西（消息通道只在好友之间才开）。
+	mux.HandleFunc("POST /api/v1/federation/friend-event", app.handleFederationFriendEvent)
 
 	// 认证。
 	mux.HandleFunc("POST /api/v1/register", app.handleRegister)

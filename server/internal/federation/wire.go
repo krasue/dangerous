@@ -1,0 +1,183 @@
+// S2S 消息投递的线上格式（v0.24.0 / P2）。
+//
+// 🔴 这里的 `text` 是**明文**。它只存在于一次 TLS 请求的生命周期内：
+// 源节点从本机密文里解出来 → 签名发出 → 接收端立刻用**自己的** KEK 重新加密 →
+// 明文变量随请求结束一起被 GC。两端都不落盘、不进日志、不进 outbox。
+//
+// 为什么必须传明文而不能转发密文：`messages.content_cipher` 用各节点自己的
+// KEK 加密（AAD 还绑了 conversation_key 与 message_id）。n0 的密文到 n1
+// 用 n1 的 KEK 解不开 —— 这不是实现偷懒，是「每个节点独立持有密钥」的必然结果。
+// 要把密文搬过去，就得让所有节点共享一把 KEK，那等于全网任意一台机器
+// 泄密即全网历史尽失。所以选择「受 TLS 保护的明文 + 接收端重加密」。
+//
+// 这条取舍的代价必须说清楚：**S2S 端点一旦被冒充，正文就会被读走**。
+// 因此该端点只接受已签名清单里同 realm 节点的请求，且逐请求验签 + 防重放。
+package federation
+
+import "time"
+
+// PushMessage 是 POST /api/v1/federation/message 的请求体。
+//
+// 字段刻意「全量显式」而不是复用内部结构：线上格式与内部模型解耦，
+// 内部加字段不会悄悄改变协议；真要改协议必须动这个结构体，改不动就说明不改。
+type PushMessage struct {
+	MessageID string `json:"message_id"`
+	// ClientMsgID 是发送方客户端的幂等键。带给对端只为留痕，
+	// 对端的幂等靠 MessageID —— 同一个 client_msg_id 在两台机器上不是同一件事。
+	ClientMsgID      string `json:"client_msg_id,omitempty"`
+	ConversationType string `json:"conversation_type"`
+	ConversationKey  string `json:"conversation_key"`
+	SenderID         int64  `json:"sender_id"`
+	PeerID           int64  `json:"peer_id"`
+	Kind             string `json:"kind"`
+	// Text 是替换过敏感词的明文（敏感词替换只在源节点做一次，
+	// 接收端不再替换：重复替换会把「已替换」的内容再切一刀）。
+	Text            string    `json:"text,omitempty"`
+	QuotedMessageID string    `json:"quoted_message_id,omitempty"`
+	CreatedAt       time.Time `json:"created_at"`
+	HitCount        int       `json:"hit_count"`
+	// OriginNode 必须等于签名者的节点号。接收端会逐一比对：
+	// 允许「来源自称是别人」等于允许任何节点伪造他人消息。
+	OriginNode string `json:"origin_node"`
+}
+
+// PushRecall 是 POST /api/v1/federation/recall 的请求体。
+//
+// 不带正文：撤回的语义就是「把正文抹掉」，再传一遍正文毫无意义。
+// SenderID 是撤回发起者，接收端用它做 `sender_id = ?` 的归属校验。
+type PushRecall struct {
+	MessageID       string `json:"message_id"`
+	SenderID        int64  `json:"sender_id"`
+	ConversationKey string `json:"conversation_key"`
+}
+
+// PushAck 是两种推送的响应体。
+//
+// Created=false 表示「本地早就有了」——对端重试时这是正常结果，不是错误。
+// 把它和 200 一起返回，是为了让源节点的 outbox 能干净地收敛：
+// 幂等命中也是成功，否则一次网络抖动就会留下永远重试的任务。
+type PushAck struct {
+	Created bool `json:"created"`
+}
+
+// WireFriendship 是一条好友关系的线上格式（v0.24.0 / P2）。
+//
+// 只有 (owner, friend, status, created_at) 四个字段：`alias`（备注名）**不同步**。
+// 备注是"我给这个人起的外号"，属于本节点的私有视图；同步过去会让对方看到
+// 别人怎么叫他，而且两边同时改还会互相覆盖 —— 为一个纯展示字段付出这种代价不值。
+type WireFriendship struct {
+	OwnerID   int64     `json:"owner_id"`
+	FriendID  int64     `json:"friend_id"`
+	Status    string    `json:"status"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+// FriendshipPage 是 GET /api/v1/federation/friendships 的响应体。
+//
+// 分页用键集游标（owner_id, friend_id）而不是 offset：
+// 拉取过程中对方随时可能加/删好友，offset 分页会因此漏行或重复行。
+// 调用方拿**本页最后一行的**两个 id 作为下一页的 after_*。
+type FriendshipPage struct {
+	Node        string           `json:"node"`
+	Realm       string           `json:"realm"`
+	Friendships []WireFriendship `json:"friendships"`
+	// More=true 表示"还有下一页"。此时 friendships 必非空 ——
+	// 空页 + more=true 是对端实现有 bug，调用方必须停手而不是空转。
+	More bool `json:"more"`
+}
+
+// 好友关系事件的线上格式（v0.24.0 / P2）。
+//
+// 为什么好友申请必须跨节点：目录同步让 A 能**搜到**对面节点上的 B，
+// 但 friend_requests 一直是本节点私有的 —— A 发出的申请只在 n0 落一行，
+// n1 上的 B 永远看不到。于是「两边的人可以互相通信」这件事，卡在了
+// 第一步「怎么成为好友」上：加不上好友，后面的消息通道再通也没用。
+//
+// 五个动作，方向和接收方都不同，这里一次说清（最容易搞反的地方）：
+//
+//	action    Who acts        推给谁的节点     接收方要做什么
+//	request   FromID 申请 ToID   ToID 的节点    建一条待处理的申请
+//	accept    ToID 接受 FromID   FromID 的节点  把自己的申请标为已同意 + 建立双向好友
+//	reject    ToID 拒绝 FromID   FromID 的节点  把自己的申请标为被拒
+//	cancel    FromID 撤回 ToID   ToID 的节点    把收到的申请标为已撤回
+//	dissolve  FromID 删掉 ToID   ToID 的节点    解除自己这一侧的好友关系
+//
+// 判断依据只有一条：**谁需要知道这件事，就推给谁的节点。**
+// ReceiverIsRequester() 把这个判断集中在一处，避免在五个地方各写一遍 if。
+type PushFriendEvent struct {
+	Action string `json:"action"`
+	FromID int64  `json:"from_id"`
+	ToID   int64  `json:"to_id"`
+	// Note 是申请留言（只有 request 用）。它是「给对方看的一句话」，
+	// 不是聊天正文，所以走明文并随事件落库是合理的。
+	Note       string    `json:"note,omitempty"`
+	OccurredAt time.Time `json:"occurred_at"`
+}
+
+// 五种好友事件。
+const (
+	FriendEventRequest  = "request"
+	FriendEventAccept   = "accept"
+	FriendEventReject   = "reject"
+	FriendEventCancel   = "cancel"
+	FriendEventDissolve = "dissolve"
+)
+
+// ReceiverIsRequester 报告「接收这条事件的节点是不是 FromID 的家节点」。
+//
+// accept / reject 是 ToID 做的事，需要知道的是 FromID（申请人）；
+// 其余三种是 FromID 做的事，需要知道的是 ToID。搞反的后果是事件被推到
+// 一个根本没有相关账号的节点上，那台机器会以 409 拒掉，而申请人那边
+// 永远停在「等待验证」—— 一个不会报错、只会「没反应」的故障。
+func (e PushFriendEvent) ReceiverIsRequester() bool {
+	return e.Action == FriendEventAccept || e.Action == FriendEventReject
+}
+
+// PlacementOK 判断「这条事件是不是该由本节点处理」。
+//
+// 单独抽成纯函数，是因为它是一个 5×2 的方向矩阵，而搞反的后果完全无声：
+// 事件被推到一台没有相关账号的节点，那台机器 409 拒掉，用户那边只看到
+// 「一直等待验证」。单测能把这个矩阵一次钉死，代码里就不必分散写 if。
+//
+// 参数：fromNode / toNode 是两个当事人的家节点，self 是本节点，peer 是签名者。
+func (e PushFriendEvent) PlacementOK(fromNode, toNode, self, peer int16) bool {
+	if self == peer {
+		// 签名者是本节点自己：要么是配置事故，要么是冒充。
+		// 无论哪种，都不该再往下走 —— 自签自取的好友事件没有任何合法用途。
+		return false
+	}
+	if e.ReceiverIsRequester() {
+		return fromNode == self && toNode == peer
+	}
+	return fromNode == peer && toNode == self
+}
+
+// KnownFriendAction 报告 action 是不是闭集里的值。
+//
+// 闭集很重要：接收端如果对未知 action 保持沉默（200），一个改坏的对端
+// 就能让所有好友事件静默消失；而它自己那边看起来全都成功。
+func KnownFriendAction(a string) bool {
+	switch a {
+	case FriendEventRequest, FriendEventAccept, FriendEventReject,
+		FriendEventCancel, FriendEventDissolve:
+		return true
+	default:
+		return false
+	}
+}
+
+// 跨节点消息接口里的错误码（对端会原样记进 outbox.last_error，便于归因）。
+const (
+	FedErrBadMessage   = "bad_message"
+	FedErrUnknownPeer  = "unknown_peer"
+	FedErrNotFriend    = "not_friend"
+	FedErrOriginClaim  = "origin_mismatch"
+	FedErrUnsupported  = "unsupported"
+	FedErrSenderOrigin = "sender_origin_mismatch"
+	// FedErrDirPending 表示「这个人我还没同步到」，配 503 返回 ——
+	// 它是**可重试**的瞬时状态（节点刚起来、目录还没拉完），
+	// 用 4xx 会让对端把它当成永久失败而永久丢消息。
+	FedErrDirPending = "directory_pending"
+	// FedErrWrongTarget 表示这条事件推给了不该处理它的节点（路由/归属错）。
+	FedErrWrongTarget = "wrong_target"
+)

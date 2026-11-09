@@ -116,6 +116,10 @@ const NOTICE_TEXT: Record<string, string> = {
   moment_new: '好友发了新的朋友圈',
   moment_like: '有人赞了你的朋友圈',
   moment_comment: '有人评论了你的朋友圈',
+  // v0.24.0：跨节点解除好友时，由本节点替对方落库并告知本地用户。
+  // 不写这一条的话，客户端会落到「收到一条新通知」的兜底文案 ——
+  // 用户看得见提示，却不知道发生了什么。
+  friend_removed: '对方已将你从好友中删除',
 };
 
 const RealtimeContext = createContext<RealtimeContextValue | null>(null);

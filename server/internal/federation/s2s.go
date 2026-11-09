@@ -29,6 +29,7 @@
 package federation
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -232,6 +233,15 @@ func checkScheme(raw string) error {
 }
 
 func (c *Client) do(ctx context.Context, apiBase, path string, query url.Values, out any) error {
+	return c.doWith(ctx, http.MethodGet, apiBase, path, query, nil, out)
+}
+
+// doWith 是 GET / POST 共用的出站实现。
+//
+// POST 与 GET 走**同一条**签名通道（同一份 S2SRequest.Canonical），
+// 区别只有 method 与 body：body 的 sha256 已经进了规范化字符串，
+// 所以服务端必须读原始字节再验签 —— 它读多少就签多少，不能先解析再重编码。
+func (c *Client) doWith(ctx context.Context, method, apiBase, path string, query url.Values, body []byte, out any) error {
 	if err := checkScheme(apiBase); err != nil {
 		return err
 	}
@@ -243,11 +253,15 @@ func (c *Client) do(ctx context.Context, apiBase, path string, query url.Values,
 	if q != "" {
 		u += "?" + q
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	var rdr io.Reader
+	if len(body) > 0 {
+		rdr = bytes.NewReader(body)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, u, rdr)
 	if err != nil {
 		return fmt.Errorf("s2s: 构造请求: %w", err)
 	}
-	ts, nonce, sig, err := SignS2S(c.Priv, http.MethodGet, path, q, nil)
+	ts, nonce, sig, err := SignS2S(c.Priv, method, path, q, body)
 	if err != nil {
 		return err
 	}
@@ -256,6 +270,9 @@ func (c *Client) do(ctx context.Context, apiBase, path string, query url.Values,
 	req.Header.Set(hdrNonce, nonce)
 	req.Header.Set(hdrSig, sig)
 	req.Header.Set("Accept", "application/json")
+	if len(body) > 0 {
+		req.Header.Set("Content-Type", "application/json")
+	}
 
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
@@ -263,20 +280,51 @@ func (c *Client) do(ctx context.Context, apiBase, path string, query url.Values,
 	}
 	defer resp.Body.Close()
 	// 限读：对端如果被换成了别的东西，不能让它把内存撑爆。
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 	if err != nil {
 		return fmt.Errorf("s2s: 读响应: %w", err)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("s2s: %s 返回 %d: %s", path, resp.StatusCode, snippet(body))
+		return &S2SError{Path: path, Status: resp.StatusCode, Body: snippet(respBody)}
 	}
 	if out == nil {
 		return nil
 	}
-	if err := json.Unmarshal(body, out); err != nil {
+	if err := json.Unmarshal(respBody, out); err != nil {
 		return fmt.Errorf("s2s: 解析 %s 响应: %w", path, err)
 	}
 	return nil
+}
+
+// S2SError 是对端返回了非 200 的错误，保留状态码供调用方判断「该不该重试」。
+//
+// 为什么需要状态码而不是一段字符串：出站队列必须在两种失败间做决定 ——
+//   - 429 / 5xx / 401（时钟漂移可能自愈）→ 重试；
+//   - 400 / 403 / 409（对方明确说这件事不合法）→ 立刻停手并留痕。
+// 糊成一个 error 字符串，就只能靠匹配中文文案去猜，改一个字就判断错。
+type S2SError struct {
+	Path   string
+	Status int
+	Body   string
+}
+
+func (e *S2SError) Error() string {
+	return fmt.Sprintf("s2s: %s 返回 %d: %s", e.Path, e.Status, e.Body)
+}
+
+// Retryable 判断这次失败值不值得再试。
+func (e *S2SError) Retryable() bool {
+	switch e.Status {
+	case http.StatusUnauthorized, // 时钟漂移 / 对端换了密钥后重新加了清单
+		http.StatusTooManyRequests,
+		http.StatusInternalServerError,
+		http.StatusBadGateway,
+		http.StatusServiceUnavailable,
+		http.StatusGatewayTimeout:
+		return true
+	default:
+		return false
+	}
 }
 
 func snippet(b []byte) string {
@@ -353,4 +401,71 @@ func DecodeAccounts(raws []json.RawMessage, dst any) error {
 		return err
 	}
 	return json.Unmarshal(b, dst)
+}
+
+// FetchFriendships 拉一页本节点用户的好友关系（v0.24.0）。
+//
+// afterOwner/afterFriend 为键集游标，传 0,0 表示第一页。
+// 调用方一直拉到 more=false 为止；**中途失败就整轮放弃**，
+// 只有完整拉完了才允许 prune（半份数据 prune 等于删库）。
+func (c *Client) FetchFriendships(ctx context.Context, apiBase string,
+	afterOwner, afterFriend int64, limit int) (FriendshipPage, error) {
+	var page FriendshipPage
+	q := url.Values{}
+	q.Set("after_owner", fmt.Sprintf("%d", afterOwner))
+	q.Set("after_friend", fmt.Sprintf("%d", afterFriend))
+	if limit > 0 {
+		q.Set("limit", fmt.Sprintf("%d", limit))
+	}
+	if err := c.do(ctx, apiBase, "/api/v1/federation/friendships", q, &page); err != nil {
+		return FriendshipPage{}, err
+	}
+	return page, nil
+}
+
+// PushFriendEvent 把一条好友事件推给对端（v0.24.0）。
+//
+// 不做重试：重试是 outbox 的职责（与消息投递同一分工）。
+func (c *Client) PushFriendEvent(ctx context.Context, apiBase string, ev PushFriendEvent) (PushAck, error) {
+	body, err := json.Marshal(ev)
+	if err != nil {
+		return PushAck{}, fmt.Errorf("s2s: 序列化好友事件: %w", err)
+	}
+	var ack PushAck
+	if err := c.doWith(ctx, http.MethodPost, apiBase, "/api/v1/federation/friend-event",
+		nil, body, &ack); err != nil {
+		return PushAck{}, err
+	}
+	return ack, nil
+}
+
+// PushMessage 把一条消息推给对端（v0.24.0）。
+//
+// 不做重试：重试是 outbox 的职责。这里只回答「这一次成不成」，
+// 让重试节奏集中在一处（否则客户端的 timeout 与 outbox 的退避会互相打架）。
+func (c *Client) PushMessage(ctx context.Context, apiBase string, m PushMessage) (PushAck, error) {
+	body, err := json.Marshal(m)
+	if err != nil {
+		return PushAck{}, fmt.Errorf("s2s: 序列化消息: %w", err)
+	}
+	var ack PushAck
+	if err := c.doWith(ctx, http.MethodPost, apiBase, "/api/v1/federation/message",
+		nil, body, &ack); err != nil {
+		return PushAck{}, err
+	}
+	return ack, nil
+}
+
+// PushRecall 把一次撤回推给对端。
+func (c *Client) PushRecall(ctx context.Context, apiBase string, r PushRecall) (PushAck, error) {
+	body, err := json.Marshal(r)
+	if err != nil {
+		return PushAck{}, fmt.Errorf("s2s: 序列化撤回: %w", err)
+	}
+	var ack PushAck
+	if err := c.doWith(ctx, http.MethodPost, apiBase, "/api/v1/federation/recall",
+		nil, body, &ack); err != nil {
+		return PushAck{}, err
+	}
+	return ack, nil
 }

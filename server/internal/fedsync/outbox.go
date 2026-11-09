@@ -1,0 +1,278 @@
+// 出站派发器（v0.24.0 / P2）：把 federation_outbox 里的任务真正发出去。
+//
+// 为什么是「队列 + 派发器」而不是「发送时同步 POST 一次」：
+//   - 对端可能在重启 / cpolar 断了 / 换了 IP。同步发的话，一条发不出去的消息
+//     就只有两种结局：让发送方看到失败（可它本地已经存了，界面上是成功），
+//     或者直接丢掉（对方永远收不到，且没人知道）。
+//   - 队列让「本地成功」与「对端送达」解耦：本地落库即成功，送达是后台的事，
+//     失败就退避重试，最终一致。
+//
+// 三条规则：
+//  1. **不存正文**：outbox 只有 (target, kind, message_id)，正文在派发时从
+//     messages 表读密文、用本机 KEK 解开、发出去。见迁移 0025。
+//  2. **永久失败不重试**：对端明确说「这条不合法」（403/409/400）就停手并留痕，
+//     否则一个逻辑错误会变成每 5 分钟一次的无限循环。
+//  3. **一台出错不影响其他台**：单个任务失败只影响它自己那一行。
+package fedsync
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"time"
+
+	"github.com/qclaw/dangerous/internal/crypto"
+	"github.com/qclaw/dangerous/internal/federation"
+	"github.com/qclaw/dangerous/internal/store"
+)
+
+// outboxTick 是派发轮询间隔。2 秒是为了「发出去就像发出去」——
+// 真人聊天能接受 2 秒内的延迟，但接受不了「要等下一次 60 秒同步」。
+const outboxTick = 2 * time.Second
+
+// outboxBatch 是一次最多取多少条。小批量让失败的重试不被大 backlog 饿死。
+const outboxBatch = 50
+
+// maxOutboxBackoff 是退避上限。到了上限就固定每 5 分钟试一次：
+// 对端挂了一夜，第二天恢复时消息仍然会到，而不是永远卡在 4 小时后的下一次。
+const maxOutboxBackoff = 5 * time.Minute
+
+// msgOpener 是本包对加密的最小依赖：只需要「解开本机密文」。
+// 用接口而不是直接依赖 *crypto.MessageCipher，是为了让派发逻辑能被单测替换。
+type msgOpener interface {
+	Open(ciphertext, aad []byte) ([]byte, error)
+}
+
+// RunOutbox 启动出站派发循环，直到 ctx 取消。
+func (s *Syncer) RunOutbox(ctx context.Context) {
+	if s == nil {
+		return
+	}
+	if s.cipher == nil {
+		// 没有消息密钥就**不能退出循环**：好友事件不需要密钥
+		// （它只有 action/from/to，没有正文）。为了一件次要功能把整条
+		// 出站通道关掉，会让「好友申请」也一起失效，而那种失败毫无线索。
+		s.log.Warn("联邦出站派发：缺少消息密钥，消息类任务将延后，好友事件不受影响")
+	}
+	s.log.Info("联邦出站派发已启动", "interval", outboxTick.String())
+	t := time.NewTicker(outboxTick)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			s.log.Info("联邦出站派发已停止")
+			return
+		case <-t.C:
+			s.dispatchOnce(ctx)
+		}
+	}
+}
+
+// dispatchOnce 处理一整批到期任务。
+//
+// 清单只读一次：一次 tick 里各条任务的地址不该各不相同 —— 那意味着清单正在
+// 被别人改，而这轮用哪个版本都说得过去。
+func (s *Syncer) dispatchOnce(ctx context.Context) {
+	items, err := s.store.ListDueOutbox(ctx, outboxBatch)
+	if err != nil || len(items) == 0 {
+		return
+	}
+	m, err := s.store.LoadLatestManifest(ctx)
+	if err != nil {
+		return
+	}
+	apiByNode := map[int16]string{}
+	for _, n := range m.Nodes {
+		id, perr := federation.ParseNodeID(n.ID)
+		if perr != nil || n.Unreachable() {
+			continue
+		}
+		apiByNode[id] = n.API
+	}
+
+	for _, it := range items {
+		// 单条失败不影响同批其他条：继续循环。
+		s.dispatchOne(ctx, it, apiByNode)
+	}
+}
+
+func (s *Syncer) dispatchOne(ctx context.Context, it store.OutboxItem, apiByNode map[int16]string) {
+	api, ok := apiByNode[it.TargetNode]
+	if !ok {
+		// 目标不在清单里（被移除 / 被吊销 / 没配地址）。
+		// 不丢弃：清单是可以变的，节点被加回来（重新 probe + 核对指纹）之后
+		// 这条消息应该还能送到。所以固定 5 分钟退避，而不是删任务 ——
+		// 删了就真的没了，而"晚一点到"永远好过"永远不到"。
+		_ = s.store.MarkOutboxFailed(ctx, it.ID,
+			"目标节点不在清单中或未配置地址", maxOutboxBackoff)
+		s.log.Warn("联邦：出站目标不在清单中，暂缓投递（节点回来后会自动补发）",
+			"node", it.TargetNode, "message", it.MessageID)
+		return
+	}
+	cctx, cancel := context.WithTimeout(ctx, 25*time.Second)
+	defer cancel()
+
+	var err error
+	switch it.Kind {
+	case store.OutboxKindMessage, store.OutboxKindRecall:
+		if s.cipher == nil {
+			// 没有消息密钥：消息类任务暂时做不了。延后而不是判死 ——
+			// 运维补上密钥并重启之后，积压的消息应该还能出去。
+			_ = s.store.MarkOutboxFailed(ctx, it.ID, "本节点缺少消息密钥", maxOutboxBackoff)
+			return
+		}
+		if it.Kind == store.OutboxKindMessage {
+			err = s.pushMessage(cctx, api, it)
+		} else {
+			err = s.pushRecall(cctx, api, it)
+		}
+	case store.OutboxKindFriendEvent:
+		// 好友事件不需要消息密钥：事件体就是 payload 里的那几行字段。
+		err = s.pushFriendEvent(cctx, api, it)
+	default:
+		_ = s.store.MarkOutboxFailed(ctx, it.ID, "未知的出站动作 "+it.Kind, maxOutboxBackoff)
+		return
+	}
+	if err == nil {
+		if merr := s.store.MarkOutboxDone(ctx, it.ID); merr != nil {
+			s.log.Warn("联邦：标记出站完成失败", "err", merr)
+		}
+		return
+	}
+
+	var s2sErr *federation.S2SError
+	permanent := errors.As(err, &s2sErr) && !s2sErr.Retryable()
+	next := backoffFor(it.Attempts)
+	if permanent {
+		next = maxOutboxBackoff
+	}
+	_ = s.store.MarkOutboxFailed(ctx, it.ID, err.Error(), next)
+	// 永久失败单独用 Error 级别：那是「有一条消息永远送不到」，
+	// 必须有人看见；而普通重试只值得 Warn（而且只在头几次说）。
+	if permanent || it.Attempts < 3 || it.Attempts%10 == 0 {
+		s.log.Warn("联邦：消息投递失败",
+			"node", it.TargetNode, "kind", it.Kind, "message", it.MessageID,
+			"attempts", it.Attempts+1, "permanent", permanent,
+			"retry_in", next.String(), "err", err)
+	}
+}
+
+// backoffFor 是指数退避：1s, 2s, 4s … 直到上限。
+func backoffFor(attempts int) time.Duration {
+	if attempts < 0 {
+		attempts = 0
+	}
+	if attempts > 8 {
+		return maxOutboxBackoff
+	}
+	d := time.Second << uint(attempts)
+	if d > maxOutboxBackoff {
+		return maxOutboxBackoff
+	}
+	return d
+}
+
+// outboundKindFor 决定「派发这一刻」这条消息该做什么。
+//
+// 单独抽成纯函数，是因为它的三个分支各自对应一类真事故，而每一个都只在
+// 跨节点真跑时才会暴露：
+//   - 忘了判 RecalledAt → 撤回之后消息仍然被投出去，且撤回任务已 done 不再重发
+//     （对端永久保留一条本该消失的消息）；
+//   - 忘了判 direct/text → 群消息与图片被投到对端，对端要么拒（403/409，
+//     永久失败留痕）要么存下半条坏数据；
+//   - 忘了判 SenderID/PeerID → nil 解引用 panic，整个派发循环挂掉，
+//     而现象是「所有跨节点消息都停了」。
+//
+// 返回 OutboxKindMessage / OutboxKindRecall；空串表示这条不该由派发器动。
+func outboundKindFor(row store.MessageRow) string {
+	if row.ConversationType != "direct" || row.Kind != "text" {
+		return ""
+	}
+	if row.SenderID == nil || row.PeerID == nil {
+		return ""
+	}
+	if row.RecalledAt != nil {
+		return store.OutboxKindRecall
+	}
+	return store.OutboxKindMessage
+}
+
+func (s *Syncer) pushMessage(ctx context.Context, api string, it store.OutboxItem) error {
+	row, err := s.store.GetMessageByPublicID(ctx, it.MessageID)
+	if err != nil {
+		// 消息不存在了（被硬删）。没有任何东西可发 —— 终结。
+		return &federation.S2SError{Path: "local", Status: 404, Body: "消息已不存在"}
+	}
+	// 🔴 撤回可以插到投递前面。场景是真的会发生：
+	//   消息投递失败 → 退避到 5 分钟后重试；用户在这期间撤回了，
+	//   撤回任务立刻发出并被对端确认完成。等 5 分钟到了，这条消息任务
+	//   仍然在队列里 —— 不拦的话，对端会收到一条「正常消息」，
+	//   而撤回任务已经 done，再也不会重发。结果是**对端永远看到那条本该消失的消息**。
+	switch outboundKindFor(row) {
+	case store.OutboxKindRecall:
+		// 本地已撤回：只推撤回，绝不推正文。对端要是有那条消息就立刻抹掉，
+		// 没有就是空操作（幂等 200）；而且因为正文不再发出，它也永远不会有了。
+		return s.pushRecall(ctx, api, it)
+	case store.OutboxKindMessage:
+		// 继续走下面的正常投递。
+	default:
+		return &federation.S2SError{Path: "local", Status: 400, Body: "该消息类型不支持跨节点投递"}
+	}
+	plain, oerr := s.cipher.Open(row.ContentCipher,
+		crypto.MessageAAD(row.ConversationKey, row.MessageID))
+	if oerr != nil {
+		// 解不开说明密文或 AAD 不一致（被改过 / KEK 换过）。重试没有意义。
+		return &federation.S2SError{Path: "local", Status: 400, Body: "本机密文解密失败"}
+	}
+	msg := federation.PushMessage{
+		MessageID:        row.MessageID,
+		ConversationType: "direct",
+		ConversationKey:  row.ConversationKey,
+		SenderID:         *row.SenderID,
+		PeerID:           *row.PeerID,
+		Kind:             "text",
+		Text:             string(plain),
+		CreatedAt:        row.CreatedAt,
+		HitCount:         row.HitCount,
+		OriginNode:       federation.NodeIDString(s.cfg.NodeID),
+	}
+	if row.ClientMsgID != nil {
+		msg.ClientMsgID = *row.ClientMsgID
+	}
+	if row.QuotedMessageID != nil {
+		msg.QuotedMessageID = *row.QuotedMessageID
+	}
+	_, err = s.client.PushMessage(ctx, api, msg)
+	return err
+}
+
+func (s *Syncer) pushRecall(ctx context.Context, api string, it store.OutboxItem) error {
+	row, err := s.store.GetMessageByPublicID(ctx, it.MessageID)
+	if err != nil {
+		return &federation.S2SError{Path: "local", Status: 404, Body: "消息已不存在"}
+	}
+	if row.SenderID == nil {
+		return &federation.S2SError{Path: "local", Status: 400, Body: "消息无发送者"}
+	}
+	_, err = s.client.PushRecall(ctx, api, federation.PushRecall{
+		MessageID:       row.MessageID,
+		SenderID:        *row.SenderID,
+		ConversationKey: row.ConversationKey,
+	})
+	return err
+}
+
+// pushFriendEvent 把 payload 里的事件原样转发。
+//
+// 事件体在入队时就序列化好了：派发时再去库里拼一遍，只会让「当时发的是
+// 什么」变成不可考 —— 而好友事件最需要的恰恰是可追溯（谁在什么时候加了谁）。
+func (s *Syncer) pushFriendEvent(ctx context.Context, api string, it store.OutboxItem) error {
+	var ev federation.PushFriendEvent
+	if err := json.Unmarshal([]byte(it.Payload), &ev); err != nil ||
+		!federation.KnownFriendAction(ev.Action) {
+		// payload 坏了：重试一万次也还是坏的。判死并留痕。
+		return &federation.S2SError{Path: "local", Status: 400, Body: "好友事件内容不合法"}
+	}
+	_, err := s.client.PushFriendEvent(ctx, api, ev)
+	return err
+}

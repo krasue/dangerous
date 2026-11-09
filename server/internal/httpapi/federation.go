@@ -267,7 +267,11 @@ var ErrUnknownFedNode = errors.New("fed: 节点不在清单中")
 //
 // 第 2 步用清单公钥而不是请求里的公钥，是这套信任链的全部意义所在：
 // 用请求自带的公钥验签，等于「自己给自己发证书」，谁都能通过。
-func (app *App) authenticateS2S(r *http.Request) (federation.NodeEntry, error) {
+//
+// body 是**原始请求字节**（v0.24.0 起 POST 也要验）：签名串里含 sha256(body)，
+// 所以调用方必须先把 body 读出来再传进来，而不能解析后重新编码 ——
+// 重新编码会改变字节（空格、键序、HTML 转义），验签就永远不过。
+func (app *App) authenticateS2S(r *http.Request, body []byte) (federation.NodeEntry, error) {
 	claimed := r.Header.Get("X-Fed-Node")
 	if claimed == "" {
 		return federation.NodeEntry{}, ErrUnknownFedNode
@@ -293,7 +297,7 @@ func (app *App) authenticateS2S(r *http.Request) (federation.NodeEntry, error) {
 		return federation.NodeEntry{}, ErrUnknownFedNode
 	}
 	if _, err := app.fedVerifier().Verify(r.Header, r.Method, r.URL.Path, r.URL.RawQuery,
-		nil, entry.PubKey); err != nil {
+		body, entry.PubKey); err != nil {
 		return federation.NodeEntry{}, err
 	}
 	// 同一 realm 才给目录。跨 realm 的节点只能拿到公开路由（P2 再补），
@@ -327,7 +331,7 @@ var errRealmMismatch = errors.New("fed: 跨信任域请求目录")
 func (app *App) handleFederationDirectory(w http.ResponseWriter, r *http.Request) {
 	// 先验签再查库存不存在：反过来的话，未登录的陌生人也能通过 503/500
 	// 的差异探出「这台机器有没有连库」，而这条信息对他唯一的价值是排优先级。
-	if _, err := app.authenticateS2S(r); err != nil {
+	if _, err := app.authenticateS2S(r, nil); err != nil {
 		switch {
 		case errors.Is(err, errRealmMismatch):
 			// 403 而不是 401：签名是对的，是「你没资格拿这个」。

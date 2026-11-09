@@ -1,0 +1,38 @@
+-- ═══════════════ 0026_federation_friendships.sql · v0.24.0 ═══════════════
+-- 好友关系跨节点同步。为什么它不是「顺便」而是 P2 的必要条件：
+--
+--   接收端在落库一条跨节点私聊前会**再判一次好友关系**（见 httpapi
+--   federation_msg.go 的第 ⑥ 步）。这不是多余的谨慎 —— 少了它，任何一台
+--   节点都可以往任意用户身上塞消息，而「小社区 + 准入门槛」的产品前提就没了。
+--
+--   但 friendships 表一直是**本节点私有**的：A 在 n0 把 B 加为好友，n1 上
+--   根本没有 (A→B) 这行。于是 A 发往 B 的消息会被 n1 正确地拒掉 ——
+--   功能看起来坏了，其实是校验在正常工作。
+--
+-- 同步方式：**按 owner 单向、全量拉取**。
+--   - 每行 (owner_id, friend_id) 表示 owner 把 friend 加进了自己的好友列表，
+--     所以「谁的关系」很清楚：owner 的归属节点对它负责，只同步自己用户的那些行；
+--   - 不做增量游标：好友关系是几百到几千行量级，全量一轮比维护游标 + 墓碑
+--     简单得多，也不会出现「游标卡住导致某些关系永远同步不到」这种最难查的问题；
+--   - `alias`（备注名）**不同步**：它是一个人自己的私有标注，跨节点搬过去
+--     只会让「谁看得到我给你的备注」变成一个问题。代价是换节点登录时
+--     看不到自己的备注 —— 可接受，且比泄漏强。
+--
+-- 回滚：旧代码不读这个索引也不会出错（只是慢一点）；新代码在旧库上跑
+-- 会因为缺索引而做 heap 回表，功能正常。所以本迁移无破坏性。
+
+-- 导出查询的形态是：
+--   SELECT owner_id, friend_id, status, created_at FROM friendships f
+--     JOIN accounts a ON a.id = f.owner_id
+--    WHERE a.home_node = $1
+--      AND (f.owner_id > $2 OR (f.owner_id = $2 AND f.friend_id > $3))
+--    ORDER BY f.owner_id, f.friend_id LIMIT $4
+--
+-- 主键 (owner_id, friend_id) 已经给出顺序，但它不带 status / created_at，
+-- 每行都要回表取这两列。这个 INCLUDE 索引让整条查询走 index-only scan。
+--
+-- 🔴 特意**不是** `WHERE status = 'active'` 的部分索引：导出要同时带上
+-- dissolved 行（下游靠它把已解除的关系删掉），带谓词的部分索引服务不了
+-- 不带该谓词的查询 —— 那样建出来的索引一次都用不上，还白付写入代价。
+CREATE INDEX IF NOT EXISTS friendships_sync_idx
+  ON friendships (owner_id, friend_id) INCLUDE (status, created_at);

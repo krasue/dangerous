@@ -1,0 +1,339 @@
+// 跨节点消息的落库与出站队列（v0.24.0 / P2）。
+//
+// 三条不变量，写在这里是因为它们决定了下面每条 SQL 的形状：
+//
+//  1. **message_id 是跨节点身份，messages.id 是本地序号。**
+//     收到对端的消息时我们**不保留**对端的 messages.id：那是它本地的自增号，
+//     拿过来会让本地序列出现空洞与冲突，而分页游标（before=<id>）本来就是
+//     按本地到达顺序走的。对端要引用这条消息时用的是 message_id。
+//
+//  2. **正文只以本机 KEK 的密文形态存在于 messages 表**（AC-07/16）。
+//     对端通过 TLS 送来的是明文，落地前必须先重加密 —— 这一步在 httpapi 层
+//     完成（那里有 MsgCipher），本文件只收已经加密好的 ContentCipher。
+//
+//  3. **outbox 只记「该发给谁、发什么」，不存正文。**
+//     见迁移 0025 里的说明：存副本就再也说不清库里到底有几份正文。
+package store
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+)
+
+// IncomingMessage 是一条「已经重加密好、准备落库」的远端消息。
+type IncomingMessage struct {
+	MessageID        string
+	ClientMsgID      *string
+	ConversationType string
+	ConversationKey  string
+	SenderID         int64
+	PeerID           int64
+	Kind             string
+	ContentCipher    []byte
+	BlobID           *string
+	KeyVersion       int
+	HitCount         int
+	CreatedAt        time.Time
+	QuotedMessageID  *string
+	// OriginNode 是消息的来源节点（对端）。写成 NULL 表示「本节点产生」，
+	// 所以这里只接受 > 0 的值 —— 0 号节点也合法，不能用 0 表示未知。
+	OriginNode int16
+	// RecipientIDs 是本节点上要收到这条消息的账号（私聊就是本地那一方）。
+	RecipientIDs []int64
+	// ExcludeDeviceKey 一般不填：远端消息的发送设备不在本节点。
+	ExcludeDeviceKey string
+}
+
+// InsertRemoteMessage 落库一条外部送来的消息，返回是否**本次**真的插入了。
+//
+// 幂等靠 `messages.message_id` 的唯一约束：重试、重复投递、对端补发都只会命中一次。
+// 返回 (false, nil) 表示「早就有了」，调用方照常回 200 —— 对端重试不该收到错误。
+func (s *Store) InsertRemoteMessage(ctx context.Context, m IncomingMessage) (bool, error) {
+	if s == nil || s.pool == nil {
+		return false, ErrDisabled
+	}
+	if m.OriginNode <= 0 {
+		// 0 是合法节点号，所以「未设置」只能靠 <= 0 里的小于 0 表达。
+		// 真进来 0 说明调用方把「本节点产生」和「来自 n0」搞混了。
+		return false, fmt.Errorf("store: 远端消息缺少来源节点")
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var localID int64
+	err = tx.QueryRow(ctx, `
+		INSERT INTO messages
+			(message_id, client_msg_id, conversation_type, conversation_key,
+			 sender_id, peer_id, room_id, kind, content_cipher, blob_id,
+			 key_version, hit_count, created_at, quoted_message_id, origin_node)
+		VALUES ($1,$2,$3,$4,$5,$6,NULL,$7,$8,$9,$10,$11,$12,$13,$14)
+		ON CONFLICT (message_id) DO NOTHING
+		RETURNING id`,
+		m.MessageID, m.ClientMsgID, m.ConversationType, m.ConversationKey,
+		m.SenderID, m.PeerID, m.Kind, m.ContentCipher, m.BlobID,
+		m.KeyVersion, m.HitCount, m.CreatedAt, m.QuotedMessageID, m.OriginNode,
+	).Scan(&localID)
+
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+		// 已存在：重复投递 / 重试。返回 false 让调用方回 200，不产生第二条。
+		return false, nil
+	case err != nil:
+		return false, fmt.Errorf("insert remote message: %w", err)
+	}
+
+	devices, err := s.listDeviceIDsTx(ctx, tx, m.RecipientIDs, m.ExcludeDeviceKey)
+	if err != nil {
+		return false, err
+	}
+	for _, d := range devices {
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO message_deliveries (message_id, account_id, device_id)
+			VALUES ($1,$2,$3) ON CONFLICT (message_id, device_id) DO NOTHING`,
+			localID, d.accountID, d.deviceID); err != nil {
+			return false, fmt.Errorf("insert remote delivery: %w", err)
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return false, fmt.Errorf("commit remote message: %w", err)
+	}
+	return true, nil
+}
+
+// applyRemoteRecallSQL 与本地撤回共用同一套语义：覆写密文、断开 blob、记时间。
+//
+// 🔴 条件 `sender_id = $3` 不能少：对端只能撤回**它自己发的**消息。少了它，
+// 一个被攻陷的节点可以撤回别人家的消息（对用户来说就是「我的历史被人删了」）。
+// `recalled_at IS NULL` 保证幂等与「首次时间戳不被覆盖」。
+const applyRemoteRecallSQL = `
+		UPDATE messages
+		   SET content_cipher = $2,
+		       blob_id = NULL,
+		       recalled_at = COALESCE(recalled_at, now())
+		 WHERE message_id = $1
+		   AND sender_id = $3
+		   AND kind <> 'system'`
+
+// ApplyRemoteRecall 把对端的撤回落到本地副本上，返回是否真的改动了行。
+//
+// 没找到这条消息时返回 (false, nil)：可能它比这条消息更早被清理，
+// 也可能本文节点根本没收到过那条消息（例如对端在我们下线时发的）。
+// 两种情况都不该让对端重试。
+func (s *Store) ApplyRemoteRecall(ctx context.Context, messageID string, cipher []byte, senderID int64) (bool, error) {
+	if s == nil || s.pool == nil {
+		return false, ErrDisabled
+	}
+	tag, err := s.pool.Exec(ctx, applyRemoteRecallSQL, messageID, cipher, senderID)
+	if err != nil {
+		return false, fmt.Errorf("apply remote recall: %w", err)
+	}
+	return tag.RowsAffected() > 0, nil
+}
+
+// AccountsHomeNodes 批量查一组账号的归属节点（决定这条消息要发给哪几台机器）。
+//
+// 查不到（账号已被硬删 / 没同步过来）的 id 不出现在结果里 —— 调用方按
+// 「本地处理」兜底。绝不默认成某个节点号：默认 0 会把消息全发到 n0 去。
+func (s *Store) AccountsHomeNodes(ctx context.Context, ids []int64) (map[int64]int16, error) {
+	out := make(map[int64]int16, len(ids))
+	ids = uniqPositiveIDs(ids)
+	if len(ids) == 0 {
+		return out, nil
+	}
+	if s == nil || s.pool == nil {
+		return out, ErrDisabled
+	}
+	rows, err := s.pool.Query(ctx,
+		`SELECT id, home_node FROM accounts WHERE id = ANY($1::bigint[])`, ids)
+	if err != nil {
+		return out, fmt.Errorf("accounts home nodes: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id int64
+		var node int16
+		if err := rows.Scan(&id, &node); err != nil {
+			return out, fmt.Errorf("scan home node: %w", err)
+		}
+		out[id] = node
+	}
+	return out, rows.Err()
+}
+
+// ────────────────────────── 出站队列 ──────────────────────────
+
+// 出站动作的种类。
+//
+// 已读回执（read）刻意没进队列 —— 它丢一条的后果只是对方晚一点看到「已读」，
+// 而进队列会让每次已读都在库里留一行，代价远大于收益。
+const (
+	OutboxKindMessage = "message"
+	OutboxKindRecall  = "recall"
+	// OutboxKindFriendEvent 是好友关系事件（申请/同意/拒绝/撤销/解除），
+	// 事件体在 payload 里，不走 messages 表。
+	OutboxKindFriendEvent = "friend_event"
+)
+
+// OutboxItem 是一条待派发的出站任务。
+type OutboxItem struct {
+	ID              int64
+	TargetNode      int16
+	Kind            string
+	MessageID       string
+	ConversationKey string
+	Attempts        int
+	// Payload 只有 friend_event 用（事件的 JSON 体）。
+	Payload string
+}
+
+// enqueueOutboxSQL 一行一条目标节点：用 unnest 一次插入多台目标，
+// 冲突时**不重置** next_attempt_at —— 重试节奏由派发器说了算，
+// 反复入队不该把退避打回 0（那会让一个连不上的对端被高频重试）。
+const enqueueOutboxSQL = `
+		INSERT INTO federation_outbox
+			(target_node, kind, message_id, conversation_key, next_attempt_at)
+		SELECT node, $3, $4, $5, now()
+		  FROM unnest($1::smallint[]) AS node
+		ON CONFLICT (target_node, kind, message_id) DO NOTHING`
+
+// EnqueueOutbox 给一组目标节点排队。返回新排入的行数（重复入队返回 0）。
+func (s *Store) EnqueueOutbox(ctx context.Context, targets []int16, kind, messageID, conversationKey string) (int64, error) {
+	if s == nil || s.pool == nil {
+		return 0, ErrDisabled
+	}
+	uniq := make([]int16, 0, len(targets))
+	seen := map[int16]bool{}
+	for _, t := range targets {
+		if t < 0 || seen[t] {
+			continue
+		}
+		seen[t] = true
+		uniq = append(uniq, t)
+	}
+	if len(uniq) == 0 {
+		return 0, nil
+	}
+	tag, err := s.pool.Exec(ctx, enqueueOutboxSQL, uniq, kind, messageID, conversationKey)
+	if err != nil {
+		return 0, fmt.Errorf("enqueue outbox: %w", err)
+	}
+	return tag.RowsAffected(), nil
+}
+
+// ListDueOutbox 取一批到点的任务。
+//
+// 按 id 升序：先发的先发出去，对端看到的顺序才和源节点一致。
+func (s *Store) ListDueOutbox(ctx context.Context, limit int) ([]OutboxItem, error) {
+	if s == nil || s.pool == nil {
+		return nil, ErrDisabled
+	}
+	if limit <= 0 || limit > 500 {
+		limit = 100
+	}
+	rows, err := s.pool.Query(ctx, `
+		SELECT id, target_node, kind, message_id, conversation_key, attempts, payload
+		  FROM federation_outbox
+		 WHERE done_at IS NULL AND next_attempt_at <= now()
+		 ORDER BY id
+		 LIMIT $1`, limit)
+	if err != nil {
+		return nil, fmt.Errorf("list outbox: %w", err)
+	}
+	defer rows.Close()
+	out := make([]OutboxItem, 0, limit)
+	for rows.Next() {
+		var it OutboxItem
+		if err := rows.Scan(&it.ID, &it.TargetNode, &it.Kind, &it.MessageID,
+			&it.ConversationKey, &it.Attempts, &it.Payload); err != nil {
+			return nil, fmt.Errorf("scan outbox: %w", err)
+		}
+		out = append(out, it)
+	}
+	return out, rows.Err()
+}
+
+// enqueueFriendEventSQL 与消息入队共用同一张表与同一个唯一索引，
+// 区别只有两点：conversation_key 为空（好友事件不属于任何会话），
+// 以及把事件体放进 payload。
+const enqueueFriendEventSQL = `
+		INSERT INTO federation_outbox
+			(target_node, kind, message_id, conversation_key, payload, next_attempt_at)
+		VALUES ($1, 'friend_event', $2, '', $3, now())
+		ON CONFLICT (target_node, kind, message_id) DO NOTHING`
+
+// EnqueueFriendEvent 排一条好友事件。dedupeKey 由调用方生成（每件事一个），
+// 作用是「同一条事件重复入队只排一次」——不是「同一个人只排一次」。
+func (s *Store) EnqueueFriendEvent(ctx context.Context, target int16, dedupeKey, payload string) (int64, error) {
+	if s == nil || s.pool == nil {
+		return 0, ErrDisabled
+	}
+	if target < 0 || dedupeKey == "" {
+		return 0, nil
+	}
+	tag, err := s.pool.Exec(ctx, enqueueFriendEventSQL, target, dedupeKey, payload)
+	if err != nil {
+		return 0, fmt.Errorf("enqueue friend event: %w", err)
+	}
+	return tag.RowsAffected(), nil
+}
+
+// MarkOutboxDone 标记完成。不删行：留痕比省空间重要 —— 出事时要能回答
+// 「这条到底发出去没有」，而删了就永远不知道。
+func (s *Store) MarkOutboxDone(ctx context.Context, id int64) error {
+	if s == nil || s.pool == nil {
+		return ErrDisabled
+	}
+	if _, err := s.pool.Exec(ctx, `
+		UPDATE federation_outbox
+		   SET done_at = now(), updated_at = now(), last_error = ''
+		 WHERE id = $1`, id); err != nil {
+		return fmt.Errorf("mark outbox done: %w", err)
+	}
+	return nil
+}
+
+// MarkOutboxFailed 记一次失败并安排下次重试时间。
+//
+// attempts 在这条语句里自增（而不是由调用方算），避免「两个派发器同时捡到同一行」
+// 时把计数搞错 —— 计数错了退避就乱了。
+func (s *Store) MarkOutboxFailed(ctx context.Context, id int64, msg string, retryAfter time.Duration) error {
+	if s == nil || s.pool == nil {
+		return ErrDisabled
+	}
+	if len(msg) > 400 {
+		msg = msg[:400]
+	}
+	if retryAfter < time.Second {
+		retryAfter = time.Second
+	}
+	if _, err := s.pool.Exec(ctx, `
+		UPDATE federation_outbox
+		   SET attempts = attempts + 1,
+		       last_error = $2,
+		       next_attempt_at = now() + make_interval(secs => $3),
+		       updated_at = now()
+		 WHERE id = $1`, id, msg, retryAfter.Seconds()); err != nil {
+		return fmt.Errorf("mark outbox failed: %w", err)
+	}
+	return nil
+}
+
+// CountPendingOutbox 统计积压（管理面板与验收用）。
+func (s *Store) CountPendingOutbox(ctx context.Context) (int64, error) {
+	if s == nil || s.pool == nil {
+		return 0, ErrDisabled
+	}
+	var n int64
+	if err := s.pool.QueryRow(ctx,
+		`SELECT count(*) FROM federation_outbox WHERE done_at IS NULL`).Scan(&n); err != nil {
+		return 0, fmt.Errorf("count outbox: %w", err)
+	}
+	return n, nil
+}

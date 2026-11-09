@@ -320,6 +320,84 @@ func (s *Store) CancelFriendRequest(ctx context.Context, reqID, operatorID int64
 	return s.handleFriendRequest(ctx, reqID, operatorID, "cancelled")
 }
 
+// ConfirmRemoteFriendAccept 在对端替它的用户点了「同意」之后，把申请人这一侧落实（v0.24.0）。
+//
+// 场景：A 在 n0 申请加 B（B 在 n1）。n1 上 B 点了同意 —— 这一步只发生在 n1，
+// n0 的 friend_requests 里 A→B 那条仍然是 pending，而 friendships 里还没有 A→B。
+// 于是 A 的界面永远停在「等待验证」，A 也没法给 B 发消息（源节点就拦了）。
+// 这个方法就是补这一步。
+//
+// 为什么连 friendships 一起建：`AreFriends(a,b)` 是**单向**判定
+// （只看 owner_id = a 那一行）。A 要能给 B 发消息，就必须有 A→B 这一行。
+//
+// 幂等：重复事件只会命中已 accepted 的申请（RowsAffected=0），
+// 而 insertFriendshipPair 是 ON CONFLICT DO UPDATE，重复执行结果一致。
+//
+// 🔴 建立关系**必须**以「真有一条待处理的申请」为前提。少了这个前提，
+// 任何一台同域节点推一条 accept 就能把两个毫无关系的人变成好友
+// （而好友关系是所有私聊权限的根）—— 签名只证明「是清单里那台机器发的」，
+// 不证明「它说的这件事发生过」。没有待处理申请时只回 false，不建关系。
+func (s *Store) ConfirmRemoteFriendAccept(ctx context.Context, requesterID, targetID int64) (bool, error) {
+	if s == nil || s.pool == nil {
+		return false, ErrDisabled
+	}
+	if requesterID <= 0 || targetID <= 0 || requesterID == targetID {
+		return false, nil
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	tag, err := tx.Exec(ctx, `
+		UPDATE friend_requests SET status = 'accepted', handled_at = now()
+		 WHERE from_id = $1 AND to_id = $2 AND status = 'pending'`, requesterID, targetID)
+	if err != nil {
+		return false, fmt.Errorf("confirm remote accept: %w", err)
+	}
+	if tag.RowsAffected() == 0 {
+		// 没有待处理申请，或早就处理过。两种情况都不该新建关系，
+		// 也不该报错 —— 复制的事件重放会落到这里。
+		return false, nil
+	}
+	if err := insertFriendshipPair(ctx, tx, requesterID, targetID); err != nil {
+		return false, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// ResolveRemoteFriendRequest 把一条**待处理的申请**标成对端给出的结果（v0.24.0）。
+//
+// 两个用途共用一份实现，因为它们做的是同一件事 —— 改状态：
+//   - reject：申请被对方拒了（本节点是申请人所在节点）；
+//   - cancelled：申请人自己撤回了（本节点是被申请人所在节点）。
+//
+// 不动 friendships：这两种结果都不产生关系。已 accepted 的申请不会被改回来，
+// 所以条件里必须有 `status = 'pending'`。
+func (s *Store) ResolveRemoteFriendRequest(ctx context.Context, requesterID, targetID int64, status string) (bool, error) {
+	if s == nil || s.pool == nil {
+		return false, ErrDisabled
+	}
+	if status != "rejected" && status != "cancelled" {
+		return false, nil
+	}
+	if requesterID <= 0 || targetID <= 0 || requesterID == targetID {
+		return false, nil
+	}
+	tag, err := s.pool.Exec(ctx, `
+		UPDATE friend_requests SET status = $3, handled_at = now()
+		 WHERE from_id = $1 AND to_id = $2 AND status = 'pending'`,
+		requesterID, targetID, status)
+	if err != nil {
+		return false, fmt.Errorf("resolve remote friend request: %w", err)
+	}
+	return tag.RowsAffected() > 0, nil
+}
+
 // DissolveFriendship 删除好友（P2，置 status='dissolved' 保留历史）。
 func (s *Store) DissolveFriendship(ctx context.Context, ownerID, friendID int64) error {
 	if s == nil || s.pool == nil {

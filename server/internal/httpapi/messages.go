@@ -131,6 +131,9 @@ func (app *App) handleSendMessage(w http.ResponseWriter, r *http.Request, a stor
 	var conversationKey string
 	var recipients []int64
 	var peerID, roomID *int64
+	// v0.24.0：对端在别的节点上时要入出站队列。
+	var remotePeerNode int16
+	var remotePeer bool
 	// v0.14.0 推送用的上下文：通知标题（群名 / 对方昵称）、点击落点、收件人（不含自己）。
 	var pushTitle string
 	var pushConv push.ConvRef
@@ -160,6 +163,23 @@ func (app *App) handleSendMessage(w http.ResponseWriter, r *http.Request, a stor
 		pushTitle = displayOrUsername(peer.Nickname, peer.Username)
 		pushConv = push.ConvRef{Type: "direct", PeerID: pid, Title: pushTitle}
 		pushRecipients = []int64{pid}
+
+		// ── v0.24.0：这条路要不要跨节点 ──
+		// 归属节点查不到（账号还没同步过来）时按本地处理：宁可在本机失败，
+		// 也不能猜一个节点号把消息塞过去。
+		if homes, herr := app.Store.AccountsHomeNodes(r.Context(), []int64{pid}); herr == nil {
+			if n, ok := homes[pid]; ok && n != app.Config.NodeID {
+				remotePeerNode, remotePeer = n, true
+			}
+		}
+		if remotePeer && req.Kind == "image" {
+			// 图片的 blob 在源节点、用它自己的 KEK 加密。本节点既没有密文也解不开，
+			// 只能等 blob 回源（v0.24.1）。**在落库前就拒绝**，而不是让它入库后
+			// 显示成一张坏图 —— 后者会让用户以为图片丢了，还查不出原因。
+			writeError(w, http.StatusBadRequest, "cross_node_image_unsupported",
+				"图片暂不支持跨服务器发送，可以先发文字")
+			return
+		}
 	} else {
 		if req.RoomID <= 0 {
 			writeError(w, http.StatusBadRequest, "invalid_message", "缺少 room_id")
@@ -196,6 +216,12 @@ func (app *App) handleSendMessage(w http.ResponseWriter, r *http.Request, a stor
 				pushRecipients = append(pushRecipients, id)
 			}
 		}
+		// ── v0.24.0：群消息暂不跨节点扇出 ──
+		// 群消息要发给「所有成员的归属节点」，而房间成员表目前只在建群的那个节点上
+		// 完整（P1 只同步了账号，没同步房间与成员）。所以这里**不假装支持**：
+		// 检测到群里有别的节点的成员就记一次警告，让人知道「他们收不到」。
+		// 每个群只报第一次 —— 每发一条都报会把日志刷满，等于没人看。
+		app.warnRemoteRoomMembers(r, rid, recipients)
 	}
 
 	// 禁言判定式：全局禁言禁任何私聊 + 任何房间；房间禁言只作用该房间。
@@ -325,6 +351,14 @@ func (app *App) handleSendMessage(w http.ResponseWriter, r *http.Request, a stor
 		// 落库失败同步返回发送失败（§8.8 #3），不吞错。
 		writeError(w, http.StatusServiceUnavailable, "db_unavailable", "消息发送失败，请重试")
 		return
+	}
+
+	// ── v0.24.0：把这条消息排进跨节点出站队列 ──
+	// 放在落库成功之后、返回之前：本地已经成功（用户看到「已发送」），
+	// 对端送达交给后台派发器。入队失败不回滚消息 —— 消息在本机是真实存在的，
+	// 为了一次投递失败把它删掉，代价比晚一点送达大得多。
+	if remotePeer {
+		app.enqueueFederationMessage(r.Context(), conversationKey, messageID, remotePeerNode)
 	}
 
 	// 下发视图：sender 是当前账号，text 是内存中的替换后文本（不重新解密）。
@@ -494,6 +528,16 @@ func (app *App) handleRecallMessage(w http.ResponseWriter, r *http.Request, a st
 		return
 	}
 	app.broadcastRecall(r, row, a.ID)
+	// v0.24.0：撤回也要过边界。放在 broadcastRecall 之后 —— 本地先立刻生效，
+	// 对端晚几秒看到「已撤回」是可以接受的，反过来不行。
+	// 幂等重复撤回时也照样入队：上一次推送可能丢在隧道里，这里顺手自愈。
+	if row.PeerID != nil {
+		if homes, herr := app.Store.AccountsHomeNodes(r.Context(), []int64{*row.PeerID}); herr == nil {
+			if n, ok := homes[*row.PeerID]; ok && n != app.Config.NodeID {
+				app.enqueueFederationRecall(r.Context(), row.ConversationKey, row.MessageID, n)
+			}
+		}
+	}
 	writeJSON(w, http.StatusOK, views[0])
 }
 

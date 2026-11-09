@@ -1,0 +1,425 @@
+// 跨节点消息接收（v0.24.0 / P2）。
+//
+// 两个入口：POST /api/v1/federation/message 与 .../recall。
+// 它们与目录接口最大的不同是**会写库**，所以每一条校验都要能回答
+// 「少写这一句，被攻陷的对端能做到什么」。
+//
+// 信任模型：签名只证明「是清单里那台机器发的」，不证明「它发的东西合法」。
+// 一个有 bug 或被改过的节点可以送来任意 sender_id / 任意会话 / 任意正文。
+// 因此这里逐项独立校验，任何一项不成立就整条拒绝 —— 绝不「先写进去再说」。
+package httpapi
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"net/http"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/qclaw/dangerous/internal/crypto"
+	"github.com/qclaw/dangerous/internal/federation"
+	"github.com/qclaw/dangerous/internal/push"
+	"github.com/qclaw/dangerous/internal/store"
+)
+
+// decodeRawJSON 解析已经读出来的原始字节（decodeJSON 只能从 request 读，
+// 而这里的 body 必须先读出来去验签）。
+func decodeRawJSON(body []byte, dst any) error { return json.Unmarshal(body, dst) }
+
+// fedBodyMaxBytes 是 S2S 请求体上限。一条文本消息最多 5000 字（约 20KB UTF-8），
+// 1 MiB 是给「将来带引用 + 提及」留的余量；再大就说明对端行为异常。
+const fedBodyMaxBytes = 1 << 20
+
+// readFedBody 读原始字节。**必须读原始字节**：签名串里含 sha256(body)，
+// 先解析再重编码会改变字节（键序、空格、HTML 转义），验签永远不过。
+func readFedBody(w http.ResponseWriter, r *http.Request) ([]byte, bool) {
+	body, err := io.ReadAll(io.LimitReader(r.Body, fedBodyMaxBytes+1))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, federation.FedErrBadMessage, "请求体读取失败")
+		return nil, false
+	}
+	if len(body) > fedBodyMaxBytes {
+		writeError(w, http.StatusRequestEntityTooLarge, "payload_too_large", "请求体过大")
+		return nil, false
+	}
+	return body, true
+}
+
+// fedAuthReject 把验签失败的几种原因映射成可归因的错误码。
+//
+// 为什么要分开：对端会把这条码记进 outbox.last_error。全部糊成 401 的话，
+// 「时钟不对」和「公钥不一致」看起来一样，排查要从头猜起。
+func fedAuthReject(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, ErrUnknownFedNode):
+		writeError(w, http.StatusUnauthorized, "s2s_unknown_node", "节点不在清单中")
+	case errors.Is(err, federation.ErrS2SExpired):
+		writeError(w, http.StatusUnauthorized, "s2s_expired", "签名时间戳超出允许窗口")
+	case errors.Is(err, federation.ErrS2SReplay):
+		writeError(w, http.StatusUnauthorized, "s2s_replay", "请求重放")
+	case errors.Is(err, federation.ErrS2SBadSig):
+		writeError(w, http.StatusUnauthorized, "s2s_bad_sig", "签名不匹配")
+	case errors.Is(err, federation.ErrS2SNoHeaders):
+		writeError(w, http.StatusUnauthorized, "s2s_no_headers", "缺少签名头")
+	case errors.Is(err, errRealmMismatch):
+		// 跨 realm 一律 403 而不是 401：401 会让对端以为是密钥问题去重试，
+		// 而这是「我们本来就不互通」，重试一万次也不会变。
+		writeError(w, http.StatusForbidden, "realm_mismatch", "跨信任域不互通")
+	default:
+		writeError(w, http.StatusUnauthorized, "s2s_rejected", "请求未通过校验")
+	}
+}
+
+// handleFederationMessage 接收对端投递的一条私聊消息。
+func (app *App) handleFederationMessage(w http.ResponseWriter, r *http.Request) {
+	body, ok := readFedBody(w, r)
+	if !ok {
+		return
+	}
+	peer, err := app.authenticateS2S(r, body)
+	if err != nil {
+		fedAuthReject(w, err)
+		return
+	}
+	if !app.requireMsgCipher(w) {
+		return
+	}
+	if app.Store == nil {
+		writeError(w, http.StatusServiceUnavailable, "federation_unavailable", "本节点未就绪")
+		return
+	}
+
+	var in federation.PushMessage
+	if err := decodeRawJSON(body, &in); err != nil {
+		writeError(w, http.StatusBadRequest, federation.FedErrBadMessage, "请求体格式错误")
+		return
+	}
+
+	// ① 不许自称来源是别人。少了这一句，任何节点都能把消息标成别的节点发的，
+	//    出问题时「谁发的」直接失去意义。
+	if in.OriginNode != peer.ID {
+		writeError(w, http.StatusBadRequest, federation.FedErrOriginClaim,
+			"来源节点与签名者不一致")
+		return
+	}
+	// ② 只有私聊能跨节点。群消息需要房间成员联邦（v0.25.0），现在明确拒绝，
+	//    不静默丢弃 —— 静默丢弃会让「群里有人收不到」变成一个没人发现的 bug。
+	if in.ConversationType != "direct" {
+		writeError(w, http.StatusConflict, federation.FedErrUnsupported,
+			"群消息跨节点尚未支持（需要房间成员联邦）")
+		return
+	}
+	// ③ 图片要能读得到才能显示。blob 存在源节点、用它自己的 KEK 加密，
+	//    本节点既没有密文也解不开，所以图片跨节点要等 blob 回源（v0.24.1）。
+	if in.Kind != "text" {
+		writeError(w, http.StatusConflict, federation.FedErrUnsupported,
+			"目前只支持跨节点投递文字消息")
+		return
+	}
+	if in.Text != "" && utf8.RuneCountInString(in.Text) > maxMessageRunes {
+		writeError(w, http.StatusBadRequest, federation.FedErrBadMessage, "消息过长")
+		return
+	}
+	if !strings.HasPrefix(in.MessageID, "msg_") || len(in.MessageID) > 128 {
+		writeError(w, http.StatusBadRequest, federation.FedErrBadMessage, "消息标识不合法")
+		return
+	}
+
+	// ④ 归属校验：发送者必须是**对端**的账号，接收者必须是**本节点**的账号。
+	//    这一条挡住的是「n1 代替 n0 的用户发消息」与「把消息写进第三方的会话」。
+	homes, err := app.Store.AccountsHomeNodes(r.Context(), []int64{in.SenderID, in.PeerID})
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal", "服务端错误")
+		return
+	}
+	senderNode, okSender := homes[in.SenderID]
+	peerNode, okPeer := homes[in.PeerID]
+	if !okSender {
+		// 🔴 必须 503（可重试）而不是 4xx（永久失败）。
+		// 这个分支的真实成因几乎总是「本节点的目录还没同步到这个人」——
+		// 比如刚重启，目录同步要等下一轮才跑。用 4xx 的话，对端的 outbox
+		// 会把这条消息判成永久失败，**再也不重发**，现象是「重启期间发的消息全丢了」，
+		// 而两边日志里都只有一行不起眼的 warn。
+		writeError(w, http.StatusServiceUnavailable, federation.FedErrDirPending,
+			"发送者尚未同步到本节点，请稍后重试")
+		return
+	}
+	if senderNode != mustParseNodeID(peer.ID) {
+		writeError(w, http.StatusForbidden, federation.FedErrSenderOrigin,
+			"发送者不属于签名节点")
+		return
+	}
+	if !okPeer {
+		// 同上：多半是目录没同步到，而不是「这个人不属于我们」。
+		writeError(w, http.StatusServiceUnavailable, federation.FedErrDirPending,
+			"接收者尚未同步到本节点，请稍后重试")
+		return
+	}
+	if peerNode != app.Config.NodeID {
+		writeError(w, http.StatusConflict, federation.FedErrUnknownPeer,
+			"接收者不属于本节点")
+		return
+	}
+	// ⑤ 会话键必须是这两个人之间的那一个。不校验的话，对端可以把消息写进
+	//    任意会话键（例如别人和第三人的私聊），越权出现在别人的聊天记录里。
+	if in.ConversationKey != store.DirectConversationKey(in.SenderID, in.PeerID) {
+		writeError(w, http.StatusBadRequest, federation.FedErrBadMessage, "会话标识不匹配")
+		return
+	}
+	// ⑥ 好友关系在接收端**再判一次**。源节点已经判过，但那是它说的；
+	//    关系一旦被解除，对端还在重试队列里的消息不该继续流进来。
+	friend, err := app.Store.AreFriends(r.Context(), in.SenderID, in.PeerID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal", "服务端错误")
+		return
+	}
+	if !friend {
+		writeError(w, http.StatusForbidden, federation.FedErrNotFriend, "双方不是好友")
+		return
+	}
+
+	// ⑦ 用**本机** KEK 重新加密。AAD 绑 conversation_key + message_id，
+	//    与本地发送路径完全一致 —— 下行解密时不需要知道这条来自哪个节点。
+	cipher, serr := app.MsgCipher.Seal([]byte(in.Text),
+		crypto.MessageAAD(in.ConversationKey, in.MessageID))
+	if serr != nil {
+		writeError(w, http.StatusInternalServerError, "internal", "服务端错误")
+		return
+	}
+
+	createdAt := in.CreatedAt
+	if createdAt.IsZero() || createdAt.After(time.Now().Add(5*time.Minute)) {
+		// 对端时钟不可信（树莓派没有 RTC）。未来的时间会让它永远排在会话最上面。
+		createdAt = time.Now().UTC()
+	}
+	var clientMsgID, quoted *string
+	if s := strings.TrimSpace(in.ClientMsgID); s != "" {
+		v := s
+		clientMsgID = &v
+	}
+	if s := strings.TrimSpace(in.QuotedMessageID); s != "" && len(s) <= maxQuotedMessageIDLen {
+		v := s
+		quoted = &v
+	}
+
+	created, ierr := app.Store.InsertRemoteMessage(r.Context(), store.IncomingMessage{
+		MessageID: in.MessageID, ClientMsgID: clientMsgID,
+		ConversationType: "direct", ConversationKey: in.ConversationKey,
+		SenderID: in.SenderID, PeerID: in.PeerID, Kind: "text",
+		ContentCipher: cipher, KeyVersion: app.MsgCipher.KeyVersion(),
+		HitCount: in.HitCount, CreatedAt: createdAt,
+		QuotedMessageID: quoted,
+		OriginNode:      mustParseNodeID(peer.ID),
+		RecipientIDs:    []int64{in.PeerID},
+	})
+	if ierr != nil {
+		// 写不进去就让对端重试：错的是本机的瞬时状态，不该让它以为已送达。
+		writeError(w, http.StatusServiceUnavailable, "db_unavailable", "消息落库失败")
+		return
+	}
+	if !created {
+		// 幂等命中：早就有了。回 200 + created=false，让对端把这条任务标完成。
+		writeJSON(w, http.StatusOK, federation.PushAck{Created: false})
+		return
+	}
+
+	app.notifyInboundMessage(r, in, createdAt)
+	writeJSON(w, http.StatusOK, federation.PushAck{Created: true})
+}
+
+// notifyInboundMessage 把刚落库的远端消息推给本地的在线设备与 Web Push。
+//
+// 跳过 WS 也不丢：消息已在库里，客户端下次上线时由补推（sync_batch）补齐 ——
+// 这正是「推送是尽力而为、数据库是权威」的分工。
+func (app *App) notifyInboundMessage(r *http.Request, in federation.PushMessage, createdAt time.Time) {
+	row, err := app.Store.GetMessageByPublicID(r.Context(), in.MessageID)
+	if err != nil {
+		return
+	}
+	views, verr := app.buildMessageViews(r.Context(), []store.MessageRow{row})
+	if verr != nil || len(views) == 0 {
+		return
+	}
+	if app.Sync != nil {
+		app.Sync.NotifyNewMessage(r.Context(), []int64{in.PeerID}, views[0])
+	}
+	if app.Push == nil {
+		return
+	}
+	// 通知标题用发送者昵称：接收端只有它的公开视图（昵称 / 用户名），
+	// 没有也不该有手机号之类的东西。
+	name := ""
+	if row.Sender != nil {
+		name = displayOrUsername(row.Sender.Nickname, row.Sender.Username)
+	}
+	if name == "" {
+		name = "新消息"
+	}
+	app.Push.Enqueue(push.Job{
+		ConversationKey: in.ConversationKey,
+		Conv:            push.ConvRef{Type: "direct", PeerID: in.SenderID, Title: name},
+		Title:           name,
+		Body:            in.Text,
+		Recipients:      []int64{in.PeerID},
+	})
+}
+
+// handleFederationRecall 接收对端的撤回并落到本地副本。
+func (app *App) handleFederationRecall(w http.ResponseWriter, r *http.Request) {
+	body, ok := readFedBody(w, r)
+	if !ok {
+		return
+	}
+	peer, err := app.authenticateS2S(r, body)
+	if err != nil {
+		fedAuthReject(w, err)
+		return
+	}
+	if !app.requireMsgCipher(w) {
+		return
+	}
+	if app.Store == nil {
+		writeError(w, http.StatusServiceUnavailable, "federation_unavailable", "本节点未就绪")
+		return
+	}
+	var in federation.PushRecall
+	if err := decodeRawJSON(body, &in); err != nil {
+		writeError(w, http.StatusBadRequest, federation.FedErrBadMessage, "请求体格式错误")
+		return
+	}
+	if !strings.HasPrefix(in.MessageID, "msg_") || len(in.MessageID) > 128 {
+		writeError(w, http.StatusBadRequest, federation.FedErrBadMessage, "消息标识不合法")
+		return
+	}
+
+	// 撤回人必须属于签名节点：否则 n1 可以撤回 n0 用户发的消息。
+	homes, err := app.Store.AccountsHomeNodes(r.Context(), []int64{in.SenderID})
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal", "服务端错误")
+		return
+	}
+	node, ok := homes[in.SenderID]
+	if !ok {
+		// 与消息路径同理：占位符同步没到，等下一轮重试，别判死。
+		writeError(w, http.StatusServiceUnavailable, federation.FedErrDirPending,
+			"撤回人尚未同步到本节点，请稍后重试")
+		return
+	}
+	if node != mustParseNodeID(peer.ID) {
+		writeError(w, http.StatusForbidden, federation.FedErrSenderOrigin,
+			"撤回人不属于签名节点")
+		return
+	}
+
+	// 本地那条消息的会话键必须与对端声明的一致。用途不是「信任它」，
+	// 而是避免「拿错 AAD 去加密空串」——AAD 不对，本地解密时会失败，
+	// 表现为「撤回后这条消息变成了解密错误」而不是「已撤回」。
+	existing, gerr := app.Store.GetMessageByPublicID(r.Context(), in.MessageID)
+	if gerr != nil {
+		// 没这条消息：可能没收到过，也可能早被清掉。回 200 让它别再重试。
+		writeJSON(w, http.StatusOK, federation.PushAck{Created: false})
+		return
+	}
+	key := existing.ConversationKey
+	if in.ConversationKey != "" && in.ConversationKey != key {
+		writeError(w, http.StatusBadRequest, federation.FedErrBadMessage, "会话标识不匹配")
+		return
+	}
+
+	cipher, serr := app.MsgCipher.Seal([]byte(""), crypto.MessageAAD(key, in.MessageID))
+	if serr != nil {
+		writeError(w, http.StatusInternalServerError, "internal", "服务端错误")
+		return
+	}
+	changed, aerr := app.Store.ApplyRemoteRecall(r.Context(), in.MessageID, cipher, in.SenderID)
+	if aerr != nil {
+		writeError(w, http.StatusServiceUnavailable, "db_unavailable", "撤回落库失败")
+		return
+	}
+	if changed && existing.PeerID != nil {
+		// 与本地撤回走同一个 notice：撤回不是新消息，不进补推队列、不累加未读。
+		app.pushNotice(*existing.PeerID, "message_recalled", map[string]any{
+			"message_id":       in.MessageID,
+			"conversation_key": key,
+		})
+	}
+	writeJSON(w, http.StatusOK, federation.PushAck{Created: changed})
+}
+
+// mustParseNodeID 把清单里的 "nX" 解析成数字；解析不出来返回 -1。
+//
+// -1 是「不可能是任何节点」的哨兵 —— 与 0 不同，0 是合法节点号。
+// 用作归属比对时，任何真实节点都不等于 -1，于是「清单里有脏数据」会被判成不匹配
+// 而不是意外匹配到 0 号节点。这是从 P1 那四个 bug 学来的：**别再拿 0 当哨兵**。
+func mustParseNodeID(id string) int16 {
+	n, err := federation.ParseNodeID(id)
+	if err != nil {
+		return -1
+	}
+	return n
+}
+
+// ────────────────────────── 出站入队（发送 / 撤回侧）──────────────────────────
+
+// fedEnqueueTimeout 是入队的超时。入队只是一条 INSERT，5 秒足够；
+// 但**不能用 r.Context()**：客户端在收到响应前一秒断开是很常见的，
+// 那会把「本地已成功、只是还没发出去」的消息直接取消掉，
+// 表现是「我这边显示已发送，对方永远收不到」——最难查的一类问题。
+const fedEnqueueTimeout = 5 * time.Second
+
+func (app *App) enqueueFederationMessage(ctx context.Context, convKey, messageID string, target int16) {
+	if app.Store == nil {
+		return
+	}
+	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), fedEnqueueTimeout)
+	defer cancel()
+	if _, err := app.Store.EnqueueOutbox(cctx, []int16{target},
+		store.OutboxKindMessage, messageID, convKey); err != nil {
+		slog.Warn("联邦：消息入队失败", "err", err, "node", target)
+	}
+}
+
+func (app *App) enqueueFederationRecall(ctx context.Context, convKey, messageID string, target int16) {
+	if app.Store == nil {
+		return
+	}
+	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), fedEnqueueTimeout)
+	defer cancel()
+	if _, err := app.Store.EnqueueOutbox(cctx, []int16{target},
+		store.OutboxKindRecall, messageID, convKey); err != nil {
+		slog.Warn("联邦：撤回入队失败", "err", err, "node", target)
+	}
+}
+
+// warnRemoteRoomMembers 在「群里有别的节点的成员」时记一次警告。
+//
+// 这一版群消息不做跨节点扇出（缺房间/成员联邦）。静默不发是绝对不能接受的：
+// 群里那几个人会以为「消息发了只是没人回」，而实际上他们根本没收到。
+func (app *App) warnRemoteRoomMembers(r *http.Request, roomID int64, members []int64) {
+	if app.Store == nil || len(members) == 0 {
+		return
+	}
+	homes, err := app.Store.AccountsHomeNodes(r.Context(), members)
+	if err != nil {
+		return
+	}
+	remote := 0
+	for _, id := range members {
+		if n, ok := homes[id]; ok && n != app.Config.NodeID {
+			remote++
+		}
+	}
+	if remote == 0 {
+		return
+	}
+	if _, seen := app.fedRoomWarned.LoadOrStore(roomID, true); seen {
+		return
+	}
+	slog.Warn("联邦：群内有成员归属其他节点，本版群消息不做跨节点扇出",
+		"room", roomID, "remote_members", remote, "total", len(members),
+		"fix", "群消息跨节点需要房间成员联邦（v0.25.0）")
+}

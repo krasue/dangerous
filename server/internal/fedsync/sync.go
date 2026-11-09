@@ -45,7 +45,14 @@ type PeerResult struct {
 	Node   string `json:"node"`
 	OK     bool   `json:"ok"`
 	Pulled int    `json:"pulled"`
-	Error  string `json:"error,omitempty"`
+	// Friends 是本轮写入的好友关系副本数（v0.24.0）。
+	// 与 Pulled 分开：目录是增量的，好友是每轮全量的，混在一起看不出进度。
+	Friends int `json:"friends"`
+	// FriendsError 单独放：好友同步失败不该把 OK 打成 false ——
+	// 目录（含登录凭据）之所以能在异地用，靠的就是目录那一步，
+	// 让它的成败被一件次要的事连坐，会让告警失去意义。
+	FriendsError string `json:"friends_error,omitempty"`
+	Error        string `json:"error,omitempty"`
 }
 
 // Options 是构造同步器所需的依赖。
@@ -54,6 +61,10 @@ type Options struct {
 	Config config.Config
 	Priv   ed25519.PrivateKey
 	Logger *slog.Logger
+	// Cipher 用于把本机密文解开后投给对端（v0.24.0）。
+	// 为 nil 时目录同步照常工作，只有出站派发不启动 —— 无库/无密钥的开发模式
+	// 不该因为缺消息密钥就完全起不来。
+	Cipher msgOpener
 }
 
 // Syncer 是同步循环。
@@ -63,6 +74,7 @@ type Syncer struct {
 	client   *federation.Client
 	log      *slog.Logger
 	interval time.Duration
+	cipher   msgOpener
 }
 
 // New 构造同步器。priv 长度不对时返回 nil，调用方按「未启用」处理。
@@ -84,6 +96,7 @@ func New(o Options) *Syncer {
 		client:   federation.NewClient(o.Config.NodeID, o.Priv),
 		log:      log,
 		interval: interval,
+		cipher:   o.Cipher,
 	}
 }
 
@@ -319,6 +332,16 @@ func (s *Syncer) syncPeer(ctx context.Context, nodeID int16, n federation.NodeEn
 	res.Pulled = pulled
 	if pulled > 0 {
 		s.log.Info("联邦：目录已同步", "node", n.ID, "pulled", pulled, "cursor", cursor)
+	}
+
+	// 好友关系必须在目录之后拉：friendships 的两个外键都指向 accounts，
+	// 账号还没落库时 INSERT 会直接撞外键。它每轮全量，所以失败也只是"晚一轮"，
+	// 不需要游标也不需要补拉队列。
+	if fc, ferr := s.syncFriendships(ctx, nodeID, n.API); ferr != nil {
+		s.log.Warn("联邦：好友关系同步失败", "node", n.ID, "err", ferr)
+		res.FriendsError = ferr.Error()
+	} else {
+		res.Friends = fc
 	}
 	return res
 }

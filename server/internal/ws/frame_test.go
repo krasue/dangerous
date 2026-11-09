@@ -77,7 +77,7 @@ func TestFrameTypeAndNoticeConstants(t *testing.T) {
 		NoticeFriendRequest, NoticeFriendAccepted, NoticeRoomInvite,
 		NoticeRoomInviteAccepted, NoticeMuted, NoticeUnmuted, NoticeSoftDeleted,
 		NoticeRoomDissolved, NoticeRoomMemberRemoved,
-		NoticeMessageRecalled, NoticeRoomRoleChanged,
+		NoticeMessageRecalled, NoticeRoomRoleChanged, NoticeFriendRemoved,
 	}
 	seen = map[string]bool{}
 	for _, e := range events {

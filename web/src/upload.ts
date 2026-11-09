@@ -477,6 +477,46 @@ function withType(blob: Blob, mime: string): Blob {
   }
 }
 
+/** 用 FileReader 全量读取（iOS 11/12 没有 `blob.arrayBuffer()`，不能图省事）。 */
+function readAll(blob: Blob): Promise<ArrayBuffer | null> {
+  return new Promise((resolve) => {
+    if (typeof FileReader === 'undefined') {
+      resolve(null);
+      return;
+    }
+    try {
+      const fr = new FileReader();
+      fr.onload = () => resolve(fr.result instanceof ArrayBuffer ? fr.result : null);
+      fr.onerror = () => resolve(null);
+      fr.onabort = () => resolve(null);
+      fr.readAsArrayBuffer(blob);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+/**
+ * 防御「系统说 0 字节，其实内容可读」。
+ *
+ * 真机上出现过：相册里明明有图，`File.size` 报 0。两种成因都值得救一次：
+ *   1. 某些平台对惰性物化的素材把 size 报成 0，内容其实拿得到；
+ *   2. 云端素材在选中之后才落地，等一下再读就有。
+ * 读不到就原样返回，让上层按「真空文件」处理 —— 这里**不猜、不伪造**。
+ */
+async function reviveEmptyBlob(file: Blob): Promise<Blob> {
+  if (file.size > 0) return file;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    if (attempt > 0) await new Promise((r) => setTimeout(r, 250));
+    const bytes = await readAll(file);
+    if (bytes && bytes.byteLength > 0) {
+      // 用真实字节重建：size 从此正确，后面的嗅探/解码都按正常路径走。
+      return new Blob([bytes], { type: file.type || '' });
+    }
+  }
+  return file;
+}
+
 /**
  * 归一化图片。返回的 blob 可直接上传，也可直接 createObjectURL 预览。
  *
@@ -493,15 +533,26 @@ function withType(blob: Blob, mime: string): Blob {
  *
  * 透传分支的 blob 就是入参 File 本身（不是拷贝），调用方可以照常建 objectURL。
  */
-export async function compressImage(file: Blob, opts: CompressOptions): Promise<CompressedImage> {
-  // 0 字节必须单独判：这不是「格式问题」，是「根本没拿到文件」。
-  // 旧实现会让它一路走到解码失败，再被 sizeText 的取整抬成「1KB」，
-  // 报出来像「一张很小的图打不开」，方向完全错。
-  const fileName = typeof File !== 'undefined' && file instanceof File ? file.name : '';
+export async function compressImage(input: Blob, opts: CompressOptions): Promise<CompressedImage> {
+  const fileName = typeof File !== 'undefined' && input instanceof File ? input.name : '';
+
+  // 0 字节要单独判，而且先救一次：真机上「相册里有图、File.size 报 0」是会发生的
+  // （云端素材未落地 / 惰性物化）。救不回来才判定「系统没把数据交给网页」——
+  // 这不是格式问题，让用户去「换格式」是错误指引。
+  const file = input.size > 0 ? input : await reviveEmptyBlob(input);
   if (!file.size) {
+    if (typeof console !== 'undefined' && typeof console.warn === 'function') {
+      // 诊断信息只进控制台，不打扰用户；下次再报可以先看这行。
+      console.warn('[dangerous] 选中的文件为空，系统未提供任何字节', {
+        name: fileName,
+        size: input.size,
+        type: input.type,
+        lastModified: input instanceof File ? input.lastModified : undefined,
+      });
+    }
     throw new CompressError(
       'empty_file',
-      `选中的${fileName ? `「${fileName}」` : '文件'}是空的（0 字节），可能没有真正选中，或文件还没从云端下载完，请重新选择`,
+      `选中的${fileName ? `「${fileName}」` : '文件'}是空的（0 字节）：系统没有把图片数据交给网页。请先在相册里打开这张图、等它加载完成后再选，或换一张图片`,
     );
   }
 

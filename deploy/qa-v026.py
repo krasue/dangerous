@@ -198,7 +198,9 @@ def main():
     sql("""UPDATE accounts SET account_status='active', role='user', is_admin=false,
                   approved_at=now(), must_change_password=false WHERE id=%s""" % bob2)
 
-    rows = allrows("SELECT id FROM accounts WHERE username_norm='%s' ORDER BY id" % BOB)
+    # 注意：不能按 username_norm 查 —— normalize.Username 会去掉下划线
+    # （qa26_bob → qa26bob），QA 里自己拼 norm 必然查空。
+    rows = allrows("SELECT id FROM accounts WHERE username='%s' ORDER BY id" % BOB)
     check("9. 库里同时留着墓碑与新账号（墓碑可追溯，不物理删）",
           len(rows) == 2 and str(bob1) in rows and str(bob2) in rows, rows)
 

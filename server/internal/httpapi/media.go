@@ -299,7 +299,7 @@ func (app *App) handleUploadImage(w http.ResponseWriter, r *http.Request, a stor
 	var roomID *int64
 	switch fields["conversation_type"] {
 	case "direct":
-		peerID := int64(parseQueryInt(fields["peer_id"], 0))
+		peerID := queryIDValue(fields["peer_id"])
 		if peerID <= 0 {
 			writeError(w, http.StatusBadRequest, "bad_request", "缺少 peer_id")
 			return
@@ -311,7 +311,7 @@ func (app *App) handleUploadImage(w http.ResponseWriter, r *http.Request, a stor
 		}
 		conversationKey = store.DirectConversationKey(a.ID, peerID)
 	case "room":
-		rid := int64(parseQueryInt(fields["room_id"], 0))
+		rid := queryIDValue(fields["room_id"])
 		member, err := app.Store.IsRoomMember(r.Context(), rid, a.ID)
 		if err != nil || !member {
 			writeError(w, http.StatusForbidden, "not_room_member", "你不是该房间成员")

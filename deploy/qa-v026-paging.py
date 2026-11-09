@@ -27,6 +27,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.request
 
@@ -42,6 +43,10 @@ PW = "QaPaging!2026"
 ADM1 = "qa26p_adm1"
 ADM2 = "qa26p_adm2"
 PREFIX = "qa26p_seed_"
+# 🔴 归一化会去掉下划线（normalize.Username），库里 username_norm 必须是不带下划线的形态。
+# 种子若按原文写下划线，登录时按归一值查不到 → 401 bad_credentials，
+# 而密码哈希其实完全正确 —— 这个坑排查起来会一直以为是同步没带上凭据。
+PREFIX_NORM = PREFIX.replace("_", "")
 
 results = []
 
@@ -183,8 +188,41 @@ def seed_source(dsn):
                now(), now(), now(),
                true, false, false, '', 'human', 1, 'main', 0
           FROM generate_series(%d, %d) g
-        ON CONFLICT (id) DO NOTHING""" % (1, PREFIX, PREFIX, ADM1, SEED_BASE, SEED_BASE + SEED_N - 1))
+        ON CONFLICT (id) DO NOTHING""" % (1, PREFIX, PREFIX_NORM, ADM1, SEED_BASE, SEED_BASE + SEED_N - 1))
     return int(one(dsn, "SELECT count(*) FROM accounts WHERE username LIKE '%s%%'" % PREFIX) or 0)
+
+
+def count(dsn, where):
+    return int(one(dsn, "SELECT count(*) FROM accounts WHERE " + where) or 0)
+
+
+def kick_sync(base, token):
+    """点一下强制同步，但**不看结果**。
+
+    这个接口是同步执行的，而 http.Server 的 WriteTimeout 是 15 秒，
+    账号一多必然被切断（客户端只看到「连接被关闭」）。后台同步循环
+    （默认 10 秒一轮）才是真正保证完成的那条路径，所以结果一律靠轮询。
+    """
+    try:
+        call(base, "POST", "/admin/federation/sync", {}, token=token)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def wait_for(pred, timeout_s):
+    """每 2 秒试一次，最多 timeout_s 秒。返回是否在超时前满足。"""
+    deadline = time.time() + timeout_s
+    while time.time() < deadline:
+        try:
+            if pred():
+                return True
+        except Exception:  # noqa: BLE001
+            pass
+        time.sleep(2)
+    try:
+        return bool(pred())
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def main():
@@ -215,69 +253,95 @@ def main():
     st2, man2 = call(N2, "GET", "/federation/manifest")
     ids1 = sorted(n["id"] for n in man1.get("nodes", []))
     ids2 = sorted(n["id"] for n in man2.get("nodes", []))
-    check("3. 两边清单都是 [n1, n2]", ids1 == ["n1", "n2"] and ids2 == ["n1", "n2"],
-          {"n1": ids1, "n2": ids2, "raw1": man1, "raw2": man2})
+    # 不要求「恰好两个节点」：清单会被对端**采纳**，所以测试节点可能顺带继承
+    # 网络里其它节点（比如生产 n0）。这里只要求两个测试节点互相可见。
+    check("3. 两边清单都同时含 n1 与 n2",
+          {"n1", "n2"} <= set(ids1) and {"n1", "n2"} <= set(ids2),
+          {"n1": ids1, "n2": ids2})
+    # 🔴 真正的阻断条件：n1 若在清单里被吊销，n2 会直接跳过它，同步一条都不会发生。
+    # 这种状态通常来自「上一轮在生产上把 n1 摘掉，n1 又采纳了那份清单」——
+    # 修法是清掉两个测试节点的 federation_manifest/federation_peers 再重启。
+    check("4. n1 未被吊销（否则 n2 会跳过它）", "n1" not in (man2.get("revoked") or []),
+          {"n2_revoked": man2.get("revoked"),
+           "hint": "清空两个测试节点的 federation_manifest 与 federation_peers 后重启"})
 
     # ── 4. 灌种子 + 清空接收端（下次必走全量）──
     seeded = seed_source(DSN1)
-    check("4. 源节点有 %d 个自有账号（跨 2 页）" % SEED_N, seeded >= SEED_N, seeded)
+    check("5. 源节点有 %d 个自有账号（跨 2 页）" % SEED_N, seeded >= SEED_N, seeded)
     reset_peer(DSN2, 1)
-    check("5. 接收端已清空对端副本与游标", one(DSN2, "SELECT count(*) FROM federation_peers") == "0",
+    check("6. 接收端已清空对端副本与游标", one(DSN2, "SELECT count(*) FROM federation_peers") == "0",
           one(DSN2, "SELECT count(*) FROM federation_peers"))
 
-    # ── 6. 触发同步 ──
-    st, body = call(N2, "POST", "/admin/federation/sync", {}, token=tok2)
-    check("6. 接收端执行同步", st == 200, {"status": st, "body": body})
+    # ── 6. 等同步完成 ──
+    # 不依赖 POST /admin/federation/sync 的响应：那个接口是同步执行的，
+    # 而 http.Server 的 WriteTimeout 是 15 秒，拉 600 个账号必然超时被切断 ——
+    # 客户端看到「连接被关闭」，但后台其实正在同步（本轮记作 P4 待修的已知问题）。
+    # 这里改成「点一下（失败也忽略）+ 轮询到预期状态」，走的正是生产的后台循环。
+    kick_sync(N2, tok2)
+    reached = wait_for(lambda: count(DSN2, "home_node=1 AND deleted_at IS NULL") >= SEED_N, 180)
+    check("7. 接收端在 180 秒内完成首轮全量同步", reached,
+          {"copies": count(DSN2, "home_node=1 AND deleted_at IS NULL")})
 
     # ── 7. 核心断言：一个都不许被降级 ──
     live = int(one(DSN2, "SELECT count(*) FROM accounts WHERE home_node=1 AND deleted_at IS NULL") or 0)
     dead = int(one(DSN2, "SELECT count(*) FROM accounts WHERE home_node=1 AND deleted_at IS NOT NULL") or 0)
     total = int(one(DSN2, "SELECT count(*) FROM accounts WHERE home_node=1") or 0)
-    check("7. 🔴 全部 %d 个账号都落到接收端（跨页没漏）" % SEED_N, total >= SEED_N,
+    check("8. 🔴 全部 %d 个账号都落到接收端（跨页没漏）" % SEED_N, total >= SEED_N,
           {"total": total, "live": live, "dead": dead})
-    check("8. 🔴 没有账号被误降级（旧实现在这里会有 %d 个）" % (SEED_N - SEED_N % 500),
+    check("9. 🔴 没有账号被误降级（旧实现在这里会有 %d 个）" % (SEED_N - SEED_N % 500),
           dead == 0, {"dead": dead, "live": live})
 
     cursor = one(DSN2, "SELECT cursor FROM federation_peers WHERE node_id=1")
     digest = one(DSN2, "SELECT digest FROM federation_peers WHERE node_id=1")
-    check("9. 同步进度已保存（游标与摘要非空）", bool(cursor) and bool(digest),
+    check("10. 同步进度已保存（游标与摘要非空）", bool(cursor) and bool(digest),
           {"cursor": cursor, "digest": digest})
 
-    # ── 10. 副本能在接收端登录（证明是真副本，不是空壳）──
+    # ── 11. 副本能在接收端登录（证明是真副本，不是空壳）──
+    # 双节点的账号副本必须带 password_hash 才能异地登录（P1 的全部意义）。
+    # 先比哈希再试登录：只报「登录失败」看不出是哈希没同步还是口令不对。
+    # 注意基线用 live（含源节点的管理员账号，它同样是 home_node=1），
+    # 不能拿 SEED_N 硬比 —— 管理员也会被同步过来。
     probe_user = PREFIX + str(SEED_BASE).zfill(4)
+    h1 = one(DSN1, "SELECT password_hash FROM accounts WHERE username='%s'" % probe_user)
+    h2 = one(DSN2, "SELECT password_hash FROM accounts WHERE username='%s'" % probe_user)
+    check("11. 副本密码哈希与源节点一致", bool(h1) and h1 == h2,
+          {"n1": h1[:24], "n2": h2[:24]})
     st, lg = call(N2, "POST", "/login", {"username": probe_user, "password": PW})
-    check("10. 副本能在 n2 登录（跨节点登录基线）", st == 200,
+    check("12. 副本能在 n2 登录（跨节点登录基线）", st == 200,
           {"status": st, "code": code_of(lg), "user": probe_user})
 
-    # ── 11. 源节点硬删 5 个 ──
+    # ── 12. 源节点硬删 5 个 ──
     victims = [SEED_BASE + i for i in range(5)]
     ids = ",".join(str((1 << 43) + v) for v in victims)
     sql(DSN1, "DELETE FROM sessions WHERE account_id IN (%s)" % ids)
     sql(DSN1, "DELETE FROM accounts WHERE id IN (%s)" % ids)
     left = int(one(DSN1, "SELECT count(*) FROM accounts WHERE username LIKE '%s%%'" % PREFIX) or 0)
-    check("11. 源节点已硬删 5 个（剩 %d）" % (SEED_N - 5), left == SEED_N - 5, left)
+    check("13. 源节点已硬删 5 个（剩 %d）" % (SEED_N - 5), left == SEED_N - 5, left)
 
-    # ── 12. 再同步一轮：删除必须传播 ──
-    st, body = call(N2, "POST", "/admin/federation/sync", {}, token=tok2)
-    check("12. 接收端执行第二轮同步", st == 200, {"status": st, "body": body})
+    # ── 13. 再同步一轮：删除必须传播 ──
+    kick_sync(N2, tok2)
+    reached = wait_for(
+        lambda: count(DSN2, "home_node=1 AND deleted_at IS NOT NULL") == 5, 180)
+    check("14. 接收端在 180 秒内发现这 5 个删除", reached,
+          {"dead": count(DSN2, "home_node=1 AND deleted_at IS NOT NULL")})
 
     dead_ids = allrows(DSN2, "SELECT id::text FROM accounts WHERE home_node=1 AND deleted_at IS NOT NULL")
     expect = set(str((1 << 43) + v) for v in victims)
-    check("13. 🔴 正好降级这 5 个（删除跨节点传播）", set(dead_ids) == expect,
+    check("15. 🔴 正好降级这 5 个（删除跨节点传播）", set(dead_ids) == expect,
           {"got": sorted(dead_ids), "want": sorted(expect)})
     live2 = int(one(DSN2, "SELECT count(*) FROM accounts WHERE home_node=1 AND deleted_at IS NULL") or 0)
-    check("14. 其余账号仍是活的（%d）" % (SEED_N - 5), live2 == SEED_N - 5,
-          {"live": live2, "want": SEED_N - 5})
+    check("16. 其余账号仍是活的（%d）" % (live - 5), live2 == live - 5,
+          {"live": live2, "want": live - 5})
 
-    # ── 15. 被删的人登不进去了 ──
+    # ── 16. 被删的人登不进去了 ──
     st, lg = call(N2, "POST", "/login", {"username": probe_user, "password": PW})
-    check("15. 🔴 被删副本在 n2 上登不进（不再是 200）", st != 200,
+    check("17. 🔴 被删副本在 n2 上登不进（不再是 200）", st != 200,
           {"status": st, "code": code_of(lg), "user": probe_user})
 
-    # ── 16. 墓碑不再占用用户名（0028 的语义在真库上复核）──
+    # ── 17. 墓碑不再占用用户名（0028 的语义在真库上复核）──
     idx = one(DSN2, """SELECT indexdef FROM pg_indexes
                         WHERE tablename='accounts' AND indexname='accounts_realm_username_uq'""")
-    check("16. 接收端的唯一索引也是部分索引", "WHERE (deleted_at IS NULL)" in idx, idx)
+    check("18. 接收端的唯一索引也是部分索引", "WHERE (deleted_at IS NULL)" in idx, idx)
 
     return finish()
 

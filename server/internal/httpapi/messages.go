@@ -731,7 +731,7 @@ func (app *App) handleMessageHistory(w http.ResponseWriter, r *http.Request, a s
 		convType := q.Get("conversation_type")
 		switch convType {
 		case "direct":
-			peerID := int64(parseQueryInt(q.Get("peer_id"), 0))
+			peerID := queryID(r, "peer_id")
 			if peerID <= 0 {
 				writeError(w, http.StatusBadRequest, "bad_request", "缺少 peer_id")
 				return
@@ -743,7 +743,7 @@ func (app *App) handleMessageHistory(w http.ResponseWriter, r *http.Request, a s
 			}
 			convKey = store.DirectConversationKey(a.ID, peerID)
 		case "room":
-			roomID := int64(parseQueryInt(q.Get("room_id"), 0))
+			roomID := queryID(r, "room_id")
 			if roomID <= 0 {
 				writeError(w, http.StatusBadRequest, "bad_request", "缺少 room_id")
 				return
@@ -762,7 +762,7 @@ func (app *App) handleMessageHistory(w http.ResponseWriter, r *http.Request, a s
 		writeError(w, http.StatusForbidden, "not_room_member", "无权查看该会话")
 		return
 	}
-	before := int64(parseQueryInt(q.Get("before"), 0))
+	before := queryID(r, "before")
 	limit := parseQueryInt(q.Get("limit"), 20)
 	if limit > 50 {
 		limit = 50
@@ -794,7 +794,7 @@ func (app *App) handleMessageHistory(w http.ResponseWriter, r *http.Request, a s
 //   - "r:<room_id>"：必须是 left_at IS NULL 的房间成员。
 func (app *App) canAccessConversation(r *http.Request, accountID int64, convKey string) bool {
 	if strings.HasPrefix(convKey, "r:") {
-		roomID := int64(parseQueryInt(strings.TrimPrefix(convKey, "r:"), 0))
+		roomID := queryIDValue(strings.TrimPrefix(convKey, "r:"))
 		if roomID <= 0 {
 			return false
 		}
@@ -806,8 +806,8 @@ func (app *App) canAccessConversation(r *http.Request, accountID int64, convKey 
 		if len(parts) != 2 {
 			return false
 		}
-		lo := int64(parseQueryInt(parts[0], 0))
-		hi := int64(parseQueryInt(parts[1], 0))
+		lo := queryIDValue(parts[0])
+		hi := queryIDValue(parts[1])
 		if lo <= 0 || hi <= 0 || (accountID != lo && accountID != hi) {
 			return false
 		}

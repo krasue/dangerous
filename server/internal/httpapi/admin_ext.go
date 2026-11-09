@@ -315,10 +315,9 @@ func (app *App) handleDeleteMute(w http.ResponseWriter, r *http.Request, operato
 }
 
 func (app *App) handleListMutes(w http.ResponseWriter, r *http.Request, _ store.Account) {
-	q := r.URL.Query()
-	accountID := int64(parseQueryInt(q.Get("account_id"), 0))
+	accountID := queryID(r, "account_id")
 	var roomID *int64
-	if rid := int64(parseQueryInt(q.Get("room_id"), 0)); rid > 0 {
+	if rid := queryID(r, "room_id"); rid > 0 {
 		roomID = &rid
 	}
 	rows, err := app.Store.ListMutes(r.Context(), accountID, roomID)
@@ -674,7 +673,7 @@ func (app *App) handleExportTerms(w http.ResponseWriter, r *http.Request, _ stor
 func (app *App) handleListAudit(w http.ResponseWriter, r *http.Request, _ store.Account) {
 	q := r.URL.Query()
 	f := store.AuditFilter{
-		Action: q.Get("action"), Actor: int64(parseQueryInt(q.Get("actor"), 0)),
+		Action: q.Get("action"), Actor: queryID(r, "actor"),
 		Page: parseQueryInt(q.Get("page"), 1), Limit: parseQueryInt(q.Get("limit"), 20),
 	}
 	rows, total, err := app.Store.ListAudit(r.Context(), f)
@@ -718,7 +717,7 @@ func (app *App) handleAdminMessages(w http.ResponseWriter, r *http.Request, oper
 	}
 	q := r.URL.Query()
 	rows, err := app.Store.ListAdminMessages(r.Context(), q.Get("conversation_key"),
-		int64(parseQueryInt(q.Get("before"), 0)), parseQueryInt(q.Get("limit"), 20))
+		queryID(r, "before"), parseQueryInt(q.Get("limit"), 20))
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal", "服务端错误")
 		return

@@ -130,8 +130,8 @@ func (app *App) handleListMoments(w http.ResponseWriter, r *http.Request, a stor
 		return
 	}
 	q := r.URL.Query()
-	authorID := int64(parseQueryInt(q.Get("author_id"), 0))
-	beforeID := int64(parseQueryInt(q.Get("before"), 0))
+	authorID := queryID(r, "author_id")
+	beforeID := queryID(r, "before")
 	limit := parseQueryInt(q.Get("limit"), 20)
 	if limit <= 0 || limit > 50 {
 		limit = 20

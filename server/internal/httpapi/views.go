@@ -317,6 +317,31 @@ func pathID(r *http.Request, name string) int64 {
 	return v
 }
 
+// queryID 解析 query 里的**实体 id**（peer_id / room_id / account_id / before / author_id…）。
+//
+// 🔴 v0.26.0：这些参数原来全部走 parseQueryInt，而它带着 `n > 1<<31 → fallback`
+// 的防溢出守卫。单机时代 id 是自增小整数，这条守卫白给；联邦之后 id 是
+// `(node_id << 43) | seq`，**非零节点上的每一个 id 都大于 1<<31**，于是：
+//
+//	GET /messages/history?conversation_type=direct&peer_id=8796093022233
+//	→ peerID 解析成 0 → 400 bad_request「缺少 peer_id」
+//
+// 现象是「在 n1 上打开任何私聊都空白」，而消息其实早已落库、正文也解得开。
+// v0.24.4 只修了**路径**里的 id（parsePathID），漏了 query —— 同一个错误换了个入口，
+// 而且单节点 n0 的 id 恰好很小，本地验收永远绿。双节点真跑第 13 项才暴露。
+//
+// 用法与 pathID 一致：解析不出来给 0，handler 里既有的 `<= 0` 判断自然接住，
+// 不新增任何错误语义。
+func queryID(r *http.Request, name string) int64 {
+	return queryIDValue(r.URL.Query().Get(name))
+}
+
+// queryIDValue 不带 *http.Request 的版本，供从拼接出来的串里取 id 的场景使用。
+func queryIDValue(raw string) int64 {
+	v, _ := parsePathID(raw)
+	return v
+}
+
 // decodeOptionalJSON 解析「可缺省请求体」的 JSON（用于只提交部分字段的 PATCH）。
 func decodeOptionalJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
 	return decodeJSON(w, r, dst)

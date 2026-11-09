@@ -2,6 +2,57 @@
 
 > 格式：每个发布版本一节，倒序。版本号真源在 `VERSION`；打 tag 前必须先更新本文件。
 
+## v0.19.1 — 2026-11-09
+
+**性质：纯缺陷修复，无新功能、无数据库迁移。** 不动 `0001`–`0018` 任何迁移，不改 `messages_check`，无新增依赖，无 API 契约变更。本次未部署 Pi。
+
+v0.19.0 上线 Pi 后，端到端验收发现「删除机器人」必然失败。根因与修法如下。
+
+### 修复 1（严重）：删除机器人撞 `messages_check`（23514），必然 500
+
+**现象**：Pi 服务日志 `ERROR 删除机器人失败 err="new row for relation \"messages\" violates check constraint \"messages_check\" (SQLSTATE 23514)"`。
+
+**机制**：v0.19.0 的 `DeleteBot` 是物理删账号行。而 `0004_im.sql:196` 的 `messages.peer_id` 是 `ON DELETE SET NULL` —— 删账号时该机器人参与过的 direct 消息 `peer_id` 被置 NULL，行退化成「`conversation_type='direct'` 且 `peer_id IS NULL`」，直接违反 `messages_check`（direct 必须有对端）。于是整笔事务回滚，删除**永远**失败。
+
+**可达性**：不是极端场景。凡机器人当过私聊对端（用户加好友发过一条私聊，哪怕它不回复，消息照常落库），该机器人就**永久删不掉**；全仓没有 `account_kind='human'` 过滤，机器人在搜索 / 邀请候选里与真人无差别。
+
+**修法（软删，不动 CHECK）**：`DeleteBot` 改为单事务三步 —— 行锁 + 类型校验 + 未删校验（`account_kind='bot' AND deleted_at IS NULL FOR UPDATE`）→ `UPDATE accounts SET account_status='disabled', deleted_at=now()` → `UPDATE bot_profiles SET enabled=false`。
+
+- 保留账号行，`messages.peer_id` / `messages.sender_id` 都不再被 SET NULL，**历史消息归属、`is_bot` 标识、审计、调用日志全部保留**。
+- 可读性三处共用 `botAccountJoin`（`WHERE a.account_kind='bot' AND a.deleted_at IS NULL`）：`GetBot` → 404、`ListBots` → 不列出、`ResolveBotsByUsernames` → **不再被 `@` 解析**（漏这处等于「删了还能被触发」）。
+- `UpdateBot` 的 accounts 写入与 `SetEnabled` 也拒绝已软删机器人（不再对下架对象返回 200 成功）。
+- 软删同时置 `account_status='disabled'` 与 `deleted_at`，因此既有的统一准入条件 `accountActiveFilter = account_status='active' AND deleted_at IS NULL`（§8.8 #6）会让机器人自动从用户搜索 / 邀请候选 / 公开资料查询里消失，无需逐点改。
+- 刻意**不**放宽 `messages_check` 允许 `direct + peer_id NULL`：那会放松「私聊必须有对端」这条核心不变量，影响全部真人私聊查询。
+- 「删除」的产品语义随之明确为**停用 + 下架**，与真人 `HardDelete`（删行 + 墓碑）是两条不同路径。将来若要做「彻底清除」，必须先处理该机器人参与的 direct 消息 `peer_id`，禁止直接删行。
+
+### 修复 2：`bot_delete` 审计顺序（v0.19.0 已知边界 B1）
+
+账号行不再物理删除，`admin_audit.target_id` 的外键一定成立，所以审计改为**软删成功之后**写、`target_id` 指向机器人。原 v0.19.0 把审计写在删除之前且 `target_id` 传 `nil`，删除失败也会留下一条「已删除」的假记录；现已消除。删除失败的 404 / 500 分流保持不变。
+
+### 边界更新
+
+- **B1（`bot_delete` 审计写在删除之前）**：已修复。
+- **B3（硬删后历史 bot 消息 sender 置 NULL、显示「已注销用户」、AI 标识消失）**：软删下不再成立 —— 账号行保留，历史消息的发送者与 `is_bot` 标识完整。
+- **B2 / B4 / B5 / B6**：仍成立，未在本版处理。
+
+### 影响面
+
+仅 `server/internal/bot/store.go`（`DeleteBot` 软删、`botAccountJoin` 注释、`UpdateBot` / `SetEnabled` 过滤）、`server/internal/httpapi/bot.go`（审计顺序）、`web/src/pages/sub/admin/BotEditPage.tsx`（删除确认文案改为准确语义：「删除后该机器人将从列表移除并停止响应，历史消息、审计记录与调用日志保留」）+ 对应测试。无迁移、无新依赖、无 API 契约变更。
+
+### 验收
+
+- `go build -mod=vendor ./...` / `go vet -mod=vendor ./...` 无输出；`go test -mod=vendor ./... -count=1` 12 个测试包全绿，**468 条断言 0 失败**（v0.19.0 为 464，本版新增 4 条软删回归）。
+- QA 的 30 个独立用例（`bot/qa_v019_test.go` 21 + `httpapi/bot_qa_test.go` 9）全绿，且其文件未随本修复改动。
+- 新增回归：`TestDeleteBotSoftDeletesAndKeepsMessages`（真跑 `DeleteBot`，断言只发 2 条 UPDATE、零 `DELETE FROM`、零 `SET NULL`）、`TestDeleteBotAlreadyDeletedIsNotFound`（幂等）、`TestDeletedBotNotResolvableNorListed`（三处读路径 + SQL 形状）、`TestSetEnabledRejectsSoftDeletedBot`；原两条硬删断言改写为软删断言。
+- `npm run typecheck` 干净；`npm run build` 通过（136 modules）。
+- Pi 端到端 129 项中，除删除段 3 条（本版修复目标）外此前全绿；修复后由 QA 复跑删除段确认。
+
+### 部署提示
+
+本版含前端文案改动：部署需在快照内 `cd web && npm ci && npm run build` 重新生成 `dist`（快照与 Git 均不含 `dist`）；后端需重新编译（aarch64，`go build -mod=vendor`）。本版**无数据库迁移**，服务启动时 `latest_migration` 仍为 `0018_ai_bot.sql`。
+
+---
+
 ## v0.19.0 — 2026-11-09
 
 **性质：服务端新增「内置 AI 机器人」角色——管理员在后台创建机器人账号，为其配置最多三个模型槽位（三协议族、可主备互切、失败自动降级），并在群里被 `@用户名` 时由服务端调用第三方 AI 生成回复；模型返回的 thinking / 推理过程在服务端剥离，用户只看到结论。服务端（Go + 迁移 + 14 个管理接口）与前端（4 个管理页 + 会话内 AI 标识）均有改动，本次未部署 Pi。**

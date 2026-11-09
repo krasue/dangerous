@@ -617,23 +617,22 @@ func (app *App) handleAdminDeleteBot(w http.ResponseWriter, r *http.Request, adm
 		writeError(w, http.StatusBadRequest, "confirm_mismatch", "确认用户名不一致")
 		return
 	}
-	// 审计写在删除之前：删除成功后再写，target_id 会指向已消失的账号行。
-	// 这里 target_id 显式传 nil（只留痕、不建悬挂外键），
-	// bot_id / username 落在 detail 里，删除后依然可追溯是谁删了哪个机器人。
-	// 若随后删除失败，本行仅表示「发起过删除」，失败原因另由 slog.Error 记录。
-	app.auditBot(r, admin.ID, nil, "bot_delete", "删除机器人", map[string]any{
-		"bot_id": id, "username": b.Username,
-	})
+	// 审计写在软删**成功之后**（BUG-04 顺带修 B1）：
+	// 账号行不再物理删除，target_id = &id 的 NO ACTION 外键一定成立，
+	// 审计能直接反查到被删的机器人；删除失败（404/500）也不留下「已删除」的假记录。
 	if err := bs.DeleteBot(r.Context(), id); err != nil {
 		if errors.Is(err, bot.ErrBotNotFound) {
 			writeError(w, http.StatusNotFound, "not_found", "机器人不存在")
 			return
 		}
-		// 外键 / 事务 / 连接故障一律 500：绝不把 DB 故障说成「机器人不存在」（BUG-01）。
+		// 事务 / 连接故障一律 500：绝不把 DB 故障说成「机器人不存在」（BUG-01）。
 		slog.Error("删除机器人失败", "bot_id", id, "err", err)
 		writeError(w, http.StatusInternalServerError, "internal_error", "服务端错误")
 		return
 	}
+	app.auditBot(r, admin.ID, &id, "bot_delete", "删除机器人（停用并下架）", map[string]any{
+		"bot_id": id, "username": b.Username,
+	})
 	w.WriteHeader(http.StatusNoContent)
 }
 

@@ -559,7 +559,7 @@ export default function BotEditPage() {
         open={confirmDelete}
         danger
         title="删除机器人"
-        message={`请输入用户名「${username}」以确认删除；删除后配置不可恢复。`}
+        message={`请输入用户名「${username}」以确认；删除后该机器人将从列表移除并停止响应，历史消息、审计记录与调用日志保留。`}
         confirmText="删除"
         onCancel={() => { setConfirmDelete(false); setDeleteConfirmName(''); }}
         onConfirm={() => {

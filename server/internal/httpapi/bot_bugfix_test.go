@@ -105,8 +105,10 @@ func TestBotDeleteErrorBranching404vs500(t *testing.T) {
 }
 
 // TestBotDeleteAuditWrittenBeforeDeleteWithNilTarget 确认：
-// 审计写在删除之前、target_id 传 nil、detail 带 bot_id / username、不再 `_ =` 吞错。
-func TestBotDeleteAuditWrittenBeforeDeleteWithNilTarget(t *testing.T) {
+// TestBotDeleteAuditWrittenAfterSoftDelete（BUG-04 改写，原「写在删除之前 + target nil」）：
+// 软删保留账号行，因此审计改为软删**成功之后**写、target_id 传 &id，
+// 既修掉 B1（删除失败不再留假记录），又保留审计对机器人的完整指向。
+func TestBotDeleteAuditWrittenAfterSoftDelete(t *testing.T) {
 	raw, err := os.ReadFile("bot.go")
 	if err != nil {
 		t.Fatal(err)
@@ -127,14 +129,17 @@ func TestBotDeleteAuditWrittenBeforeDeleteWithNilTarget(t *testing.T) {
 	if auditAt < 0 || deleteAt < 0 {
 		t.Fatalf("缺少 bot_delete 审计或 DeleteBot 调用")
 	}
-	if auditAt > deleteAt {
-		t.Error("BUG-01 未修复：bot_delete 审计必须在删除之前写（删除后账号行已不存在）")
+	if auditAt < deleteAt {
+		t.Error("BUG-04：审计必须在软删成功之后写（账号行仍在，不必先断引用）")
 	}
-	if !strings.Contains(body, `app.auditBot(r, admin.ID, nil, "bot_delete"`) {
-		t.Error("bot_delete 审计的 target_id 必须传 nil（只留痕、不建悬挂外键）")
+	if !strings.Contains(body, `app.auditBot(r, admin.ID, &id, "bot_delete"`) {
+		t.Error("软删后账号行仍在，bot_delete 审计的 target_id 必须传 &id")
+	}
+	if strings.Contains(body, `app.auditBot(r, admin.ID, nil, "bot_delete"`) {
+		t.Error("软删方案不应再把 target_id 传 nil")
 	}
 	if !strings.Contains(body, `"bot_id": id`) || !strings.Contains(body, `"username": b.Username`) {
-		t.Error("bot_delete 的 detail 必须带 bot_id 与 username，删除后仍可追溯")
+		t.Error("bot_delete 的 detail 必须带 bot_id 与 username")
 	}
 	if strings.Contains(body, "_ = app.auditBot") {
 		t.Error("审计写失败不得再用 `_ =` 静默吞掉（应 slog.Warn）")
@@ -150,9 +155,10 @@ func TestBotDeleteAuditWrittenBeforeDeleteWithNilTarget(t *testing.T) {
 	}
 }
 
-// TestStoreDeleteBotBreaksAuditRefBeforeDelete 是硬删方案的静态守卫：
-// 必须单事务、且 UPDATE admin_audit 出现在 DELETE FROM accounts 之前。
-func TestStoreDeleteBotBreaksAuditRefBeforeDelete(t *testing.T) {
+// TestStoreDeleteBotIsSoftDelete（BUG-04 改写，原「UPDATE admin_audit 先在 DELETE 之前」）：
+// 硬删会撞 messages_check（23514），因此改为软删：只 UPDATE 账号 + 档案，
+// 绝不 DELETE 任何行，也不再断 admin_audit 引用。
+func TestStoreDeleteBotIsSoftDelete(t *testing.T) {
 	raw, err := os.ReadFile(filepath.Join("..", "bot", "store.go"))
 	if err != nil {
 		t.Fatal(err)
@@ -169,26 +175,31 @@ func TestStoreDeleteBotBreaksAuditRefBeforeDelete(t *testing.T) {
 	body := src[start : start+end]
 
 	if !strings.Contains(body, "s.db.Begin(ctx)") {
-		t.Error("BUG-01 未修复：DeleteBot 必须是单事务")
+		t.Error("DeleteBot 必须是单事务")
 	}
-	upd := strings.Index(body, "UPDATE admin_audit SET target_id = NULL")
-	del := strings.Index(body, "DELETE FROM accounts WHERE id = $1 AND account_kind = 'bot'")
-	if upd < 0 {
-		t.Fatal("BUG-01 未修复：缺少 UPDATE admin_audit SET target_id = NULL")
+	if !strings.Contains(body, "FOR UPDATE") ||
+		!strings.Contains(body, "account_kind = 'bot' AND deleted_at IS NULL") {
+		t.Error("删除前应行锁 + 校验 account_kind='bot' 且未软删")
 	}
-	if del < 0 {
-		t.Fatal("缺少 DELETE FROM accounts")
+	// 软删三要素。
+	if !strings.Contains(body, "account_status = 'disabled'") {
+		t.Error("BUG-04：软删必须置 account_status='disabled'")
 	}
-	if upd > del {
-		t.Error("UPDATE admin_audit 必须出现在 DELETE FROM accounts 之前")
+	if !strings.Contains(body, "deleted_at = now()") {
+		t.Error("BUG-04：软删必须置 deleted_at = now()")
 	}
-	// 与 store/admin_ext.go 的 HardDelete 刻意不同：只断引用、不删审计行。
-	if strings.Contains(body, "DELETE FROM admin_audit") {
-		t.Error("不得删除审计行：机器人配置变更记录需保留，只把 target_id 置 NULL")
+	if !strings.Contains(body, "UPDATE bot_profiles SET enabled = false") {
+		t.Error("BUG-04：必须同步停用 bot_profiles.enabled")
 	}
-	// 行锁 + 类型校验，防止并发删除 / 误删真人账号。
-	if !strings.Contains(body, "FOR UPDATE") {
-		t.Error("删除前应锁定并校验 account_kind='bot'")
+	// 绝不物理删除（这正是 23514 的根因）。
+	for _, forbidden := range []string{
+		"DELETE FROM accounts",
+		"DELETE FROM messages",
+		"UPDATE admin_audit",
+	} {
+		if strings.Contains(body, forbidden) {
+			t.Errorf("软删路径不得出现 %q（硬删会撞 messages_check 23514）", forbidden)
+		}
 	}
 }
 

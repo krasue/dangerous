@@ -252,6 +252,10 @@ func scanBotAccount(b *BotAccount) []any {
 	}
 }
 
+// botAccountJoin 是机器人**所有读路径**的唯一入口（GetBot / ListBots /
+// ResolveBotsByUsernames 共用），a.deleted_at IS NULL 是软删（BUG-04）的
+// 可读性保证：删除后详情 404、列表不显示、@ 不再解析。
+// 任何新增的机器人查询都必须走它，不要另写 FROM accounts。
 const botAccountJoin = ` FROM accounts a
 	JOIN bot_profiles p ON p.account_id = a.id
 	WHERE a.account_kind = 'bot' AND a.deleted_at IS NULL`
@@ -517,8 +521,10 @@ func (s *Store) UpdateBot(ctx context.Context, id int64, patch BotPatch) (BotAcc
 	if len(accountSets) > 0 {
 		accountSets = append(accountSets, "updated_at = now()")
 		accountArgs = append(accountArgs, id)
+		// deleted_at IS NULL：已软删（下架）的机器人不得再被写入任何资料字段。
 		q := `UPDATE accounts SET ` + strings.Join(accountSets, ", ") +
-			` WHERE id = $` + itoa(len(accountArgs)) + ` AND account_kind = 'bot'`
+			` WHERE id = $` + itoa(len(accountArgs)) +
+			` AND account_kind = 'bot' AND deleted_at IS NULL`
 		if _, err := tx.Exec(ctx, q, accountArgs...); err != nil {
 			return BotAccount{}, err
 		}
@@ -548,47 +554,39 @@ func clampInt(v, min, max int) int {
 	return v
 }
 
-// ── 删除机器人（BUG-01）─────────────────────────────────────
+// ── 删除机器人 = 软删（停用 + 下架）· BUG-01 / BUG-04 ───────
 //
-// 单事务 + 先断 NO ACTION 引用，顺序不可调换：
-//  1. 锁定并确认目标确实是机器人（account_kind='bot'）；
-//  2. UPDATE admin_audit SET target_id = NULL WHERE target_id = $1；
-//  3. DELETE FROM accounts WHERE id = $1 AND account_kind = 'bot'。
+// 「删除」在这里的语义是**停用 + 下架**，不是物理删行。单事务三步：
+//  1. 行锁 + 类型校验 + 未删校验（幂等：已删 / 不存在 → ErrBotNotFound）；
+//  2. UPDATE accounts 置 deleted_at = now()、account_status = 'disabled'；
+//  3. UPDATE bot_profiles 置 enabled = false（双保险：列表 / 触发都看它）。
 //
-// 为什么必须这样（真实缺陷复盘）：`admin_audit.admin_id` / `admin_audit.target_id`
-// 是 0002_auth.sql:44-45 建立的**无 ON DELETE 子句**外键（= NO ACTION），
-// 而 bot_create / bot_update / bot_enable / bot_disable / bot_slot_upsert /
-// bot_slot_delete / bot_slot_clear_key / bot_primary_switch 都会把 target_id
-// 指向该机器人。直接 DELETE FROM accounts 必然触发 23503 外键冲突，
-// 于是「删除机器人」永远失败，还会被上层误报成 404。
+// 为什么不能硬删（BUG-04，Pi 端到端实测）：
+// 0004_im.sql:196 的 messages.peer_id 是 ON DELETE SET NULL。删账号行时，
+// 该机器人参与过的 direct 消息 peer_id 被置 NULL，行退化成
+// 「conversation_type='direct' AND peer_id IS NULL」，直接违反
+// messages_check（direct 必须有对端）→ SQLSTATE 23514 → 整个事务回滚 →
+// 删除永远 500。凡机器人当过私聊 peer_id（用户加好友发一条私聊，哪怕它不回复）
+// 就永久删不掉，这是可达路径而非极端场景。
 //
-// 与 store/admin_ext.go:337-341（HardDelete 真人账号）的**刻意差别**：
-// 那边 DELETE 掉审计行；这里只把引用置 NULL —— 管理端的机器人配置变更
-// 记录本身有独立价值（谁在何时把主模型从 2 切到 1），不能因为删机器人而丢失。
+// 备选「放宽 messages_check 允许 direct + peer_id NULL」被否决：那会放松
+// 「direct 必须有对端」这条核心不变量，影响全部真人私聊查询。
 //
-// 全库 REFERENCES accounts(id) 的 ON DELETE 行为（逐条核对 0002–0018）：
+// 因此软删是本缺陷的正确解法，三个收益：
+//   - 账号行还在，messages.peer_id / messages.sender_id 都不需要 SET NULL，
+//     历史消息的归属与 AI 标识完整保留；
+//   - admin_audit.target_id 的 NO ACTION 外键依然成立，审计不需要「先断引用」，
+//     可以保留对机器人的完整指向（BUG-01 时期的 UPDATE admin_audit 已移除）；
+//   - bot_call_logs.bot_id 也不置 NULL，调用留痕仍能反查。
 //
-// CASCADE（自动清理）——sessions.account_id、devices.account_id、
-// friendships.owner_id/friend_id、friend_requests.from_id/to_id、
-// room_members.account_id、room_invitations.inviter_id/invitee_id、
-// mutes.account_id、message_deliveries.account_id、avatars.account_id、
-// image_blobs.owner_id、conversation_reads.account_id、
-// conversation_prefs.account_id、push_subscriptions.account_id、
-// moments.author_id、moment_likes.account_id、bot_profiles.account_id、
-// bot_model_slots.bot_id。
+// 与 store/admin_ext.go:337-341（HardDelete 真人：删 direct 消息 + 删行 + 墓碑）
+// 是刻意不同的两条路径，不要合并。
 //
-// SET NULL（自动断引用）——accounts.approved_by、sensitive_words.created_by、
-// rooms.owner_id、mutes.created_by、messages.sender_id、messages.peer_id、
-// moment_comments.author_id、bot_call_logs.bot_id。
+// 可读性由三处读路径共同保证（全部走 botAccountJoin，均带 a.deleted_at IS NULL）：
+// GetBot（详情 404）、ListBots（列表不显示）、ResolveBotsByUsernames（@ 不再解析）。
 //
-// NO ACTION（必须显式处理）——admin_audit.target_id 由本函数置 NULL；
-// admin_audit.admin_id 不可能指向机器人（D1 已在登录 / 改密 / 管理员重置密码
-// 三处硬拦，机器人永不登录、永不成为管理员），且该列 NOT NULL 无法置 NULL
-// ——若将来放开机器人登录，此处必须重审。
-//
-// 硬删可行性结论：其余引用全部 CASCADE 或 SET NULL，不破坏消息完整性
-// （messages.sender_id 置 NULL 即既有的「硬删后墓碑展示」语义，
-// content_cipher / key_version 原样保留），因此无需退化为软删。
+// 将来若真要做「彻底清除」（GDPR 式），必须先处理该机器人参与的 direct 消息
+// 的 peer_id，再删行 —— 禁止直接删行，否则必然再次撞 23514。
 func (s *Store) DeleteBot(ctx context.Context, id int64) error {
 	if !s.available() {
 		return ErrBotNotFound
@@ -599,37 +597,43 @@ func (s *Store) DeleteBot(ctx context.Context, id int64) error {
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	// ① 行锁 + 类型校验：并发删除 / 并发改配都会被这把锁串行化。
+	// ① 行锁 + 类型校验 + 未删校验：并发删除 / 并发改配被这把锁串行化。
 	var locked bool
 	if err := tx.QueryRow(ctx, `
 		SELECT TRUE FROM accounts
-		 WHERE id = $1 AND account_kind = 'bot'
+		 WHERE id = $1 AND account_kind = 'bot' AND deleted_at IS NULL
 		 FOR UPDATE`, id).Scan(&locked); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrBotNotFound
 		}
 		return err
 	}
-	// ② 断 admin_audit 的 NO ACTION 引用：只置 NULL，审计行原样保留。
-	if _, err := tx.Exec(ctx,
-		`UPDATE admin_audit SET target_id = NULL WHERE target_id = $1`, id); err != nil {
+	// ② 软删账号：保留行（避免 peer_id SET NULL 撞 CHECK），同时停用。
+	if _, err := tx.Exec(ctx, `
+		UPDATE accounts SET account_status = 'disabled', deleted_at = now()
+		 WHERE id = $1 AND account_kind = 'bot' AND deleted_at IS NULL`, id); err != nil {
 		return err
 	}
-	// ③ 删账号行；其余关系表交给外键规则（CASCADE / SET NULL）。
+	// ③ 同步停用机器人档案：列表 / 触发判定都以 bot_profiles.enabled 为准。
 	if _, err := tx.Exec(ctx,
-		`DELETE FROM accounts WHERE id = $1 AND account_kind = 'bot'`, id); err != nil {
+		`UPDATE bot_profiles SET enabled = false, updated_at = now() WHERE account_id = $1`,
+		id); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)
 }
 
 // SetEnabled 按机器人启停（保留全部配置）。
+// 已软删（deleted_at 非空）的机器人视为不存在 → ErrBotNotFound（404），
+// 避免对已下架的机器人返回「启用成功」。
 func (s *Store) SetEnabled(ctx context.Context, id int64, enabled bool) error {
 	if !s.available() {
 		return ErrBotNotFound
 	}
-	tag, err := s.db.Exec(ctx,
-		`UPDATE bot_profiles SET enabled = $1, updated_at = now() WHERE account_id = $2`,
+	tag, err := s.db.Exec(ctx, `
+		UPDATE bot_profiles p SET enabled = $1, updated_at = now()
+		  FROM accounts a
+		 WHERE a.id = p.account_id AND p.account_id = $2 AND a.deleted_at IS NULL`,
 		enabled, id)
 	if err != nil {
 		return err

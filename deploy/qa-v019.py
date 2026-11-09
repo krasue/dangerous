@@ -69,7 +69,9 @@ def check(name, ok, detail=""):
 
 
 def sql(q):
-    r = subprocess.run(["psql", DSN, "-tAc", q], capture_output=True, text=True)
+    # -q 必须加：不加时带 RETURNING 的写操作会额外打印一行命令标签（`UPDATE 1`），
+    # 让「受影响行数」被数成 2 行（Pi 实测踩到）。SELECT 的行为不受 --quiet 影响。
+    r = subprocess.run(["psql", DSN, "-tAqc", q], capture_output=True, text=True)
     if r.returncode != 0:
         raise RuntimeError(r.stderr.strip() + "\nSQL: " + q)
     return r.stdout.strip()
@@ -79,6 +81,36 @@ def sql_try(q):
     """执行可能失败的 SQL（用于验证 CHECK 约束），返回 (成功?, 错误文本)。"""
     r = subprocess.run(["psql", DSN, "-tAc", q], capture_output=True, text=True)
     return (r.returncode == 0, (r.stderr or "").strip())
+
+
+def sql_rows(q):
+    """执行返回行的 SQL（SELECT / 带 RETURNING 的写操作），返回非空行列表。"""
+    return [ln for ln in sql(q).splitlines() if ln.strip()]
+
+
+def sql_expect(label, q, expect=1):
+    """执行带 RETURNING 的写操作，并**断言受影响行数**，不符立即中止。
+
+    为什么必须断言（v0.19.0 Pi 实测踩过）：
+    `normalize.Username()` 的第 2+3 步会 `continue` 掉所有 `unicode.IsPunct`，
+    而 `_` 属于 Pc（Connector Punctuation）→ 被剥掉，所以 `qa_v19_admin` 的
+    `username_norm` 实际是 `qav19admin`。旧脚本用
+    `WHERE username_norm='qa_v19_admin'` 匹配到 0 行，而 `sql()` 只看 psql 退出码
+    （DELETE/UPDATE 影响 0 行也是 exit 0）→ 静默"成功"，登录仍 pending，
+    表现为一个假的 403 失败，把排查引向产品而不是脚本。
+    → 凡写操作都用本函数；只读用 `sql()`；允许 0 行的清理用 `sql_try()`。
+    """
+    try:
+        rows = sql_rows(q)
+    except RuntimeError as e:  # psql 报错（语法 / 约束 / 连接）
+        check(label, False, str(e))
+        raise  # 交给 __main__ 的统一处理器：先 clean() 再 exit(1)，不留残留
+    ok = len(rows) == expect
+    check("%s（受影响 %d 行，期望 %d）" % (label, len(rows), expect), ok, rows[:5])
+    if not ok:
+        raise RuntimeError("受影响行数不符：%s（实际 %d，期望 %d）"
+                           % (label, len(rows), expect))
+    return rows
 
 
 def call(method, path, token=None, body=None):
@@ -151,6 +183,9 @@ class FakeAI(BaseHTTPRequestHandler):
         if "m429" in model:
             return self._json(429, {"error": {"type": "rate_limit_error",
                                               "message": "slow down"}})
+        if "m503" in model:
+            return self._json(503, {"error": {"type": "server_error",
+                                              "message": "upstream unavailable"}})
         if "m404" in model:
             return self._json(404, {"error": {"type": "not_found_error",
                                               "message": "model_not_found"}})
@@ -293,8 +328,12 @@ def main():
         "apply_note": "v0.19 机器人验收专用账号，跑完即删",
     })
     check("注册临时管理员账号", st in (201, 409), (st, data))
-    sql("UPDATE accounts SET account_status='active', role='admin' "
-        "WHERE username_norm='%s'" % ADMIN_USER)
+    # 提权按**原始** `accounts.username` 匹配：`username_norm` 已被 normalize 剥掉
+    # 下划线（qa_v19_admin → qav19admin），用 norm 匹配必然 0 行。
+    # RETURNING id + 行数断言：0 行直接中止，绝不静默继续（否则后面只会看到假 403）。
+    sql_expect("提权临时管理员为 active + admin（按原始 username 匹配）",
+               "UPDATE accounts SET account_status='active', role='admin' "
+               "WHERE username='%s' RETURNING id" % ADMIN_USER)
 
     st, data = call("POST", "/login", body={"username": ADMIN_USER, "password": PW})
     check("管理员登录 200", st == 200, (st, data))
@@ -592,22 +631,48 @@ def main():
     check("confirm_username 不一致 400 confirm_mismatch",
           st == 400 and code_of(data) == "confirm_mismatch", (st, data))
 
-    # BUG-01（第 1 轮发现，第 2 轮已修）：admin_audit.admin_id / target_id 是 NO ACTION
-    # 外键，bot_create 必然写一条 target_id=本机器人 的审计行，裸 DELETE FROM accounts
-    # 会 23503 并被接口映射成 404 not_found。修复后 DeleteBot 在单事务内先
-    # `UPDATE admin_audit SET target_id=NULL` 再删账号，故这里必须 204。
-    # 若这一项回归成 404 / 500 → 立即视为 BUG-01 复发，不要再往下看别的结论。
+    # 13a) 隔离测试：无任何消息引用的机器人 → 硬删应 204。
+    # 与 13b 配合可把「硬删机制本身坏」和「某个引用表挡住硬删」区分开，
+    # 避免一个 500 让人无从下手。
+    solo = BOT_USER + "_solo"
+    st, solo_bot = call("POST", "/admin/bots", TK, {
+        "username": solo, "nickname": "无引用机器人", "primary_slot": 1,
+        "slots": [slot_body(1, "openai_chat", "qa19-solo")],
+    })
+    if st == 201:
+        st2, d2 = call("DELETE", "/admin/bots/%d" % solo_bot["id"], TK,
+                       {"confirm_username": solo})
+        check("无引用的机器人硬删 204（隔离引用表缺陷）", st2 == 204, (st2, d2))
+    else:
+        check("创建隔离用机器人（无引用）201", False, (st, solo_bot))
+
+    # 13b) 主角机器人：它被 @ 触发过、且是 direct 消息的 peer_id。
+    # BUG-01（第 1 轮）已修 admin_audit 的 NO ACTION：单事务内先
+    # `UPDATE admin_audit SET target_id=NULL` 再删账号，所以这里应 204。
     n_audit = int(sql("SELECT count(*) FROM admin_audit WHERE target_id=%d" % BOT_ID))
     st, data = call("DELETE", "/admin/bots/%d" % BOT_ID, TK, {"confirm_username": BOT_USER})
     check("删除机器人 204（当前 %d 条审计行引用它）" % n_audit,
-          st == 204, (st, data, "若为 404/500 → BUG-01 复发：检查 DeleteBot 是否仍先置 NULL 再删账号"))
+          st == 204,
+          (st, data,
+           "若 500 internal_error → 立刻看服务日志："
+           "`journalctl -n 200 --no-pager | grep 删除机器人失败`。"
+           "已知形态：messages_check 23514 —— 该机器人曾是 direct 消息的 peer_id，"
+           "ON DELETE SET NULL 把 peer_id 置 NULL 后违反 "
+           "CHECK((direct AND peer_id IS NOT NULL) OR (room AND peer_id IS NULL))，"
+           "硬删方案在此场景不可行，需改软删"))
     left = sql("SELECT count(*) FROM accounts WHERE id=%d" % BOT_ID)
-    check("账号已从 accounts 删除", left == "0", "仍有 %s 行 → BUG-01 复发" % left)
+    check("账号已从 accounts 删除", left == "0", "仍有 %s 行" % left)
     # 审计行必须保留（只断引用），这是与 store/admin_ext.go HardDelete 的关键口径差异。
     # 注意 detail 是 Go json.Marshal 的紧凑形式（冒号后无空格）：{"slots":1,"username":"…"}
+    pat = "%%\"username\":\"%s\"%%" % BOT_USER
     kept = sql("SELECT count(*) FROM admin_audit WHERE action='bot_create' "
-               "AND detail LIKE '%%\"username\":\"%s\"%%'" % BOT_USER)
-    check("删除后审计留痕仍在（target_id 置 NULL，行未删）", kept != "0", kept)
+               "AND detail LIKE '%s'" % pat)
+    nulled = sql("SELECT count(*) FROM admin_audit WHERE action='bot_create' "
+                 "AND detail LIKE '%s' AND target_id IS NULL" % pat)
+    check("删除后审计留痕仍在（行未删）", kept != "0", kept)
+    # 若删除失败事务回滚，target_id 不会被置 NULL —— 这条能抓住"假成功"。
+    check("删除后审计 target_id 已置 NULL", kept != "0" and nulled == kept,
+          "kept=%s nulled=%s" % (kept, nulled))
 
     # ── 14) 清理 ────────────────────────────────────────────
     srv.shutdown()
@@ -620,31 +685,57 @@ def main():
 def clean():
     """按依赖顺序清理测试数据；即使中途失败也不会留下残留。
 
-    注意：`admin_audit.admin_id / target_id` 是 NO ACTION 外键，必须先删审计行，
+    注意 1：`admin_audit.admin_id / target_id` 是 NO ACTION 外键，必须先删审计行，
     否则 DELETE FROM accounts 会被 23503 挡住（这正是 BUG-01 的成因；产品代码
     DeleteBot 通过置 NULL 解决，而测试数据清理是全删，故此处直接删行）。
+
+    注意 2：必须按**原始** `accounts.username` 匹配。`username_norm` 已被
+    `normalize.Username()` 剥掉下划线（`qa_v19_admin` → `qav19admin`），
+    用 norm 匹配永远 0 行 —— 旧脚本因此"以为清理成功"，却把测试账号留在库里
+    （这也是 Pi 上第一次跑失败后仍有 pending 账号残留的原因）。
+
+    注意 3：待删 id 必须**先固化**成列表。删完再按 username 反查永远返回 0，
+    残留断言就失去意义。
     """
-    toks = "SELECT id FROM accounts WHERE username_norm LIKE 'qa\\_v19\\_%'"
+    ids = sql_rows("SELECT id FROM accounts WHERE username LIKE 'qa\\_v19\\_%'")
+    idlist = ",".join(ids) if ids else "NULL"
+    print("（待清理测试账号 id: %s）" % (idlist if ids else "无"))
     sql_try("DELETE FROM admin_audit WHERE admin_id IN (%s) OR target_id IN (%s)"
-            % (toks, toks))
-    sql_try("DELETE FROM bot_call_logs WHERE bot_id IN (%s)" % toks)
-    sql_try("DELETE FROM bot_model_slots WHERE bot_id IN (%s)" % toks)
-    sql_try("DELETE FROM bot_profiles WHERE account_id IN (%s)" % toks)
+            % (idlist, idlist))
+    sql_try("DELETE FROM bot_call_logs WHERE bot_id IN (%s)" % idlist)
+    sql_try("DELETE FROM bot_model_slots WHERE bot_id IN (%s)" % idlist)
+    sql_try("DELETE FROM bot_profiles WHERE account_id IN (%s)" % idlist)
     sql_try("DELETE FROM messages WHERE conversation_key IN "
             "(SELECT 'r:' || id FROM rooms WHERE name = '%s')" % ROOM_NAME)
-    sql_try("DELETE FROM messages WHERE sender_id IN (%s) OR peer_id IN (%s)" % (toks, toks))
+    sql_try("DELETE FROM messages WHERE sender_id IN (%s) OR peer_id IN (%s)"
+            % (idlist, idlist))
     sql_try("DELETE FROM room_members WHERE room_id IN "
             "(SELECT id FROM rooms WHERE name = '%s') "
-            "OR account_id IN (%s)" % (ROOM_NAME, toks))
+            "OR account_id IN (%s)" % (ROOM_NAME, idlist))
     sql_try("DELETE FROM rooms WHERE name = '%s'" % ROOM_NAME)
     sql_try("DELETE FROM friendships WHERE owner_id IN (%s) OR friend_id IN (%s)"
-            % (toks, toks))
-    sql_try("DELETE FROM sessions WHERE account_id IN (%s)" % toks)
-    sql_try("DELETE FROM accounts WHERE username_norm LIKE 'qa\\_v19\\_%'")
-    left = sql("SELECT count(*) FROM accounts WHERE username_norm LIKE 'qa\\_v19\\_%'")
-    check("测试账号与机器人已清理", left == "0", left)
-    left2 = sql("SELECT count(*) FROM bot_profiles")
-    print("（bot_profiles 剩余行数 %s，非 0 说明生产上还有别的机器人，属正常）" % left2)
+            % (idlist, idlist))
+    sql_try("DELETE FROM sessions WHERE account_id IN (%s)" % idlist)
+    sql_try("DELETE FROM accounts WHERE id IN (%s)" % idlist)
+
+    # ── 残留断言：每类都必须为 0（主理人要求的 4 项 + 槽位/好友/session）──
+    left_acc = sql("SELECT count(*) FROM accounts WHERE username LIKE 'qa\\_v19\\_%'")
+    check("残留：qa_v19_* 账号 0", left_acc == "0", left_acc)
+    left_prof = sql("SELECT count(*) FROM bot_profiles WHERE account_id IN (%s)" % idlist)
+    check("残留：测试机器人 bot_profiles 0", left_prof == "0", left_prof)
+    left_slot = sql("SELECT count(*) FROM bot_model_slots WHERE bot_id IN (%s)" % idlist)
+    check("残留：测试机器人 bot_model_slots 0", left_slot == "0", left_slot)
+    left_room = sql("SELECT count(*) FROM rooms WHERE name = '%s'" % ROOM_NAME)
+    check("残留：测试群 rooms 0", left_room == "0", left_room)
+    left_audit = sql("SELECT count(*) FROM admin_audit "
+                     "WHERE admin_id IN (%s) OR target_id IN (%s)" % (idlist, idlist))
+    check("残留：指向测试账号的 admin_audit 0", left_audit == "0", left_audit)
+    left_fr = sql("SELECT count(*) FROM friendships "
+                  "WHERE owner_id IN (%s) OR friend_id IN (%s)" % (idlist, idlist))
+    check("残留：测试账号 friendships 0", left_fr == "0", left_fr)
+
+    total_prof = sql("SELECT count(*) FROM bot_profiles")
+    print("（bot_profiles 剩余行数 %s，非 0 说明生产上还有别的机器人，属正常）" % total_prof)
 
 
 if __name__ == "__main__":

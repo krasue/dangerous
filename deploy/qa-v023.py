@@ -272,7 +272,12 @@ def main():
 
     cons = sql("""SELECT pg_get_constraintdef(oid) FROM pg_constraint
                    WHERE conrelid = 'federation_peers'::regclass AND contype = 'c'""")
-    check("6b. federation_peers.node_id 限定 1..1023", "1023" in cons, cons)
+    # 🔴 这里必须限定 0..1023，不能是 1..1023。0023 当初写成 BETWEEN 1 AND 1023，
+    # 注释说「0 是自己，不可能出现在这里」—— 而 0 是第一个部署的机器的节点号。
+    # 结果是 n1 存不下「我拉到 n0 的哪儿了」，每 10 秒全量重拉一遍，
+    # 界面上永远显示 never_synced（迁移 0024 修）。
+    check("6b. federation_peers.node_id 限定 0..1023（0 也合法）",
+          "1023" in cons and ">= 1" not in cons, cons)
 
     # ── 2. 触发器真行为（用真实注册路径，不用手写 INSERT）──
     cleanup()

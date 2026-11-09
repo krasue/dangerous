@@ -186,21 +186,33 @@ func TestDirectoryDigestFormat(t *testing.T) {
 	}
 }
 
-// TestDemoteGuardsSelfNode 0 与负数不是对端，永远不许被当成「源节点已清空」。
+// TestDemoteTreatsNodeZeroAsPeer 0 是合法节点号，不许被当成「未赋值」短路掉。
 //
-// 真出事的样子：一个没赋值的 int16（默认 0）传进来，全表 home_node=0 的行
-// ——也就是本节点自己的全部账号——被一次性软删。所有人当场登不上。
-func TestDemoteGuardsSelfNode(t *testing.T) {
-	var s *Store
-	for _, node := range []int16{0, -1, -32768} {
+// 这条测试原来断言的是**相反**的行为：`peerNode <= 0` 时直接返回 (0,nil)，
+// 理由是「一个没赋值的 int16（默认 0）传进来会把本节点全部账号软删」。
+// 担心的事故是真的，但结论错了 —— 0 恰恰是最常见的对端（第一个部署的机器），
+// 短路掉它等于「n0 上删掉的人，在别的节点上永远下不掉」。
+//
+// 真事故（这是本组测试唯一一次把错行为钉死）：
+//
+//	federation_peers 的 CHECK (node_id BETWEEN 1 AND 1023) 让 n1 存不下
+//	「我拉到 n0 的哪儿了」，于是每 10 秒全量重拉一遍，而账号其实是同步成功的。
+//
+// 现在负数是唯一的非法值；调用方保证 peerNode 来自 ParseNodeID 校验过的清单条目。
+func TestDemoteTreatsNodeZeroAsPeer(t *testing.T) {
+	var s *Store // 故意不给库：要证明它**走到了**连库检查，而不是提前返回
+	for _, node := range []int16{-1, -32768} {
 		n, err := s.DemoteMissingRemoteAccounts(t.Context(), node, nil)
 		if err != nil || n != 0 {
 			t.Fatalf("peerNode=%d 应返回 (0,nil)，实际 (%d,%v)", node, n, err)
 		}
 	}
-	// 合法对端在无库时才轮到 ErrDisabled。
-	if _, err := s.DemoteMissingRemoteAccounts(t.Context(), 3, nil); err != ErrDisabled {
-		t.Fatalf("peerNode=3 无库时应返回 ErrDisabled，实际 %v", err)
+	// 0 和正数都必须走到连库那一步（无库 → ErrDisabled），说明没有被短路。
+	for _, node := range []int16{0, 1, 3} {
+		if _, err := s.DemoteMissingRemoteAccounts(t.Context(), node, nil); err != ErrDisabled {
+			t.Fatalf("🔴 peerNode=%d 无库时应返回 ErrDisabled（证明它被当成真对端处理），实际 %v",
+				node, err)
+		}
 	}
 }
 

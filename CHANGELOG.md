@@ -2,6 +2,55 @@
 
 > 格式：每个发布版本一节，倒序。版本号真源在 `VERSION`；打 tag 前必须先更新本文件。
 
+## v0.23.3 — 2026-11-10
+
+**性质：修 bug（同一病根的第三、四处）+ 迁移 `0024` + 验收脚本。服务端有改动，**需部署 Pi**。
+### 病根
+
+v0.23.2 修了 `nodeID == 0 { continue }` 与 probe 认错人。修完在 Pi 上重跑双节点，
+剩 3 项红，全部指向同一句话：**「0 号是自己，不可能出现」**。
+这句话在四个地方各写了一遍，每处都埋着一个只在多节点下才发作的错：
+
+| 位置 | 写法 | 后果 |
+|------|------|------|
+| `fedsync/sync.go` | `nodeID == 0 { continue }` | n0 单向黑洞（v0.23.2 已修） |
+| `store/directory.go` | `peerNode <= 0 { return }` | n0 上删的人，别处永远不下架 |
+| `migrations/0023` | `CHECK (node_id BETWEEN 1 AND 1023)` | n1 存不下「拉到 n0 的哪儿了」 |
+| `store/directory_test.go` | 断言 0 必须被短路 | 把错行为钉成了「期望」 |
+
+### 真跑现场
+
+```
+err="保存同步进度失败：save peer progress 0: ERROR: new row for relation
+     \"federation_peers\" violates check constraint \"federation_peers_node_id_check\""
+```
+
+每 10 秒一条，同时每 10 秒把整份目录全量重拉一遍、把远端行全部重写一遍。
+**而账号其实是同步成功的** —— 跨节点登录、封禁传播全都正常，
+只有游标永远是 0、界面永远显示 `never_synced`。几十个账号时只是白烧流量，
+换成几千人的社区就是自己对自己发动的定时 DoS，且没有任何日志说「我在重复拉」。
+
+### 改法
+
+- 迁移 `0024_federation_peer_zero.sql`：把 CHECK 改成 `node_id BETWEEN 0 AND 1023`。
+  真正的边界是「自己不会被写进这张表」，那由 `planPeers` 跳过 self 保证，
+  不该由 CHECK 兼职。
+- `DemoteMissingRemoteAccounts`：只拦负数（那确实不是节点号），0 按正常对端处理。
+- `TestDemoteGuardsSelfNode` → `TestDemoteTreatsNodeZeroAsPeer`：反过来断言
+  「0 必须走到连库那一步」，锁住「不许再把 0 短路掉」。
+- `qa-v023.py` 的 6b 项：判据从「含 1023」改成「含 1023 且不含 `>= 1`」。
+- `qa-federation-2node.py`：`8` 项不再用「行数相等」这种会被同名冲突带偏的判据，
+  改成按用户名集合比对；新增 `8e` 直接查 `federation_peers` 里有没有 n0 的
+  游标行 —— 这条才是本次 bug 的靶心。
+
+### 已知限制（需要人决定，代码不替人决定）
+
+同一个 realm 里**用户名唯一**，而每个节点首次部署都会 seed 一个 `admin`。
+两节点互联后必然冲突：n0 的 `admin` 落不进 n1（n1 自己也有一个 `admin`），
+日志里是 `跨节点用户名冲突，已跳过该账号 … fix=请在其中一侧改名后重试`。
+按设计**不覆盖、不改名**——两条都是真人，覆盖谁都是删掉一个人的历史。
+所以：新节点接入网络前应先把种子管理员改名。这条要在 P2 之前定下流程。
+
 ## v0.23.2 — 2026-11-10
 
 **性质：修 bug（联邦 P1 的两处设计错误）+ 补测试与文档。服务端 + 前端有改动，**需部署 Pi**。无迁移。**

@@ -257,11 +257,16 @@ func isForeignKeyErr(err error) bool {
 //
 // keepIDs 为空表示对端目录是空的：那意味着要么真没人，要么对端数据库被清过。
 // 两种情况都该把本地副本下掉 —— 但只下「属于这个对端」的那些。
+//
+// 🔴 这里曾经写着 `if peerNode <= 0 { return 0, nil }`，理由是「0 不是对端」。
+// 那句话是错的：0 是合法节点号，而且通常是网络里第一个节点。后果是「n0 上删掉的人，
+// 在别的节点上永远不会被下架」——一个只影响 n0、且只在多节点下才发生的静默失效。
+// 现在只拦负数（那确实不是节点号），0 按正常对端处理。
 func (s *Store) DemoteMissingRemoteAccounts(ctx context.Context, peerNode int16, keepIDs []int64) (int64, error) {
-	// 先判 node 0 再判库：这是调用方的编程错误，与「有没有连库」无关。
+	// 先判节点号再判库：这是调用方的编程错误，与「有没有连库」无关。
 	// 放在后面的话，无库模式下这个错误会被 ErrDisabled 掩盖掉。
-	if peerNode <= 0 {
-		return 0, nil // 0 与负数都不是对端，永远不处理
+	if peerNode < 0 {
+		return 0, nil // 负数不是节点号，永远不处理
 	}
 	if s == nil || s.pool == nil {
 		return 0, ErrDisabled

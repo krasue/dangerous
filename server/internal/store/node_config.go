@@ -128,7 +128,10 @@ func (s *Store) EnsureGlobalIDBase(ctx context.Context, nodeID int16) error {
 	if s == nil || s.pool == nil {
 		return ErrDisabled
 	}
-	// node 0 就是现有部署：序列起点本来就是 1，什么都不用做，也不会做任何事。
+	// 0 号节点的起点 base = 0<<43 = 0，而序列从 1 开始，needsRaise(1,0) 为假 ——
+	// 这里提前返回只是省掉三次查询，不是「0 号不用抬」的特例。
+	// （历史备注：这句原本的注释写的是「node 0 就是现有部署」，后来被当成
+	//  「0 不是正式节点号」的依据抄进了四处，见迁移 0024 的说明。）
 	if nodeID <= 0 {
 		return nil
 	}

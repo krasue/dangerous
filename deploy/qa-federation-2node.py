@@ -252,14 +252,36 @@ def main():
           [n["id"] for n in m1.get("nodes", [])])
 
     # ── 4. 目录真的搬过去了 ────────────────────────────────
-    n0_users = int(sql(DSN0, "SELECT count(*) FROM accounts WHERE home_node = 0"))
-    n1_home = int(sql(DSN1, "SELECT count(*) FROM accounts WHERE home_node = 0"))
+    own0 = rows(DSN0, """SELECT username FROM accounts
+                          WHERE home_node = 0 AND deleted_at IS NULL""")
+    # 跨节点同名：两节点各自 seed 了一个 admin，同一个 realm 里用户名是唯一的，
+    # 同步时必然有一边落不进去。按设计「不覆盖、不改名」，所以先从期望集合里
+    # 排掉并单独报出来 —— 这不是同步失败，是必须由人来决定改哪一边。
+    local1 = set(rows(DSN1, "SELECT username FROM accounts WHERE home_node = 1"))
+    conflicts = sorted(set(u for u in own0 if u in local1))
+    want = set(u for u in own0 if u not in local1)
 
-    wait_for(lambda: (int(sql(DSN1, "SELECT count(*) FROM accounts WHERE home_node = 0")) == n0_users, None),
-             timeout=60)
-    n1_home = int(sql(DSN1, "SELECT count(*) FROM accounts WHERE home_node = 0"))
-    check("8. n0 的账号全部出现在 n1（%d 个）" % n0_users, n1_home == n0_users,
-          {"n0": n0_users, "n1 上的 n0 副本": n1_home})
+    def copies_ok():
+        got = set(rows(DSN1, """SELECT username FROM accounts
+                                 WHERE home_node = 0 AND deleted_at IS NULL"""))
+        return got == want, {"缺": sorted(want - got), "多": sorted(got - want)}
+
+    ok, diff = wait_for(copies_ok, timeout=60)
+    check("8. n0 的账号全部出现在 n1（%d 个）" % len(want), ok, diff)
+    if conflicts:
+        skip("8d. 跨节点同名账号（%s）" % "、".join(conflicts),
+             "两节点各有一个同名账号，按设计不覆盖不改名，需人工在其中一侧改名")
+
+    # 游标必须真的落库。落了库才不会每轮全量重拉 —— 迁移 0023 曾把
+    # federation_peers.node_id 限成 1..1023，n1 存「拉到 n0 的哪儿了」直接被
+    # CHECK 拦掉，账号照样同步、界面上却永远 never_synced（0024 修）。
+    def cursor_saved():
+        n = rows(DSN1, """SELECT node_id FROM federation_peers
+                           WHERE node_id = 0 AND cursor > 0 AND digest <> ''""")
+        return n == ["0"], n
+
+    ok, last = wait_for(cursor_saved, timeout=60)
+    check("8e. 🔴 对端 n0 的游标与摘要已落库（0 号节点也允许有进度行）", ok, last)
 
     # 密码哈希必须逐字节一致，否则「在 A 注册能在 Pi 登录」就不成立。
     hash_match = sql(DSN0, "SELECT password_hash FROM accounts WHERE username = '%s'" % ADM0)

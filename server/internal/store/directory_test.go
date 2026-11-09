@@ -1,6 +1,7 @@
 package store
 
 import (
+	"os"
 	"regexp"
 	"strconv"
 	"strings"
@@ -216,44 +217,34 @@ func TestDemoteTreatsNodeZeroAsPeer(t *testing.T) {
 	}
 }
 
-// TestDropStaleTombstoneGuards SQL 层面的四条不变式，少一条就会删错人。
+// TestDirectorySyncNeverHardDeletesAccounts 同步路径**只许软删**，绝不许物理删账号。
 //
-// 这条语句是**唯一**会物理删账号的同步路径。它跑在「对端送来一个与本机同名副本
-// 冲突的账号」这个分支上，也就是最容易被数据异常触发的地方。
-func TestDropStaleTombstoneGuards(t *testing.T) {
-	sql := dropStaleTombstoneSQL
-
-	// ① 只删对端的副本。有这一条，本地真人在册账号永远不可能被它删掉。
-	if !strings.Contains(sql, "home_node = $1") {
-		t.Fatalf("🔴 缺少 home_node = $1：会删到本节点自己的账号")
+// v0.26.0 删掉了 dropStaleTombstone —— 那是唯一会物理删账号的同步路径。
+// 它存在的前提是「墓碑也占用户名」，而迁移 0028 把唯一性收敛到 deleted_at IS NULL
+// 之后这个前提消失了：注销账号不再占名，也就没有「删掉别人历史换自己能写入」的必要。
+//
+// 这条断言锁的是方向：同步器可以停用一条副本（可逆），但不能删除任何一行
+// 本节点并不拥有的数据。真要做物理清理，必须是管理员显式操作 + 有引用检查，
+// 不该藏在一条同步兜底里。
+func TestDirectorySyncNeverHardDeletesAccounts(t *testing.T) {
+	src, err := os.ReadFile("directory.go")
+	if err != nil {
+		t.Fatalf("读不到 directory.go：%v", err)
 	}
-	// ② 只删墓碑。在册副本同名时不删 —— 那种情况必须留给人判断。
-	if !strings.Contains(sql, "deleted_at IS NOT NULL") {
-		t.Fatalf("🔴 缺少 deleted_at IS NOT NULL：会把在册的同名副本删掉")
+	body := string(src)
+	// 先确认真的读到了内容 —— 目录读不到时 strings.Contains 会全 false，
+	// 这个测试会「因为什么都没检查」而假绿。
+	if !strings.Contains(body, "DemoteMissingRemoteAccounts") {
+		t.Fatalf("🔴 没读到 directory.go 的正文，这条守卫不可信")
 	}
-	// ③ 不删即将写入的那一行。
-	if !strings.Contains(sql, "id <> $2") {
-		t.Fatalf("缺少 id <> $2：可能删掉刚写进去的那条")
+	for _, banned := range []string{"DELETE FROM accounts", "TRUNCATE accounts"} {
+		if strings.Contains(body, banned) {
+			t.Fatalf("🔴 directory.go 里出现了物理删账号语句 %q：同步路径只许软删", banned)
+		}
 	}
-	// ④ 两个唯一索引分支都要覆盖，只写 username 会漏掉归一化同名的冲突。
-	if !strings.Contains(sql, "username = $3") || !strings.Contains(sql, "username_norm = $4") {
-		t.Fatalf("用户名匹配必须同时覆盖 username 与 username_norm")
-	}
-	// ⑤ 参数顺序与 dropStaleTombstone 传参必须一致（4 个参数）。
-	if n := strings.Count(sql, "$"); n != 4 {
-		t.Fatalf("占位符个数 = %d，期望 4（peerNode, id, username, usernameNorm）", n)
-	}
-	// ⑥ 绝不许出现「无条件删」的形状。
-	if strings.Contains(strings.ToUpper(sql), "TRUNCATE") || !strings.Contains(sql, "WHERE") {
-		t.Fatalf("🔴 语句不是带条件的 DELETE")
-	}
-}
-
-// TestDropStaleTombstoneNoopWithoutDB 无库时安全返回，不 panic。
-func TestDropStaleTombstoneNoopWithoutDB(t *testing.T) {
-	var s *Store
-	if _, err := s.dropStaleTombstone(t.Context(), 0, DirectoryAccount{ID: 1, Username: "a"}); err != ErrDisabled {
-		t.Fatalf("无库时应返回 ErrDisabled，实际 %v", err)
+	// 软删的两条标志必须还在（deleted_at 与 account_status 一起写）。
+	if !strings.Contains(body, "deleted_at = COALESCE(deleted_at, now())") {
+		t.Fatalf("🔴 软删语句不见了：对账将无法表达「对端没这个人了」")
 	}
 }
 

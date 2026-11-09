@@ -174,15 +174,26 @@ func (s *Store) GetAccountByUsernameNormPreferred(ctx context.Context, norm, rea
 	return s.getAccountByNorm(ctx, norm, realm)
 }
 
+// getAccountByNormSQL 是「按归一化用户名取一行」的唯一语句。
+//
+// 提成常量是为了让单测能钉住**排序键的顺序**（见 TestAccountByNormPrefersLiveRows）：
+// 0028 之后同名两行是合法状态，顺序写错就等于登录选墓碑。
+//
+// $2 为空串时布尔表达式恒为 false，等价于「纯按 id 定序」，不需要分支 SQL。
+const getAccountByNormSQL = `SELECT ` + accountColumns + ` FROM accounts
+	  WHERE username_norm = $1
+	  ORDER BY (deleted_at IS NULL) DESC, (home_realm = $2) DESC, id
+	  LIMIT 1`
+
 func (s *Store) getAccountByNorm(ctx context.Context, norm, preferRealm string) (Account, error) {
 	var a Account
-	// $2 为空串时布尔表达式恒为 false，等价于「纯按 id 定序」，不需要分支 SQL。
-	err := s.pool.QueryRow(ctx,
-		`SELECT `+accountColumns+` FROM accounts
-		  WHERE username_norm = $1
-		  ORDER BY (home_realm = $2) DESC, id
-		  LIMIT 1`, norm, preferRealm,
-	).Scan(scanAccount(&a)...)
+	// 🔴 v0.26.0（迁移 0028）：第一排序键必须是「未删除」。
+	// 0028 把用户名唯一性收敛到 deleted_at IS NULL 之后，库里会真的出现
+	// **两行同 norm**（一行注销、一行新注册）。此时若仍按 id 定序，
+	// 墓碑的 id 通常更小 → 选中墓碑 → 刚注册完却「用户名或密码错误」，
+	// 而且这条路径在单测里看不出来（没有库、没有同名数据时永远只有一行）。
+	// 定序优先级：活着 > 本域 > id 小。
+	err := s.pool.QueryRow(ctx, getAccountByNormSQL, norm, preferRealm).Scan(scanAccount(&a)...)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Account{}, ErrNotFound
 	}

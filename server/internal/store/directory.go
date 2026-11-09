@@ -141,51 +141,15 @@ func (s *Store) ListDirectory(ctx context.Context, nodeID int16, since int64, li
 // 要么有人在伪造请求。两种情况都必须拒绝并留痕，绝不能「先写进去再说」。
 var ErrRemoteOwnership = errors.New("store: 对端试图改写不属于自己的账号")
 
-// ErrDirectoryConflict 表示用户名在本节点已被另一条账号占用（跨节点同名）。
+// ErrDirectoryConflict 表示用户名在本节点已被另一条**在用**账号占用（跨节点同名）。
 //
 // 这是分布式下的真实边界：A、B 两节点在互联之前各自建了 alice，
 // 同步时必然有一方落不进去。**不能自动改名、也不能覆盖** —— 无论选哪边，
 // 都有一个人的账号历史会消失。只能记录下来让人处理。
+//
+// v0.26.0 起这里只看「活着的账号」：注销的副本不再占名（迁移 0028），
+// 所以「源节点删了人、本地还留着墓碑」不再制造冲突。
 var ErrDirectoryConflict = errors.New("store: 用户名与本节点已有账号冲突")
-
-// dropStaleTombstoneSQL 删掉「同一个对端留下的、仍占着这个用户名的墓碑」。
-//
-// 🔴 为什么必须删：realm 内用户名唯一（`accounts_realm_username_uq`），
-// 而用户名唯一索引对墓碑（deleted_at 非空）同样生效。于是这条链路会死锁：
-//
-//	n0 硬删 alice → n1 的副本被 demote 成墓碑（仍占名）
-//	→ 同一个人在 n0 重新注册 alice（新 id）
-//	→ n1 插入撞用户名 → 冲突跳过 → 这个人在 n1 上永远登不上，
-//	  而 n1 上那条墓碑的密码哈希还是旧的（老口令还能用，安全上更糟）。
-//
-// 判定条件必须同时满足，少一条都会删错人：
-//   - home_node = $1：只动**这个对端**的副本，本地真人在册账号绝不在此列；
-//   - deleted_at IS NOT NULL：只删墓碑。在册副本即使同名也不删 —— 那说明
-//     对端还没把旧账号下架，此时「谁是真的」需要人判断；
-//   - id <> $2：不是即将写入的那一行；
-//   - 用户名或归一化名命中：与唯一索引的两个分支一一对应。
-//
-// 删不掉（被消息 / 好友关系外键挡住）时不强来：退回「记一次冲突」，
-// 因为硬删一条仍被引用的账号会连带毁掉本地的历史数据。
-const dropStaleTombstoneSQL = `
-		DELETE FROM accounts
-		 WHERE home_node = $1
-		   AND id <> $2
-		   AND deleted_at IS NOT NULL
-		   AND (username = $3 OR username_norm = $4)`
-
-// dropStaleTombstone 返回 true 表示确实删掉了一条占名的墓碑，值得重试一次写入。
-func (s *Store) dropStaleTombstone(ctx context.Context, peerNode int16, a DirectoryAccount) (bool, error) {
-	if s == nil || s.pool == nil {
-		return false, ErrDisabled
-	}
-	tag, err := s.pool.Exec(ctx, dropStaleTombstoneSQL,
-		peerNode, a.ID, a.Username, a.UsernameNorm)
-	if err != nil {
-		return false, err
-	}
-	return tag.RowsAffected() > 0, nil
-}
 
 // UpsertRemoteAccount 把对端的一条账号写成本地副本。
 //
@@ -195,6 +159,13 @@ func (s *Store) dropStaleTombstone(ctx context.Context, peerNode int16, a Direct
 //  2. ON CONFLICT 时再加同一条件 —— 拦住「已存在的本节点账号被远端号覆盖」。
 //  3. 用户名唯一索引冲突转成 ErrDirectoryConflict —— 让调用方跳过并留痕，
 //     而不是让整轮同步失败（一条坏数据不该拖垮整个目录）。
+//
+// 历史（v0.26.0 删掉的逻辑）：0021 的唯一索引没有部分条件，墓碑也占名，
+// 于是这里曾有一段「删掉同名墓碑再重试一次」的兜底（dropStaleTombstone）。
+// 0028 把唯一性收敛到 deleted_at IS NULL 之后，那种冲突不可能再发生，
+// 而那段代码留下了两个问题：它会在**冲突其实来自一个活人**时，
+// 顺手删掉一条同名的无关墓碑（删了也没用，冲突仍在）；而且它让
+// 「写入成功」依赖一次隐式删除，排查时看不出是谁删的。所以整段移除。
 func (s *Store) UpsertRemoteAccount(ctx context.Context, peerNode int16, a DirectoryAccount) error {
 	// 先判归属再判库：这是**调用方/请求方的错误**，与「本地有没有连库」无关。
 	// 顺序反过来的话，无库模式下越权写入会返回 ErrDisabled（一个 500 级的
@@ -206,19 +177,6 @@ func (s *Store) UpsertRemoteAccount(ctx context.Context, peerNode int16, a Direc
 		return ErrDisabled
 	}
 	err := s.upsertRemoteAccount(ctx, peerNode, a, a.ApprovedBy)
-
-	// 同名墓碑占位：对端已经把旧的那个下架了，只是我们这边的副本还在。
-	// 删掉墓碑再写一次，而不是把新账号丢掉（详见 dropStaleTombstoneSQL 的注释）。
-	if errors.Is(err, ErrDirectoryConflict) {
-		freed, ferr := s.dropStaleTombstone(ctx, peerNode, a)
-		switch {
-		case ferr != nil:
-			// 删不掉（典型是被外键挡住）：保留冲突语义，让调用方记录并跳过。
-			return fmt.Errorf("%w（同名墓碑清理失败：%v）", ErrDirectoryConflict, ferr)
-		case freed:
-			err = s.upsertRemoteAccount(ctx, peerNode, a, a.ApprovedBy)
-		}
-	}
 	if err == nil {
 		return nil
 	}
@@ -303,9 +261,22 @@ func isForeignKeyErr(err error) bool {
 
 // DemoteMissingRemoteAccounts 把对端已经不再拥有的副本标记为已删除。
 //
+// 这是**账号删除唯一的跨节点传播路径**（v0.26.0 仍然如此）：源节点硬删一行后，
+// 它从目录列表里消失、行数变化让 digest 漂移，本节点全量对账时把副本降级成墓碑。
+// 没有单独的「删除事件」通道 —— 拉模型下「列表里没有」就是权威的删除信号。
+//
 // 为什么是「软删」而不是物理删：这条账号可能还被本地的消息、好友关系、
 // 群成员表引用。物理删要么被外键拦住，要么需要级联删掉一大堆别人的数据 ——
 // 而这里只是想表达「源节点没这个人了」。软删可逆，出错了能捞回来。
+//
+// v0.26.0（迁移 0028）之后墓碑不再占用户名：唯一索引只约束 deleted_at IS NULL 的行。
+// 所以「n0 删了 alice，同一人在 n0 重新注册 alice」在 n1 上不会再撞名，
+// 也不会出现「n1 上那条墓碑还留着旧口令」的安全隐患。
+//
+// keepIDs 必须是对端这一轮**声明过的全部 id**（翻完所有页累积），不能只是最后一页，
+// 也不能只算写入成功的 —— 同名冲突被跳过的账号同样「对端有」。
+// 用不完整的集合调这个函数 = 把好账号批量停用，而且审计里只会留下一行
+// 「对端已无这些账号，本地副本置为停用」，看起来完全正常。
 //
 // keepIDs 为空表示对端目录是空的：那意味着要么真没人，要么对端数据库被清过。
 // 两种情况都该把本地副本下掉 —— 但只下「属于这个对端」的那些。

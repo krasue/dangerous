@@ -2,6 +2,7 @@ package fedsync
 
 import (
 	"crypto/ed25519"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -240,5 +241,80 @@ func TestPlanPeersEmptyManifest(t *testing.T) {
 	targets, bad := planPeers(federation.Manifest{}, "n1", nil)
 	if len(targets) != 0 || len(bad) != 0 {
 		t.Fatalf("空清单应返回空结果：%v %v", targets, bad)
+	}
+}
+
+// ────────────────────── 对账集合（v0.26.0） ──────────────────────
+
+// TestCollectDeclaredCountsEveryRow 对端「声明过」的每一行都要进集合。
+//
+// 这里没有「写入成功」这个输入 —— 正是重点。同名冲突写不进去的账号
+// 仍然是「对端有这个人」，漏掉它会让全量对账把本地那条 active 副本
+// 降级成墓碑，人从好友列表和搜索里消失。
+func TestCollectDeclaredCountsEveryRow(t *testing.T) {
+	rows := []store.DirectoryAccount{
+		{ID: 11}, {ID: 12}, {ID: 13},
+	}
+	got := collectDeclared(rows)
+	if len(got) != 3 {
+		t.Fatalf("应收集 3 个 id，实际 %d（%v）", len(got), got)
+	}
+	for i, want := range []int64{11, 12, 13} {
+		if got[i] != want {
+			t.Fatalf("第 %d 个 id = %d，期望 %d", i, got[i], want)
+		}
+	}
+	// 空输入必须返回空切片而不是 nil panic。
+	if got := collectDeclared(nil); len(got) != 0 {
+		t.Fatalf("nil 输入应返回空集合，实际 %v", got)
+	}
+}
+
+// TestSyncReconcileScopeIsGuarded 静态守卫：对账集合必须跨页累积、且只在全量翻完后使用。
+//
+// 🔴 这条守的是 v0.26.0 修掉的那个数据销毁级缺陷：
+// 原实现把 kept 声明在分页循环体内，全量对账用「最后一页」的 id 集合，
+// 源节点账号超过 pageLimit（500）时，前面所有页的人会被一次性降级成墓碑。
+// 8 个账号永远跑不到，等真跑起来就是集体登不上，而日志只有一行
+// 「对端已无这些账号」——看起来完全正常。
+//
+// 单元测试测不到它（syncPeer 直连 *store.Store，没有可注入的假实现），
+// 所以只能盯源码结构。这类守卫很容易因为「改了函数名」假绿，
+// 所以先确认文件真的读到了。
+func TestSyncReconcileScopeIsGuarded(t *testing.T) {
+	src, err := os.ReadFile("sync.go")
+	if err != nil {
+		t.Fatalf("读不到 sync.go：%v", err)
+	}
+	body := string(src)
+	if !strings.Contains(body, "func (s *Syncer) syncPeer(") {
+		t.Fatalf("🔴 没读到 syncPeer，这条守卫不可信")
+	}
+
+	declIdx := strings.Index(body, "declared := make([]int64")
+	loopIdx := strings.Index(body, "for page := 0;")
+	reconcileIdx := strings.Index(body, "if full && complete {")
+	demoteIdx := strings.Index(body, "DemoteMissingRemoteAccounts")
+	for name, idx := range map[string]int{
+		"declared 声明": declIdx, "分页循环": loopIdx,
+		"对账判定": reconcileIdx, "对账调用": demoteIdx,
+	} {
+		if idx < 0 {
+			t.Fatalf("🔴 找不到「%s」：源码结构变了，守卫需要同步更新，别直接删", name)
+		}
+	}
+	if declIdx > loopIdx {
+		t.Fatalf("🔴 declared 声明在分页循环之后：这正是被修掉的 bug（每页重置集合）")
+	}
+	if reconcileIdx < loopIdx || demoteIdx < reconcileIdx {
+		t.Fatalf("🔴 对账必须在分页循环之后、由 if full && complete 把关")
+	}
+	if strings.Contains(body, "if full && !p.More {") {
+		t.Fatalf("🔴 又出现了「翻到最后一页就按当前集合对账」：跨页集合会退化成单页集合")
+	}
+	// 重来一次全量时必须清空已累积的集合，否则两份集合会混在一起
+	// （虽然重复 id 不影响 NOT (id = ANY(...)) 的语义，但会掩盖 restart 逻辑写错）。
+	if !strings.Contains(body, "declared = declared[:0]") {
+		t.Fatalf("🔴 摘要漂移重拉时没有清空 declared")
 	}
 }

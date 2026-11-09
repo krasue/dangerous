@@ -229,6 +229,19 @@ func (s *Syncer) syncPeer(ctx context.Context, nodeID int16, n federation.NodeEn
 	var lastDigest string
 	full := cursor == 0
 
+	// declared 累积「对端这一轮声明过的全部 id」，**跨页**、且与写入成败无关。
+	//
+	// 🔴 v0.26.0 修的是它的作用域：原先它声明在分页循环体内，而全量对账用的是
+	// 「最后一页」的集合 —— 源节点账号一超过 pageLimit（500），最后一页的对账
+	// 就会把前面所有页的人全部降级成墓碑。8 个账号时永远跑不到，5 个以上页面
+	// 时一次全量同步就能让人集体登不上，日志还只有一行「对端已无这些账号」。
+	//
+	// complete 表示「翻到了对端的最后一页」。只有它为真时集合才是完整的，
+	// 才可以拿去对账；页数用尽（maxPagesPerPeer）或被中止时必须跳过对账。
+	declared := make([]int64, 0, pageLimit)
+	complete := false
+	restarted := false
+
 	for page := 0; page < maxPagesPerPeer; page++ {
 		p, err := s.client.FetchDirectory(ctx, n.API, cursor, pageLimit)
 		if err != nil {
@@ -248,80 +261,100 @@ func (s *Syncer) syncPeer(ctx context.Context, nodeID int16, n federation.NodeEn
 		}
 		lastDigest = p.Digest
 
-		if len(p.Accounts) == 0 {
-			// 没新数据。这里要分辨两种「没新数据」：
-			//   a) 真的没变化 → 正常结束；
-			//   b) 对端摘要变了，但我们按游标拉不到 —— 说明增量不可信
-			//      （对端触发器漏跑 / 有人直接改库 / 换过库）。此时必须全量。
-			if !full && st.Digest != "" && p.Digest != st.Digest {
-				s.log.Warn("联邦：增量与摘要不一致，转为全量重拉",
-					"node", n.ID, "cursor", cursor, "want_digest", p.Digest, "have_digest", st.Digest)
-				cursor = 0
-				full = true
-				continue
-			}
-			break
-		}
-
-		var rows []store.DirectoryAccount
-		if err := json.Unmarshal(mustJSON(p.Accounts), &rows); err != nil {
-			res.Error = "解析目录失败：" + err.Error()
-			_ = s.store.SavePeerError(ctx, nodeID, res.Error)
+		if len(p.Accounts) == 0 && p.More {
+			// 说还有更多，这一页却一条不给：对端分页坏了。
+			// 继续翻只会空转到页数上限，而且集合不完整，必须停手且不对账。
+			msg := "对端本页为空却声称还有更多，已中止本轮"
+			res.Error = msg
+			_ = s.store.SavePeerError(ctx, nodeID, msg)
 			res.Pulled = pulled
 			return res
 		}
-		kept := make([]int64, 0, len(rows))
-		for _, a := range rows {
-			if err := validateRemote(a, nodeID, s.cfg.Realm); err != nil {
-				// 结构性问题（越权 / 非法角色）→ 拒绝整批，别让它污染本地库。
-				res.Error = err.Error()
+
+		if len(p.Accounts) > 0 {
+			var rows []store.DirectoryAccount
+			if err := json.Unmarshal(mustJSON(p.Accounts), &rows); err != nil {
+				res.Error = "解析目录失败：" + err.Error()
 				_ = s.store.SavePeerError(ctx, nodeID, res.Error)
 				res.Pulled = pulled
 				return res
 			}
-			if err := s.store.UpsertRemoteAccount(ctx, nodeID, a); err != nil {
-				switch {
-				case errors.Is(err, store.ErrDirectoryConflict):
-					// 跨节点同名：两边各有一个人叫这个名字。不覆盖、不改名，
-					// 只记下来 —— 谁该改是人的决定，不是同步器的决定。
-					s.log.Error("联邦：跨节点用户名冲突，已跳过该账号",
-						"node", n.ID, "account", a.ID, "username", a.Username,
-						"fix", "请在其中一侧改名后重试")
-					continue
-				default:
-					res.Error = fmt.Sprintf("写入账号 %d 失败：%v", a.ID, err)
+			// 先记「对端声明了什么」，再尝试写入 —— 顺序不能反。
+			// 同名冲突的账号写不进去，但对端确实有，对账时不能当成「已删除」。
+			declared = append(declared, collectDeclared(rows)...)
+			for _, a := range rows {
+				if err := validateRemote(a, nodeID, s.cfg.Realm); err != nil {
+					// 结构性问题（越权 / 非法角色）→ 拒绝整批，别让它污染本地库。
+					res.Error = err.Error()
 					_ = s.store.SavePeerError(ctx, nodeID, res.Error)
 					res.Pulled = pulled
 					return res
 				}
+				if err := s.store.UpsertRemoteAccount(ctx, nodeID, a); err != nil {
+					switch {
+					case errors.Is(err, store.ErrDirectoryConflict):
+						// 跨节点同名：两边各有一个人叫这个名字。不覆盖、不改名，
+						// 只记下来 —— 谁该改是人的决定，不是同步器的决定。
+						s.log.Error("联邦：跨节点用户名冲突，已跳过该账号",
+							"node", n.ID, "account", a.ID, "username", a.Username,
+							"fix", "请在其中一侧改名后重试")
+						continue
+					default:
+						res.Error = fmt.Sprintf("写入账号 %d 失败：%v", a.ID, err)
+						_ = s.store.SavePeerError(ctx, nodeID, res.Error)
+						res.Pulled = pulled
+						return res
+					}
+				}
+				pulled++
 			}
-			kept = append(kept, a.ID)
-			pulled++
 		}
 
-		if full && !p.More {
-			// 全量拉完才对账：把对端已经没有的副本标记删除。
-			// 只在全量时做 —— 增量拉取拿到的 id 集合本来就不全，
-			// 用它去对账会把好账号误删。
-			if demoted, err := s.store.DemoteMissingRemoteAccounts(ctx, nodeID, kept); err != nil {
-				s.log.Warn("联邦：对账失败", "node", n.ID, "err", err)
-			} else if demoted > 0 {
-				s.log.Info("联邦：对端已无这些账号，本地副本置为停用",
-					"node", n.ID, "count", demoted)
+		if p.More {
+			if p.Cursor <= cursor {
+				// 对端说还有更多，但游标没动 → 它坏了。停手，否则就是死循环。
+				res.Error = "对端分页游标未推进，已中止本轮"
+				_ = s.store.SavePeerError(ctx, nodeID, res.Error)
+				break
 			}
-		}
-
-		if !p.More {
 			cursor = p.Cursor
-			break
+			continue
 		}
-		if p.Cursor <= cursor {
-			// 对端说还有更多，但游标没动 → 它坏了。停手，否则就是死循环。
-			res.Error = "对端分页游标未推进，已中止本轮"
-			_ = s.store.SavePeerError(ctx, nodeID, res.Error)
-			break
-		}
+
+		// 翻到最后一页了。
+		complete = true
 		cursor = p.Cursor
+
+		// 摘要漂移：对端的目录已经不是我们上次看到的那份。原因可能是
+		// 「对端删了人」（行数变少）、「有人直接改库」、「对端换过库」。
+		// 增量游标看不见删除，只有全量对账能发现，所以这里必须重来一次。
+		//
+		// 只在「增量轮」触发、且只触发一次：已经全量了还重来就是死循环。
+		// 代价是多拉一遍全部账号（幂等 upsert），换来的是删除能在一轮内传播完，
+		// 而不是等到「某轮恰好没有增量数据」才发现 —— 活跃网络里那一天可能很久。
+		if !full && !restarted && st.Digest != "" && p.Digest != st.Digest {
+			s.log.Warn("联邦：目录摘要漂移，转为全量重拉以对账",
+				"node", n.ID, "cursor", cursor, "want_digest", p.Digest, "have_digest", st.Digest)
+			full = true
+			restarted = true
+			cursor = 0
+			complete = false
+			declared = declared[:0]
+			continue
+		}
+		break
+	}
+
+	// 🔴 只有「全量 + 翻完」才允许对账。
+	// 增量轮的 declared 只覆盖游标之后的那一段，拿它去对账 = 批量误删。
+	// 页数用尽（complete=false）同理：集合不完整，宁可这一轮不对账。
+	if full && complete {
+		if demoted, err := s.store.DemoteMissingRemoteAccounts(ctx, nodeID, declared); err != nil {
+			s.log.Warn("联邦：对账失败", "node", n.ID, "err", err)
+		} else if demoted > 0 {
+			s.log.Info("联邦：对端已无这些账号，本地副本置为停用",
+				"node", n.ID, "count", demoted)
+		}
 	}
 
 	if err := s.store.SavePeerProgress(ctx, nodeID, cursor, lastDigest); err != nil {
@@ -344,6 +377,21 @@ func (s *Syncer) syncPeer(ctx context.Context, nodeID int16, n federation.NodeEn
 		res.Friends = fc
 	}
 	return res
+}
+
+// collectDeclared 返回对端这一页声明过的全部 id。
+//
+// 「声明过」与「写进去了」是两件事，这一点决定了对账的正确性：
+//   - 同名冲突被跳过的账号，对端**确实有**，本地写不进是本地的问题。
+//     把它漏掉，全量对账就会把本地那条 active 副本降级成墓碑，
+//     人从好友列表和搜索里消失，而日志只有「对端已无这些账号」。
+//   - 因此这个函数只接收 rows，不接收任何写入结果 —— 从签名上就不可能写错。
+func collectDeclared(rows []store.DirectoryAccount) []int64 {
+	out := make([]int64, 0, len(rows))
+	for i := range rows {
+		out = append(out, rows[i].ID)
+	}
+	return out
 }
 
 // validateRemote 是「这条远端记录能不能落库」的最后一道闸。

@@ -487,10 +487,17 @@ def main():
             check("27c. 发布的清单带签名", bool(pub.get("signature")), pub.get("signature"))
 
         st, sy, _ = call("POST", "/admin/federation/sync", {}, token=token)
-        check("28. 强制同步成功（单节点无对端）", st == 200, {"status": st, "body": sy})
+        check("28. 强制同步成功", st == 200, {"status": st, "body": sy})
         if st == 200:
-            check("28b. 单节点没有对端结果", (sy.get("peers") or []) == [], sy.get("peers"))
-            check("28c. 没有拉到任何账号（没对端）", sy.get("pulled") == 0, sy.get("pulled"))
+            # 不能断言「没有对端」：本脚本跑在生产节点上，而生产节点的清单里
+            # 可能真的有对端（比如做双节点验收时加进来的 n1）。
+            # 该断言的是「没有失败的对端」——联邦的前提是一台出错不影响其他台。
+            peers = sy.get("peers") or []
+            bad = [p for p in peers if not p.get("ok")]
+            check("28b. 没有失败的对端（%d 个对端）" % len(peers), not bad, bad)
+            check("28c. 拉取计数与对端结果自洽",
+                  sy.get("pulled") == sum(p.get("pulled", 0) for p in peers),
+                  {"pulled": sy.get("pulled"), "peers": peers})
 
         acts = sql_rows("""SELECT DISTINCT action FROM admin_audit
                             WHERE admin_id = %s""" % admin_id)

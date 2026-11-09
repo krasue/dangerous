@@ -139,7 +139,28 @@ ENV0=~/.config/dangerous/server.env ENV1=~/fed-test/n1/server.env \
 python3 deploy/qa-federation-2node.py
 ```
 
-## 五、销毁与重建
+## 五、验收跑完之后必须做的事
+
+**n1 会被写进 n0 的生产清单，而且清单是公开的**（登录页选点要读它）。
+`http://127.0.0.1:8082` 对任何客户端都不可达，留着的后果是：
+每个客户端拿到的花名册里都有一条永远连不上的节点。
+
+所以跑完必须把 n1 从生产清单里摘掉，然后停掉测试节点：
+
+```bash
+# 1. 用管理员账号把 n1 从清单移除（会 rev+1，n1 进 revoked）
+#    DELETE /api/v1/admin/federation/nodes/n1
+# 2. 停掉测试节点，别让它继续每 10 秒拉一遍生产目录
+systemctl --user stop dangerous-n1
+# 3. 核对生产清单只剩自己
+curl -s http://127.0.0.1:8081/api/v1/federation/manifest \
+  | python3 -c "import json,sys; m=json.load(sys.stdin); print(m['rev'], m['revoked'], [n['id'] for n in m['nodes']])"
+```
+
+`revoked` 里留着 `n1` 是对的：吊销记录要留痕，下次再把它加回来会重新走一遍
+probe + 指纹核对，而不是「悄悄复联」。
+
+## 六、销毁与重建
 
 ```bash
 systemctl --user stop dangerous-n1
@@ -151,7 +172,7 @@ rm -rf ~/fed-test          # pg / n1 / objects / node.key 一次清完
 n1 的清单 `rev` 会一直往上涨，带着旧状态跑会让「第 3c/3d 项」这类断言
 依赖上一轮的收敛结果，红绿就不再说明问题。
 
-## 六、这套环境验不出什么
+## 七、这套环境验不出什么
 
 诚实列一下边界，免得把绿灯当承诺：
 

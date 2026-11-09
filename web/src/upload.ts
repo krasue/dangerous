@@ -70,12 +70,18 @@ export interface CompressedImage {
 
 /**
  * 归一化失败的错误码。调用方按 code 给文案，不要只认 message。
- *   - decode_failed：解码失败（真 HEIC / 损坏 / 内存不足）
+ *   - empty_file：选到的是 0 字节文件（选择器没真正选中 / 文件没下载完）
+ *   - decode_failed：解码失败（真 HEIC / 损坏 / 内存不足 / 根本不是图片）
  *   - gif_too_large：GIF 超过体积上限（GIF 不能重编码，只能拒）
  *   - canvas_failed：拿不到 2D 上下文（极老内核 / 画布被禁用）
  *   - encode_failed：canvas.toBlob 返回空
  */
-export type CompressErrorCode = 'decode_failed' | 'gif_too_large' | 'canvas_failed' | 'encode_failed';
+export type CompressErrorCode =
+  | 'empty_file'
+  | 'decode_failed'
+  | 'gif_too_large'
+  | 'canvas_failed'
+  | 'encode_failed';
 
 /**
  * 带错误码的归一化异常。
@@ -306,14 +312,29 @@ async function heicToJpeg(file: Blob): Promise<Blob> {
 }
 
 /**
+ * 生成「谁」这一小段：有文件名就带文件名，没有就说「这个文件」。
+ *
+ * 带文件名不是装饰：用户报「解码失败」时，能直接看到 `IMG_4821.HEIC` 就知道是
+ * 什么文件，省掉一轮「你选的是哪张图」的来回。
+ */
+function describeWho(origin: { name?: string } | undefined): string {
+  return origin && origin.name ? `「${origin.name}」` : '这个文件';
+}
+
+/**
  * 解码图片。优先 createImageBitmap（带 EXIF 方向），失败退回 <img>（老 Safari）。
  *
- * 四条路都失败才报错 —— 报错信息必须带真实格式，不许再写「可能是 HEIC」：
- * 上一版就是因为这句猜测性文案，把一个普通图片的问题误导向了「换格式」。
+ * 三条路都失败才报错 —— 报错信息必须带**真实格式、真实字节数、文件名**：
+ * 上一版写「可能是 HEIC」，把 OOM / 损坏 / 空文件全都误导向「换格式」，
+ * 用户按提示换格式也没用。
  */
-async function decodeImage(file: Blob, format: ImageFormat): Promise<DecodedSource> {
+async function decodeImage(
+  blob: Blob,
+  format: ImageFormat,
+  origin?: { name?: string; bytes?: number },
+): Promise<DecodedSource> {
   try {
-    const bitmap = await createImageBitmap(file, { imageOrientation: 'from-image' });
+    const bitmap = await createImageBitmap(blob, { imageOrientation: 'from-image' });
     return {
       source: bitmap,
       width: bitmap.width,
@@ -324,7 +345,7 @@ async function decodeImage(file: Blob, format: ImageFormat): Promise<DecodedSour
     /* 继续走 <img> 兜底 */
   }
   try {
-    const bitmap = await createImageBitmap(file);
+    const bitmap = await createImageBitmap(blob);
     return {
       source: bitmap,
       width: bitmap.width,
@@ -334,7 +355,7 @@ async function decodeImage(file: Blob, format: ImageFormat): Promise<DecodedSour
   } catch {
     /* 继续走 <img> 兜底 */
   }
-  const url = URL.createObjectURL(file);
+  const url = URL.createObjectURL(blob);
   try {
     const img = await new Promise<HTMLImageElement>((resolve, reject) => {
       const el = new Image();
@@ -348,10 +369,17 @@ async function decodeImage(file: Blob, format: ImageFormat): Promise<DecodedSour
     return { source: img, width, height, release: () => URL.revokeObjectURL(url) };
   } catch {
     URL.revokeObjectURL(url);
-    const label = FORMAT_LABEL[format] || '未知格式';
+    const bytes = origin && typeof origin.bytes === 'number' ? origin.bytes : blob.size;
+    const who = describeWho(origin);
+    if (format === 'unknown') {
+      // 连图片头都没有：这不是「格式不支持」，是「这压根不像一张图」。
+      // 用户最需要知道的是「你可能没选中/文件是空的」，而不是「去换格式」。
+      const hint = bytes <= 0 ? '文件是空的，可能没有真正选中，或文件还没下载完成' : '没有检测到任何图片头，可能选错了文件或文件已损坏';
+      throw new CompressError('decode_failed', `无法识别${who}（${sizeText(bytes)}）：${hint}，请重新选择`);
+    }
     throw new CompressError(
       'decode_failed',
-      `这张 ${label} 图片解码失败（${sizeText(file.size)}）。浏览器无法解析，请另存为 JPG/PNG 后再试`,
+      `这张图片${origin && origin.name ? who : ''}（${FORMAT_LABEL[format]}，${sizeText(bytes)}）无法在本机解码，请换一张，或另存为 JPG/PNG 后再试`,
     );
   }
 }
@@ -418,10 +446,19 @@ function canvasToJpeg(canvas: HTMLCanvasElement, quality: number): Promise<Blob>
   });
 }
 
-/** 把目标体积写成人类可读的单位（给「GIF 不能超过 X」这类文案用）。 */
+/**
+ * 把体积写成人类可读的单位。
+ *
+ * v0.20.2 修：旧实现用 `Math.max(1, …)` 兜底，导致 0–1023 字节全都显示成「1KB」。
+ * 用户反馈里那句「解码失败（1KB）」其实是 0 字节文件，被这行代码硬抬成了 1KB，
+ * 排查时差点误判成「一个很小的合法图片解不开」。**宁可说「0 字节」，也不许四舍五入
+ * 到看起来合理的数字**。
+ */
 function sizeText(bytes: number): string {
-  if (bytes >= 1024 * 1024) return `${Math.round((bytes / (1024 * 1024)) * 10) / 10}MB`;
-  return `${Math.max(1, Math.round(bytes / 1024))}KB`;
+  if (!bytes || bytes <= 0) return '0 字节';
+  if (bytes < 1024) return `${bytes} 字节`;
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)}KB`;
+  return `${Math.round((bytes / (1024 * 1024)) * 10) / 10}MB`;
 }
 
 /**
@@ -457,6 +494,17 @@ function withType(blob: Blob, mime: string): Blob {
  * 透传分支的 blob 就是入参 File 本身（不是拷贝），调用方可以照常建 objectURL。
  */
 export async function compressImage(file: Blob, opts: CompressOptions): Promise<CompressedImage> {
+  // 0 字节必须单独判：这不是「格式问题」，是「根本没拿到文件」。
+  // 旧实现会让它一路走到解码失败，再被 sizeText 的取整抬成「1KB」，
+  // 报出来像「一张很小的图打不开」，方向完全错。
+  const fileName = typeof File !== 'undefined' && file instanceof File ? file.name : '';
+  if (!file.size) {
+    throw new CompressError(
+      'empty_file',
+      `选中的${fileName ? `「${fileName}」` : '文件'}是空的（0 字节），可能没有真正选中，或文件还没从云端下载完，请重新选择`,
+    );
+  }
+
   // 先按魔数认格式，再决定走哪条路。**不要**用 file.type 判断：
   // 安卓部分机型给空串，HEIC 又常被改名 .jpg，只看 MIME 会误判。
   const sniffed = await sniffImageFormat(file);
@@ -483,7 +531,7 @@ export async function compressImage(file: Blob, opts: CompressOptions): Promise<
       );
     }
     // 仍然解一次拿真实宽高：一来校验它确实是图片，二来调用方要用尺寸排版。
-    const probe = await decodeImage(source, format);
+    const probe = await decodeImage(source, format, { name: fileName, bytes: source.size });
     try {
       return {
         blob: withType(source, FORMAT_MIME.gif),
@@ -499,7 +547,7 @@ export async function compressImage(file: Blob, opts: CompressOptions): Promise<
 
   let decoded: DecodedSource;
   try {
-    decoded = await decodeImage(source, format);
+    decoded = await decodeImage(source, format, { name: fileName, bytes: source.size });
   } catch (err) {
     // ── 关键兜底：浏览器解不了，但服务端能解（TIFF / BMP / 超大图 OOM 等）──
     // 旧实现在这里直接判死，等于替服务端做了它本来做得更好的决定

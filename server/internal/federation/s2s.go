@@ -1,0 +1,332 @@
+// 节点间（S2S）请求签名与出站客户端（v0.23.0 / P1）。
+//
+// 为什么不能只靠「对方 IP 是内网」或「加个共享密钥」：
+//   - 节点分布在不同的云和家宽后面，没有可信网段；
+//   - 共享密钥无法吊销单个节点 —— 踢掉一台机器就得让全网换钥匙。
+// 所以用每节点一把 ed25519（P0 已经生成并写进清单），逐请求签名。
+//
+// 协议（四个头）：
+//   X-Fed-Node  : 签名者节点号，如 "n1"
+//   X-Fed-Ts    : unix 秒
+//   X-Fed-Nonce : 32 位 hex 随机数
+//   X-Fed-Sig   : base64(ed25519(规范化字符串))
+//
+// 规范化字符串（**必须与方法/路径/查询串/正文逐字节对应**）：
+//
+//	dangerous-s2s-v1
+//	<METHOD>
+//	<PATH>
+//	<RAW QUERY>
+//	<TS>
+//	<NONCE>
+//	<sha256 hex of body>
+//
+// 为什么把 query 也签进去：目录接口靠 ?since= 决定返回哪一段。
+// 不签 query 的话，中间人可以改 since 让你「拉不到最近变更」，
+// 而请求本身仍然是合法签名的 —— 表现是「同步卡住但没有报错」。
+package federation
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync"
+	"time"
+)
+
+// S2SVersion 是签名方案的版本串，进签名内容，改方案必须换它。
+const S2SVersion = "dangerous-s2s-v1"
+
+// S2S 的三种拒绝原因。区分它们是有用的：
+//   - 过期/漂移 → 对端时钟不对，改 NTP 就行；
+//   - 重放       → 要么对端在重试，要么有人在中间截包重发；
+//   - 验签失败   → 对端私钥与我们记录的清单公钥不一致（换过密钥 / 不是同一台）。
+var (
+	ErrS2SExpired   = errors.New("s2s: 时间戳超出允许窗口")
+	ErrS2SReplay    = errors.New("s2s: nonce 已被使用（重放）")
+	ErrS2SBadSig    = errors.New("s2s: 签名不匹配")
+	ErrS2SScheme    = errors.New("s2s: 目标地址必须是 https（回环地址除外）")
+	ErrS2SNoHeaders = errors.New("s2s: 缺少签名头")
+)
+
+// S2SMaxSkew 是允许的时钟偏差。
+//
+// 5 分钟而不是 30 秒：树莓派没有 RTC，断电后靠 NTP 追赶，开机头几分钟
+// 时间可能是错的。窗口太小会让「刚重启的节点」完全同步不上，
+// 而原因（时钟）与现象（验签失败）看起来毫无关系。
+const S2SMaxSkew = 300 * time.Second
+
+// s2sHeaders 是四个签名头的名字。
+const (
+	hdrNode  = "X-Fed-Node"
+	hdrTs    = "X-Fed-Ts"
+	hdrNonce = "X-Fed-Nonce"
+	hdrSig   = "X-Fed-Sig"
+)
+
+// S2SRequest 是一次签名需要的全部要素（服务端与客户端共用同一份拼装逻辑，
+// 两边各写一遍迟早会不一致，而不一致的后果是「验签永远不过」）。
+type S2SRequest struct {
+	Method string
+	Path   string
+	Query  string
+	Ts     string
+	Nonce  string
+	Body   []byte
+}
+
+// Canonical 生成待签名的规范化字符串。
+func (r S2SRequest) Canonical() string {
+	sum := sha256.Sum256(r.Body)
+	return strings.Join([]string{
+		S2SVersion,
+		strings.ToUpper(r.Method),
+		r.Path,
+		r.Query,
+		r.Ts,
+		r.Nonce,
+		hex.EncodeToString(sum[:]),
+	}, "\n")
+}
+
+// newNonce 生成 32 位 hex 随机数（16 字节熵）。
+func newNonce() (string, error) {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b[:]), nil
+}
+
+// SignS2S 给一个请求算出四个头的值。
+func SignS2S(priv ed25519.PrivateKey, method, path, query string, body []byte) (ts, nonce, sig string, err error) {
+	if len(priv) != ed25519.PrivateKeySize {
+		return "", "", "", errors.New("s2s: 节点私钥未加载")
+	}
+	nonce, err = newNonce()
+	if err != nil {
+		return "", "", "", fmt.Errorf("s2s: 生成 nonce: %w", err)
+	}
+	ts = fmt.Sprintf("%d", time.Now().Unix())
+	req := S2SRequest{Method: method, Path: path, Query: query, Ts: ts, Nonce: nonce, Body: body}
+	return ts, nonce, Sign(priv, req.Canonical()), nil
+}
+
+// Verifier 校验入站签名，并记住见过的 nonce（防重放）。
+//
+// nonce 只放内存：进程重启后窗口内最多 5 分钟的重放可以被接受。
+// 为此再加一张表不值得 —— 重放一条目录请求的后果只是「重复写同样的行」，
+// 写入本身是幂等的（ON CONFLICT）。
+type Verifier struct {
+	mu     sync.Mutex
+	seen   map[string]time.Time
+	nowFn  func() time.Time
+	maxAge time.Duration
+}
+
+// NewVerifier 构造一个校验器。
+func NewVerifier() *Verifier {
+	return &Verifier{seen: make(map[string]time.Time), nowFn: time.Now, maxAge: S2SMaxSkew}
+}
+
+// Verify 校验一次请求。pubKeyB64 来自**已签名清单**（绝不来自请求本身）。
+func (v *Verifier) Verify(h http.Header, method, path, query string, body []byte, pubKeyB64 string) (string, error) {
+	node := h.Get(hdrNode)
+	ts := h.Get(hdrTs)
+	nonce := h.Get(hdrNonce)
+	sig := h.Get(hdrSig)
+	if node == "" || ts == "" || nonce == "" || sig == "" {
+		return "", ErrS2SNoHeaders
+	}
+
+	now := v.nowFn()
+	var tsInt int64
+	if _, err := fmt.Sscanf(ts, "%d", &tsInt); err != nil {
+		return "", ErrS2SExpired
+	}
+	signed := time.Unix(tsInt, 0)
+	if diff := now.Sub(signed); diff > v.maxAge || diff < -v.maxAge {
+		return "", ErrS2SExpired
+	}
+
+	req := S2SRequest{Method: method, Path: path, Query: query, Ts: ts, Nonce: nonce, Body: body}
+	if !Verify(pubKeyB64, req.Canonical(), sig) {
+		return "", ErrS2SBadSig
+	}
+
+	// 验签通过才记 nonce：否则一个陌生人可以用垃圾签名把表撑爆。
+	key := node + ":" + nonce
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if _, dup := v.seen[key]; dup {
+		return "", ErrS2SReplay
+	}
+	if len(v.seen) > 4096 {
+		// 惰性清理：只在超过阈值时扫一遍，正常路径零成本。
+		cutoff := now.Add(-v.maxAge)
+		for k, at := range v.seen {
+			if at.Before(cutoff) {
+				delete(v.seen, k)
+			}
+		}
+	}
+	v.seen[key] = now
+	return node, nil
+}
+
+// ────────────────────────── 出站客户端 ──────────────────────────
+
+// Client 代表「本节点」去调对端，自动签名。
+type Client struct {
+	NodeID int16
+	Priv   ed25519.PrivateKey
+	HTTP   *http.Client
+}
+
+// NewClient 构造出站客户端。超时按「一个目录批次」给：太小会在 Pi 的
+// cpolar 隧道上频繁超时，太大则一次故障要等很久才重试。
+func NewClient(nodeID int16, priv ed25519.PrivateKey) *Client {
+	return &Client{
+		NodeID: nodeID,
+		Priv:   priv,
+		HTTP:   &http.Client{Timeout: 20 * time.Second},
+	}
+}
+
+// checkScheme 拦住明文传输。
+//
+// P0 的实测结论：Pi 在 cpolar 后面，裸 TCP 根本过不去，S2S 只能走 HTTPS。
+// 这里再挡一道，是为了防止「临时用 http 联调」的习惯被带进生产 ——
+// 明文里的目录包含**全部用户的密码哈希**。
+// 回环地址例外：同一台机器起两个节点做联调是必要的，且不经过网络。
+func checkScheme(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("s2s: 解析地址 %q: %w", raw, err)
+	}
+	switch u.Scheme {
+	case "https":
+		return nil
+	case "http":
+		host := u.Hostname()
+		if host == "127.0.0.1" || host == "::1" || host == "localhost" {
+			return nil
+		}
+		return ErrS2SScheme
+	default:
+		// 统一包成 ErrS2SScheme：调用方只需要判断「这个地址能不能连」，
+		// 不该为 ftp/gopher 之类的奇怪协议各写一条分支。
+		return fmt.Errorf("%w: 不支持的协议 %q", ErrS2SScheme, u.Scheme)
+	}
+}
+
+func (c *Client) do(ctx context.Context, apiBase, path string, query url.Values, out any) error {
+	if err := checkScheme(apiBase); err != nil {
+		return err
+	}
+	q := ""
+	if len(query) > 0 {
+		q = query.Encode()
+	}
+	u := strings.TrimRight(apiBase, "/") + path
+	if q != "" {
+		u += "?" + q
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return fmt.Errorf("s2s: 构造请求: %w", err)
+	}
+	ts, nonce, sig, err := SignS2S(c.Priv, http.MethodGet, path, q, nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set(hdrNode, NodeIDString(c.NodeID))
+	req.Header.Set(hdrTs, ts)
+	req.Header.Set(hdrNonce, nonce)
+	req.Header.Set(hdrSig, sig)
+	req.Header.Set("Accept", "application/json")
+
+	resp, err := c.HTTP.Do(req)
+	if err != nil {
+		return fmt.Errorf("s2s: 请求 %s: %w", path, err)
+	}
+	defer resp.Body.Close()
+	// 限读：对端如果被换成了别的东西，不能让它把内存撑爆。
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	if err != nil {
+		return fmt.Errorf("s2s: 读响应: %w", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("s2s: %s 返回 %d: %s", path, resp.StatusCode, snippet(body))
+	}
+	if out == nil {
+		return nil
+	}
+	if err := json.Unmarshal(body, out); err != nil {
+		return fmt.Errorf("s2s: 解析 %s 响应: %w", path, err)
+	}
+	return nil
+}
+
+func snippet(b []byte) string {
+	s := strings.TrimSpace(string(b))
+	if len(s) > 200 {
+		return s[:200]
+	}
+	return s
+}
+
+// FetchManifest 拉对端清单（公开接口，但仍走同一条签名通道：
+// 让「谁能访问」与「谁能被审计」保持一致，也顺手验证了双方时钟）。
+func (c *Client) FetchManifest(ctx context.Context, apiBase string) (Manifest, error) {
+	var m Manifest
+	if err := c.do(ctx, apiBase, "/api/v1/federation/manifest", nil, &m); err != nil {
+		return Manifest{}, err
+	}
+	return m, nil
+}
+
+// DirectoryPage 是目录接口的响应体。
+type DirectoryPage struct {
+	Realm    string             `json:"realm"`
+	Node     string             `json:"node"`
+	Digest   string             `json:"digest"`
+	Cursor   int64              `json:"cursor"`
+	More     bool               `json:"more"`
+	Accounts []json.RawMessage  `json:"accounts"`
+}
+
+// FetchDirectory 拉一段目录。
+//
+// since=0 表示全量第一页。调用方一直拉到 more=false 为止。
+func (c *Client) FetchDirectory(ctx context.Context, apiBase string, since int64, limit int) (DirectoryPage, error) {
+	var page DirectoryPage
+	q := url.Values{}
+	q.Set("since", fmt.Sprintf("%d", since))
+	if limit > 0 {
+		q.Set("limit", fmt.Sprintf("%d", limit))
+	}
+	if err := c.do(ctx, apiBase, "/api/v1/federation/directory", q, &page); err != nil {
+		return DirectoryPage{}, err
+	}
+	return page, nil
+}
+
+// DecodeAccounts 把 RawMessage 列表解成目标切片（放在这里是为了让 httpapi
+// 与 fedsync 共用同一份解析，避免两边对字段的理解分叉）。
+func DecodeAccounts(raws []json.RawMessage, dst any) error {
+	b, err := json.Marshal(raws)
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(b, dst)
+}

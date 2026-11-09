@@ -32,7 +32,9 @@ export type SubPageKey =
   | 'admin_bots'
   | 'admin_bot_edit'
   // v0.21.0：站点备案（ICP + 公安联网备案）
-  | 'admin_site';
+  | 'admin_site'
+  // v0.23.0：多节点联邦（节点清单 / 加入 / 吊销 / 手动同步）
+  | 'admin_federation';
 
 export interface SubPageStackItem {
   key: SubPageKey;

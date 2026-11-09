@@ -25,6 +25,7 @@ import (
 	"github.com/qclaw/dangerous/internal/config"
 	"github.com/qclaw/dangerous/internal/crypto"
 	"github.com/qclaw/dangerous/internal/federation"
+	"github.com/qclaw/dangerous/internal/fedsync"
 	"github.com/qclaw/dangerous/internal/httpapi"
 	"github.com/qclaw/dangerous/internal/limiter"
 	"github.com/qclaw/dangerous/internal/media"
@@ -141,7 +142,8 @@ func main() {
 
 	// 初始管理员 seed（D21：环境变量注入，首登强制改密）。
 	if db != nil && cfg.AdminUsername != "" && cfg.AdminPassword != "" {
-		if err := seedAdmin(ctx, db, phone, cfg.AdminUsername, cfg.AdminPassword); err != nil {
+		if err := seedAdmin(ctx, db, phone, cfg.AdminUsername, cfg.AdminPassword,
+			cfg.NodeID, cfg.Realm); err != nil {
 			slog.Error("seed admin failed", "err", err)
 			os.Exit(1)
 		}
@@ -225,6 +227,9 @@ func main() {
 	var botService *bot.Service
 	if cfg.BotEnabled && db != nil && msgCipher != nil {
 		botStore := bot.NewStore(db.DB(), msgCipher)
+		// 机器人也是账号，也要进目录：归属必须落在本节点，否则别的节点
+		// 只看到「一个不存在的 id」在群里说话。
+		botStore.SetNode(cfg.NodeID, cfg.Realm)
 		botService = bot.NewService(bot.ServiceDeps{
 			Store:  botStore,
 			Chat:   db,
@@ -253,6 +258,27 @@ func main() {
 		slog.Info("Web Push 未启用", "reason", verr)
 	}
 	app.Push = webPush
+
+	// ── v0.23.0：跨节点目录同步 ─────────────────────────
+	// 位置不能提前：同步器要用到已装配好的 app（管理接口通过 app.FedSync 触发），
+	// 也不能再往后：必须在 srv.ListenAndServe 之前跑起来，否则首个同步周期
+	// 会在「服务已经在接待请求」之后才开始，验收脚本容易抓到空目录。
+	if db != nil && cfg.FedSyncEnabled {
+		syncer := fedsync.New(fedsync.Options{
+			Store:  db,
+			Config: cfg,
+			Priv:   nodePriv,
+			Logger: slog.Default(),
+		})
+		if syncer == nil {
+			slog.Warn("联邦目录同步未启用（节点密钥未加载）")
+		} else {
+			app.FedSync = syncer
+			go syncer.Run(ctx)
+		}
+	} else {
+		slog.Info("联邦目录同步未启用", "database", db != nil, "enabled", cfg.FedSyncEnabled)
+	}
 
 	srv := &http.Server{
 		Addr:              cfg.Addr,
@@ -426,7 +452,8 @@ func setupFederation(ctx context.Context, cfg config.Config, db *store.Store) (e
 }
 
 // seedAdmin 在尚无管理员时创建一个 active + is_admin + 首登改密 的账号。// 管理员 seed 不经过注册校验，手机号用占位值加密（正式账号可后续补录）。
-func seedAdmin(ctx context.Context, db *store.Store, phone *crypto.PhoneCipher, username, password string) error {
+func seedAdmin(ctx context.Context, db *store.Store, phone *crypto.PhoneCipher, username, password string,
+	nodeID int16, realm string) error {
 	hash, err := crypto.HashPassword(password)
 	if err != nil {
 		return err
@@ -450,6 +477,9 @@ func seedAdmin(ctx context.Context, db *store.Store, phone *crypto.PhoneCipher, 
 		Status:             "active",
 		Role:               "admin",
 		MustChangePassword: true,
+		// 管理员也要归属本节点，否则他不在任何节点的目录里。
+		HomeNode:  nodeID,
+		HomeRealm: realm,
 	})
 	if err != nil {
 		return err

@@ -109,6 +109,15 @@ type CreateAccountParams struct {
 	// AccountKind 是账号种类（human / bot）。空串在 CreateAccount 内按 'human' 兜底，
 	// 保证全部既有调用方（注册 / seedAdmin）零改动；只有创建机器人时显式传 'bot'。
 	AccountKind string
+
+	// HomeNode / HomeRealm 是账号的归属（v0.23.0 联邦）。
+	//
+	// 🔴 必须由调用方显式给：默认值 0 只对 node 0 成立。若 node 1 上注册的账号
+	// 落在 home_node=0，它的目录会由 node 0 负责发布 —— 而 node 0 根本没有这条数据，
+	// 于是这个人永远同步不到任何其他节点，表现为「只有本机能登录」。
+	// HomeRealm 同理：它是唯一性与跨域判定的依据，不能靠列默认值。
+	HomeNode  int16
+	HomeRealm string
 }
 
 // CreateAccount 插入账号；用户名/手机号冲突转成业务错误，其余唯一冲突原样返回。
@@ -123,14 +132,21 @@ func (s *Store) CreateAccount(ctx context.Context, p CreateAccountParams) (Accou
 		kind = "human"
 	}
 	var a Account
+	// v0.23.0：home_node / home_realm 由调用方给（见 CreateAccountParams 注释）。
+	realm := p.HomeRealm
+	if realm == "" {
+		realm = "main"
+	}
 	err := s.pool.QueryRow(ctx, `
 		INSERT INTO accounts
 			(username, username_norm, password_hash, phone_cipher, phone_hash,
-			 nickname, gender, account_status, role, must_change_password, apply_note, account_kind)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+			 nickname, gender, account_status, role, must_change_password, apply_note, account_kind,
+			 home_node, home_realm, is_admin)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
 		RETURNING `+accountColumns,
 		p.Username, p.UsernameNorm, p.PasswordHash, p.PhoneCipher, p.PhoneHash,
 		p.Nickname, p.Gender, p.Status, role, p.MustChangePassword, p.ApplyNote, kind,
+		p.HomeNode, realm, role == "admin",
 	).Scan(scanAccount(&a)...)
 	if err != nil {
 		return Account{}, mapUniqueErr(err)

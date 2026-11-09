@@ -2402,3 +2402,96 @@ textarea.ui-input { height: auto; min-height: 84px; padding: 11px 12px; line-hei
   font-weight: 600;
   color: var(--red);
 }
+
+/* ════════════════════════════════════════════════════════════════
+   联邦节点（v0.23.0 / P1）
+   只有三块新东西：等宽小字（地址 / 节点号 / 指纹）、
+   展开后的明细行、probe 结果里的指纹框。
+   都建立在 .ui-* 之上，不新造一套面板语言。
+   ════════════════════════════════════════════════════════════════ */
+
+/* 节点号、地址、公钥这类「会被逐字核对」的内容用等宽。
+   word-break 允许任意处断行：长长的 cpolar 子域名在 320px 屏上会撑爆卡片，
+   而它又必须完整显示（截断就没法核对）。 */
+.fed-mono {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  font-size: 11.5px;
+  letter-spacing: 0.2px;
+  word-break: break-all;
+}
+
+/* 展开的明细：挂在行的下面，用一条分隔线把它和行本身分开。 */
+.fed-detail {
+  padding: 2px 14px 12px;
+  border-top: 1px solid var(--ui-card-line);
+  background: var(--panel-2);
+}
+.fed-detail-line {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  padding: 4px 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+.fed-detail-line > span:first-child {
+  flex: 0 0 auto;
+  color: var(--text-3);
+}
+.fed-detail-line > span:last-child {
+  flex: 1 1 auto;
+  min-width: 0;
+  text-align: right;
+  color: var(--text);
+  word-break: break-all;
+}
+.fed-detail-line--err > span:last-child { color: var(--red); }
+
+/* probe 结果：先让人看清「这是谁」，再让人决定加不加。 */
+.fed-probe {
+  margin-top: 4px;
+  padding: 10px 14px 14px;
+  border-top: 1px solid var(--ui-card-line);
+  background: var(--panel-2);
+}
+
+.fed-fp-box {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin: 10px 0 4px;
+  padding: 10px 12px;
+  background: var(--panel);
+  border: 1px solid var(--ui-card-line);
+  border-radius: 10px;
+}
+.fed-fp-label { font-size: 12px; color: var(--text-3); }
+.fed-fp {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  font-size: 14px;
+  line-height: 1.45;
+  letter-spacing: 0.6px;
+  color: var(--text);
+  word-break: break-all;
+  /* 能整段选中复制：核对时对方要念一遍，复制过去比对更可靠 */
+  user-select: all;
+  -webkit-user-select: all;
+}
+.fed-fp-hint { font-size: 11.5px; line-height: 1.5; color: var(--text-3); }
+
+.fed-check {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  margin: 12px 0 14px;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--text-2);
+}
+.fed-check input {
+  flex: 0 0 auto;
+  width: 18px;
+  height: 18px;
+  margin: 1px 0 0;
+  accent-color: var(--green);
+}

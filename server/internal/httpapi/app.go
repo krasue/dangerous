@@ -13,6 +13,8 @@ import (
 	"github.com/qclaw/dangerous/internal/bot"
 	"github.com/qclaw/dangerous/internal/config"
 	"github.com/qclaw/dangerous/internal/crypto"
+	"github.com/qclaw/dangerous/internal/federation"
+	"github.com/qclaw/dangerous/internal/fedsync"
 	"github.com/qclaw/dangerous/internal/limiter"
 	"github.com/qclaw/dangerous/internal/media"
 	"github.com/qclaw/dangerous/internal/push"
@@ -65,11 +67,26 @@ type App struct {
 	// 返回 503，而不是伪造一份没人能验过的清单：客户端拿到无法验签的清单
 	// 会静默回退，故障就变成了「选点偶尔不灵」，比直接报错难查得多。
 	NodePriv ed25519.PrivateKey
+
+	// v0.23.0：入站 S2S 请求的重放校验器（进程内 nonce 表）。
+	// 由 NewRouter 初始化；直接构造 App 的单测用它自己的实例。
+	FedVerifier *federation.Verifier
+	// v0.23.0：目录同步编排器。为 nil（未启用 / 无 DB / 无节点密钥）时
+	// 管理接口返回 503，其余功能完全不受影响 —— 单节点部署本来就不需要它。
+	//
+	// 用具体类型而不是接口：fedsync 不依赖 httpapi，引用它不会成环；
+	// 而 nil 接口值的坑（存了一个 nil 指针但接口不等于 nil）不值得踩一次。
+	FedSync *fedsync.Syncer
 }
 
 // NewRouter 组装全部路由。
 func NewRouter(app *App) http.Handler {
 	mux := http.NewServeMux()
+
+	// v0.23.0：入站 S2S 的重放校验器，全进程一份（nonce 表必须共享）。
+	if app.FedVerifier == nil {
+		app.FedVerifier = federation.NewVerifier()
+	}
 
 	// 存活 / 就绪探针。
 	mux.HandleFunc("GET /healthz", app.handleHealth)
@@ -87,6 +104,10 @@ func NewRouter(app *App) http.Handler {
 	// 它们只暴露公钥 / URL / 聚合负载，不含任何账号与会话信息。
 	mux.HandleFunc("GET /api/v1/federation/manifest", app.handleFederationManifest)
 	mux.HandleFunc("GET /api/v1/federation/status", app.handleFederationStatus)
+
+	// v0.23.0：节点间目录同步。🔴 **必须签名**：响应体里含全部账号的密码哈希。
+	// 匿名化它等于把整站的离线爆破素材放到公网上。
+	mux.HandleFunc("GET /api/v1/federation/directory", app.handleFederationDirectory)
 
 	// 认证。
 	mux.HandleFunc("POST /api/v1/register", app.handleRegister)
@@ -237,6 +258,15 @@ func NewRouter(app *App) http.Handler {
 
 	// v0.21.0：站点备案信息写入（仅管理员，留痕 site_filing_update）。
 	mux.HandleFunc("PUT /api/v1/admin/site/filing", app.withAdmin(app.handleAdminUpdateSiteFiling))
+
+	// ── v0.23.0：联邦节点管理（仅管理员，全部留痕）──
+	// 这一组是「配置文件」的人工入口：加节点 = 改清单 + 递增 rev，其余节点下一轮自动采纳。
+	mux.HandleFunc("GET /api/v1/admin/federation/nodes", app.withAdmin(app.handleAdminListNodes))
+	mux.HandleFunc("POST /api/v1/admin/federation/probe", app.withAdmin(app.handleAdminProbeNode))
+	mux.HandleFunc("POST /api/v1/admin/federation/nodes", app.withAdmin(app.handleAdminAddNode))
+	mux.HandleFunc("DELETE /api/v1/admin/federation/nodes/{node}", app.withAdmin(app.handleAdminRemoveNode))
+	mux.HandleFunc("POST /api/v1/admin/federation/publish", app.withAdmin(app.handleAdminPublishManifest))
+	mux.HandleFunc("POST /api/v1/admin/federation/sync", app.withAdmin(app.handleAdminForceSync))
 
 	return mux
 }

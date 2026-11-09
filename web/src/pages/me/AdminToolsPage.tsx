@@ -15,7 +15,7 @@ import { roleLabel } from '../../types';
 import { useSubNav } from '../SubPage';
 import SubPage from '../SubPage';
 import { Avatar } from '../../components/Avatar';
-import { IconUsers, IconMute, IconTerms, IconLog, IconShield, IconChat } from '../../components/UiIcons';
+import { IconUsers, IconMute, IconTerms, IconLog, IconShield, IconChat, IconNodes } from '../../components/UiIcons';
 import { fmtDateTime } from '../../format';
 
 export default function AdminToolsPage({ onBack }: { onBack: () => void }) {
@@ -160,6 +160,14 @@ export default function AdminToolsPage({ onBack }: { onBack: () => void }) {
               <span className="ui-main">
                 <span className="ui-title">备案信息</span>
                 <span className="ui-sub">登录页展示的 ICP 与公安备案号</span>
+              </span>
+              <span className="ui-arrow">›</span>
+            </button>
+            <button type="button" className="ui-row ui-row--tap" onClick={() => nav.push('admin_federation')}>
+              <span className="ui-ico" data-tone="green"><IconNodes /></span>
+              <span className="ui-main">
+                <span className="ui-title">联邦节点</span>
+                <span className="ui-sub">多台服务器组网 · 账号目录同步</span>
               </span>
               <span className="ui-arrow">›</span>
             </button>

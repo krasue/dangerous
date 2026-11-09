@@ -160,6 +160,25 @@ type DB interface {
 type Store struct {
 	db     DB
 	cipher *crypto.MessageCipher
+	// nodeID / realm 是机器人账号的归属（v0.23.0 联邦目录）。
+	// 零值 = node 0 / main，与单节点部署完全一致；多节点时由 SetNode 注入。
+	nodeID int16
+	realm  string
+}
+
+// SetNode 注入本节点身份，决定新建机器人账号的 home_node / home_realm。
+//
+// 为什么不让 bot 包直接读 config：bot 只依赖 DB 接口，保持它对外部配置无感，
+// 单测里的假 DB 才不用跟着改。归属是「部署事实」，由 main 在装配时告诉它。
+func (s *Store) SetNode(nodeID int16, realm string) {
+	if s == nil {
+		return
+	}
+	s.nodeID = nodeID
+	if realm == "" {
+		realm = "main"
+	}
+	s.realm = realm
 }
 
 // NewStore 构造机器人数据层；db 可为 nil（无 DB 模式，所有方法安全降级）。
@@ -391,15 +410,19 @@ func (s *Store) CreateBot(ctx context.Context, p CreateBotParams) (BotAccount, e
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	var accountID int64
+	realm := s.realm
+	if realm == "" {
+		realm = "main"
+	}
 	err = tx.QueryRow(ctx, `
 		INSERT INTO accounts
 			(username, username_norm, password_hash, phone_cipher, phone_hash,
 			 nickname, gender, avatar_object, account_status, role,
-			 must_change_password, apply_note, account_kind)
-		VALUES ($1,$2,$3,$4,NULL,$5,$6,$7,'active','user',FALSE,'','bot')
+			 must_change_password, apply_note, account_kind, home_node, home_realm)
+		VALUES ($1,$2,$3,$4,NULL,$5,$6,$7,'active','user',FALSE,'','bot',$8,$9)
 		RETURNING id`,
 		p.Username, p.UsernameNorm, p.PasswordHash, nonNilBytes(p.PhoneCipher),
-		p.Nickname, p.Gender, p.AvatarObject,
+		p.Nickname, p.Gender, p.AvatarObject, s.nodeID, realm,
 	).Scan(&accountID)
 	if err != nil {
 		if isUniqueViolation(err) {

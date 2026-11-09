@@ -119,6 +119,14 @@ type Config struct {
 	// ed25519 节点私钥路径（0600）。首次启动自动生成；绝不入库、绝不出快照。
 	// 它等同于「可代表本节点签署清单与票据」，泄漏后果与 DB 口令同级。
 	NodeKeyPath string
+
+	// ── v0.23.0 目录同步 ──────────────────────────────────
+	// 是否启动后台同步循环。关掉它等于「只对外提供目录，不主动拉别人的」，
+	// 联调 / 排障时有用（也可用来在出事时立刻止血）。
+	FedSyncEnabled bool
+	// 一轮同步之间的间隔。60 秒是「改动一分钟内可见」与「别把 cpolar 隧道
+	// 当自家内网用」之间的折中；Pi 上行实测 77.5 Mbit/s，一轮增量通常只有几 KB。
+	FedSyncInterval time.Duration
 }
 
 // Load 从环境变量读取配置，缺省值适用于本机开发。
@@ -181,6 +189,9 @@ func Load() Config {
 		RealmMode:   strings.ToLower(strings.TrimSpace(env("DANGEROUS_REALM_MODE", "owner"))),
 		APIBase:     strings.TrimRight(strings.TrimSpace(env("DANGEROUS_API_BASE", "")), "/"),
 		NodeKeyPath: env("DANGEROUS_NODE_KEY", defaultNodeKeyPath()),
+
+		FedSyncEnabled:  envBool("DANGEROUS_FED_SYNC", true),
+		FedSyncInterval: time.Duration(envInt("DANGEROUS_FED_SYNC_INTERVAL_SEC", 60, 5, 3600)) * time.Second,
 	}
 }
 

@@ -1,0 +1,181 @@
+package fedsync
+
+import (
+	"crypto/ed25519"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/qclaw/dangerous/internal/config"
+	"github.com/qclaw/dangerous/internal/federation"
+	"github.com/qclaw/dangerous/internal/store"
+)
+
+// good 造一条合法远端记录（node 1 的号段）。
+func good() store.DirectoryAccount {
+	return store.DirectoryAccount{
+		ID:           (int64(1) << 43) + 1,
+		Username:     "alice",
+		UsernameNorm: "alice",
+		PasswordHash: "$argon2id$v=19$m=65536,t=2,p=2$c2FsdA$aGFzaA",
+		Nickname:     "爱丽丝",
+		Status:       "active",
+		Role:         "user",
+		Kind:         "human",
+		HomeNode:     1,
+		HomeRealm:    "main",
+		FedSeq:       1,
+	}
+}
+
+// TestValidateRemoteAccepts 正常记录必须放行。
+func TestValidateRemoteAccepts(t *testing.T) {
+	if err := validateRemote(good(), 1, "main"); err != nil {
+		t.Fatalf("合法记录被拒：%v", err)
+	}
+	// 机器人可以没有 argon2 哈希（它永远不能登录，密码哈希是个占位）。
+	bot := good()
+	bot.Kind = "bot"
+	bot.PasswordHash = ""
+	if err := validateRemote(bot, 1, "main"); err != nil {
+		t.Fatalf("机器人记录被拒：%v", err)
+	}
+	// 已软删的账号也要能同步（否则对端删了人，这边永远删不掉）。
+	del := good()
+	del.Status = "disabled"
+	if err := validateRemote(del, 1, "main"); err != nil {
+		t.Fatalf("已停用记录被拒：%v", err)
+	}
+}
+
+// TestValidateRemoteRejects 逐条钉住每道闸门。
+//
+// 这些都不是「格式不对」而拒，而是安全边界：
+// 签名只能证明「是那台机器发的」，不能证明「它发的东西合法」。
+func TestValidateRemoteRejects(t *testing.T) {
+	cases := []struct {
+		name   string
+		mutate func(*store.DirectoryAccount)
+		want   string
+	}{
+		{"归属不是对端（越权改写别人的账号）", func(a *store.DirectoryAccount) { a.HomeNode = 0 }, "越权"},
+		{"id 落在别的号段", func(a *store.DirectoryAccount) { a.ID = 5 }, "号段"},
+		{"id 落在本节点号段", func(a *store.DirectoryAccount) { a.ID = 1 }, "号段"},
+		{"角色非法", func(a *store.DirectoryAccount) { a.Role = "root" }, "角色"},
+		{"状态非法", func(a *store.DirectoryAccount) { a.Status = "banned" }, "状态"},
+		{"种类非法", func(a *store.DirectoryAccount) { a.Kind = "alien" }, "种类"},
+		{"归属域不符", func(a *store.DirectoryAccount) { a.HomeRealm = "other" }, "归属域"},
+		{"密码哈希不是 argon2id", func(a *store.DirectoryAccount) { a.PasswordHash = "123456" }, "argon2id"},
+		{"密码哈希为空（人类账号）", func(a *store.DirectoryAccount) { a.PasswordHash = "" }, "argon2id"},
+		{"用户名为空", func(a *store.DirectoryAccount) { a.Username = "" }, "用户名"},
+		{"归一化名为空", func(a *store.DirectoryAccount) { a.UsernameNorm = "" }, "用户名"},
+		{"申请留言超长", func(a *store.DirectoryAccount) { a.ApplyNote = strings.Repeat("字", 201) }, "留言"},
+	}
+	for _, c := range cases {
+		a := good()
+		c.mutate(&a)
+		err := validateRemote(a, 1, "main")
+		if err == nil {
+			t.Fatalf("%s：应当被拒，实际通过", c.name)
+		}
+		if !strings.Contains(err.Error(), c.want) {
+			t.Fatalf("%s：错误文案应含 %q，实际 %q", c.name, c.want, err.Error())
+		}
+	}
+}
+
+// TestValidateRemoteCrossNodeIDIsNotAllowed 用一个不属于任何节点的 id 也要拒。
+//
+// 这条单独写：node_id=1 的号段是 [2^43, 2^44)，但 "2^44+1" 属于 node 2。
+// 如果校验只写 `id >= base` 就会放过它 —— 那等于允许 n1 往 n2 的号段里插人。
+func TestValidateRemoteCrossNodeIDIsNotAllowed(t *testing.T) {
+	a := good()
+	a.ID = (int64(2) << 43) + 7
+	if err := validateRemote(a, 1, "main"); err == nil {
+		t.Fatal("属于 node 2 号段的 id 被放过了")
+	}
+}
+
+// signedManifest 造一份被 priv 签过的清单。
+func signedManifest(t *testing.T, nodeID int16, priv ed25519.PrivateKey, rev int64, name string) federation.Manifest {
+	t.Helper()
+	m := federation.SelfManifest(nodeID, name, "https://n.example", federation.PublicKeyBase64(priv),
+		"main", "owner", 50, true)
+	m.Rev = rev
+	federation.SignWith(&m, nodeID, priv)
+	return m
+}
+
+func key(t *testing.T) ed25519.PrivateKey {
+	t.Helper()
+	k, err := federation.LoadOrCreateNodeKey(filepath.Join(t.TempDir(), "node.key"))
+	if err != nil {
+		t.Fatalf("生成密钥: %v", err)
+	}
+	return k
+}
+
+// TestSignedByTrusted 只认「我们已知公钥」的签名。
+//
+// 这条是清单自动更新的全部安全性所在：新清单里的公钥**不能**用来验它自己，
+// 否则任何人造一份清单、自带一把新公钥、自签一下就能接管整个网络的节点表。
+func TestSignedByTrusted(t *testing.T) {
+	known := key(t)
+	stranger := key(t)
+
+	trusted := map[string]string{"n0": federation.PublicKeyBase64(known)}
+
+	// 已知节点签的 → 可信
+	if !signedByTrusted(signedManifest(t, 0, known, 5, "a"), trusted) {
+		t.Fatal("已知节点签名的清单被判为不可信")
+	}
+	// 陌生人自签 → 不可信（它的公钥不在我们的表里）
+	if signedByTrusted(signedManifest(t, 1, stranger, 5, "b"), trusted) {
+		t.Fatal("陌生节点自签的清单被采信了")
+	}
+	// 已知节点签完再篡改 → 不可信
+	m := signedManifest(t, 0, known, 5, "a")
+	m.Rev = 9
+	if signedByTrusted(m, trusted) {
+		t.Fatal("篡改后的清单仍然通过验签")
+	}
+	// 空可信表 → 什么都不可信
+	if signedByTrusted(signedManifest(t, 0, known, 5, "a"), map[string]string{}) {
+		t.Fatal("空可信表下竟然采信了清单")
+	}
+}
+
+// TestNewRequiresKey 没有节点私钥时构造必须返回 nil（= 未启用），
+// 而不是造一个「跑起来但什么都签不出来」的对象。
+func TestNewRequiresKey(t *testing.T) {
+	if s := New(Options{Config: config.Config{}, Priv: nil}); s != nil {
+		t.Fatal("无密钥时应当返回 nil")
+	}
+	if s := New(Options{Config: config.Config{}, Priv: ed25519.PrivateKey(make([]byte, 10))}); s != nil {
+		t.Fatal("密钥长度不对时应当返回 nil")
+	}
+}
+
+// TestNilSyncerIsSafe 所有方法在 nil 接收者上都必须安全：
+// 单节点部署时 app.FedSync 就是 nil，管理接口会先判空，
+// 但后台 goroutine 与测试路径可能直接调进来。
+func TestNilSyncerIsSafe(t *testing.T) {
+	var s *Syncer
+	s.Run(t.Context()) // 立即返回
+	if got := s.SyncNow(t.Context()); got != nil {
+		t.Fatalf("nil 同步器返回了 %v", got)
+	}
+	if adopted, rev, err := s.AdoptManifest(t.Context()); adopted || rev != 0 || err != nil {
+		t.Fatalf("nil 同步器采纳了清单：%v %d %v", adopted, rev, err)
+	}
+}
+
+// TestMaxPagesGuard 分页上限存在，防止对端游标不前进时死循环。
+func TestMaxPagesGuard(t *testing.T) {
+	if maxPagesPerPeer <= 0 || maxPagesPerPeer > 1000 {
+		t.Fatalf("分页上限不合理：%d", maxPagesPerPeer)
+	}
+	if pageLimit <= 0 || pageLimit > 1000 {
+		t.Fatalf("单页条数不合理：%d", pageLimit)
+	}
+}

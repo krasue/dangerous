@@ -137,3 +137,16 @@ export function IconEdit(p: P) {
     </Svg>
   );
 }
+
+/** 联邦节点（三个互连的点，象征多台服务器组成一张网）。 */
+export function IconNodes(p: P) {
+  return (
+    <Svg {...p}>
+      <circle cx="12" cy="5.6" r="2.6" />
+      <circle cx="5.2" cy="17.4" r="2.6" />
+      <circle cx="18.8" cy="17.4" r="2.6" />
+      <path d="M10.4 7.9L6.8 15M13.6 7.9l3.6 7.1M7.8 17.4h8.4" />
+    </Svg>
+  );
+}
+

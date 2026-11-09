@@ -27,6 +27,7 @@ import AuditLogPage from './sub/admin/AuditLogPage';
 import BotListPage from './sub/admin/BotListPage';
 import BotEditPage from './sub/admin/BotEditPage';
 import SiteFilingPage from './sub/admin/SiteFilingPage';
+import FederationNodesPage from './sub/admin/FederationNodesPage';
 import RealtimeProvider, { useRealtime } from '../realtime';
 import { useWideLayout } from '../useViewport';
 import { PullToRefresh } from '../components/PullToRefresh';
@@ -206,6 +207,8 @@ function renderSub(key: SubPageKey, onBack: () => void): ReactNode {
       return <BotEditPage />;
     case 'admin_site':
       return <SiteFilingPage />;
+    case 'admin_federation':
+      return <FederationNodesPage />;
     default:
       return null;
   }

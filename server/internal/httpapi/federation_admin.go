@@ -1,0 +1,521 @@
+// 联邦节点管理接口（v0.23.0 / P1）。
+//
+// 这一组是「配置文件」的人工入口。用户要的东西说白了就是：
+//   「服务器产生一个配置文件，新服务器加载它就能和所有服务器联网，
+//     客户端加载它就能按繁忙程度选服务器；配置文件还是动态更新的。」
+//
+// 落在这里的具体形态：
+//   probe  → 把要加入的地址填进去，先看清楚它是谁（节点号 / 指纹 / realm）；
+//   add    → 确认指纹后加入清单，rev+1，其余节点下一轮自动采纳；
+//   publish→ 本节点地址/权重变了，重新签一版（不用手改数据库）；
+//   remove → 踢出去：从清单删除并写进 revoked，之后它的请求一律拒。
+//
+// 全部留痕（node_add / node_update / node_remove / manifest_publish /
+// federation_force_sync），且全部仅管理员。
+package httpapi
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/qclaw/dangerous/internal/federation"
+	"github.com/qclaw/dangerous/internal/store"
+)
+
+// fedNodeView 是管理端看到的节点视图（含同步状态）。
+type fedNodeView struct {
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	API       string `json:"api"`
+	Realm     string `json:"realm"`
+	RealmMode string `json:"realm_mode"`
+	Roles     []string `json:"roles"`
+	Weight    int    `json:"weight"`
+	AcceptNew bool   `json:"accept_new"`
+	PubKey    string `json:"pubkey"`
+	Self      bool   `json:"self"`
+	Revoked   bool   `json:"revoked"`
+	// 同步状态（仅非本节点有意义）。
+	Cursor     int64      `json:"cursor"`
+	Digest     string     `json:"digest"`
+	LastSyncAt *time.Time `json:"last_sync_at,omitempty"`
+	LastError  string     `json:"last_error,omitempty"`
+	FailCount  int        `json:"fail_count"`
+	// 清单里有、但本地还没有同步记录 → 说明「加进来了但还没连过」。
+	NeverSynced bool `json:"never_synced"`
+}
+
+// selfNodeEntry 用当前配置 + 库里身份构造本节点的清单条目。
+//
+// 优先用库里的 node_config（运行时可变，比如排空开关），再回落到环境变量。
+func (app *App) selfNodeEntry(ctx context.Context) federation.NodeEntry {
+	nodeID := app.Config.NodeID
+	name := app.Config.NodeName
+	apiBase := app.Config.APIBase
+	realm := app.Config.Realm
+	realmMode := app.Config.RealmMode
+	acceptNew := true
+	weight := nodeWeightDefault
+
+	if app.Store != nil {
+		if nc, err := app.Store.GetNodeConfig(ctx); err == nil {
+			nodeID, realm, realmMode = nc.NodeID, nc.Realm, nc.RealmMode
+			acceptNew = nc.AcceptNew
+			if nc.NodeName != "" {
+				name = nc.NodeName
+			}
+			if nc.APIBase != "" {
+				apiBase = nc.APIBase
+			}
+		}
+	}
+	if name == "" {
+		name = "节点 " + federation.NodeIDString(nodeID)
+	}
+	return federation.NodeEntry{
+		ID:        federation.NodeIDString(nodeID),
+		Name:      name,
+		API:       apiBase,
+		PubKey:    federation.PublicKeyBase64(app.NodePriv),
+		Realm:     realm,
+		RealmMode: realmMode,
+		Roles:     []string{"relay"},
+		Weight:    weight,
+		AcceptNew: acceptNew,
+	}
+}
+
+// publishManifest 用给定节点表发一版新清单（rev = 当前最大 + 1）。
+//
+// 🔴 为什么每次都重建签名列表而不是保留旧的：rev 变了，旧签名覆盖的内容就变了，
+// 它们已经无效。留着只会让客户端验签时「有时过有时不过」——
+// 取决于它先试哪一条签名。宁可只剩发布者这一条有效签名。
+func (app *App) publishManifest(ctx context.Context, nodes []federation.NodeEntry,
+	revoked []string, policy federation.Policy) (federation.Manifest, error) {
+
+	latest, err := app.Store.LoadLatestManifest(ctx)
+	rev := int64(1)
+	if err == nil {
+		rev = latest.Rev + 1
+	} else if !errors.Is(err, store.ErrNotFound) && !errors.Is(err, store.ErrDisabled) {
+		return federation.Manifest{}, err
+	}
+	if err := policy.Validate(); err != nil {
+		return federation.Manifest{}, err
+	}
+
+	m := federation.Manifest{
+		Schema:     federation.Schema,
+		Network:    federation.Network,
+		Rev:        rev,
+		IssuedAt:   time.Now().UTC().Truncate(time.Second),
+		IssuedBy:   federation.NodeIDString(app.Config.NodeID),
+		Nodes:      nodes,
+		Policy:     policy,
+		Revoked:    revoked,
+		Signatures: nil,
+	}
+	if m.Revoked == nil {
+		m.Revoked = []string{}
+	}
+	federation.SignWith(&m, app.Config.NodeID, app.NodePriv)
+	if err := app.Store.SaveManifest(ctx, m, m.Signatures[0].Sig); err != nil {
+		return federation.Manifest{}, err
+	}
+	return m, nil
+}
+
+// handleAdminListNodes 列出现有节点 + 同步状态。
+func (app *App) handleAdminListNodes(w http.ResponseWriter, r *http.Request, admin store.Account) {
+	ctx := r.Context()
+	m, err := app.currentManifest(ctx)
+	if err != nil {
+		writeError(w, http.StatusServiceUnavailable, "federation_unavailable", "清单不可用（节点密钥未加载）")
+		return
+	}
+	states := map[int16]store.PeerSyncState{}
+	if app.Store != nil {
+		if list, err := app.Store.ListPeerStates(ctx); err == nil {
+			for _, st := range list {
+				states[st.NodeID] = st
+			}
+		}
+	}
+	self := federation.NodeIDString(app.Config.NodeID)
+	out := make([]fedNodeView, 0, len(m.Nodes))
+	for _, n := range m.Nodes {
+		v := fedNodeView{
+			ID: n.ID, Name: n.Name, API: n.API, Realm: n.Realm, RealmMode: n.RealmMode,
+			Roles: n.Roles, Weight: n.Weight, AcceptNew: n.AcceptNew, PubKey: n.PubKey,
+			Self: n.ID == self,
+		}
+		if id, err := federation.ParseNodeID(n.ID); err == nil {
+			if st, ok := states[id]; ok {
+				v.Cursor, v.Digest = st.Cursor, st.Digest
+				v.LastSyncAt, v.LastError, v.FailCount = st.LastSyncAt, st.LastError, st.FailCount
+			} else if !v.Self {
+				v.NeverSynced = true
+			}
+		}
+		out = append(out, v)
+	}
+	for _, id := range m.Revoked {
+		out = append(out, fedNodeView{ID: id, Revoked: true})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"node_id":       self,
+		"realm":         app.Config.Realm,
+		"rev":           m.Rev,
+		"issued_at":     m.IssuedAt,
+		"issued_by":     m.IssuedBy,
+		"fed_version":   federationProtocolVersion,
+		"nodes":         out,
+		"revoked":       m.Revoked,
+		"policy":        m.Policy,
+		"sync_enabled":  app.FedSync != nil,
+		"api_base_hint": app.Config.APIBase,
+	})
+}
+
+// fedProbeRequest 是「看看这个地址是谁」的入参。
+type fedProbeRequest struct {
+	URL string `json:"url"`
+}
+
+// handleAdminProbeNode 拉一次对端清单，把它的身份摊开给管理员确认。
+//
+// 这一步是整套 TOFU 的**人工闸门**：指纹只能在这里被看见。
+// 少了它，「加入一个节点」就变成盲加 —— 中间人只要在那一个瞬间冒充，
+// 之后所有同步都会流向它，而且签名全都验得过（因为它确实持有那把私钥）。
+func (app *App) handleAdminProbeNode(w http.ResponseWriter, r *http.Request, admin store.Account) {
+	var req fedProbeRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	url := strings.TrimRight(strings.TrimSpace(req.URL), "/")
+	if url == "" {
+		writeError(w, http.StatusBadRequest, "bad_request", "请填写节点地址")
+		return
+	}
+	if app.NodePriv == nil {
+		writeError(w, http.StatusServiceUnavailable, "federation_unavailable", "本节点密钥未加载")
+		return
+	}
+	client := federation.NewClient(app.Config.NodeID, app.NodePriv)
+	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	defer cancel()
+	m, err := client.FetchManifest(ctx, url)
+	if err != nil {
+		// 把失败原因原样透出：管理员需要知道是「连不上」还是「不是我们的服务」。
+		writeError(w, http.StatusBadGateway, "probe_failed", "无法读取该地址的清单："+err.Error())
+		return
+	}
+	if m.Schema != federation.Schema || m.Network != federation.Network {
+		writeError(w, http.StatusBadRequest, "not_dangerous", "该地址不是「危险」的节点")
+		return
+	}
+	// 自签自验：证明对方确实持有清单里那把私钥（TOFU 的起点，不是信任本身）。
+	selfSigned := false
+	for _, sig := range m.Signatures {
+		if sig.Node == m.IssuedBy && federation.VerifyBy(m, sig) {
+			selfSigned = true
+			break
+		}
+	}
+	var self federation.NodeEntry
+	found := false
+	for _, n := range m.Nodes {
+		if n.ID == m.IssuedBy {
+			self, found = n, true
+			break
+		}
+	}
+	if !found {
+		writeError(w, http.StatusBadRequest, "bad_manifest", "清单里没有签发者自己的条目")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"node_id":     self.ID,
+		"name":        self.Name,
+		"realm":       self.Realm,
+		"realm_mode":  self.RealmMode,
+		"api":         self.API,
+		"pubkey":      self.PubKey,
+		"fingerprint": federation.Fingerprint(self.PubKey),
+		"self_signed": selfSigned,
+		"manifest_rev": m.Rev,
+		"node_count":  len(m.Nodes),
+		"same_realm":  self.Realm == app.Config.Realm,
+		"is_self":     self.ID == federation.NodeIDString(app.Config.NodeID),
+	})
+}
+
+// fedAddRequest 是加入节点的入参。
+type fedAddRequest struct {
+	URL string `json:"url"`
+	// ExpectedPubKey 是管理员在 probe 里看到的公钥（指纹核对）。
+	// 为空表示「我知道自己在做什么，跳过核对」——但接口仍要求 Accept 显式为 true。
+	ExpectedPubKey string `json:"expected_pubkey"`
+	Accept         bool   `json:"accept"`
+	Weight         int    `json:"weight"`
+}
+
+// handleAdminAddNode 把对端加进清单并发一版新的（rev+1）。
+//
+// 为什么服务端要**重新 probe** 而不是信前端传来的公钥：前端传什么都可能
+// 是别人给的字符串。只有现场从那个地址读出来的、且自签验证通过的公钥，
+// 才和「你现在连的那台机器」是同一个东西。
+func (app *App) handleAdminAddNode(w http.ResponseWriter, r *http.Request, admin store.Account) {
+	var req fedAddRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	if !req.Accept {
+		writeError(w, http.StatusBadRequest, "confirm_required", "需要确认已核对对方指纹（accept=true）")
+		return
+	}
+	url := strings.TrimRight(strings.TrimSpace(req.URL), "/")
+	if url == "" {
+		writeError(w, http.StatusBadRequest, "bad_request", "请填写节点地址")
+		return
+	}
+	if app.NodePriv == nil || app.Store == nil {
+		writeError(w, http.StatusServiceUnavailable, "federation_unavailable", "本节点未就绪")
+		return
+	}
+
+	client := federation.NewClient(app.Config.NodeID, app.NodePriv)
+	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	defer cancel()
+	peer, err := client.FetchManifest(ctx, url)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, "probe_failed", "无法读取该地址的清单："+err.Error())
+		return
+	}
+	var entry federation.NodeEntry
+	found := false
+	for _, n := range peer.Nodes {
+		if n.ID == peer.IssuedBy {
+			entry, found = n, true
+			break
+		}
+	}
+	if !found {
+		writeError(w, http.StatusBadRequest, "bad_manifest", "清单里没有签发者自己的条目")
+		return
+	}
+	verified := false
+	for _, sig := range peer.Signatures {
+		if sig.Node == entry.ID && federation.VerifyBy(peer, sig) {
+			verified = true
+			break
+		}
+	}
+	if !verified {
+		writeError(w, http.StatusBadRequest, "bad_signature", "对方清单的自签名校验失败，拒绝加入")
+		return
+	}
+	if req.ExpectedPubKey != "" && req.ExpectedPubKey != entry.PubKey {
+		writeError(w, http.StatusConflict, "fingerprint_mismatch",
+			"对方公钥与你确认的指纹不一致，可能被中间人替换")
+		return
+	}
+	if entry.ID == federation.NodeIDString(app.Config.NodeID) {
+		writeError(w, http.StatusConflict, "self_node", "不能把本节点加进来")
+		return
+	}
+	if entry.Realm != app.Config.Realm {
+		// 跨 realm 是「另开一个信任域」，涉及密码哈希要不要给、角色要不要生效，
+		// 不是一个按钮能决定的事。P4 再开放。
+		writeError(w, http.StatusConflict, "realm_mismatch",
+			fmt.Sprintf("对方在信任域 %q，本节点在 %q；跨域组网尚未开放", entry.Realm, app.Config.Realm))
+		return
+	}
+
+	latest, err := app.currentManifest(ctx)
+	if err != nil {
+		writeError(w, http.StatusServiceUnavailable, "federation_unavailable", "清单不可用")
+		return
+	}
+	nodes := make([]federation.NodeEntry, 0, len(latest.Nodes)+1)
+	replaced := false
+	for _, n := range latest.Nodes {
+		if n.ID == entry.ID {
+			// 已在清单里 → 用现场读到的地址/公钥覆盖（换域名、换端口、换密钥都能修）。
+			entry.Weight = n.Weight
+			if req.Weight > 0 {
+				entry.Weight = req.Weight
+			}
+			nodes = append(nodes, entry)
+			replaced = true
+			continue
+		}
+		nodes = append(nodes, n)
+	}
+	if !replaced {
+		if req.Weight > 0 {
+			entry.Weight = req.Weight
+		} else {
+			entry.Weight = nodeWeightDefault
+		}
+		nodes = append(nodes, entry)
+	}
+	sort.Slice(nodes, func(i, j int) bool { return nodes[i].ID < nodes[j].ID })
+
+	revoked := make([]string, 0, len(latest.Revoked))
+	for _, id := range latest.Revoked {
+		if id != entry.ID {
+			revoked = append(revoked, id)
+		}
+	}
+
+	m, err := app.publishManifest(ctx, nodes, revoked, latest.Policy)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "publish_failed", "发布新清单失败："+err.Error())
+		return
+	}
+	action := "node_add"
+	if replaced {
+		action = "node_update"
+	}
+	_ = app.Store.InsertAudit(ctx, admin.ID, nil, action,
+		"联邦节点 "+entry.ID,
+		fmt.Sprintf("api=%s realm=%s fingerprint=%s rev=%d", entry.API, entry.Realm,
+			federation.Fingerprint(entry.PubKey), m.Rev))
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"node_id": entry.ID,
+		"rev":     m.Rev,
+		"updated": replaced,
+	})
+}
+
+// handleAdminRemoveNode 把节点踢出去：从清单删除 + 写进 revoked。
+//
+// 两条都做，缺一不可：
+//   - 只删不 revoke：它自己那版清单里还有自己，会继续对外提供服务并试图同步；
+//   - 只 revoke 不删：客户端的选点列表里还留着它，会把用户导过去。
+func (app *App) handleAdminRemoveNode(w http.ResponseWriter, r *http.Request, admin store.Account) {
+	raw := r.PathValue("node")
+	nodeID, err := federation.ParseNodeID(raw)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	if nodeID == app.Config.NodeID {
+		writeError(w, http.StatusConflict, "self_node", "不能删除本节点")
+		return
+	}
+	ctx := r.Context()
+	latest, err := app.currentManifest(ctx)
+	if err != nil {
+		writeError(w, http.StatusServiceUnavailable, "federation_unavailable", "清单不可用")
+		return
+	}
+	keep := make([]federation.NodeEntry, 0, len(latest.Nodes))
+	for _, n := range latest.Nodes {
+		if n.ID != raw {
+			keep = append(keep, n)
+		}
+	}
+	revoked := append([]string{}, latest.Revoked...)
+	already := false
+	for _, id := range revoked {
+		if id == raw {
+			already = true
+		}
+	}
+	if !already {
+		revoked = append(revoked, raw)
+	}
+	m, err := app.publishManifest(ctx, keep, revoked, latest.Policy)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "publish_failed", "发布新清单失败："+err.Error())
+		return
+	}
+	_ = app.Store.InsertAudit(ctx, admin.ID, nil, "node_remove",
+		"联邦节点 "+raw, fmt.Sprintf("rev=%d revoked=true", m.Rev))
+	writeJSON(w, http.StatusOK, map[string]any{"node_id": raw, "rev": m.Rev, "revoked": true})
+}
+
+// handleAdminPublishManifest 重新签一版清单（rev+1），本节点条目按当前配置刷新。
+//
+// 存在的理由：P0 只在「库里没有清单」时生成首版，之后改 api_base / 权重
+// 都不会反映到清单里。没有这个入口，改地址就只能手改数据库。
+func (app *App) handleAdminPublishManifest(w http.ResponseWriter, r *http.Request, admin store.Account) {
+	if app.NodePriv == nil || app.Store == nil {
+		writeError(w, http.StatusServiceUnavailable, "federation_unavailable", "本节点未就绪")
+		return
+	}
+	ctx := r.Context()
+	latest, err := app.currentManifest(ctx)
+	if err != nil {
+		writeError(w, http.StatusServiceUnavailable, "federation_unavailable", "清单不可用")
+		return
+	}
+	self := app.selfNodeEntry(ctx)
+	nodes := make([]federation.NodeEntry, 0, len(latest.Nodes))
+	found := false
+	for _, n := range latest.Nodes {
+		if n.ID == self.ID {
+			nodes = append(nodes, self)
+			found = true
+			continue
+		}
+		nodes = append(nodes, n)
+	}
+	if !found {
+		nodes = append(nodes, self)
+	}
+	sort.Slice(nodes, func(i, j int) bool { return nodes[i].ID < nodes[j].ID })
+
+	m, err := app.publishManifest(ctx, nodes, latest.Revoked, federation.DefaultPolicy())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "publish_failed", "发布新清单失败："+err.Error())
+		return
+	}
+	_ = app.Store.InsertAudit(ctx, admin.ID, nil, "manifest_publish",
+		"发布联邦清单", fmt.Sprintf("rev=%d nodes=%d", m.Rev, len(m.Nodes)))
+	writeJSON(w, http.StatusOK, map[string]any{
+		"rev": m.Rev, "nodes": len(m.Nodes), "api": self.API,
+		"issued_at": m.IssuedAt, "signature": m.Signatures[0].Sig,
+	})
+}
+
+// handleAdminForceSync 立刻跑一轮：先采纳更新的清单，再同步目录。
+//
+// 顺序不能反：清单决定「要和谁同步」。先同步会按旧清单干活，
+// 刚加进来的节点要等下一轮才被看见。
+func (app *App) handleAdminForceSync(w http.ResponseWriter, r *http.Request, admin store.Account) {
+	if app.FedSync == nil {
+		writeError(w, http.StatusServiceUnavailable, "sync_disabled", "联邦同步未启用")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 120*time.Second)
+	defer cancel()
+
+	adopted, rev, err := app.FedSync.AdoptManifest(ctx)
+	if err != nil {
+		// 采纳失败不阻断同步：可能只是某个对端连不上，其余节点照样能同步。
+		_ = app.Store.InsertAudit(ctx, admin.ID, nil, "federation_force_sync",
+			"强制同步（清单采纳失败）", err.Error())
+	}
+	results := app.FedSync.SyncNow(ctx)
+	total := 0
+	for _, res := range results {
+		total += res.Pulled
+	}
+	_ = app.Store.InsertAudit(ctx, admin.ID, nil, "federation_force_sync",
+		"强制同步", fmt.Sprintf("adopted=%v rev=%d pulled=%d peers=%d", adopted, rev, total, len(results)))
+	writeJSON(w, http.StatusOK, map[string]any{
+		"manifest_adopted": adopted,
+		"manifest_rev":     rev,
+		"pulled":           total,
+		"peers":            results,
+	})
+}

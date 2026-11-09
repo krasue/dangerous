@@ -136,6 +136,10 @@ func (app *App) handleRegister(w http.ResponseWriter, r *http.Request) {
 		Gender:       req.Gender,
 		Status:       "pending",
 		ApplyNote:    req.ApplyNote,
+		// v0.23.0：归属必须落在本节点 —— 否则这个人的目录由别的节点发布，
+		// 而那边没有他的数据，他会永远只在注册的那台机器上存在。
+		HomeNode:  app.Config.NodeID,
+		HomeRealm: app.Config.Realm,
 	})
 	if err != nil {
 		switch {

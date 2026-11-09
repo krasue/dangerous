@@ -102,6 +102,21 @@ type Manifest struct {
 // NodeIDString 把数字节点号转成清单里用的字符串 ID。
 func NodeIDString(id int16) string { return "n" + strconv.Itoa(int(id)) }
 
+// ParseNodeID 是 NodeIDString 的逆运算（管理接口的路径参数要用）。
+//
+// 只接受 "n<数字>" 这一种形态，且范围必须在 0–1023：
+// 宽松解析会让 "n1abc"/"n１"（全角）这类输入变成 1，而它们在上游本该是错误。
+func ParseNodeID(s string) (int16, error) {
+	if len(s) < 2 || s[0] != 'n' {
+		return 0, fmt.Errorf("节点 ID 须形如 n0，收到 %q", s)
+	}
+	v, err := strconv.Atoi(s[1:])
+	if err != nil || v < 0 || v > 1023 {
+		return 0, fmt.Errorf("节点 ID 须在 n0–n1023 之间，收到 %q", s)
+	}
+	return int16(v), nil
+}
+
 // CanonicalString 生成用于签名的规范化字符串。
 //
 // 🔴 这是整个信任链的地基，**必须与语言无关**。

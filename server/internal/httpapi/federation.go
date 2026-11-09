@@ -236,3 +236,155 @@ func readMemUsedRatio() float64 {
 	}
 	return ratio
 }
+
+// ─────────────── 目录同步（v0.23.0 / P1）───────────────
+//
+// 这是全站唯一一个响应体里**带密码哈希**的接口。
+// 所以它不能像 manifest / status 那样匿名：必须由清单里的节点逐请求签名。
+// 一旦这里放开，任何人扫到这个 URL 就等于拿到了全部账号的离线爆破素材。
+
+// fedVerifier 返回进程内共享的重放校验器。
+//
+// 不做惰性赋值：NewRouter 已经初始化过，这里再判空只是为了让「直接构造 App
+// 的单测」也能跑通 —— 那种情况下返回一个临时的校验器，行为仍然正确
+// （只是重启后 5 分钟内的重放不能被拦住，对单测无所谓）。
+func (app *App) fedVerifier() *federation.Verifier {
+	if app.FedVerifier != nil {
+		return app.FedVerifier
+	}
+	return federation.NewVerifier()
+}
+
+// ErrUnknownFedNode 表示调用方自称的节点号不在最新清单里。
+var ErrUnknownFedNode = errors.New("fed: 节点不在清单中")
+
+// authenticateS2S 判断「这次请求是不是清单里某个可信节点发的」。
+//
+// 顺序很关键：
+//  1. 先看自称的节点号**在不在清单里**（不在就直接拒，连验签都不做）；
+//  2. 再验签（用清单里那个节点的公钥，绝不用请求里带来的公钥）；
+//  3. 最后查吊销名单。
+//
+// 第 2 步用清单公钥而不是请求里的公钥，是这套信任链的全部意义所在：
+// 用请求自带的公钥验签，等于「自己给自己发证书」，谁都能通过。
+func (app *App) authenticateS2S(r *http.Request) (federation.NodeEntry, error) {
+	claimed := r.Header.Get("X-Fed-Node")
+	if claimed == "" {
+		return federation.NodeEntry{}, ErrUnknownFedNode
+	}
+	m, err := app.currentManifest(r.Context())
+	if err != nil {
+		return federation.NodeEntry{}, err
+	}
+	for _, id := range m.Revoked {
+		if id == claimed {
+			return federation.NodeEntry{}, federation.ErrS2SBadSig
+		}
+	}
+	var entry federation.NodeEntry
+	found := false
+	for _, n := range m.Nodes {
+		if n.ID == claimed {
+			entry, found = n, true
+			break
+		}
+	}
+	if !found || entry.PubKey == "" {
+		return federation.NodeEntry{}, ErrUnknownFedNode
+	}
+	if _, err := app.fedVerifier().Verify(r.Header, r.Method, r.URL.Path, r.URL.RawQuery,
+		nil, entry.PubKey); err != nil {
+		return federation.NodeEntry{}, err
+	}
+	// 同一 realm 才给目录。跨 realm 的节点只能拿到公开路由（P2 再补），
+	// 现在直接拒 —— 拒得越干脆，越不会有人「先跑起来再说」。
+	if !realmAllowsDirectory(entry.Realm, app.Config.Realm) {
+		return federation.NodeEntry{}, errRealmMismatch
+	}
+	return entry, nil
+}
+
+// realmAllowsDirectory 判断「清单里写的 realm」是否就是本机 realm。
+//
+// 单独提出来是为了能被单测钉住，因为这条判断的两个失败方向都很贵：
+//   - 放宽成「前缀相同也算」→ main 与 main-test 互相同步，测试库污染生产库；
+//   - 顺手忽略大小写 → 看起来无害，但 realm 会拼进清单的签名串，
+//     大小写不同就是两个不同的信任域，放宽等于悄悄合并它们。
+//
+// 空值一律不放行：一个没填 realm 的节点条目只可能来自配置事故，
+// 让它进来说明本机的 realm 配置也是空的，两边都不该继续。
+func realmAllowsDirectory(entryRealm, selfRealm string) bool {
+	if entryRealm == "" || selfRealm == "" {
+		return false
+	}
+	return entryRealm == selfRealm
+}
+
+// errRealmMismatch 是跨 realm 取目录的专用错误。
+var errRealmMismatch = errors.New("fed: 跨信任域请求目录")
+
+// handleFederationDirectory 增量返回本节点自己的账号目录。
+func (app *App) handleFederationDirectory(w http.ResponseWriter, r *http.Request) {
+	// 先验签再查库存不存在：反过来的话，未登录的陌生人也能通过 503/500
+	// 的差异探出「这台机器有没有连库」，而这条信息对他唯一的价值是排优先级。
+	if _, err := app.authenticateS2S(r); err != nil {
+		switch {
+		case errors.Is(err, errRealmMismatch):
+			// 403 而不是 401：签名是对的，是「你没资格拿这个」。
+			// 两者混在一起，对端永远分不清「该换密钥」还是「该换 realm」。
+			writeError(w, http.StatusForbidden, "realm_mismatch", "跨信任域不共享账号目录")
+		case errors.Is(err, federation.ErrS2SExpired):
+			writeError(w, http.StatusUnauthorized, "s2s_expired", "请求时间戳超出窗口，请检查对端时钟")
+		case errors.Is(err, federation.ErrS2SReplay):
+			writeError(w, http.StatusUnauthorized, "s2s_replay", "请求重复")
+		case errors.Is(err, ErrUnknownFedNode):
+			writeError(w, http.StatusUnauthorized, "s2s_unknown_node", "节点不在清单中")
+		default:
+			slog.Warn("federation: directory auth failed", "err", err)
+			writeError(w, http.StatusUnauthorized, "s2s_bad_signature", "签名校验失败")
+		}
+		return
+	}
+	if app.Store == nil {
+		writeError(w, http.StatusServiceUnavailable, "db_unavailable", "数据库未配置")
+		return
+	}
+
+	ctx := r.Context()
+	since, _ := strconv.ParseInt(r.URL.Query().Get("since"), 10, 64)
+	if since < 0 {
+		since = 0
+	}
+	limit := 0
+	if v, err := strconv.Atoi(r.URL.Query().Get("limit")); err == nil {
+		limit = v
+	}
+
+	digest, maxSeq, err := app.Store.DirectoryDigest(ctx, app.Config.NodeID)
+	if err != nil {
+		slog.Error("federation: digest failed", "err", err)
+		writeError(w, http.StatusInternalServerError, "internal", "目录摘要计算失败")
+		return
+	}
+	rows, cursor, more, err := app.Store.ListDirectory(ctx, app.Config.NodeID, since, limit)
+	if err != nil {
+		slog.Error("federation: list directory failed", "err", err)
+		writeError(w, http.StatusInternalServerError, "internal", "目录查询失败")
+		return
+	}
+	// 对方的游标比我们最大值还大（它比我们新，或我们回滚过库）→ 拉回到最大值。
+	// 不这么做，对端会一直以为「已经同步完了」，而我们这边的增量永远发不出去。
+	if cursor > maxSeq {
+		cursor = maxSeq
+	}
+	out := map[string]any{
+		"realm":    app.Config.Realm,
+		"node":     federation.NodeIDString(app.Config.NodeID),
+		"digest":   digest,
+		"cursor":   cursor,
+		"more":     more,
+		"accounts": rows,
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, out)
+}

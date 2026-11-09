@@ -7,7 +7,9 @@ package federation
 import (
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -92,6 +94,28 @@ func PublicKeyBase64(priv ed25519.PrivateKey) string {
 	}
 	pub := priv.Public().(ed25519.PublicKey)
 	return base64.StdEncoding.EncodeToString(pub)
+}
+
+// Fingerprint 返回公钥的人类可读指纹（SHA256 前 12 字节，分组显示）。
+//
+// 用途只有一个：让管理员在**两台机器上看到的字符串**能对得上。
+// 所以它必须短到能念、又长到不能碰运气（96 位）。格式仿 SSH 的冒号分组，
+// 因为「每 4 位一个冒号」是人眼比对时最不容易跳眼的写法。
+func Fingerprint(pubKeyB64 string) string {
+	raw, err := base64.StdEncoding.DecodeString(pubKeyB64)
+	if err != nil || len(raw) == 0 {
+		return ""
+	}
+	sum := sha256.Sum256(raw)
+	short := hex.EncodeToString(sum[:12])
+	var b strings.Builder
+	for i := 0; i < len(short); i += 4 {
+		if i > 0 {
+			b.WriteByte(':')
+		}
+		b.WriteString(short[i : i+4])
+	}
+	return b.String()
 }
 
 // Sign 用节点私钥签一段规范化字符串，返回 base64 签名。

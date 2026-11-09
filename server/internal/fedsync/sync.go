@@ -148,12 +148,42 @@ func (s *Syncer) SyncNow(ctx context.Context) []PeerResult {
 	}
 	self := federation.NodeIDString(s.cfg.NodeID)
 
-	out := make([]PeerResult, 0, len(m.Nodes))
 	if revoked[self] {
 		// 自己被踢了还在同步，只会把数据往一个「已除名」的节点上搬。
 		s.log.Error("联邦：本节点已被列入吊销名单，停止同步", "node", self)
 		return nil
 	}
+	targets, bad := planPeers(m, self, revoked)
+	for _, id := range bad {
+		s.log.Warn("联邦：清单里的节点号无法解析", "node", id)
+	}
+	out := make([]PeerResult, 0, len(targets))
+	for _, t := range targets {
+		out = append(out, s.syncPeer(ctx, t.nodeID, t.entry))
+	}
+	return out
+}
+
+// peerTarget 是「该向谁拉数据」的一个目标。
+type peerTarget struct {
+	nodeID int16
+	entry  federation.NodeEntry
+}
+
+// planPeers 从清单里算出本轮要同步哪些节点。
+//
+// 单独提成纯函数，是因为这里曾经埋过一个只有真跑才会暴露的错：
+//
+//	if err != nil || nodeID == 0 { continue }   // 注释说「n0 只能是本节点自己」
+//
+// 那句注释是错的。n0 是完全合法的节点号，而且往往是网络里的**第一个**节点。
+// 后果：任何节点都不会向 n0 拉数据，n0 变成「只能给别人、不能从别人拿」的黑洞。
+// 单节点部署下这条永远不触发，39 项验收全绿；一直到在本机起了第二个节点才露头。
+//
+// 现在的规则只有三条：跳过自己、跳过已吊销、跳过没配地址的。nodeID 为 0 照样同步。
+func planPeers(m federation.Manifest, self string, revoked map[string]bool) ([]peerTarget, []string) {
+	out := make([]peerTarget, 0, len(m.Nodes))
+	var bad []string
 	for _, n := range m.Nodes {
 		if n.ID == self || revoked[n.ID] {
 			continue
@@ -163,13 +193,13 @@ func (s *Syncer) SyncNow(ctx context.Context) []PeerResult {
 			continue
 		}
 		nodeID, err := federation.ParseNodeID(n.ID)
-		if err != nil || nodeID == 0 {
-			// n0 只能是本节点自己（0 是「未编号」的默认值，不能当对端）。
+		if err != nil {
+			bad = append(bad, n.ID)
 			continue
 		}
-		out = append(out, s.syncPeer(ctx, nodeID, n))
+		out = append(out, peerTarget{nodeID: nodeID, entry: n})
 	}
-	return out
+	return out, bad
 }
 
 // syncPeer 拉一个对端：增量为主，必要时全量。

@@ -179,3 +179,66 @@ func TestMaxPagesGuard(t *testing.T) {
 		t.Fatalf("单页条数不合理：%d", pageLimit)
 	}
 }
+
+// TestPlanPeersIncludesNodeZero 是这条 bug 的回归测试。
+//
+// 曾经写成 `if err != nil || nodeID == 0 { continue }`，把 n0 当成「未编号」跳过。
+// n0 是完全合法的节点号，而且总是网络里的第一个节点 —— 跳过它意味着
+// 全网没有一台机器会向 n0 拉数据。单节点部署下永远测不出来。
+func TestPlanPeersIncludesNodeZero(t *testing.T) {
+	m := federation.Manifest{
+		Nodes: []federation.NodeEntry{
+			{ID: "n0", API: "http://127.0.0.1:8081"},
+			{ID: "n1", API: "http://127.0.0.1:8082"}, // 自己
+			{ID: "n2", API: "https://node2.example"},
+		},
+	}
+	targets, bad := planPeers(m, "n1", map[string]bool{})
+	if len(bad) != 0 {
+		t.Fatalf("不该有解析失败的节点：%v", bad)
+	}
+	if len(targets) != 2 {
+		t.Fatalf("应同步 n0 与 n2 两个对端，实际 %d 个：%+v", len(targets), targets)
+	}
+	ids := map[int16]bool{}
+	for _, tg := range targets {
+		ids[tg.nodeID] = true
+	}
+	if !ids[0] {
+		t.Fatalf("🔴 n0 被跳过了：任何节点都不会向网络里的第一个节点拉数据")
+	}
+	if !ids[2] {
+		t.Fatalf("n2 被跳过了")
+	}
+	if ids[1] {
+		t.Fatalf("把自己当成了对端")
+	}
+}
+
+// TestPlanPeersSkipsRevokedAndUnreachable 吊销与「清单里没写地址」都不该被尝试。
+func TestPlanPeersSkipsRevokedAndUnreachable(t *testing.T) {
+	m := federation.Manifest{
+		Nodes: []federation.NodeEntry{
+			{ID: "n0", API: "https://n0.example"},
+			{ID: "n1", API: "https://n1.example"},
+			{ID: "n2", API: "https://n2.example"},
+			{ID: "n3", API: ""}, // 没配地址
+			{ID: "bad", API: "https://bad.example"},
+		},
+	}
+	targets, bad := planPeers(m, "n1", map[string]bool{"n2": true})
+	if len(targets) != 1 || targets[0].entry.ID != "n0" {
+		t.Fatalf("只该同步 n0，实际 %+v", targets)
+	}
+	if len(bad) != 1 || bad[0] != "bad" {
+		t.Fatalf("非法节点号应被单独报出来，实际 %v", bad)
+	}
+}
+
+// TestPlanPeersSelfRevoked 自己被吊销时不该同步任何对端（由调用方提前拦，这里只锁函数本身）。
+func TestPlanPeersEmptyManifest(t *testing.T) {
+	targets, bad := planPeers(federation.Manifest{}, "n1", nil)
+	if len(targets) != 0 || len(bad) != 0 {
+		t.Fatalf("空清单应返回空结果：%v %v", targets, bad)
+	}
+}

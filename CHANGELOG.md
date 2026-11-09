@@ -2,6 +2,63 @@
 
 > 格式：每个发布版本一节，倒序。版本号真源在 `VERSION`；打 tag 前必须先更新本文件。
 
+## v0.23.2 — 2026-11-10
+
+**性质：修 bug（联邦 P1 的两处设计错误）+ 补测试与文档。服务端 + 前端有改动，**需部署 Pi**。无迁移。**
+
+### 起因
+
+P1 发版时 `deploy/qa-v023.py` 63 项 62 通过、公网 manifest 与 status 都正常。
+但在 Pi 上起了**第二个节点**（`~/fed-test/n1`）跑 `deploy/qa-federation-2node.py`，
+26 项里 9 项红。两个错都属同一类：**只在「一台机器」的前提下才成立**。
+
+### 🔴 一：任何节点都不会向 n0 拉数据
+
+`internal/fedsync/sync.go` 里有一句：
+
+```go
+if err != nil || nodeID == 0 { continue }   // 注释：n0 只能是本节点自己
+```
+
+注释是错的。`n0` 是完全合法的节点号，而且往往是网络里的**第一个**节点
+（第一个部署的机器拿到的就是 0 号）。后果是 n0 变成「只能给别人、不能从别人拿」
+的单向黑洞：别人封禁的用户在 n0 上一直能登录。
+
+单节点部署时这个分支永远不触发 —— 这也是它活到发版的原因。
+
+修法：把「本轮该同步谁」抽成纯函数 `planPeers(m, self, revoked)`，
+删掉那个判断，并补 `TestPlanPeersIncludesNodeZero` 锁死「清单里有 n0 就要同步 n0」。
+
+### 🔴 二：probe 把对端认成自己
+
+`handleAdminProbeNode` / `handleAdminAddNode` 用清单的 `issued_by` 当对端身份。
+但清单是**全网一份**的，谁最后发布就由谁签发：n0 改过一次地址之后，
+n1 对外提供的就是 n0 签的那份清单，于是 `probe n1` 得到 `node_id=n0`、
+`is_self=true`，管理员点「加入」直接 409 `self_node`。
+
+修法两处：
+1. 新增 `federation.Client.FetchStatus`，身份取自对端自己的 `/federation/status`
+   —— 只有它回答「我现在连的是哪一号」；
+2. 签名校验从「必须自签」改成 `peerSigners`：**自签** 或 **已被本机清单里
+   有公钥的节点签过**。严格自签会让「n0 发布过一版之后，管理员再也更新不了 n1」
+   —— 而 n1 并没有出任何问题。
+
+probe 响应新增 `trusted_by_us` / `verified` / `signed_by` / `peer_realm` /
+`accept_new` / `fed_version`，前端据此显示「这版清单是谁签的」。
+
+### 顺带
+
+- 新增 `internal/httpapi/federation_admin_test.go`（7 项）：`peerSigners` 四态
+  （自签 / 被信任方签 / 无人可信 / **签名后被篡改**）+ probe 身份来源 +
+  对端不报节点号 / 自称一个清单里没有的节点号。
+- `deploy/qa-federation-2node.py`：`3b` 的判据从 `self_signed` 改为 `verified`
+  （收敛后自签本来就不成立，用旧判据会「第二次跑必红」）；
+  新增 `3d` 锁住 `is_self == false`。第 24e 项指纹断言的修法一并带入。
+- 新增 `deploy/fed-test-n1.md`：n1 那套独立 PG 集群 + user unit 的搭建，
+  以及**这套环境验不出什么**（跨机 TLS / 公网暴露面 / 故障转移 / 消息互通）。
+- `deploy/qa-v023.py` 的 `EXPECT_VERSION` 改为读 `VERSION` 文件（commit `94e537f`），
+  否则每发一版就红一项。
+
 ## v0.23.1 — 2026-11-10
 
 **性质：仅验收脚本。服务端 / 数据库 / 前端零改动，无需重新部署（但为保持 tag 与部署树一致，Pi 已切到本版）。**

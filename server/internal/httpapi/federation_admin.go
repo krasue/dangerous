@@ -1,14 +1,16 @@
 // 联邦节点管理接口（v0.23.0 / P1）。
 //
 // 这一组是「配置文件」的人工入口。用户要的东西说白了就是：
-//   「服务器产生一个配置文件，新服务器加载它就能和所有服务器联网，
-//     客户端加载它就能按繁忙程度选服务器；配置文件还是动态更新的。」
+//
+//	「服务器产生一个配置文件，新服务器加载它就能和所有服务器联网，
+//	  客户端加载它就能按繁忙程度选服务器；配置文件还是动态更新的。」
 //
 // 落在这里的具体形态：
-//   probe  → 把要加入的地址填进去，先看清楚它是谁（节点号 / 指纹 / realm）；
-//   add    → 确认指纹后加入清单，rev+1，其余节点下一轮自动采纳；
-//   publish→ 本节点地址/权重变了，重新签一版（不用手改数据库）；
-//   remove → 踢出去：从清单删除并写进 revoked，之后它的请求一律拒。
+//
+//	probe  → 把要加入的地址填进去，先看清楚它是谁（节点号 / 指纹 / realm）；
+//	add    → 确认指纹后加入清单，rev+1，其余节点下一轮自动采纳；
+//	publish→ 本节点地址/权重变了，重新签一版（不用手改数据库）；
+//	remove → 踢出去：从清单删除并写进 revoked，之后它的请求一律拒。
 //
 // 全部留痕（node_add / node_update / node_remove / manifest_publish /
 // federation_force_sync），且全部仅管理员。
@@ -29,17 +31,17 @@ import (
 
 // fedNodeView 是管理端看到的节点视图（含同步状态）。
 type fedNodeView struct {
-	ID        string `json:"id"`
-	Name      string `json:"name"`
-	API       string `json:"api"`
-	Realm     string `json:"realm"`
-	RealmMode string `json:"realm_mode"`
+	ID        string   `json:"id"`
+	Name      string   `json:"name"`
+	API       string   `json:"api"`
+	Realm     string   `json:"realm"`
+	RealmMode string   `json:"realm_mode"`
 	Roles     []string `json:"roles"`
-	Weight    int    `json:"weight"`
-	AcceptNew bool   `json:"accept_new"`
-	PubKey    string `json:"pubkey"`
-	Self      bool   `json:"self"`
-	Revoked   bool   `json:"revoked"`
+	Weight    int      `json:"weight"`
+	AcceptNew bool     `json:"accept_new"`
+	PubKey    string   `json:"pubkey"`
+	Self      bool     `json:"self"`
+	Revoked   bool     `json:"revoked"`
 	// 同步状态（仅非本节点有意义）。
 	Cursor     int64      `json:"cursor"`
 	Digest     string     `json:"digest"`
@@ -187,11 +189,51 @@ type fedProbeRequest struct {
 	URL string `json:"url"`
 }
 
+// peerSigners 判断「这份清单的签名里，有没有目标节点自己的、有没有我们已信任的」。
+//
+// 为什么不再要求「必须自签」：清单是**全网一份**的，谁最后发布就由谁签发。
+// n1 加入后如果管理员在 n0 上改了一次地址，新清单由 n0 签发 ——
+// 此时去 probe n1，它对外提供的就是这份 n0 签的清单，
+// 严格「必须自签」会让人再也无法更新 n1 的条目，而 n1 并没有出任何问题。
+//
+// 信任判定分两档：
+//   - selfSigned：清单里有目标节点自己的有效签名（新节点首版永远属于这档）；
+//   - trustedByUs：有某个**我们清单里已有公钥**的节点的有效签名（网络已经收敛后属于这档）。
+//
+// 两档都验不过才拒绝 —— 那意味着这份清单没有任何我们认识的签名者，只可能是伪造。
+func (app *App) peerSigners(ctx context.Context, peer federation.Manifest, targetID string) (selfSigned, trustedByUs bool, signers []string) {
+	trusted := map[string]string{}
+	if ours, err := app.currentManifest(ctx); err == nil {
+		for _, n := range ours.Nodes {
+			if n.PubKey != "" {
+				trusted[n.ID] = n.PubKey
+			}
+		}
+	}
+	for _, sig := range peer.Signatures {
+		signers = append(signers, sig.Node)
+		// VerifyBy 用的是清单里 sig.Node 那一条的公钥：证明签名与「清单声明的身份」一致。
+		if !federation.VerifyBy(peer, sig) {
+			continue
+		}
+		if sig.Node == targetID {
+			selfSigned = true
+		}
+		if pk, ok := trusted[sig.Node]; ok && pk != "" {
+			trustedByUs = true
+		}
+	}
+	return selfSigned, trustedByUs, signers
+}
+
 // handleAdminProbeNode 拉一次对端清单，把它的身份摊开给管理员确认。
 //
 // 这一步是整套 TOFU 的**人工闸门**：指纹只能在这里被看见。
 // 少了它，「加入一个节点」就变成盲加 —— 中间人只要在那一个瞬间冒充，
 // 之后所有同步都会流向它，而且签名全都验得过（因为它确实持有那把私钥）。
+//
+// 身份取自对端自己的 /federation/status，而不是清单的 issued_by：
+// 清单是全网的，发布者可能是任何节点；只有 status 回答「你现在连的是哪一号」。
 func (app *App) handleAdminProbeNode(w http.ResponseWriter, r *http.Request, admin store.Account) {
 	var req fedProbeRequest
 	if !decodeJSON(w, r, &req) {
@@ -209,6 +251,16 @@ func (app *App) handleAdminProbeNode(w http.ResponseWriter, r *http.Request, adm
 	client := federation.NewClient(app.Config.NodeID, app.NodePriv)
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 	defer cancel()
+
+	status, err := client.FetchStatus(ctx, url)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, "probe_failed", "无法读取该地址的状态："+err.Error())
+		return
+	}
+	if status.NodeID == "" {
+		writeError(w, http.StatusBadRequest, "not_dangerous", "该地址没有报告自己的节点号")
+		return
+	}
 	m, err := client.FetchManifest(ctx, url)
 	if err != nil {
 		// 把失败原因原样透出：管理员需要知道是「连不上」还是「不是我们的服务」。
@@ -219,39 +271,43 @@ func (app *App) handleAdminProbeNode(w http.ResponseWriter, r *http.Request, adm
 		writeError(w, http.StatusBadRequest, "not_dangerous", "该地址不是「危险」的节点")
 		return
 	}
-	// 自签自验：证明对方确实持有清单里那把私钥（TOFU 的起点，不是信任本身）。
-	selfSigned := false
-	for _, sig := range m.Signatures {
-		if sig.Node == m.IssuedBy && federation.VerifyBy(m, sig) {
-			selfSigned = true
-			break
-		}
-	}
 	var self federation.NodeEntry
 	found := false
 	for _, n := range m.Nodes {
-		if n.ID == m.IssuedBy {
+		if n.ID == status.NodeID {
 			self, found = n, true
 			break
 		}
 	}
 	if !found {
-		writeError(w, http.StatusBadRequest, "bad_manifest", "清单里没有签发者自己的条目")
+		writeError(w, http.StatusBadRequest, "bad_manifest",
+			"该地址自称 "+status.NodeID+"，但它提供的清单里没有这个节点")
 		return
 	}
+	selfSigned, trustedByUs, signers := app.peerSigners(ctx, m, self.ID)
+
 	writeJSON(w, http.StatusOK, map[string]any{
-		"node_id":     self.ID,
-		"name":        self.Name,
-		"realm":       self.Realm,
-		"realm_mode":  self.RealmMode,
-		"api":         self.API,
-		"pubkey":      self.PubKey,
-		"fingerprint": federation.Fingerprint(self.PubKey),
-		"self_signed": selfSigned,
+		"node_id":       self.ID,
+		"name":          self.Name,
+		"realm":         self.Realm,
+		"realm_mode":    self.RealmMode,
+		"api":           self.API,
+		"pubkey":        self.PubKey,
+		"fingerprint":   federation.Fingerprint(self.PubKey),
+		"self_signed":   selfSigned,
+		"trusted_by_us": trustedByUs,
+		// verified 才是「能不能加」的判据：自签或已被我们信任的节点签过，二者其一。
+		"verified":     selfSigned || trustedByUs,
+		"signed_by":    signers,
 		"manifest_rev": m.Rev,
-		"node_count":  len(m.Nodes),
-		"same_realm":  self.Realm == app.Config.Realm,
-		"is_self":     self.ID == federation.NodeIDString(app.Config.NodeID),
+		"issued_by":    m.IssuedBy,
+		"node_count":   len(m.Nodes),
+		"same_realm":   self.Realm == app.Config.Realm,
+		"is_self":      self.ID == federation.NodeIDString(app.Config.NodeID),
+		// 对端 status 自报的状态，供管理员判断「它现在接不接新用户」。
+		"accept_new":  status.AcceptNew,
+		"peer_realm":  status.Realm,
+		"fed_version": status.FedVersion,
 	})
 }
 
@@ -292,6 +348,14 @@ func (app *App) handleAdminAddNode(w http.ResponseWriter, r *http.Request, admin
 	client := federation.NewClient(app.Config.NodeID, app.NodePriv)
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 	defer cancel()
+
+	// 身份取自对端自己的 status：清单可能是别的节点发布的（全网一份），
+	// 用它来认「这台是谁」会在网络收敛后认错人（见 peerSigners 的注释）。
+	status, err := client.FetchStatus(ctx, url)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, "probe_failed", "无法读取该地址的状态："+err.Error())
+		return
+	}
 	peer, err := client.FetchManifest(ctx, url)
 	if err != nil {
 		writeError(w, http.StatusBadGateway, "probe_failed", "无法读取该地址的清单："+err.Error())
@@ -300,24 +364,20 @@ func (app *App) handleAdminAddNode(w http.ResponseWriter, r *http.Request, admin
 	var entry federation.NodeEntry
 	found := false
 	for _, n := range peer.Nodes {
-		if n.ID == peer.IssuedBy {
+		if n.ID == status.NodeID {
 			entry, found = n, true
 			break
 		}
 	}
 	if !found {
-		writeError(w, http.StatusBadRequest, "bad_manifest", "清单里没有签发者自己的条目")
+		writeError(w, http.StatusBadRequest, "bad_manifest",
+			"该地址自称 "+status.NodeID+"，但它提供的清单里没有这个节点")
 		return
 	}
-	verified := false
-	for _, sig := range peer.Signatures {
-		if sig.Node == entry.ID && federation.VerifyBy(peer, sig) {
-			verified = true
-			break
-		}
-	}
-	if !verified {
-		writeError(w, http.StatusBadRequest, "bad_signature", "对方清单的自签名校验失败，拒绝加入")
+	selfSigned, trustedByUs, signers := app.peerSigners(ctx, peer, entry.ID)
+	if !selfSigned && !trustedByUs {
+		writeError(w, http.StatusBadRequest, "bad_signature",
+			"对方清单的签名没有任何可信来源（签名者："+strings.Join(signers, ", ")+"），拒绝加入")
 		return
 	}
 	if req.ExpectedPubKey != "" && req.ExpectedPubKey != entry.PubKey {

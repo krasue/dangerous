@@ -52,11 +52,27 @@ export interface FedProbeResult {
   api: string;
   pubkey: string;
   fingerprint: string;
+  /** 清单里有目标节点自己签的名（新节点首版必然属于这一档）。 */
   self_signed: boolean;
+  /** 清单里有某个「本节点清单里已有公钥」的节点的签名（网络收敛后属于这一档）。 */
+  trusted_by_us: boolean;
+  /**
+   * 能不能加：self_signed 或 trusted_by_us 任一为真。
+   *
+   * 为什么不是「必须自签」：清单一向是**全网一份**，谁最后发布就由谁签发。
+   * n0 改了一次地址之后，n1 对外提供的就是 n0 签的那份；
+   * 此时若仍要求「必须有 n1 自己的签名」，管理员就再也更新不了 n1 的条目。
+   */
+  verified: boolean;
+  signed_by: string[];
   manifest_rev: number;
+  issued_by: string;
   node_count: number;
   same_realm: boolean;
   is_self: boolean;
+  accept_new: boolean;
+  peer_realm: string;
+  fed_version: string;
 }
 
 export interface FedSyncPeerResult {

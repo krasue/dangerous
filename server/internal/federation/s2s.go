@@ -3,13 +3,15 @@
 // 为什么不能只靠「对方 IP 是内网」或「加个共享密钥」：
 //   - 节点分布在不同的云和家宽后面，没有可信网段；
 //   - 共享密钥无法吊销单个节点 —— 踢掉一台机器就得让全网换钥匙。
+//
 // 所以用每节点一把 ed25519（P0 已经生成并写进清单），逐请求签名。
 //
 // 协议（四个头）：
-//   X-Fed-Node  : 签名者节点号，如 "n1"
-//   X-Fed-Ts    : unix 秒
-//   X-Fed-Nonce : 32 位 hex 随机数
-//   X-Fed-Sig   : base64(ed25519(规范化字符串))
+//
+//	X-Fed-Node  : 签名者节点号，如 "n1"
+//	X-Fed-Ts    : unix 秒
+//	X-Fed-Nonce : 32 位 hex 随机数
+//	X-Fed-Sig   : base64(ed25519(规范化字符串))
 //
 // 规范化字符串（**必须与方法/路径/查询串/正文逐字节对应**）：
 //
@@ -295,14 +297,36 @@ func (c *Client) FetchManifest(ctx context.Context, apiBase string) (Manifest, e
 	return m, nil
 }
 
+// NodeStatus 是对端 /federation/status 里与「身份」有关的那几个字段。
+//
+// 为什么 probe 要它：清单是**全网一份**的，谁最后发布就由谁签发。
+// 只读清单无法回答「我现在连的这台上是哪一号节点」—— 采到别人的清单后，
+// 清单的 issued_by 是发布者，不是被探测者。用 status 才拿得到本机身份。
+type NodeStatus struct {
+	NodeID     string `json:"node_id"`
+	Realm      string `json:"realm"`
+	AcceptNew  bool   `json:"accept_new"`
+	Rev        int64  `json:"rev"`
+	FedVersion string `json:"fed_version"`
+}
+
+// FetchStatus 拉对端自己的身份与负载（匿名接口，签名头照发不误）。
+func (c *Client) FetchStatus(ctx context.Context, apiBase string) (NodeStatus, error) {
+	var st NodeStatus
+	if err := c.do(ctx, apiBase, "/api/v1/federation/status", nil, &st); err != nil {
+		return NodeStatus{}, err
+	}
+	return st, nil
+}
+
 // DirectoryPage 是目录接口的响应体。
 type DirectoryPage struct {
-	Realm    string             `json:"realm"`
-	Node     string             `json:"node"`
-	Digest   string             `json:"digest"`
-	Cursor   int64              `json:"cursor"`
-	More     bool               `json:"more"`
-	Accounts []json.RawMessage  `json:"accounts"`
+	Realm    string            `json:"realm"`
+	Node     string            `json:"node"`
+	Digest   string            `json:"digest"`
+	Cursor   int64             `json:"cursor"`
+	More     bool              `json:"more"`
+	Accounts []json.RawMessage `json:"accounts"`
 }
 
 // FetchDirectory 拉一段目录。

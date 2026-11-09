@@ -220,7 +220,7 @@ func TestDirectoryNoopWhenNoDB(t *testing.T) {
 }
 
 // splitTopLevel 按逗号切分，但忽略括号内的逗号。
-// SQL 里有 NULLIF($7,'')、($10 = 'admin') 这种带逗号的片段，直接 strings.Split 会切错。
+// SQL 里有 NULLIF($7,”)、($10 = 'admin') 这种带逗号的片段，直接 strings.Split 会切错。
 func splitTopLevel(s string) []string {
 	var out []string
 	depth := 0

@@ -461,7 +461,19 @@ function AddNodePanel({
             </div>
             <div className="fed-detail-line">
               <span>自签校验</span>
-              <span>{probe.self_signed ? '通过（对方确实持有清单里的私钥）' : '未通过'}</span>
+              <span>
+                {probe.self_signed
+                  ? '通过（对方确实持有清单里的私钥）'
+                  : probe.trusted_by_us
+                    ? '对方未签发这版清单，但签名者已在你的网络里'
+                    : '未通过'}
+              </span>
+            </div>
+            <div className="fed-detail-line">
+              <span>清单</span>
+              <span className="fed-mono">
+                rev {probe.manifest_rev} · 由 {probe.issued_by} 签发 · 共 {probe.node_count} 个节点
+              </span>
             </div>
             <div className="fed-fp-box">
               <span className="fed-fp-label">公钥指纹</span>
@@ -479,9 +491,10 @@ function AddNodePanel({
                 对方在信任域 <b>{probe.realm}</b>，本机在别的域。跨域组网尚未开放。
               </div>
             )}
-            {!probe.self_signed && (
+            {!probe.verified && (
               <div className="banner" data-kind="error">
-                对方清单的自签名验不过：它可能刚换过密钥，或者你连到的不是它的服务。先查清楚再加。
+                对方清单的签名没有任何可信来源（签名者：{probe.signed_by.join('、') || '无'}）：
+                可能不是「危险」的节点，或它刚换过密钥。先查清楚再加。
               </div>
             )}
             {already && (
@@ -495,7 +508,7 @@ function AddNodePanel({
                 type="checkbox"
                 checked={checked}
                 onChange={(e) => setChecked(e.target.checked)}
-                disabled={probe.is_self || !probe.same_realm || !probe.self_signed}
+                disabled={probe.is_self || !probe.same_realm || !probe.verified}
               />
               <span>我已核对指纹，确认这就是要加入的那台机器</span>
             </label>
@@ -503,7 +516,7 @@ function AddNodePanel({
             <button
               type="button"
               className="ui-btn ui-btn--primary ui-btn--block"
-              disabled={!checked || !!busy || probe.is_self || !probe.same_realm || !probe.self_signed}
+              disabled={!checked || !!busy || probe.is_self || !probe.same_realm || !probe.verified}
               onClick={() => void doAdd()}
             >
               {busy === 'add' ? '加入中…' : already ? '更新这个节点' : '加入网络'}

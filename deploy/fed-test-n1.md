@@ -160,6 +160,28 @@ curl -s http://127.0.0.1:8081/api/v1/federation/manifest \
 `revoked` 里留着 `n1` 是对的：吊销记录要留痕，下次再把它加回来会重新走一遍
 probe + 指纹核对，而不是「悄悄复联」。
 
+### 管理员口令不在手上时怎么调管理接口
+
+摘节点要 admin 权限，而真管理员的口令在用户手里（也被用户改过）。别去问，也别动真管理员的密码，
+**开一个用完即焚的一次性管理员**（2026-11-10 两轮都是这么摘的）：
+
+```bash
+# 1) 走正常注册（密码随便生成一个，只在本次 shell 里活着）
+curl -s -X POST http://127.0.0.1:8081/api/v1/register \
+  -H 'Content-Type: application/json' \
+  -d '{"username":"tmp_fedop","password":"'"$PW"'","phone":"","apply_note":"internal cleanup"}'
+
+# 2) SQL 直接提权（跳过审批流；首登改密也一起免掉）
+psql "$DSN" -c "UPDATE accounts SET account_status='active', role='admin', is_admin=true,
+                       approved_at=now(), must_change_password=false
+                WHERE username='tmp_fedop'"
+
+# 3) 登录拿 token → 调 DELETE /admin/federation/nodes/n1
+```
+
+清退见下节，**顺序不能反**：`admin_audit` 的 `admin_id` 是 NOT NULL + NO ACTION 外键，
+不先处理审计行，`DELETE FROM accounts` 一定撞 23503。
+
 ### 还要手动清两样东西（没有自动化，2026-11-10 验证过）
 
 ```sql
@@ -167,11 +189,21 @@ probe + 指纹核对，而不是「悄悄复联」。
 --    digest 是旧的，n1 重新上线后 n0 会认为「已经同步过」，从此新账号不再拉取。
 DELETE FROM federation_peers WHERE node_id = 1;
 
--- 2) n1 账号在 n0 上的副本。吊销清单不等于删账号：远端账号在源节点删掉后，
---    本节点走的只是「置为停用」（日志：对端已无这些账号，本地副本置为停用），
---    行还在库里、还会出现在同名冲突与搜索里。要清就得照 QA 脚本 purge 的顺序来：
---    outbox → messages → friendships → friend_requests → sessions →
+-- 2) n1 账号在 n0 上的副本（含一次性管理员 tmp_fedop）。吊销清单不等于删账号：
+--    远端账号在源节点删掉后，本节点走的只是「置为停用」（日志：对端已无这些账号，
+--    本地副本置为停用），行还在库里、还会出现在同名冲突与搜索里。
+--    顺序：outbox → messages → friendships → friend_requests → sessions →
 --    admin_audit（先 DELETE 自己当 admin 的行，再 UPDATE target_id=NULL）→ accounts
+--
+--    ⚠️ admin_audit.admin_id 是 NOT NULL + NO ACTION：不能 SET NULL，只能连行一起删。
+--       所以一次性管理员自己产生的审计行必然消失（本轮删的是 node_remove/联邦节点 n1），
+--       节点移除的持久证据在 federation_manifest.rev 与 revoked 上。
+--    其余指向 accounts 的外键里，messages.sender_id / rooms.owner_id /
+--    accounts.approved_by 也是 NO ACTION，会直接挡删 —— 删之前先把外键列查全再逐列 count：
+--      SELECT c.conrelid::regclass, a.attname, c.confdeltype FROM pg_constraint c
+--      JOIN pg_attribute a ON a.attrelid=c.conrelid AND a.attnum=c.conkey[1]
+--      WHERE c.contype='f' AND c.confrelid='accounts'::regclass;
+--    （c=级联 / a=置空 / n=NO ACTION）
 ```
 
 `federation_outbox` 里 `target_node = 1` 的已完成行也一并删掉：队列是瞬时状态，

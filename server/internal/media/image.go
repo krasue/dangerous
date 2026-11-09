@@ -9,6 +9,13 @@ import (
 	_ "image/jpeg" // 注册 JPEG 解码器 / 编码器
 	_ "image/png"  // 注册 PNG 解码器
 
+	// 下面三个格式必须显式空白导入：image.DecodeConfig / image.Decode 只认
+	// 「被 init() 注册过」的格式。bmp / tiff 此前是 imaging 间接注册的，换掉
+	// imaging 就会静默失效；webp 则完全没有别处注册，不导入就永远认不出。
+	_ "golang.org/x/image/bmp"
+	_ "golang.org/x/image/tiff"
+	_ "golang.org/x/image/webp"
+
 	"github.com/disintegration/imaging"
 )
 
@@ -17,8 +24,16 @@ var (
 	ErrInvalidImage = errors.New("invalid image")
 	// ErrImageTooLarge 表示原图体积或边长超限。
 	ErrImageTooLarge = errors.New("image too large")
-	// ErrImageFormat 表示格式不在 JPEG/PNG/GIF 白名单内。
+	// ErrImageFormat 表示格式能探测出来、但在白名单之外。
 	ErrImageFormat = errors.New("unsupported image format")
+	// ErrUnsupportedFormat 表示连格式都探测不出来（HEIC / HEIF / AVIF / 损坏的文件）。
+	//
+	// 与 ErrImageFormat 分开是为了让 handler 给出两个不同错误码：
+	//   ErrInvalidImage（解码阶段坏了）      → invalid_image
+	//   ErrUnsupportedFormat / ErrImageFormat → unsupported_image_format
+	// 用户看到「格式不支持，请换 JPG/PNG/GIF/WebP」比「图片格式不支持或已损坏」
+	// 更知道自己下一步该做什么。
+	ErrUnsupportedFormat = errors.New("unrecognized image format")
 )
 
 const (
@@ -49,22 +64,63 @@ type ImageProc struct{}
 // NewImageProc 构造处理器。
 func NewImageProc() *ImageProc { return &ImageProc{} }
 
-// DecodedImage 是解码与标准化后的结果。Bytes 为统一 JPEG（明文），
-// 调用方据此算 SHA256、用 MessageCipher 加密成密文后写对象存储。
+// DecodedImage 是解码与标准化后的结果。
+//
+// Bytes 是「准备入库 / 入密文」的字节，可能是三种东西：
+//   - 统一重编码后的 JPEG（最常见）；
+//   - 原样透传的 JPEG（前端已压到目标规格）；
+//   - 原样透传的 GIF / PNG（GIF 保动画、PNG 保透明）。
+//
+// 调用方必须用 Mime 决定 Content-Type —— 早期版本把 Content-Type 硬编码成
+// image/jpeg，GIF 透传后会以错误的 MIME 下发。Original 永远是输入原字节，
+// 只用于 SHA256 幂等重传，不下发。
 type DecodedImage struct {
 	Bytes    []byte
 	Width    int
 	Height   int
+	Mime     string // image/jpeg / image/png / image/gif / image/webp / image/bmp / image/tiff
 	Original []byte // 原图字节（仅用于 SHA256 幂等重传，不下发）
 }
 
-// allowedFormats 是允许的输入格式（WebP 由前端 canvas 转 JPEG 后再传，服务端无需解码）。
+// allowedFormats 是允许的输入格式。
+//
+// 客户端（web/src/upload.ts）已经把所有入口归一化成 JPEG / PNG / GIF 三选一，
+// 这里仍然广收 webp / bmp / tiff：非浏览器客户端、脚本直连 API、以及
+// 老版本前端都可能直接抛原图上来，被 400 拒掉纯属自找麻烦 —— 解码器本来就有。
 var allowedFormats = map[string]bool{
 	"jpeg": true, "png": true, "gif": true,
+	"webp": true, "bmp": true, "tiff": true,
+}
+
+// formatMime 把 image.DecodeConfig 认出的格式名映射成 MIME。
+// 未知格式回落到 image/jpeg（调用方只在白名单内调用它）。
+func formatMime(format string) string {
+	switch format {
+	case "jpeg":
+		return "image/jpeg"
+	case "png":
+		return "image/png"
+	case "gif":
+		return "image/gif"
+	case "webp":
+		return "image/webp"
+	case "bmp":
+		return "image/bmp"
+	case "tiff":
+		return "image/tiff"
+	default:
+		return "image/jpeg"
+	}
 }
 
 // DecodeAutoOrient 校验格式 / 体积 / 边长，解码并按 EXIF Orientation 自动旋正。
 // 竖拍不会横躺；输入超过 maxBytes 或长边超过 maxSide 返回 ErrImageTooLarge。
+//
+// 分支顺序（不能乱）：
+//  1. GIF —— 永远原样透传。解码再编码只剩第一帧，用户存的动图会变静图；
+//  2. PNG 达标 —— 原样透传，保住 alpha 通道（转 JPEG 会把透明区刷成白底）；
+//  3. JPEG 达标且不带旋转 —— 原样透传（避免重编码把体积顶大）；
+//  4. 其余 —— 解码 + 等比缩到 maxSide + 统一 JPEG。
 func (p *ImageProc) DecodeAutoOrient(data []byte, maxBytes, maxSide int) (*DecodedImage, error) {
 	if p == nil || len(data) == 0 {
 		return nil, ErrInvalidImage
@@ -82,7 +138,8 @@ func (p *ImageProc) DecodeAutoOrient(data []byte, maxBytes, maxSide int) (*Decod
 	// 先只读元信息，避免为超大 / 非法输入分配完整像素缓冲。
 	cfg, format, err := image.DecodeConfig(bytes.NewReader(data))
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrInvalidImage, err)
+		// 探测不出格式：HEIC/HEIF/AVIF、被截断的文件、纯文本改名成 .jpg 都走这里。
+		return nil, fmt.Errorf("%w: %v", ErrUnsupportedFormat, err)
 	}
 	if !allowedFormats[format] {
 		return nil, fmt.Errorf("%w: %s", ErrImageFormat, format)
@@ -94,13 +151,30 @@ func (p *ImageProc) DecodeAutoOrient(data []byte, maxBytes, maxSide int) (*Decod
 		return nil, ErrImageTooLarge
 	}
 
+	// GIF 动图：始终原样透传，不解码不缩放。任何重编码都会把多帧压成单帧。
+	if format == "gif" {
+		return &DecodedImage{
+			Bytes: data, Width: cfg.Width, Height: cfg.Height,
+			Mime: formatMime(format), Original: data,
+		}, nil
+	}
+
+	// PNG 达标：原样透传，保住透明通道。
+	if format == "png" && cfg.Width <= maxSide && cfg.Height <= maxSide {
+		return &DecodedImage{
+			Bytes: data, Width: cfg.Width, Height: cfg.Height,
+			Mime: formatMime(format), Original: data,
+		}, nil
+	}
+
 	// 已经是「能直接用的 JPEG」就原样放行：格式是 JPEG、长边没超、且不带
 	// EXIF 旋转。前端会先压到 1600/≤900KB 再传，这里再解码重编码一次会把
 	// 体积反而顶大（实测 900KB → 1.19MB），存储和每次下发都亏。
 	if format == "jpeg" && cfg.Width <= maxSide && cfg.Height <= maxSide {
 		if orientation, ok := jpegOrientation(data); ok && orientation == 1 {
 			return &DecodedImage{
-				Bytes: data, Width: cfg.Width, Height: cfg.Height, Original: data,
+				Bytes: data, Width: cfg.Width, Height: cfg.Height,
+				Mime: formatMime(format), Original: data,
 			}, nil
 		}
 	}
@@ -125,7 +199,10 @@ func (p *ImageProc) DecodeAutoOrient(data []byte, maxBytes, maxSide int) (*Decod
 	if err != nil {
 		return nil, err
 	}
-	return &DecodedImage{Bytes: jpegBytes, Width: w, Height: h, Original: data}, nil
+	return &DecodedImage{
+		Bytes: jpegBytes, Width: w, Height: h,
+		Mime: "image/jpeg", Original: data,
+	}, nil
 }
 
 // Resize 等比缩放至不超过 size×size（头像 128 / 64 档实时生成）。

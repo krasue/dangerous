@@ -38,7 +38,11 @@ export interface SubPageStackItem {
 }
 
 export interface SubPageProps {
-  title: string;
+  /**
+   * 导航栏标题。从 string 放宽到 ReactNode：群聊页要把群名做成「点一下进群详情」
+   * 的可点元素，而标题栏的位置只能由 SubPage 提供。传字符串的调用方不受影响。
+   */
+  title: ReactNode;
   onBack: () => void;
   right?: ReactNode;
   children: ReactNode;

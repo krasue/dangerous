@@ -77,6 +77,9 @@ function ConversationCell({
 }) {
   const [sheetOpen, setSheetOpen] = useState(false);
   const lp = useLongPress(() => setSheetOpen(true));
+  // v0.20.0：这批未读里有 @ 我的消息。mention_unread 是 unread 的子集，
+  // ?? 0 是为了兼容「后端还没升级 / 老缓存」的会话对象（字段缺省也不炸）。
+  const mentioned = (c.mention_unread ?? 0) > 0;
 
   return (
     <>
@@ -104,10 +107,17 @@ function ConversationCell({
             </span>
           </div>
           <div className="row2">
-            <span className="preview">{previewOf(c)}</span>
+            <span className="preview">
+              {/* v0.20.0：有人在群里 @ 我 —— 预览前给一个显式标记，
+                  免打扰的人也不会漏掉「被点名」。 */}
+              {mentioned && <span className="badge-mention">[有人@我]</span>}
+              {previewOf(c)}
+            </span>
             {c.unread > 0 &&
-              (c.muted ? (
+              (c.muted && !mentioned ? (
                 // 免打扰只留一个小圆点：不显示数字，也不计入底部 Tab 的总数。
+                // 例外（v0.20.0）：这批未读里有 @ 我 → 数字照常显示，
+                // 免打扰的意图是「这群太吵」，不是「别叫我的名字」。
                 <span className="badge badge--dot" aria-label="有新消息" />
               ) : (
                 <span className="badge">{c.unread > 99 ? '99+' : String(c.unread)}</span>

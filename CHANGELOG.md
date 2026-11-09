@@ -2,6 +2,106 @@
 
 > 格式：每个发布版本一节，倒序。版本号真源在 `VERSION`；打 tag 前必须先更新本文件。
 
+## v0.20.0 — 2026-11-09
+
+**性质：三个新功能（图片全格式支持、群聊 @ 提及、消息引用）+ 两处用户可见缺陷修复 + 一处部署配置修正。** 新增迁移 `0019_mentions_and_quote.sql`（只加表 / 加列 / 加索引，无 UPDATE 回填）；新增依赖 `golang.org/x/image v0.23.0`（为 WebP 解码，从 2019 年版本升级，其它模块未动）。API 增量：`GET /rooms/{id}/members`、`POST /messages` 的 `quoted_message_id`、`MessageView.mentions` / `quoted`、`ConversationView.mention_unread`、新错误码 `unsupported_image_format`。
+
+### 起点：用户报「朋友圈不能发照片」「群头像不能添加照片」
+
+彻底排查后发现**这不是同一个 bug，是三条不同的根因**，且都不在「功能没写」这一层：
+
+| 位置 | 真实根因 |
+|---|---|
+| 群头像 | 前端写死 `disabled={!isOwner}`，非群主点了**毫无反应**、无任何提示；而后端规则是「站点管理员或群主」，前后端矛盾。它还是全站**唯一不经过 `compressImage`** 的上传入口，原文件直传，服务端只认 jpeg/png/gif → WebP / BMP / TIFF / HEIC 一律 400。入口本身也藏得深，聊天窗口点群名没反应。 |
+| 朋友圈 | 链路完整（前端有九宫格、`POST /moments/images` 可用、`CreateMoment` 同事务写 `moment_images`），但 `publish()` 只把 `state==='done'` 的图算进 `blob_ids`，**上传失败的图被静默丢弃**：写了字 → 发成纯文字动态；只选图没写字 → 提示「写点什么或选一张图片吧」，而用户明明选了图。`uploadOne` 又 `catch {}` 吞掉服务端错误码。更隐蔽的是发表页 `.mm-composer` 是 `z-index:40` 整屏浮层，**把页面上那条错误提示条整个盖住** —— 即使弹了提示用户也看不到。 |
+| 全局 | 服务端白名单只有 jpeg/png/gif。而 vendor 里的 `golang.org/x/image/bmp`、`tiff` 解码器**本来就在**（被 `imaging` 间接注册了 `image.RegisterFormat`），只是被白名单挡在门外。GIF 动图则被前端 canvas 压成静态 JPEG、服务端也只取第一帧，表情包发出去不动了。 |
+
+顺带排除了一个怀疑：Service Worker 没有 `fetch` handler、没有缓存层，不存在「缓存住旧版页面导致界面里没有选图入口」。但 nginx 对 `index.html` **完全没设 `Cache-Control`**，浏览器会按启发式规则缓存 HTML，长期使用的用户可能短暂拿到指向上一个版本 JS 的旧页面 —— 这条一并修（见修复 3）。
+
+### 功能 1：图片全格式支持（客户端归一 + 服务端广收）
+
+**客户端**（`web/src/upload.ts`）：把「压缩」升级为「归一化」，按格式分路，顺序不可调换：
+
+1. **GIF 动图 → 原样透传**，不压缩不重编码（重编码必然丢动画）。单独一档上限 `GIF_MAX_BYTES = 5MB` —— 不沿用聊天的 900KB：表情包动图普遍 2–5MB，卡 900KB 等于「GIF 支持」名存实亡。
+2. **PNG → 体积与长边都达标时原样透传**，保透明（此前透明区会被白底填充）。
+3. **JPEG 达标 → 原样放行**（原有快路径）。
+4. **其余（WebP/BMP/AVIF/HEIC 等浏览器能解的）→ canvas 转 JPEG**，白底填充不变。
+
+同时把「上传用的 File」统一由新的 `fileForUpload()` 推导扩展名与 MIME，**不再一律命名成 `.jpg` + `image/jpeg`** —— GIF/PNG 透传时文件名与 type 会跟着正确（`.gif` / `.png`）。错误改成带 code 的 `CompressError`（`decode_failed` / `gif_too_large` / `canvas_failed` / `encode_failed`），`message` 仍是可直接上屏的中文，老调用方只读 `err.message` 照旧工作。
+
+**服务端**（`server/internal/media/image.go`）：白名单扩为 **jpeg / png / gif / webp / bmp / tiff**。`DecodedImage` 新增 `Mime`，并增加**透传分支**：GIF 始终原样透传（不解码不缩放）、PNG 在长边达标时原样透传、JPEG 快路径保留；其余走 `imaging` 解码 + `Fit` + 转 JPEG。
+
+WebP 解码靠把 `golang.org/x/image` 从 `v0.0.0-20191009…` 升到 **v0.23.0**（`go.mod` 仅此一行变化，`go.sum` 只增该模块三行）。`bmp` / `tiff` / `webp` 改为**显式空白导入**并注释理由：此前 bmp/tiff 靠 `imaging` 间接注册，换掉 imaging 就会静默失效。
+
+**下载不再谎报类型**：`handleGetImage` / `handleAdminGetImage` 改用 blob 的 `Mime`（`imageMimeOf` 只放行 6 种 `image/*`，空值或异常回落 `image/jpeg`，历史行全是 JPEG 故不受影响）。**头像 / 封面 / 群头像仍固定 `image/jpeg`** —— 它们必然经 `ResizeBytes` / `FitWidthBytes` 重编码。
+
+**错误分流**：新增 `ErrUnsupportedFormat`（格式探测失败，如 HEIC）与既有 `ErrImageFormat`（探测出来但不在白名单）合并为 **400 `unsupported_image_format`**，文案「图片格式不支持，请换成 JPG／PNG／GIF／WebP 格式」；不再与「文件损坏」混用同一句 `invalid_image`。
+
+### 功能 2：群聊 @ 提及
+
+**v0.19 只有机器人触发用的一套正则**，它与人类成员的 @ 在数据模型上完全不重叠：`messages` 表没有任何 mention 字段，@ 普通人等于纯文本（不落库、不提醒）。本版补齐：
+
+- **迁移 0019** 新建 `message_mentions(message_id, account_id)`，`message_id` 外键指向 `messages(message_id) ON DELETE CASCADE`、`account_id` 指向 `accounts` CASCADE，另建 `message_mentions_account_idx`（联合主键前缀是 message_id，按人反查必须独立索引，否则会话列表子查询退化成全表扫描）。撤回是改密文不删行，不受级联影响；硬删账号时提及行随之清理，不留「消息没了 @ 记录还在」的幽灵角标。
+- **解析抽成单一真源** `server/internal/mention`（`Parse` / `Strip` / `IsTerminator`），由终止符常量自动生成正则，杜绝「常量改了正则没改」。机器人包改为复用，删除本地重复实现。终止符补齐 **`、` `「」` `《》` `…` `~` `～` `·`**，并显式把 **U+3000 全角空格** 纳入（Go 的 `\s` 不含它 —— 此前 `@客服　你好` 会把「客服　你好」整段当用户名）。
+- **落库与推送**：仅 `conversation_type=room` 且 `kind=text` 时解析，用**敏感词替换后**的明文（与机器人旁路一致），按群成员校验后映射 `account_id`，与消息**同事务**写入。非成员 / 已退群 / 已注销的用户名**静默忽略**，不让一条消息因为 @ 了不在群里的人而失败。单条上限 32 人（正文可塞几百个 @，每个都要换一次未读计数与一次穿透推送，是能被滥用的放大器）。
+- **`mentions` 进 DTO**：REST 响应、WS `message` 帧、上线补推全部走同一个 `view.MessageView`，加字段即三条通道同时生效，**不需要新 WS 帧类型**。
+- **被 @ 的未读**：`ListConversations` 增加 `mention_unread`（该会话中 `id > last_read` 且存在指向我的提及）。前端会话列表预览前加 `[有人@我]`，且**免打扰会话在被 @ 时仍显示数字角标**（不再是单纯圆点）。
+- **免打扰穿透推送**：`push.Job` 增加 `MentionedAccountIDs` 与 `MentionBody`，派发器把过滤条件从 `if !muted[id]` 改为 `if !muted[id] || mentioned[id]`，被 @ 的人用「昵称 在群里@了你：正文」那一版 payload。这是 @ 功能的意义所在 —— 被点名却因为免打扰收不到，等于没做。
+- **前端**：输入框检测光标前最近的 `@`（其后到光标不含空白），200ms 防抖调 `GET /rooms/{id}/members?q=&limit=20` 弹候选；选中后替换为 **`@username` + 一个半角空格**（这个空格是硬要求：服务端从 `@` 读到空白/终止符为止，不补空格时 `@客服你好` 会整段被当成用户名，@ 不到任何人）。气泡内按 `mentions` 高亮，**用 React 文本节点切分，不用 `dangerouslySetInnerHTML`、不用 `replaceAll`**。
+
+### 功能 3：消息引用
+
+- **迁移 0019** 给 `messages` 加 `quoted_message_id`（无外键：引用是展示用弱引用，不能让一条历史引用挡住硬删流程）+ 部分索引（NULL 不进索引，几乎零成本）。
+- **只存 ID、不存原文快照**。原消息被撤回时 `0013` 会把 `content_cipher` 覆写成空串密文，读引用时二次解密得到空文本 → 引用块自动降级成「原消息已撤回」。这与「撤回即彻底不留原文」的隐私承诺一致，也是本设计的核心取舍。
+- **校验顺序刻意如此**：会话一致性 → 已撤回 → 非 system。跨会话检查**优先于**撤回检查，避免用「报错与否」探知别的会话里某条消息是否存在。
+- **渲染**：`buildMessageViews` 批量补一轮（一次 `ANY($1)` 取回被引用消息、一次 `ListPublicAccountsByIDs` 合并发送者、一次 `ListMessageMentions`），**不做 N+1**。摘要按 **rune** 截断 50 字符（按 byte 切会把中文切半）。解密失败 / 查不到一律降级为「已撤回」，**不 500**。
+- **前端**：长按菜单新增「引用」（引用 → 复制 → 撤回 → 删除；图片消息没有「复制」但有「引用」；已撤回消息在函数开头就 return，天然没有），输入区上方显示引用条（40 字符摘要，按码点截断），发送时带 `quoted_message_id`，失败**保留**引用条以便重试。
+
+### 修复 1：群头像的「死按钮」与权限矛盾
+
+- 权限前后端统一为 `canEditRoomProfile`：**群主 / 群管理员 / 站点管理员**三者任一（此前前端只认群主、后端认站点管理员或群主，群管理员能改群名却不能改头像）。
+- **取消 `disabled`**：不能编辑时点击给出明确提示「只有群主或群管理员可以修改群头像」，不再是一个点了毫无反馈的死按钮。
+- 群头像补上 `compressImage(file, AVATAR_IMAGE_OPTIONS)`，与个人头像一致；全站已无「不压缩直传」的图片入口。
+- **入口可达**：聊天窗口的群名变成可点元素，直达群详情（此前只能「发现 → 聊天群 → 点群」）。
+
+### 修复 2：朋友圈上传失败不再静默
+
+- `uploadOne` 把错误 `message` 与 `code` 存进该图条目，失败缩略图上直接标出原因（九宫格仅约 110px，长句会被裁掉，故用短标签「格式不支持 / 图片太大 / 网络错误 / 被禁言」，完整信息挂 `title`）。
+- `publish()` 遇到 `state==='failed'` 时**阻止发布**并提示「有 N 张图片上传失败，请点缩略图重试，或点右上角 × 移除后再发表」，不再把失败的图悄悄丢掉。
+- 发表页浮层内**补一条同样的错误条** —— 原来页面上的提示条被 `z-index:40` 的 composer 盖住，等于没有提示。
+
+### 修复 3：入口 HTML 与 Service Worker 不再被启发式缓存
+
+`deploy/config/nginx.pi-dev.conf` 与 `nginx.conf.example` 新增：`/assets/` 长期 `immutable`（带 hash，内容变则文件名变）、`= /index.html` 与 `= /sw.js` 强制 `no-cache, must-revalidate`。此前两者完全没有 `Cache-Control`，只有 etag/last-modified，浏览器按启发式规则缓存 HTML，用户可能拿到指向上一个版本 JS 的旧页面。
+
+> ⚠️ 该配置需 root 权限 reload nginx 才在 Pi 生效（当前部署机无免密 sudo，由维护者手工执行）。仅更新仓库模板不会改变线上行为。
+
+### 已知边界
+
+- **HEIC 无法在服务端转码**：Go 无成熟的纯 HEIC 解码器。现状是「客户端尽力解码（iOS Safari 本身可解 HEIC），服务端识别出 HEIC 时返回专门的 `unsupported_image_format`」。要在任意浏览器都转 HEIC 需引入 1MB+ 的 WASM 解码器，本版未做。
+- **手打 `@客服你好`（无空格无标点）解析不到人**：服务端按「`@` 到空白/终止符」取用户名，前端选择器会自动补空格，手打需自行加空格或标点。
+- **用户名本身含终止符的历史账号无法被 @ 到**（注册流程不限制标点，收紧会破坏既有账号）。
+- **历史消息不回溯生成 mentions**（无 UPDATE 回填）。
+- **`-` 刻意不作为终止符**：`my-bot` 是合法用户名，加了 `-` 会让「能创建的用户名一定能被 @ 到」这条不变量被打破。
+- **服务端 GIF 上限仍是单文件 10MiB**（前端放行 5MB），5–10MB 只有非前端客户端能走到；受 TTL 限制，未单设 GIF 专用常量。
+- **图片消息暂不支持「带引用发送图片」**：引用一条图片消息、再回一段文字是支持的；反过来（带引用发图）未做。
+- **被 @ 的免打扰穿透目前只作用于 Web Push**；应用内角标已区分（`mention_unread`），不再只是一个圆点。
+- 传播层：`message_mentions` 单条上限 32 人。
+
+### 影响面
+
+- 后端：`bot/service.go`、`httpapi/{app,media,moments,messages,rooms,views}.go`、`media/image.go`、`push/dispatcher.go`、`store/messages.go`、`view/types.go`；新增 `mention/`、`store/mentions.go`、`store/room_member_search.go`、`httpapi/room_members.go`、迁移 `0019`。
+- 前端：`upload.ts`、`realtime.tsx`、`types.ts`、`styles.css`、`pages/sub/{ChatWindowPage,MomentsPage,RoomDetailPage}.tsx`、`pages/tabs/ChatsTab.tsx`、`pages/SubPage.tsx`。
+- 测试：新增 `media/image_format_test.go`、`httpapi/{media_mime,mentions_quote}_test.go`、`mention/mention_test.go`；QA 脚本新增一节。
+
+### 验收
+
+`go build/vet` 无输出；`go test -mod=vendor ./... -count=1` 13 个包全 ok；`tsc --noEmit` 无错；`npm run build` 通过。端到端由 QA 在已部署实例上跑（含图片格式矩阵、GIF 字节一致、引用降级、@ 未读与免打扰穿透）。
+
+### 部署提示
+
+需重建 `web/dist`（前端有实质改动）；后端需在 Pi 上 aarch64 重编；**迁移 `0019` 会在首次启动时自动应用**（幂等）；`DANGEROUS_VERSION` 必须同步为 `v0.20.0`。若同时应用 nginx 缓存头，需 root reload。
+
 ## v0.19.2 — 2026-11-09
 
 **性质：纯缺陷修复，无新功能、无数据库迁移、无新增依赖。** 不动 `0001`–`0018` 任何迁移，不改 `messages_check`。API 契约仅两处**状态码纠正**（槽位写接口在「机器人不存在」时由 400/500 改为 404），错误码字符串、请求 / 响应结构均未变。本次不部署 Pi（由主理人执行）。

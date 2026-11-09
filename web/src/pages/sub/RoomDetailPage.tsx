@@ -6,6 +6,7 @@
 //   2. 群管理员 —— 长按成员弹菜单设置 / 取消，此前 role='admin' 没有任何赋值入口。
 import { useEffect, useRef, useState } from 'react';
 import { api, uploadXHR, toApiError } from '../../api';
+import { AVATAR_IMAGE_OPTIONS, compressImage, fileForUpload } from '../../upload';
 import { useAuth } from '../../auth';
 import { useRealtime } from '../../realtime';
 import { useSubNav } from '../SubPage';
@@ -236,13 +237,22 @@ export default function RoomDetailPage() {
     }
   }
 
+  /**
+   * 群头像上传：与个人头像同一条「本地归一化 → 上传」管线（长边 256 / ≤120KB）。
+   *
+   * 这里此前是全站唯一「原图直传」的入口：手机拍的 8MB 照片要等整张传完，
+   * 服务端再缩到 256 —— 白烧用户流量；超过 10MB 干脆直接 413。现在先本地
+   * 归一化再传，GIF / PNG 透传时文件扩展名与 MIME 跟着实际格式走，不硬写 .jpg。
+   */
   async function uploadRoomAvatar(file: File | undefined) {
     if (!file) return;
     setBusy(true);
     setError('');
+    setNotice('');
     try {
+      const compressed = await compressImage(file, AVATAR_IMAGE_OPTIONS);
       const form = new FormData();
-      form.append('file', file);
+      form.append('file', fileForUpload(compressed.blob, 'room-avatar'));
       const res = await uploadXHR(`/rooms/${roomId}/avatar`, form);
       if (!res.ok) throw await toApiError(res);
       await load();
@@ -418,19 +428,32 @@ export default function RoomDetailPage() {
       {error && <div className="banner sub-banner" data-kind="error">{error}</div>}
       {notice && <div className="banner sub-banner" data-kind="info">{notice}</div>}
 
-      {/* 群资料头：头像 + 群名 + 人数。头像角标做成右下角小相机，不再是一个黑底「换」方块。 */}
+      {/* 群资料头：头像 + 群名 + 人数。头像角标做成右下角小相机，不再是一个黑底「换」方块。
+          权限与群名 / 群说明 / 群公告统一为 canEditProfile（群主 / 群管理员 / 站点管理员，
+          与后端 canEditRoomProfile 一致）。无权限时按钮仍然可点 —— 用 disabled 做「不可点」
+          会让用户点下去毫无反应，正是这次要修掉的那种「死按钮」。 */}
       <div className="ui-card" style={{ marginTop: 12 }}>
         <div className="rm-hero">
           <button
             type="button"
             className="rm-hero-ava"
-            aria-label={isOwner ? '更换群头像' : '群头像'}
-            disabled={!isOwner || busy}
-            onClick={() => avatarRef.current?.click()}
+            aria-label={canEditProfile ? '更换群头像' : '群头像'}
+            onClick={() => {
+              if (!canEditProfile) {
+                setNotice('');
+                setError('只有群主或群管理员可以修改群头像');
+                return;
+              }
+              if (busy) {
+                setError('图片正在处理中，请稍候再试');
+                return;
+              }
+              avatarRef.current?.click();
+            }}
             style={{ padding: 0, border: 0 }}
           >
             <Avatar objectKey={room.avatar_object || null} name={room.name} size={64} scope="room" />
-            {isOwner && (
+            {canEditProfile && (
               <span className="rm-hero-cam" aria-hidden="true">
                 <IconCam size={14} />
               </span>
@@ -617,7 +640,7 @@ export default function RoomDetailPage() {
         )}
       </div>
 
-      <div className="ui-foot">群成员看到的是同一份群资料；头像与说明由群主维护。</div>
+      <div className="ui-foot">群成员看到的是同一份群资料；头像与说明由群主或群管理员维护。</div>
 
       {/* 邀请对话框：输入即搜 → 多选 → 点「邀请」发出。 */}
       <ConfirmDialog

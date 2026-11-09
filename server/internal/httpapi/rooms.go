@@ -575,7 +575,7 @@ func (app *App) handleSetRoomMemberRole(w http.ResponseWriter, r *http.Request, 
 	writeJSON(w, http.StatusOK, map[string]any{"account_id": targetID, "role": role})
 }
 
-// handleUploadRoomAvatar 设置 / 替换群头像（群主或站点管理员）。
+// handleUploadRoomAvatar 设置 / 替换群头像（群主、群管理员或站点管理员）。
 // 与个人头像同一条路径：明文 JPEG 存对象存储，不进 MessageCipher。
 func (app *App) handleUploadRoomAvatar(w http.ResponseWriter, r *http.Request, a store.Account) {
 	roomID := int64(parseQueryInt(r.PathValue("id"), 0))
@@ -588,8 +588,10 @@ func (app *App) handleUploadRoomAvatar(w http.ResponseWriter, r *http.Request, a
 		writeError(w, http.StatusNotFound, "room_not_found", "聊天群不存在")
 		return
 	}
-	if !a.IsAdmin() && (room.OwnerID == nil || *room.OwnerID != a.ID) {
-		writeError(w, http.StatusForbidden, "forbidden", "只有群主可以修改群头像")
+	// 权限与群资料 / 群公告完全一致（站点管理员 / 群主 / 群管理员）。
+	// 头像本来就是群资料的一部分，前端能改群名却不能改头像，只会被当成「功能坏了」。
+	if !app.canEditRoomProfile(r, a, room) {
+		writeError(w, http.StatusForbidden, "forbidden", "只有群主或群管理员可以修改群头像")
 		return
 	}
 	if app.Images == nil || app.Objects == nil {

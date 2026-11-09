@@ -130,6 +130,27 @@ export interface AdminUser {
   created_at: string;
 }
 
+/** v0.20.0：一条消息 @ 到的成员。username 是 @ 的原文，点它可再次 @。 */
+export interface MentionView {
+  account_id: number;
+  username: string;
+}
+
+/**
+ * v0.20.0：引用块。服务端只存被引用消息的 id、不存原文快照，
+ * 这里的内容是读时二次解密现算的 —— 原消息撤回后 recalled 为 true、
+ * text 为空串，前端显示「原消息已撤回」而不是空白引用。
+ */
+export interface QuotedMessageView {
+  message_id: string;
+  /** 原消息发送者；null 表示对方已注销 / 已删除。 */
+  sender: PublicUser | null;
+  kind: string;
+  /** 摘要，服务端已按 rune 截到 50 字；图片消息恒为空串。 */
+  text: string;
+  recalled: boolean;
+}
+
 /** REST / WS 统一下发的消息视图（已解密、已替换后的文本）。 */
 export interface MessageView {
   message_id: string;
@@ -144,6 +165,10 @@ export interface MessageView {
   /** v0.13.0：已撤回。为 true 时 text 恒为空串、blob_id 恒为 null。 */
   recalled: boolean;
   created_at: string;
+  /** v0.20.0：@ 到的成员。没有提及时服务端不下发该字段（omitempty）。 */
+  mentions?: MentionView[];
+  /** v0.20.0：引用块。null / 缺省表示这条消息没有引用。 */
+  quoted?: QuotedMessageView | null;
 }
 
 /** 会话列表项（私聊 + 房间统一）。 */
@@ -159,6 +184,8 @@ export interface ConversationView {
   pinned: boolean;
   /** v0.13.0：我开了消息免打扰。只影响我的角标。 */
   muted: boolean;
+  /** v0.20.0：未读里有多少条 @ 了我（是 unread 的子集）。 */
+  mention_unread: number;
 }
 
 /** GET /friends 的每一项。 */
@@ -201,6 +228,21 @@ export interface RoomMemberView {
   user: PublicUser;
   role: string;
   joined_at: string;
+}
+
+/**
+ * v0.20.0：@ 选择器的候选项（GET /rooms/{id}/members?q=）。
+ * 扁平结构：username 是 @ 的原样目标，nickname 只用于展示。
+ */
+export interface RoomMemberBrief {
+  id: number;
+  username: string;
+  nickname: string;
+  avatar_object: string | null;
+  /** human / bot：前端据此给机器人加「AI」标识。 */
+  account_kind: string;
+  /** 群内角色（owner / admin / member）。 */
+  role: string;
 }
 
 /** 房间详情（含成员列表）。 */

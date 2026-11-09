@@ -38,6 +38,17 @@ type Job struct {
 	Title string
 	// Body 是预览正文（已按敏感词替换）。
 	Body string
+	// MentionBody 是给「被 @ 的人」用的正文（v0.20.0），形如
+	// 「张三 在群里@了你：正文」。空串表示本条消息没有 @ 任何人，全部收件人用 Body。
+	//
+	// 为什么由调用方渲染而不是这里拼：正文前缀需要发信人昵称，那属于 httpapi 的
+	// 视图语言；派发器只做「选哪一版 + 发出去」，不掺业务文案。
+	MentionBody string
+	// MentionedAccountIDs 是这条消息 @ 到的账号（v0.20.0）。
+	//
+	// 派发器对这批人的唯一特殊处理：**即使他们把这个会话设了免打扰也照发** ——
+	// 被点名的人期待收到通知，免打扰的意图是「这群太吵」而不是「别叫我的名字」。
+	MentionedAccountIDs []int64
 	// Recipients 是收件账号（不含发送者本人）。
 	Recipients []int64
 }
@@ -135,6 +146,7 @@ func (d *Dispatcher) handle(job Job) {
 	defer cancel()
 
 	// 免打扰必须同时压掉推送：只降角标不压通知，等于没做。
+	// 例外（v0.20.0）：被 @ 的人照发 —— 点名是强信号，不该被免打扰吃掉。
 	muted, err := d.store.MutedAccountIDs(ctx, job.ConversationKey, job.Recipients)
 	if err != nil {
 		// 查不到偏好不能当成「都免打扰」，也不能当成「都不免打扰」——
@@ -142,9 +154,13 @@ func (d *Dispatcher) handle(job Job) {
 		d.logger.Warn("读取免打扰偏好失败，按未静音处理", "err", err)
 		muted = map[int64]bool{}
 	}
+	mentioned := make(map[int64]bool, len(job.MentionedAccountIDs))
+	for _, id := range job.MentionedAccountIDs {
+		mentioned[id] = true
+	}
 	targets := make([]int64, 0, len(job.Recipients))
 	for _, id := range job.Recipients {
-		if !muted[id] {
+		if !muted[id] || mentioned[id] {
 			targets = append(targets, id)
 		}
 	}
@@ -177,6 +193,17 @@ func (d *Dispatcher) handle(job Job) {
 		Tag:   job.ConversationKey,
 		Conv:  &job.Conv,
 	})
+	// 被 @ 的人用另一版正文（前缀「@ 了你」）。只有真的有人被 @ 且文案非空时才
+	// 多序列化一次 —— 绝大多数字段（Body 为空 / 无 @）走零成本快路径。
+	mentionedPayload := payload
+	if job.MentionBody != "" && len(mentioned) > 0 {
+		mentionedPayload = MarshalNotification(Notification{
+			Title: job.Title,
+			Body:  job.MentionBody,
+			Tag:   job.ConversationKey,
+			Conv:  &job.Conv,
+		})
+	}
 
 	sem := make(chan struct{}, parallel)
 	var wg sync.WaitGroup
@@ -184,13 +211,17 @@ func (d *Dispatcher) handle(job Job) {
 		if sub.DeviceKey != "" && online[onlineKey(sub.AccountID, sub.DeviceKey)] {
 			continue
 		}
+		body := payload
+		if mentioned[sub.AccountID] {
+			body = mentionedPayload
+		}
 		wg.Add(1)
 		sem <- struct{}{}
-		go func(sub store.PushSubscription) {
+		go func(sub store.PushSubscription, payload []byte) {
 			defer wg.Done()
 			defer func() { <-sem }()
 			d.deliver(ctx, sub, payload)
-		}(sub)
+		}(sub, body)
 	}
 	wg.Wait()
 }

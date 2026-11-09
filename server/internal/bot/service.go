@@ -4,16 +4,15 @@ import (
 	"context"
 	"errors"
 	"log/slog"
-	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
-	"unicode"
 
 	"github.com/qclaw/dangerous/internal/config"
 	"github.com/qclaw/dangerous/internal/crypto"
 	"github.com/qclaw/dangerous/internal/limiter"
+	"github.com/qclaw/dangerous/internal/mention"
 	"github.com/qclaw/dangerous/internal/store"
 	"github.com/qclaw/dangerous/internal/view"
 	"github.com/qclaw/dangerous/internal/ws"
@@ -322,64 +321,39 @@ func (s *Service) dispatch(ev TriggerEvent) {
 	}
 }
 
-// mentionTerminators 是 @<username> 的**唯一真源**终止字符集：
-//   - mentionPattern 用它切分提及；
-//   - ValidateUsernameCharset 用它拒绝「能创建但永远 @ 不到」的用户名（BUG-03）。
-//
-// 两处共用一份，避免各写一套导致静默失效（typo 一次 = 该机器人永久不可用）。
-const mentionTerminators = ",，。!！?？;；:：()（）[]{}" + `"'`
-
 // usernameUnsafeExtra 是「不在解析终止符里、但同样不该进用户名」的易混字符：
 // ASCII 句号（与 。 视觉混淆）、全角方括号（与 [] 混淆）、@（会造成二次提及）。
 //
-// 不变量：ValidateUsernameCharset 的拒绝集 = mentionTerminators ∪ 空白 ∪ 本集合，
+// 不变量：ValidateUsernameCharset 的拒绝集 = mention.IsTerminator ∪ 本集合，
 // 是解析终止符的**超集** —— 收紧永远安全；一旦放松就会重新长出
 // 「能创建但 @ 不到」的静默缺陷（BUG-03）。
 const usernameUnsafeExtra = ".【】@"
 
-// mentionPattern 只匹配 @<username>（P0 不认 @昵称）；精确命中交给 DB 的
-// accounts.username = ANY(...) 判定，避免任何前缀猜测。
-var mentionPattern = regexp.MustCompile(`@([^\s@` + `,，。!！?？;；:：()（）\[\]{}"']` + `+)`)
-
 // ValidateUsernameCharset 校验机器人用户名属于「mention 安全字符集」：
-// 不含任何空白（含全角空格），也不含 mentionTerminators / usernameUnsafeExtra
-// 中的任何标点。通过返回空串；否则返回直接可展示的中文错误文案。
+// 不含任何空白（含全角空格），也不含 mention 包的终止符 / usernameUnsafeExtra 中的标点。
+// 通过返回空串；否则返回直接可展示的中文错误文案。
 //
-// 为什么必须校验：@客服，小助手 会被 mentionPattern 截断成 @客服 → 解析不到
+// 为什么必须校验：@客服，小助手 会被 mention.Parse 截断成 @客服 → 解析不到
 // 机器人 → dispatch 静默 return，零调用、零日志、零报错，一个标点毁掉整条链路。
+//
+// 🔴 字符集真源是 mention 包（v0.20.0）：这里**不再**持有任何本地正则或终止符常量，
+// 否则解析改了、校验没改，就会出现「能创建但 @ 不到」的静默失效。
 func ValidateUsernameCharset(username string) string {
 	for _, r := range username {
-		if unicode.IsSpace(r) ||
-			strings.ContainsRune(mentionTerminators, r) ||
-			strings.ContainsRune(usernameUnsafeExtra, r) {
+		if mention.IsTerminator(r) || strings.ContainsRune(usernameUnsafeExtra, r) {
 			return "用户名不能包含逗号、句号、括号等标点或空格"
 		}
 	}
 	return ""
 }
 
-func parseMentions(text string) []string {
-	matches := mentionPattern.FindAllStringSubmatch(text, -1)
-	out := make([]string, 0, len(matches))
-	seen := make(map[string]bool, len(matches))
-	for _, m := range matches {
-		if len(m) < 2 {
-			continue
-		}
-		name := strings.TrimSpace(m[1])
-		if name == "" || seen[name] {
-			continue
-		}
-		seen[name] = true
-		out = append(out, name)
-	}
-	return out
-}
+// parseMentions / stripMentions 是 mention 包的薄封装。
+//
+// 保留本地名字只为兼容既有守护测试（bugfix_test.go 直接调用它们），
+// 实现**只有一份**在 mention 包里，不给规则漂移留缝。
+func parseMentions(text string) []string { return mention.Parse(text) }
 
-// stripMentions 剔除提及前缀，作为最终 user 消息（不含昵称 / 用户名 / 手机号）。
-func stripMentions(text string) string {
-	return strings.TrimSpace(mentionPattern.ReplaceAllString(text, ""))
-}
+func stripMentions(text string) string { return mention.Strip(text) }
 
 // run 是单 bot 单会话的完整链路：限流 → 上下文 → failover → 净化 → 一次性发 1 条。
 //

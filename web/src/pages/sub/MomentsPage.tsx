@@ -42,6 +42,10 @@ interface PickedImage {
   blobId: string;
   state: 'uploading' | 'done' | 'failed';
   percent: number;
+  /** 上传失败原因（成功 / 上传中为空）。失败缩略图上直接显示，别让用户猜。 */
+  error?: string;
+  /** 失败原因的错误码（payload_too_large / unsupported_image_format …）。 */
+  errorCode?: string;
 }
 
 /** 相对时间：朋友圈读起来比精确时间戳顺。 */
@@ -64,6 +68,29 @@ function timeText(iso: string): string {
 function shortName(u: PublicUser | null, fallback = '已注销用户'): string {
   if (!u) return fallback;
   return u.nickname || u.username || fallback;
+}
+
+/**
+ * 失败缩略图上的短标签。
+ *
+ * 九宫格格子只有 ~110px 宽，把「图片格式不支持，请换成 JPG／PNG／GIF／WebP 格式」
+ * 原样塞进去会被裁成半截；title 属性在手机上又点不出来。所以遮罩上给一句能直接
+ * 指导动作的短语，完整 message 放 title 供桌面端悬停看。
+ */
+function failureLabel(item: PickedImage): string {
+  switch (item.errorCode) {
+    case 'payload_too_large':
+      return '图片太大';
+    case 'unsupported_image_format':
+    case 'invalid_image':
+      return '格式不支持';
+    case 'network_error':
+      return '网络错误';
+    case 'muted':
+      return '被禁言';
+    default:
+      return '上传失败';
+  }
 }
 
 function CameraIcon() {
@@ -457,8 +484,10 @@ export default function MomentsPage() {
         const compressed = await compressImage(file, CHAT_IMAGE_OPTIONS);
         jpeg = compressed.blob;
         localUrl = URL.createObjectURL(jpeg);
-      } catch {
-        setError('有图片无法处理（可能是 HEIC 格式），请换一张');
+      } catch (err) {
+        // 用真实原因，不要一律甩「可能是 HEIC」：超体积的 GIF、损坏的文件、
+        // canvas 不可用都会走到这里，文案必须让用户知道下一步做什么。
+        setError(err instanceof Error ? err.message : '有图片无法处理，请换一张');
         continue;
       }
       const item: PickedImage = { key, localUrl, jpeg, blobId: '', state: 'uploading', percent: 0 };
@@ -468,18 +497,33 @@ export default function MomentsPage() {
     if (fileRef.current) fileRef.current.value = '';
   }
 
+  /**
+   * 上传单张。失败必须把原因留在条目上并在发表时拦下来 ——
+   * 旧实现 `catch {}` 只把 state 改成 failed，发表时又只挑 done 的 blob_id，
+   * 结果是「九张图传上去五张，发出去的是五张，用户完全不知道丢了四张」。
+   */
   async function uploadOne(item: PickedImage) {
     try {
       const res = await uploadMomentImage(item.jpeg, (p) => {
         const percent = p.total > 0 ? Math.round((p.loaded / p.total) * 100) : 0;
         setPicked((prev) => prev.map((x) => (x.key === item.key ? { ...x, percent } : x)));
       });
-      if (!res.blob_id) throw new Error('图片上传失败');
+      if (!res.blob_id) throw new Error('图片上传失败，请重试');
       setPicked((prev) =>
-        prev.map((x) => (x.key === item.key ? { ...x, blobId: res.blob_id as string, state: 'done' } : x)),
+        prev.map((x) =>
+          x.key === item.key
+            ? { ...x, blobId: res.blob_id as string, state: 'done', error: '', errorCode: '' }
+            : x,
+        ),
       );
-    } catch {
-      setPicked((prev) => prev.map((x) => (x.key === item.key ? { ...x, state: 'failed' } : x)));
+    } catch (err) {
+      const code = err instanceof Error ? (err as { code?: string }).code : undefined;
+      const message = err instanceof Error && err.message ? err.message : '图片上传失败，请重试';
+      setPicked((prev) =>
+        prev.map((x) =>
+          x.key === item.key ? { ...x, state: 'failed', error: message, errorCode: code || '' } : x,
+        ),
+      );
     }
   }
 
@@ -503,12 +547,20 @@ export default function MomentsPage() {
   async function publish() {
     const body = text.trim();
     const blobIds = picked.filter((p) => p.state === 'done' && p.blobId).map((p) => p.blobId);
-    if (!body && blobIds.length === 0) {
-      setError('写点什么或选一张图片吧');
-      return;
-    }
+    // 先拦「还有在上传的」，再拦「已经失败的」：两者的用户动作不同。
     if (picked.some((p) => p.state === 'uploading')) {
       setError('图片还在上传，稍等一下');
+      return;
+    }
+    // 失败项绝不能默默丢掉：旧实现只把 done 的算进 blob_ids，用户以为发了九张、
+    // 实际只发出成功的几张，且没有任何提示。现在必须让用户先处理（重试或移除）。
+    const failedCount = picked.filter((p) => p.state === 'failed').length;
+    if (failedCount > 0) {
+      setError(`有 ${failedCount} 张图片上传失败，请点缩略图重试，或点右上角 × 移除后再发表`);
+      return;
+    }
+    if (!body && blobIds.length === 0) {
+      setError('写点什么或选一张图片吧');
       return;
     }
     setPublishing(true);
@@ -848,6 +900,14 @@ export default function MomentsPage() {
               {publishing ? '发表中…' : '发表'}
             </button>
           </header>
+          {/* 错误条必须同时出现在发表页里：.mm-composer 是 z-index 40 的整屏浮层，
+              页面里那条 .mm-banner 会被压在它下面 —— 「有 3 张图片上传失败」这种
+              提示如果只画在浮层后面，等于没提示。 */}
+          {error && (
+            <div className="banner mm-banner" data-kind="error" style={{ flex: '0 0 auto' }}>
+              {error}
+            </div>
+          )}
           <div className="mm-composer-body">
             <textarea
               className="mm-composer-text"
@@ -858,7 +918,7 @@ export default function MomentsPage() {
             />
             <div className="mm-picked">
               {picked.map((p) => (
-                <div className="mm-picked-item" key={p.key}>
+                <div className="mm-picked-item" key={p.key} title={p.error || undefined}>
                   <img src={p.localUrl} alt="" />
                   {p.state === 'uploading' && (
                     <div className="mm-picked-mask">{p.percent > 0 ? `${p.percent}%` : '…'}</div>
@@ -867,12 +927,31 @@ export default function MomentsPage() {
                     <button
                       type="button"
                       className="mm-picked-mask mm-picked-retry"
+                      title={p.error || '上传失败，点击重试'}
+                      style={{
+                        display: 'flex',
+                        flexDirection: 'column',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        gap: 2,
+                        padding: 2,
+                        textAlign: 'center',
+                        lineHeight: 1.25,
+                      }}
                       onClick={() => {
-                        setPicked((prev) => prev.map((x) => (x.key === p.key ? { ...x, state: 'uploading' } : x)));
+                        // 重试前先清掉上一次的原因，否则遮罩会一直挂着旧错误文案。
+                        setPicked((prev) =>
+                          prev.map((x) =>
+                            x.key === p.key
+                              ? { ...x, state: 'uploading', percent: 0, error: '', errorCode: '' }
+                              : x,
+                          ),
+                        );
                         void uploadOne(p);
                       }}
                     >
-                      重试
+                      <span style={{ fontSize: 13 }}>重试</span>
+                      <span style={{ fontSize: 10, opacity: 0.9 }}>{failureLabel(p)}</span>
                     </button>
                   )}
                   <button

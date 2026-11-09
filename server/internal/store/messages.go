@@ -54,12 +54,17 @@ type MessageRow struct {
 	// RecalledAt 非空表示已被发送者撤回（v0.13.0，迁移 0013）。
 	// 此时 ContentCipher 已是空串的密文、BlobID 为 NULL，原文不可恢复。
 	RecalledAt *time.Time
-	Sender     *PublicAccount // nil 且 SenderID 有值 = 已注销用户（墓碑）
+	// QuotedMessageID 非空表示这条消息引用了另一条消息（v0.20.0，迁移 0019）。
+	// 🔴 只存对外 ID、不存原文快照：原消息撤回后二次解密得到空文本，
+	// 引用块自然降级为「原消息已撤回」，与 0013 的隐私承诺一致。
+	QuotedMessageID *string
+	Sender          *PublicAccount // nil 且 SenderID 有值 = 已注销用户（墓碑）
 }
 
 const messageColumns = `m.id, m.message_id, m.client_msg_id, m.conversation_type,
 	m.conversation_key, m.sender_id, m.peer_id, m.room_id, m.kind,
-	m.content_cipher, m.blob_id, m.key_version, m.hit_count, m.created_at, m.recalled_at`
+	m.content_cipher, m.blob_id, m.key_version, m.hit_count, m.created_at, m.recalled_at,
+	m.quoted_message_id`
 
 // scanMessageRow 按 messageColumns 顺序扫描。
 // Sender 由 handler 用 ListPublicAccountsByIDs 批量补齐（只取白名单四列），
@@ -71,7 +76,7 @@ func scanMessageRow(m *MessageRow) []any {
 		&m.ID, &m.MessageID, &m.ClientMsgID, &m.ConversationType,
 		&m.ConversationKey, &m.SenderID, &m.PeerID, &m.RoomID, &m.Kind,
 		&m.ContentCipher, &m.BlobID, &m.KeyVersion, &m.HitCount, &m.CreatedAt,
-		&m.RecalledAt,
+		&m.RecalledAt, &m.QuotedMessageID,
 	}
 }
 
@@ -89,6 +94,12 @@ type CreateMessageParams struct {
 	BlobID           *string
 	KeyVersion       int
 	HitCount         int
+	// QuotedMessageID 是被引用消息的对外 ID（v0.20.0）。nil 表示不带引用。
+	// 校验（同会话 / 未撤回 / 非 system）由 handler 在落库前完成。
+	QuotedMessageID *string
+	// MentionedAccountIDs 是这条消息 @ 到的成员（v0.20.0，已在群里校验并映射成 id）。
+	// 与消息同事务写入 message_mentions，绝不出现「消息入库但提及缺失」的半成品。
+	MentionedAccountIDs []int64
 	// RecipientAccountIDs 是所有接收账号（含发送方其它设备）。
 	RecipientAccountIDs []int64
 	// ExcludeDeviceKey 是发起 REST 的客户端设备 key；该设备由 REST 响应直接渲染，
@@ -128,19 +139,19 @@ func (s *Store) CreateMessage(ctx context.Context, p CreateMessageParams) (Creat
 		INSERT INTO messages
 			(message_id, client_msg_id, conversation_type, conversation_key,
 			 sender_id, peer_id, room_id, kind, content_cipher, blob_id,
-			 key_version, hit_count)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+			 key_version, hit_count, quoted_message_id)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
 		RETURNING id, message_id, client_msg_id, conversation_type, conversation_key,
 		          sender_id, peer_id, room_id, kind, content_cipher, blob_id,
-		          key_version, hit_count, created_at, recalled_at`,
+		          key_version, hit_count, created_at, recalled_at, quoted_message_id`,
 		p.MessageID, p.ClientMsgID, p.ConversationType, p.ConversationKey,
 		p.SenderID, p.PeerID, p.RoomID, p.Kind, p.ContentCipher, p.BlobID,
-		p.KeyVersion, p.HitCount,
+		p.KeyVersion, p.HitCount, p.QuotedMessageID,
 	).Scan(
 		&row.ID, &row.MessageID, &row.ClientMsgID, &row.ConversationType,
 		&row.ConversationKey, &row.SenderID, &row.PeerID, &row.RoomID, &row.Kind,
 		&row.ContentCipher, &row.BlobID, &row.KeyVersion, &row.HitCount, &row.CreatedAt,
-		&row.RecalledAt,
+		&row.RecalledAt, &row.QuotedMessageID,
 	)
 	if err != nil {
 		// 并发同 client_msg_id：命中 messages_client_idem_uq 唯一索引，
@@ -150,6 +161,18 @@ func (s *Store) CreateMessage(ctx context.Context, p CreateMessageParams) (Creat
 			return result, ErrDuplicateMessage
 		}
 		return result, fmt.Errorf("insert message: %w", err)
+	}
+
+	// @ 提及与消息同事务落库（v0.20.0）：消息存在 ⇒ 提及一定存在，反之亦然。
+	// 一条 INSERT ... SELECT unnest(...) 完成批量写入，空切片直接跳过（不发无谓 SQL）。
+	if ids := uniqPositiveIDs(p.MentionedAccountIDs); len(ids) > 0 {
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO message_mentions (message_id, account_id)
+			SELECT $1, unnest($2::bigint[])
+			ON CONFLICT (message_id, account_id) DO NOTHING`,
+			p.MessageID, ids); err != nil {
+			return result, fmt.Errorf("insert message mentions: %w", err)
+		}
 	}
 
 	// 收集接收方设备；去重后逐设备写送达行（排除发起 REST 的设备）。
@@ -180,6 +203,23 @@ type deviceRef struct {
 	deviceID  int64
 }
 
+// uniqPositiveIDs 去重并丢弃非正数 id（0 / 负数来自脏入参，写进表只会触发外键错误）。
+// 顺序按首次出现，便于「按 @ 顺序取前 N」之类的调用方保持语义。
+func uniqPositiveIDs(ids []int64) []int64 {
+	out := make([]int64, 0, len(ids))
+	if len(ids) == 0 {
+		return out
+	}
+	seen := make(map[int64]bool, len(ids))
+	for _, id := range ids {
+		if id > 0 && !seen[id] {
+			seen[id] = true
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
 func (s *Store) listDeviceIDsTx(ctx context.Context, tx pgx.Tx,
 	accountIDs []int64, excludeDeviceKey string) ([]deviceRef, error) {
 	out := make([]deviceRef, 0)
@@ -187,14 +227,7 @@ func (s *Store) listDeviceIDsTx(ctx context.Context, tx pgx.Tx,
 		return out, nil
 	}
 	// 去重账号，避免房间成员重复导致重复设备行。
-	seen := make(map[int64]bool, len(accountIDs))
-	uniq := make([]int64, 0, len(accountIDs))
-	for _, id := range accountIDs {
-		if id > 0 && !seen[id] {
-			seen[id] = true
-			uniq = append(uniq, id)
-		}
-	}
+	uniq := uniqPositiveIDs(accountIDs)
 	if len(uniq) == 0 {
 		return out, nil
 	}
@@ -228,13 +261,13 @@ func (s *Store) MessageByClientID(ctx context.Context, senderID int64, clientMsg
 	err := s.pool.QueryRow(ctx, `
 		SELECT id, message_id, client_msg_id, conversation_type, conversation_key,
 		       sender_id, peer_id, room_id, kind, content_cipher, blob_id,
-		       key_version, hit_count, created_at, recalled_at
+		       key_version, hit_count, created_at, recalled_at, quoted_message_id
 		  FROM messages WHERE sender_id = $1 AND client_msg_id = $2`,
 		senderID, clientMsgID,
 	).Scan(
 		&m.ID, &m.MessageID, &m.ClientMsgID, &m.ConversationType, &m.ConversationKey,
 		&m.SenderID, &m.PeerID, &m.RoomID, &m.Kind, &m.ContentCipher, &m.BlobID,
-		&m.KeyVersion, &m.HitCount, &m.CreatedAt, &m.RecalledAt,
+		&m.KeyVersion, &m.HitCount, &m.CreatedAt, &m.RecalledAt, &m.QuotedMessageID,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return m, ErrNotFound
@@ -251,12 +284,12 @@ func (s *Store) GetMessageByID(ctx context.Context, id int64) (MessageRow, error
 	err := s.pool.QueryRow(ctx, `
 		SELECT id, message_id, client_msg_id, conversation_type, conversation_key,
 		       sender_id, peer_id, room_id, kind, content_cipher, blob_id,
-		       key_version, hit_count, created_at, recalled_at
+		       key_version, hit_count, created_at, recalled_at, quoted_message_id
 		  FROM messages WHERE id = $1`, id,
 	).Scan(
 		&m.ID, &m.MessageID, &m.ClientMsgID, &m.ConversationType, &m.ConversationKey,
 		&m.SenderID, &m.PeerID, &m.RoomID, &m.Kind, &m.ContentCipher, &m.BlobID,
-		&m.KeyVersion, &m.HitCount, &m.CreatedAt, &m.RecalledAt,
+		&m.KeyVersion, &m.HitCount, &m.CreatedAt, &m.RecalledAt, &m.QuotedMessageID,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return m, ErrNotFound
@@ -277,12 +310,12 @@ func (s *Store) GetMessageByPublicID(ctx context.Context, messageID string) (Mes
 	err := s.pool.QueryRow(ctx, `
 		SELECT id, message_id, client_msg_id, conversation_type, conversation_key,
 		       sender_id, peer_id, room_id, kind, content_cipher, blob_id,
-		       key_version, hit_count, created_at, recalled_at
+		       key_version, hit_count, created_at, recalled_at, quoted_message_id
 		  FROM messages WHERE message_id = $1`, messageID,
 	).Scan(
 		&m.ID, &m.MessageID, &m.ClientMsgID, &m.ConversationType, &m.ConversationKey,
 		&m.SenderID, &m.PeerID, &m.RoomID, &m.Kind, &m.ContentCipher, &m.BlobID,
-		&m.KeyVersion, &m.HitCount, &m.CreatedAt, &m.RecalledAt,
+		&m.KeyVersion, &m.HitCount, &m.CreatedAt, &m.RecalledAt, &m.QuotedMessageID,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return m, ErrNotFound
@@ -334,7 +367,14 @@ func (s *Store) ListConversations(ctx context.Context, accountID int64) ([]Conve
 		       COUNT(*) FILTER (
 		         WHERE m.sender_id IS DISTINCT FROM $1
 		           AND m.id > COALESCE(cr.last_read_message_id, 0)
-		       ) AS unread
+		       ) AS unread,
+		       COUNT(*) FILTER (
+		         WHERE m.sender_id IS DISTINCT FROM $1
+		           AND m.id > COALESCE(cr.last_read_message_id, 0)
+		           AND EXISTS (
+		                 SELECT 1 FROM message_mentions mm
+		                  WHERE mm.message_id = m.message_id AND mm.account_id = $1)
+		       ) AS mention_unread
 		  FROM messages m
 		  LEFT JOIN conversation_reads cr
 		         ON cr.account_id = $1 AND cr.conversation_key = m.conversation_key
@@ -350,7 +390,8 @@ func (s *Store) ListConversations(ctx context.Context, accountID int64) ([]Conve
 	defer rows.Close()
 	for rows.Next() {
 		var c ConversationRow
-		if err := rows.Scan(&c.ConversationKey, &c.ConversationType, &c.LastMessageID, &c.Unread); err != nil {
+		if err := rows.Scan(&c.ConversationKey, &c.ConversationType, &c.LastMessageID,
+			&c.Unread, &c.MentionUnread); err != nil {
 			return nil, fmt.Errorf("scan conversation: %w", err)
 		}
 		out = append(out, c)
@@ -364,6 +405,9 @@ type ConversationRow struct {
 	ConversationType string
 	LastMessageID    int64
 	Unread           int
+	// MentionUnread 是「未读里有多少条 @ 了我」（v0.20.0）。
+	// 它是 Unread 的子集，只用于把会话角标染成「有人 @ 我」的强调色。
+	MentionUnread int
 }
 
 // parseConversationKey 解析会话键，返回类型与参与者。

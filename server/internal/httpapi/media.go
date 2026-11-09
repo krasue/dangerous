@@ -369,7 +369,10 @@ func (app *App) handleUploadImage(w http.ResponseWriter, r *http.Request, a stor
 		BlobID: blobID, OwnerID: &a.ID, ConversationKey: conversationKey,
 		StoragePath: rel, ByteSize: len(cipher),
 		Width: decoded.Width, Height: decoded.Height,
-		Mime: "image/jpeg", SHA256: digest,
+		// mime 必须是「实际存进密文的那份字节」的 MIME：GIF 透传时密文里是
+		// GIF，PNG 透传时是 PNG。下载端（handleGetImage）读这一列写
+		// Content-Type，硬编码 image/jpeg 会让 GIF 在 <img> 上不动。
+		Mime: decoded.Mime, SHA256: digest,
 		KeyVersion: app.MsgCipher.KeyVersion(), ExpiresAt: expiresAt,
 	}); err != nil {
 		_ = app.Store.EnqueueObjectDelete(r.Context(), rel)
@@ -416,7 +419,10 @@ func (app *App) handleGetImage(w http.ResponseWriter, r *http.Request, a store.A
 		writeError(w, http.StatusInternalServerError, "internal", "图片解密失败")
 		return
 	}
-	writeBinary(w, http.StatusOK, "image/jpeg", plain)
+	// 解密出来的就是上传时 DecodeAutoOrient 的 Bytes，MIME 必须跟着它走：
+	// GIF 透传（保动画）与 PNG 透传（保透明）都靠这一列。历史行 mime 为空，
+	// 那时的实现只会写 image/jpeg，所以回落到 image/jpeg 是安全的。
+	writeBinary(w, http.StatusOK, imageMimeOf(b), plain)
 }
 
 // handleProbeImage SHA256 幂等重传探测（P1-09）。
@@ -471,7 +477,7 @@ func (app *App) handleAdminGetImage(w http.ResponseWriter, r *http.Request, oper
 		writeError(w, http.StatusInternalServerError, "internal", "图片解密失败")
 		return
 	}
-	writeBinary(w, http.StatusOK, "image/jpeg", plain)
+	writeBinary(w, http.StatusOK, imageMimeOf(b), plain)
 }
 
 // writeImageError 把图片处理错误映射到 400 invalid_image / 413 payload_too_large。
@@ -480,7 +486,28 @@ func (app *App) writeImageError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusRequestEntityTooLarge, "payload_too_large", "图片超过限制")
 		return
 	}
+	// 格式不认识（HEIC / HEIF / AVIF / 无法探测的文件头）单独给一个错误码，
+	// 前端据此提示「换成 JPG/PNG/GIF/WebP」，比笼统的 invalid_image 有用得多。
+	if errors.Is(err, media.ErrUnsupportedFormat) || errors.Is(err, media.ErrImageFormat) {
+		writeError(w, http.StatusBadRequest, "unsupported_image_format",
+			"图片格式不支持，请换成 JPG／PNG／GIF／WebP 格式")
+		return
+	}
 	writeError(w, http.StatusBadRequest, "invalid_image", "图片格式不支持或已损坏")
+}
+
+// imageMimeOf 取 blob 落库时记录的 MIME，只接受白名单内的图片类型。
+//
+// 这一列是历史遗留的「有列没人用」：v0.9.x 起一直硬写 image/jpeg，读取端也
+// 硬编码 image/jpeg。GIF/PNG 透传上线后必须真读它，否则动图在 <img> 里不动、
+// 透明 PNG 也可能被浏览器按错格式处理。空值 / 异常值一律回落 image/jpeg。
+func imageMimeOf(b store.ImageBlobRow) string {
+	switch b.Mime {
+	case "image/jpeg", "image/png", "image/gif", "image/webp", "image/bmp", "image/tiff":
+		return b.Mime
+	default:
+		return "image/jpeg"
+	}
 }
 
 // avatarObjectPath 由单段 object_key 派生磁盘相对路径（DDL 约定）。

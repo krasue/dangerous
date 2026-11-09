@@ -10,6 +10,7 @@ import (
 
 	"github.com/qclaw/dangerous/internal/bot"
 	"github.com/qclaw/dangerous/internal/crypto"
+	"github.com/qclaw/dangerous/internal/mention"
 	"github.com/qclaw/dangerous/internal/push"
 	"github.com/qclaw/dangerous/internal/store"
 	"github.com/qclaw/dangerous/internal/view"
@@ -27,6 +28,39 @@ type sendMessageRequest struct {
 	Text             string `json:"text"`
 	BlobID           string `json:"blob_id"`
 	DeviceKey        string `json:"device_key"` // 可选：发起 REST 的设备标识
+	// QuotedMessageID 是被引用消息的对外 ID（v0.20.0）。空串 = 不带引用。
+	QuotedMessageID string `json:"quoted_message_id"`
+}
+
+// maxQuotedMessageIDLen 与 message_id 的生成长度上限一致（msg_ + 随机串）。
+// 超长直接 400，不浪费一次 DB 往返。
+const maxQuotedMessageIDLen = 128
+
+// maxMentionTargets 是单条消息最多落库 / 推送的 @ 人数上限。
+//
+// 为什么不设上限不行：正文 5000 字可以塞进几百个 @username，每个都换一次
+// 「被 @ 的未读」计数与一次免打扰穿透推送 —— 那是可被滥用的放大器。
+// 32 已经远超人真的会在一条群里点名的数量。
+const maxMentionTargets = 32
+
+// quoteReject 校验「这条消息能不能被引用」，返回 (错误码, 可展示文案)。
+// 空码表示通过。抽成纯函数是为了能在无 DB 的条件下钉住每个分支。
+//
+// 检查顺序刻意如此：
+//  1. 会话一致性最先 —— 不能通过「这条报错还是不报错」探知别的会话里有没有某个 message_id；
+//  2. 撤回次之 —— 已撤回的消息不再对外存在，引用它只会产生一个永远空白的引用块；
+//  3. 系统消息最后 —— 系统消息（进群 / 改名提示）没有可引用的语义。
+func quoteReject(original store.MessageRow, conversationKey string) (string, string) {
+	if original.ConversationKey != conversationKey {
+		return "invalid_quote", "引用的消息不在当前会话"
+	}
+	if original.RecalledAt != nil {
+		return "invalid_quote", "引用的消息已撤回"
+	}
+	if original.Kind == "system" {
+		return "invalid_quote", "系统消息不能被引用"
+	}
+	return "", ""
 }
 
 // handleSendMessage 是 B5 主链路：
@@ -181,6 +215,31 @@ func (app *App) handleSendMessage(w http.ResponseWriter, r *http.Request, a stor
 		return
 	}
 
+	// 引用校验（v0.20.0）：必须在 Seal 之前完成，落库的 quoted_message_id 只能是
+	// 「同会话 + 未撤回 + 非 system」的原消息。校验失败的消息一条都不写。
+	var quotedID *string
+	var quotedRow store.MessageRow
+	hasQuote := false
+	if req.QuotedMessageID = strings.TrimSpace(req.QuotedMessageID); req.QuotedMessageID != "" {
+		if len(req.QuotedMessageID) > maxQuotedMessageIDLen {
+			writeError(w, http.StatusBadRequest, "invalid_quote", "引用的消息标识不合法")
+			return
+		}
+		original, qerr := app.Store.GetMessageByPublicID(r.Context(), req.QuotedMessageID)
+		if qerr != nil {
+			writeError(w, http.StatusBadRequest, "invalid_quote", "引用的消息不存在")
+			return
+		}
+		if code, msg := quoteReject(original, conversationKey); code != "" {
+			writeError(w, http.StatusBadRequest, code, msg)
+			return
+		}
+		qid := original.MessageID
+		quotedID = &qid
+		quotedRow = original
+		hasQuote = true
+	}
+
 	// 敏感词替换：全内存，只把「替换后文本」交给 Seal。
 	// 原文（req.Text）在此之后不再被引用，绝不进入日志 / 错误 / 审计 / 预览持久化。
 	hitCount := 0
@@ -191,6 +250,30 @@ func (app *App) handleSendMessage(w http.ResponseWriter, r *http.Request, a stor
 			res := app.Replacer.Replace(req.Text)
 			textToSeal = res.Text
 			hitCount = res.HitCount
+		}
+	}
+
+	// @ 提及（v0.20.0）：只在群里解析（私聊 @ 没有语义），且用**替换后**明文解析，
+	// 与机器人旁路（app.Bot.Enqueue 收到的是 textToSeal）保持一致：
+	// 解析出的用户名按群成员校验后映射成 account_id，与消息同事务落库。
+	// 非成员 / 已退群 / 已注销的用户名在这里被静默忽略 —— @ 一个不在群里的人
+	// 不该让整条消息失败，也不该产生永远送不到的提及。
+	var mentionedIDs []int64
+	if req.ConversationType == "room" && req.Kind == "text" && app.Store != nil && roomID != nil {
+		if names := mention.Parse(textToSeal); len(names) > 0 {
+			if len(names) > maxMentionTargets {
+				names = names[:maxMentionTargets]
+			}
+			ids, merr := app.Store.ResolveMentionedMembers(r.Context(), *roomID, names)
+			if merr != nil {
+				writeError(w, http.StatusInternalServerError, "internal", "服务端错误")
+				return
+			}
+			for _, id := range ids {
+				if id != a.ID { // 自己 @ 自己不算「有人 @ 我」
+					mentionedIDs = append(mentionedIDs, id)
+				}
+			}
 		}
 	}
 
@@ -221,6 +304,8 @@ func (app *App) handleSendMessage(w http.ResponseWriter, r *http.Request, a stor
 		SenderID: a.ID, PeerID: peerID, RoomID: roomID,
 		Kind: req.Kind, ContentCipher: cipher, BlobID: blobID,
 		KeyVersion: app.MsgCipher.KeyVersion(), HitCount: hitCount,
+		QuotedMessageID:     quotedID,
+		MentionedAccountIDs: mentionedIDs,
 		RecipientAccountIDs: recipients,
 		ExcludeDeviceKey:    strings.TrimSpace(req.DeviceKey),
 	})
@@ -251,6 +336,35 @@ func (app *App) handleSendMessage(w http.ResponseWriter, r *http.Request, a stor
 		CreatedAt: store.TimeString(result.Message.CreatedAt),
 	}
 
+	// 引用块回填（v0.20.0）：与 buildMessageViews 共用同一套降级逻辑
+	// （原文只按 ID 二次解密，撤回 / 解密失败一律降级为 Recalled）。
+	if hasQuote {
+		quoteSenders := make(map[int64]store.PublicAccount, 1)
+		if quotedRow.SenderID != nil {
+			if p, e := app.Store.GetPublicAccountByID(r.Context(), *quotedRow.SenderID); e == nil {
+				quoteSenders[*quotedRow.SenderID] = p
+			}
+		}
+		mv.Quoted = app.quotedMessageView(quotedRow.MessageID,
+			map[string]store.MessageRow{quotedRow.MessageID: quotedRow}, quoteSenders)
+	}
+
+	// @ 提及回填（v0.20.0）：按解析顺序给出 account_id + username。
+	// username 取自 accounts 表（权威值），而不是正文里的原始拼写 ——
+	// 这样前端拿到的永远是「可以再次点 @ 的合法 username」。
+	if len(mentionedIDs) > 0 {
+		if accounts, e := app.Store.ListPublicAccountsByIDs(r.Context(), mentionedIDs); e == nil {
+			mv.Mentions = make([]view.MentionView, 0, len(mentionedIDs))
+			for _, id := range mentionedIDs {
+				if p, ok := accounts[id]; ok {
+					mv.Mentions = append(mv.Mentions, view.MentionView{
+						AccountID: p.ID, Username: p.Username,
+					})
+				}
+			}
+		}
+	}
+
 	// 在线实时推送（接收方 + 发送方其它设备）；syncing 期间新消息也走实时帧，
 	// 客户端按 message_id 去重，不重复计入补推批次。
 	if app.Sync != nil {
@@ -263,20 +377,32 @@ func (app *App) handleSendMessage(w http.ResponseWriter, r *http.Request, a stor
 	// Web Push（v0.14.0）：消息已落库，再异步喊一声锁屏的人。
 	// 这里只做「投进有界队列」—— 队列满就丢，绝不让推送拖慢或拖死发送主链路。
 	// 派发器内部还会做三道过滤：跳过发送者、跳过静音会话、跳过正连着 WS 的设备。
+	//
+	// v0.20.0：被 @ 的人即使把这个会话设了免打扰也要收到通知（点名是强信号），
+	// 正文另给一版带「@ 了你」前缀的文案，其余人维持原样。
 	if app.Push != nil {
 		body := textToSeal
+		mentionBody := ""
+		senderName := displayOrUsername(a.Nickname, a.Username)
 		switch {
 		case req.Kind == "image":
 			body = "[图片]"
 		case req.ConversationType == "room":
-			body = displayOrUsername(a.Nickname, a.Username) + "：" + textToSeal
+			body = senderName + "：" + textToSeal
+			if len(mentionedIDs) > 0 {
+				mentionBody = senderName + " 在群里@了你：" + textToSeal
+			}
 		}
 		app.Push.Enqueue(push.Job{
 			ConversationKey: conversationKey,
 			Conv:            pushConv,
 			Title:           pushTitle,
 			Body:            body,
+			MentionBody:     mentionBody,
 			Recipients:      pushRecipients,
+			// 只保留真正在推送名单里的账号：@ 到一个已退群 / 免打扰的人不会
+			// 凭空多推一条（Recipients 才是收件人真源）。
+			MentionedAccountIDs: intersectIDs(mentionedIDs, pushRecipients),
 		})
 	}
 	writeJSON(w, http.StatusOK, mv)
@@ -423,7 +549,7 @@ func (app *App) handleConversations(w http.ResponseWriter, r *http.Request, a st
 	for _, c := range rows {
 		cv := view.ConversationView{
 			ConversationKey: c.ConversationKey, ConversationType: c.ConversationType,
-			Unread: c.Unread,
+			Unread: c.Unread, MentionUnread: c.MentionUnread,
 		}
 		last, err := app.Store.GetMessageByID(r.Context(), c.LastMessageID)
 		if err == nil {
@@ -733,4 +859,28 @@ func displayOrUsername(nickname, username string) string {
 		return s
 	}
 	return username
+}
+
+// intersectIDs 返回 ids 中同时出现在 allowed 里的元素（保持 ids 的顺序）。
+//
+// 用于「@ 名单」与「推送名单」求交：被 @ 的人一定在推送名单里才谈得上穿透免打扰，
+// 否则只是把脏数据传给派发器。空输入返回 nil（调用方据此走「无人被 @」的快路径）。
+func intersectIDs(ids, allowed []int64) []int64 {
+	if len(ids) == 0 || len(allowed) == 0 {
+		return nil
+	}
+	keep := make(map[int64]bool, len(allowed))
+	for _, id := range allowed {
+		keep[id] = true
+	}
+	out := make([]int64, 0, len(ids))
+	for _, id := range ids {
+		if keep[id] {
+			out = append(out, id)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }

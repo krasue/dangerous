@@ -65,6 +65,37 @@ type MessageView struct {
 	// 客户端据此渲染「你撤回了一条消息」而不是空气泡。
 	Recalled  bool   `json:"recalled"`
 	CreatedAt string `json:"created_at"`
+	// Mentions 是这条消息 @ 到的成员（v0.20.0）。omitempty：绝大多数字段为空，
+	// 不带这条字段时下发 JSON 与 v0.19 逐字一致（旧前端零影响）。
+	Mentions []MentionView `json:"mentions,omitempty"`
+	// Quoted 是引用块（v0.20.0）。nil 表示这条消息没有引用。
+	Quoted *QuotedMessageView `json:"quoted,omitempty"`
+}
+
+// MentionView 是「这条消息 @ 了谁」的一项。
+//
+// 只带 account_id 与 username：username 是 @ 的原文（前端点它可再次 @），
+// 昵称 / 头像由前端按 account_id 从成员缓存里取，避免每条消息重复下发一遍。
+type MentionView struct {
+	AccountID int64  `json:"account_id"`
+	Username  string `json:"username"`
+}
+
+// QuotedMessageView 是引用块：被引用消息的**最小快照**。
+//
+// 🔴 服务端只存 quoted_message_id、不存原文快照，这里的内容是每次读取时按 id
+// 二次解密现算出来的。原消息被撤回后自然降级为 Recalled=true（Text 为空），
+// 与「撤回即彻底不留原文」的承诺一致。
+type QuotedMessageView struct {
+	MessageID string `json:"message_id"`
+	// Sender 为 nil 表示原消息发送方已注销 / 已删除。
+	Sender *PublicUser `json:"sender"`
+	Kind   string      `json:"kind"`
+	// Text 是摘要（前 50 个字符，按 rune 截断，不会切半个汉字）。
+	// 图片消息恒为空串，前端据 Kind=="image" 显示「[图片]」。
+	Text string `json:"text"`
+	// Recalled 为 true 表示原消息已撤回或已不可解密 —— 前端显示「原消息已撤回」。
+	Recalled bool `json:"recalled"`
 }
 
 // ConversationView 是会话列表项（私聊 + 房间统一）。
@@ -79,6 +110,8 @@ type ConversationView struct {
 	// v0.13.0 用户侧偏好：置顶与免打扰。只影响本人的排序与角标。
 	Pinned bool `json:"pinned"`
 	Muted  bool `json:"muted"`
+	// MentionUnread 是「未读里有多少条 @ 了我」（v0.20.0），是 Unread 的子集。
+	MentionUnread int `json:"mention_unread"`
 }
 
 // FriendRequestView 是好友申请视图。
@@ -114,6 +147,22 @@ type RoomMemberView struct {
 	User     PublicUser `json:"user"`
 	Role     string     `json:"role"`
 	JoinedAt string     `json:"joined_at"`
+}
+
+// RoomMemberBrief 是「@ 选择器」的候选项（v0.20.0）。
+//
+// 与 RoomMemberView 的区别：这里是扁平结构 + 只含 @ 所需的字段。
+// 选择器要边打字边刷新，扁平结构前端少一层解包；username 是 @ 的原样目标，
+// 必须单独给出（nickname 可以重复，username 才是唯一标识）。
+type RoomMemberBrief struct {
+	ID           int64   `json:"id"`
+	Username     string  `json:"username"`
+	Nickname     string  `json:"nickname"`
+	AvatarObject *string `json:"avatar_object"`
+	// AccountKind 是 human / bot：前端据此给机器人加「AI」标识（与 is_bot 同源）。
+	AccountKind string `json:"account_kind"`
+	// Role 是群内角色（owner / admin / member），与全局角色无关。
+	Role string `json:"role"`
 }
 
 // RoomDetailView 是房间详情（含成员列表）。

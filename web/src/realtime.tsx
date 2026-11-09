@@ -41,6 +41,11 @@ export interface SendTextParams {
    * 第一次其实已经成功、重试会再发一条一模一样的消息。
    */
   client_msg_id?: string;
+  /**
+   * v0.20.0：被引用消息的对外 ID。只在真带引用时传 ——
+   * 空串会被服务端当成非法 ID 拒掉（invalid_quote），所以这里用「有值才加」。
+   */
+  quoted_message_id?: string;
 }
 
 export interface SendImageParams {
@@ -193,6 +198,8 @@ export default function RealtimeProvider({ children }: { children: ReactNode }) 
         last_message: undefined,
         pinned: false,
         muted: false,
+        // 新建的群不可能有未读，更不可能有人 @ 我（v0.20.0）。
+        mention_unread: 0,
       };
       if (idx >= 0) {
         const next = [...prev];
@@ -306,7 +313,13 @@ export default function RealtimeProvider({ children }: { children: ReactNode }) 
 
   function markRead(key: string) {
     setConversations((prev) =>
-      prev.map((c) => (c.conversation_key === key && c.unread !== 0 ? { ...c, unread: 0 } : c)),
+      prev.map((c) =>
+        // 已读同时清掉「有人 @ 我」的计数：mention_unread 是 unread 的子集，
+        // 只清 unread 会留下一个永远消不掉的 @ 角标。
+        c.conversation_key === key && (c.unread !== 0 || c.mention_unread !== 0)
+          ? { ...c, unread: 0, mention_unread: 0 }
+          : c,
+      ),
     );
     void postRead(key);
   }
@@ -526,6 +539,8 @@ export default function RealtimeProvider({ children }: { children: ReactNode }) 
     };
     if (params.conversation_type === 'direct' && params.peer_id != null) body.peer_id = params.peer_id;
     if (params.conversation_type === 'room' && params.room_id != null) body.room_id = params.room_id;
+    // v0.20.0 引用：只有非空才放进 body —— 空串会被服务端判成非法 ID。
+    if (params.quoted_message_id) body.quoted_message_id = params.quoted_message_id;
     const m = await api<MessageView>('/messages', { method: 'POST', body: JSON.stringify(body) });
     ingestLocal(m);
   }

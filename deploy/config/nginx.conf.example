@@ -76,6 +76,31 @@ server {
         access_log off;
     }
 
+    # 带 hash 的构建产物：内容变则文件名变，可长期 immutable 缓存。
+    location /assets/ {
+        root /opt/dangerous/current/web/dist;
+        expires 365d;
+        add_header Cache-Control "public, max-age=31536000, immutable" always;
+        add_header X-Content-Type-Options nosniff always;
+        access_log off;
+    }
+
+    # 入口 HTML 与服务工作者绝不缓存：它们决定本次加载哪套 hash 资源。
+    # 缺了这一段，浏览器会启发式缓存 HTML，用户可能拿到指向上一个版本 JS 的旧页面。
+    location = /index.html {
+        root /opt/dangerous/current/web/dist;
+        add_header Cache-Control "no-cache, must-revalidate" always;
+        add_header X-Content-Type-Options nosniff always;
+        access_log off;
+    }
+
+    location = /sw.js {
+        root /opt/dangerous/current/web/dist;
+        add_header Cache-Control "no-cache, must-revalidate" always;
+        add_header X-Content-Type-Options nosniff always;
+        access_log off;
+    }
+
     # 前端静态产物；current 为软链，回滚只改链接（见 ROLLBACK.md 路径 B）
     location / {
         root /opt/dangerous/current/web/dist;

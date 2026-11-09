@@ -140,6 +140,8 @@ func NewRouter(app *App) http.Handler {
 	mux.HandleFunc("POST /api/v1/room-invitations/{id}/reject", app.withAccount(app.handleRejectRoomInvitation))
 	mux.HandleFunc("POST /api/v1/rooms/{id}/leave", app.withAccount(app.handleLeaveRoom))
 	mux.HandleFunc("DELETE /api/v1/rooms/{id}/members/{account_id}", app.withAccount(app.handleRemoveRoomMember))
+	// v0.20.0：群成员轻量搜索（前端 @ 选择器用）。限流 + 强制分页，绝不吐全量成员。
+	mux.HandleFunc("GET /api/v1/rooms/{id}/members", app.withAccount(app.handleSearchRoomMembers))
 	// v0.13.0：群管理员设置 / 取消（仅群主）。role 只接受 admin / member。
 	mux.HandleFunc("POST /api/v1/rooms/{id}/members/{account_id}/role", app.withAccount(app.handleSetRoomMemberRole))
 	mux.HandleFunc("POST /api/v1/rooms/{id}/transfer", app.withAccount(app.handleTransferRoom))

@@ -8,6 +8,8 @@
 // 分页的实现要点是「滚动锚点」：向前插入历史时必须把 scrollTop 补偿相同的增量，
 // 否则内容一插入视图就跳回顶部，用户永远追不上自己刚才看的那条。
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import type { ChangeEvent, KeyboardEvent as ReactKeyboardEvent, ReactNode } from 'react';
+import { api } from '../../api';
 import { useAuth } from '../../auth';
 import { useRealtime } from '../../realtime';
 import { useSubNav } from '../SubPage';
@@ -20,7 +22,12 @@ import { useLongPress } from '../../components/useLongPress';
 import { CHAT_IMAGE_OPTIONS, compressImage, uploadImage } from '../../upload';
 import { copyText } from '../../clipboard';
 import { newId } from '../../uuid';
-import type { MessageView } from '../../types';
+import type {
+  MentionView,
+  MessageView,
+  QuotedMessageView,
+  RoomMemberBrief,
+} from '../../types';
 import type { OpenChatParams } from '../../realtime';
 
 /** 相邻两条消息间隔超过该值时插入时间分隔（与微信的会话节奏一致）。 */
@@ -66,6 +73,100 @@ function shouldShowDivider(prev: MessageView | undefined, cur: MessageView): boo
   if (Number.isNaN(a) || Number.isNaN(b)) return false;
   if (new Date(prev.created_at).toDateString() !== new Date(cur.created_at).toDateString()) return true;
   return b - a > TIME_GAP_MS;
+}
+
+/**
+ * @ 提及的「边界」断言：用户名的下一个字符必须是空白 / 终止符，或是文本结尾。
+ * 与服务端 `internal/mention` 的终止符集保持一致（少了这条断言，@abc 会把 @abcd
+ * 的前三个字符高亮成蓝色，看起来像两个人）。
+ *
+ * JS 的 \s 已包含 U+3000，但这里仍显式列出，避免以后有人把 \s 换成更窄的字符类。
+ */
+const MENTION_BOUNDARY = `[\\s\\u3000,，、。!！?？;；:：()（）\\[\\]{}「」《》…~～·"']`;
+
+/** 转义正则元字符：username 允许 `.` `-` `_`，不转义会把 `.` 当成通配符。 */
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * 用「本消息确实 @ 到的用户名」构造高亮正则。
+ *
+ * 两个关键点：
+ *  1. 长用户名优先（按长度倒序拼 alternation）—— @abcd 与 @abc 同时存在时先试长的；
+ *  2. 每个候选都跟一条边界断言 —— 保证 @abcd 里的 @abc **不会**被部分命中。
+ *     哪怕短名先匹配成功，断言也会因为后面跟着 `d` 而失败，正则自动回溯到长的那个。
+ */
+function buildMentionRegExp(mentions: MentionView[]): RegExp | null {
+  const names: string[] = [];
+  for (const m of mentions) {
+    const u = (m.username || '').trim();
+    if (u && names.indexOf(u) < 0) names.push(u);
+  }
+  if (names.length === 0) return null;
+  names.sort((a, b) => b.length - a.length);
+  const alts = names.map(escapeRegExp).join('|');
+  return new RegExp('@(?:' + alts + ')(?=' + MENTION_BOUNDARY + '|$)', 'g');
+}
+
+/**
+ * 把正文按 @ 提及切分成「文本 + <mark>」片段。
+ *
+ * 刻意不用 dangerouslySetInnerHTML（外部文本进 DOM 的唯一合法方式是 React 文本节点），
+ * 也不用 String.replaceAll（浏览器兼容铁律），而是手写 exec 扫描。
+ * mentions 为空时原样返回纯文本 —— 绝大多数消息走这条零开销快路径。
+ */
+function renderMessageText(text: string, mentions?: MentionView[]): ReactNode {
+  const list = mentions ?? [];
+  if (!text || list.length === 0) return text;
+  const re = buildMentionRegExp(list);
+  if (!re) return text;
+
+  const out: ReactNode[] = [];
+  let last = 0;
+  let hit = re.exec(text);
+  let guard = 0;
+  while (hit !== null && guard < 300) {
+    guard++;
+    const start = hit.index;
+    if (start > last) out.push(text.slice(last, start));
+    out.push(
+      <mark className="mention" key={`mention-${start}`}>
+        {hit[0]}
+      </mark>,
+    );
+    last = start + hit[0].length;
+    if (hit[0].length === 0) re.lastIndex++; // 防御：空匹配会死循环
+    hit = re.exec(text);
+  }
+  if (last < text.length) out.push(text.slice(last));
+  return out;
+}
+
+/**
+ * 按「字符」截断（Array.from 按 Unicode 码点切）。
+ * 不用 String.slice：它按 UTF-16 单元切，会把 emoji 的代理对切成两半。
+ */
+function truncateRunes(s: string, limit: number): string {
+  const chars = Array.from(s);
+  if (chars.length <= limit) return s;
+  return chars.slice(0, limit).join('') + '…';
+}
+
+/** 引用块（气泡内）：显示被引用消息的发送者 + 摘要。点它不做任何事，也不挂长按。 */
+function QuotePreview({ quoted }: { quoted: QuotedMessageView }) {
+  const name = quoted.sender ? quoted.sender.nickname || quoted.sender.username : '未知';
+  const body = quoted.recalled
+    ? '原消息已撤回'
+    : quoted.kind === 'image'
+      ? '[图片]'
+      : quoted.text;
+  return (
+    <div className={`msg-quote${quoted.recalled ? ' msg-quote--recalled' : ''}`}>
+      <span className="msg-quote-name">{name}</span>
+      <span className="msg-quote-text">{body}</span>
+    </div>
+  );
 }
 
 /** 撤回窗口，与服务端 store.RecallMessage 里的 2 分钟保持一致。 */
@@ -117,17 +218,19 @@ interface MessageItemProps {
   onOpenImage: () => void;
   onRecall: () => void;
   onDelete: () => void;
+  /** v0.20.0：把这条消息设为「正在引用的目标」。 */
+  onQuote: () => void;
   onToast: (msg: string) => void;
 }
 
 /**
- * 一条消息。长按弹菜单：复制 / 撤回（自己的、2 分钟内）/ 删除（仅本机）。
+ * 一条消息。长按弹菜单：引用 / 复制 / 撤回（自己的、2 分钟内）/ 删除（仅本机）。
  *
  * 拆成独立组件不是为了复用，而是因为 useLongPress 是 hook ——
  * 在 messages.map 里直接调 hook 会违反 hooks 规则（数量随消息条数变化）。
  */
 function MessageItem({
-  m, mine, isRoom, senderName, myAvatar, myName, onOpenImage, onRecall, onDelete, onToast,
+  m, mine, isRoom, senderName, myAvatar, myName, onOpenImage, onRecall, onDelete, onQuote, onToast,
 }: MessageItemProps) {
   const [sheetOpen, setSheetOpen] = useState(false);
   const lp = useLongPress(() => setSheetOpen(true));
@@ -150,7 +253,11 @@ function MessageItem({
   // v0.19.0 / R7：机器人 sender 恒定展示「AI」标识，不可关闭。
   const fromBot = !!m.sender?.is_bot;
 
+  // v0.20.0：引用对所有未撤回消息开放（图片也能引用 —— 引用的是「那条图」，
+  // 不是图里的文字）。已撤回的消息在上面就 return 了，天然进不来。
+  // 菜单顺序：引用 → 复制 → 撤回 → 删除。
   const actions = [];
+  actions.push({ key: 'quote', label: '引用', onSelect: onQuote });
   if (!isImage) {
     actions.push({
       key: 'copy',
@@ -197,6 +304,8 @@ function MessageItem({
             className={`bubble lp-target ${isImage ? 'bubble--img' : ''}`}
             {...lp.handlers}
           >
+            {/* 引用块永远在内容上方，图片消息也一样（否则「引用了哪张图」看不出来）。 */}
+            {m.quoted && <QuotePreview quoted={m.quoted} />}
             {isImage ? (
               <ImageMessage
                 blobId={m.blob_id!}
@@ -207,7 +316,7 @@ function MessageItem({
                 }}
               />
             ) : (
-              <span className="bubble-text">{m.text}</span>
+              <span className="bubble-text">{renderMessageText(m.text, m.mentions)}</span>
             )}
           </div>
         </div>
@@ -242,6 +351,17 @@ export default function ChatWindowPage() {
   const [recentEmoji, setRecentEmoji] = useState<string[]>(() => loadRecentEmoji());
   const [hint, setHint] = useState('');
   const [announceOpen, setAnnounceOpen] = useState(false);
+  // v0.20.0：引用目标（长按菜单「引用」设置）与 @ 选择器状态。
+  const [quoteTarget, setQuoteTarget] = useState<MessageView | null>(null);
+  const [mentionOpen, setMentionOpen] = useState(false);
+  const [mentionKeyword, setMentionKeyword] = useState('');
+  const [mentionItems, setMentionItems] = useState<RoomMemberBrief[]>([]);
+  const [mentionActive, setMentionActive] = useState(0);
+  // @ 的替换区间（text 里从 '@' 到光标）。用 ref 而不是 state：选中候选的那一刻
+  // 必须读到**当下**的区间，state 的异步更新会拿到上一次的值。
+  const mentionRangeRef = useRef<{ start: number; end: number } | null>(null);
+  // 输入区容器：用于「点 input 之外关闭 @ 选择器」的命中判定。
+  const composeRef = useRef<HTMLDivElement | null>(null);
   // 重试必须复用同一个 client_msg_id，否则服务端幂等键失效 → 重复消息。
   const pendingIdRef = useRef<string | null>(null);
   const fileRef = useRef<HTMLInputElement | null>(null);
@@ -313,6 +433,156 @@ export default function ChatWindowPage() {
       else localStorage.removeItem(DRAFT_PREFIX + key);
     } catch {
       /* 隐私模式写不进去：只是丢草稿，不影响发送 */
+    }
+  }
+
+  // ── v0.20.0：@ 选择器 ──────────────────────────────────────
+  //
+  // 判定「正在输入 @」的唯一依据：光标前最后一个 '@' 到光标之间**不含空白**。
+  // 出现空白就说明这个 @ 已经写完（或压根不是 @ 人，而是在打正文），立刻收起。
+  // 只在群聊生效：私聊 @ 人没有语义，服务端也不落提及。
+
+  function closeMention() {
+    setMentionOpen(false);
+    setMentionItems([]);
+    setMentionKeyword('');
+    setMentionActive(0);
+    mentionRangeRef.current = null;
+  }
+
+  function detectMention(value: string, cursor: number) {
+    if (!isRoom) {
+      if (mentionOpen) closeMention();
+      return;
+    }
+    const head = value.slice(0, cursor);
+    const at = head.lastIndexOf('@');
+    if (at < 0) {
+      if (mentionOpen) closeMention();
+      return;
+    }
+    const kw = head.slice(at + 1);
+    // 空白即结束；超长说明用户在打正文，不是 @ 人（也避免拿一整段去查成员）。
+    if (/[\s\u3000]/.test(kw) || kw.length > 24) {
+      if (mentionOpen) closeMention();
+      return;
+    }
+    mentionRangeRef.current = { start: at, end: cursor };
+    setMentionKeyword(kw);
+    setMentionActive(0);
+    setMentionOpen(true);
+  }
+
+  function onTextChange(e: ChangeEvent<HTMLInputElement>) {
+    const v = e.target.value;
+    updateText(v);
+    const cursor = e.target.selectionStart ?? v.length;
+    detectMention(v, cursor);
+  }
+
+  /** 把「@ 关键字」整段替换成「@username + 一个空格」，光标落到空格之后。 */
+  function selectMention(username: string) {
+    const range = mentionRangeRef.current;
+    if (!range) return;
+    const before = text.slice(0, range.start);
+    const after = text.slice(range.end);
+    // 🔴 这个空格是必须的：服务端从 '@' 一直读到空白 / 终止符为止，
+    // 不补空格时「@客服你好」会被整段当成用户名 → @ 不到任何人。
+    const inserted = `@${username} `;
+    updateText(before + inserted + after);
+    closeMention();
+    const pos = before.length + inserted.length;
+    // 等 React 把新值刷进 input 之后再摆光标，否则 setSelectionRange 会被覆盖。
+    window.setTimeout(() => {
+      const el = textRef.current;
+      if (!el) return;
+      el.focus();
+      try {
+        el.setSelectionRange(pos, pos);
+      } catch {
+        /* 老内核不支持：光标留在末尾，不影响继续输入 */
+      }
+    }, 0);
+  }
+
+  // 候选成员：200ms 防抖；请求失败静默（聊天页的错误横幅只留给「发送失败」，
+  // 候选列表拉不到最多是不弹，不该让人以为消息发不出去）。
+  useEffect(() => {
+    if (!mentionOpen || !roomId) return;
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      void (async () => {
+        try {
+          const data = await api<{ members: RoomMemberBrief[] }>(
+            `/rooms/${roomId}/members?q=${encodeURIComponent(mentionKeyword)}&limit=20`,
+          );
+          if (!cancelled) {
+            setMentionItems(data.members ?? []);
+            // 新一批候选到了，高亮回到第一项 —— 否则上一批的第 5 项高亮会
+            // 落在「一个新的、完全不相干的成员」身上，回车选中会点错人。
+            setMentionActive(0);
+          }
+        } catch {
+          if (!cancelled) setMentionItems([]);
+        }
+      })();
+    }, 200);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [mentionOpen, mentionKeyword, roomId]);
+
+  // 点输入区之外关闭选择器（inside 判定包含候选列表本身，否则点候选会先被关掉）。
+  useEffect(() => {
+    if (!mentionOpen) return;
+    function onDocPointerDown(ev: Event) {
+      const el = composeRef.current;
+      const t = ev.target;
+      if (el && t instanceof Node && el.contains(t)) return;
+      closeMention();
+    }
+    document.addEventListener('pointerdown', onDocPointerDown);
+    // 兜底：极老内核没有 PointerEvent，只监听 pointerdown 会「点了外面也不关」。
+    document.addEventListener('mousedown', onDocPointerDown);
+    return () => {
+      document.removeEventListener('pointerdown', onDocPointerDown);
+      document.removeEventListener('mousedown', onDocPointerDown);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mentionOpen]);
+
+  /**
+   * 键盘：选择器打开时方向键 / Enter 归选择器，**这一支必须最先 return** ——
+   * 否则 Enter 会既选中候选、又走到底下的「发送」，把半截「@客服」当消息发出去。
+   */
+  function onInputKeyDown(e: ReactKeyboardEvent<HTMLInputElement>) {
+    if (mentionOpen && mentionItems.length > 0) {
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        setMentionActive((i) => (i + 1) % mentionItems.length);
+        return;
+      }
+      if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        setMentionActive((i) => (i - 1 + mentionItems.length) % mentionItems.length);
+        return;
+      }
+      if (e.key === 'Enter' && !e.shiftKey) {
+        e.preventDefault();
+        const target = mentionItems[Math.min(mentionActive, mentionItems.length - 1)];
+        if (target) selectMention(target.username);
+        return;
+      }
+    }
+    if (e.key === 'Escape' && mentionOpen) {
+      e.preventDefault();
+      closeMention();
+      return;
+    }
+    if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault();
+      void sendText();
     }
   }
 
@@ -435,10 +705,14 @@ export default function ChatWindowPage() {
         room_id: roomId,
         text: t,
         client_msg_id: clientMsgId,
+        // v0.20.0：引用只对「这一条」有效，发送成功后立刻收掉引用条。
+        quoted_message_id: quoteTarget?.message_id,
       });
       updateText('');
       pendingIdRef.current = null;
       setMuted(false);
+      setQuoteTarget(null);
+      closeMention();
     } catch (err) {
       const code = err instanceof Error ? (err as { code?: string }).code : undefined;
       if (code === 'muted') {
@@ -525,7 +799,39 @@ export default function ChatWindowPage() {
   }
 
   return (
-    <SubPage title={title} onBack={nav.pop} flush>
+    <SubPage
+      title={
+        // 群聊里群名可点 → 进群详情（头像 / 群公告 / 成员都在那儿）。
+        // 此前聊天页是「死胡同」：进了群聊就再也回不到详情页，只能退回列表重进。
+        isRoom && roomId ? (
+          <button
+            type="button"
+            className="sub-title-link"
+            onClick={() => nav.push('room_detail', { room_id: String(roomId) })}
+            title="查看群详情"
+            style={{
+              pointerEvents: 'auto',
+              background: 'transparent',
+              border: 0,
+              padding: 0,
+              font: 'inherit',
+              color: 'inherit',
+              cursor: 'pointer',
+              maxWidth: '56vw',
+              overflow: 'hidden',
+              textOverflow: 'ellipsis',
+              whiteSpace: 'nowrap',
+            }}
+          >
+            {title}
+          </button>
+        ) : (
+          title
+        )
+      }
+      onBack={nav.pop}
+      flush
+    >
       {(error || sendFailed) && (
         <div className="banner sub-banner" data-kind="error">
           <span>{error || '发送失败，请重试'}</span>
@@ -614,6 +920,11 @@ export default function ChatWindowPage() {
                       });
                   }}
                   onDelete={() => rt.removeLocalMessage(key, m.message_id)}
+                  onQuote={() => {
+                    setQuoteTarget(m);
+                    // 引用后马上要打字，把焦点送回输入框（桌面上省一次点击）。
+                    textRef.current?.focus();
+                  }}
                   onToast={showHint}
                 />
               </div>
@@ -691,62 +1002,116 @@ export default function ChatWindowPage() {
           </div>
         )}
 
-        <div className="chat-input">
-          <button
-            type="button"
-            className="chat-input-icon"
-            aria-label="发送图片"
-            onClick={() => fileRef.current?.click()}
-            disabled={uploading}
-          >
-            <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-              <rect x="3" y="4" width="18" height="16" rx="2" />
-              <circle cx="9" cy="10" r="2" />
-              <path d="M21 16l-5-5L5 20" />
-            </svg>
-          </button>
-          <button
-            type="button"
-            className="chat-input-icon"
-            aria-label={emojiOpen ? '收起表情' : '表情'}
-            aria-expanded={emojiOpen}
-            onClick={() => setEmojiOpen((v) => !v)}
-          >
-            <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-              <circle cx="12" cy="12" r="9" />
-              <path d="M8.5 14.5a4.5 4.5 0 0 0 7 0" />
-              <path d="M9 9.5h.01M15 9.5h.01" />
-            </svg>
-          </button>
-          <input
-            className="chat-input-text"
-            ref={textRef}
-            value={text}
-            onChange={(e) => updateText(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' && !e.shiftKey) {
-                e.preventDefault();
-                void sendText();
-              }
-            }}
-            placeholder={uploading ? '图片上传中…' : (isRoom ? '发送消息，@机器人用户名 提问' : '发送消息')}
-            disabled={busy || uploading}
-          />
-          <button
-            type="button"
-            className="chat-send"
-            onClick={() => void sendText()}
-            disabled={busy || uploading || !text.trim()}
-          >
-            发送
-          </button>
-          <input
-            ref={fileRef}
-            type="file"
-            accept="image/*"
-            hidden
-            onChange={(e) => void onPickImage(e.target.files?.[0])}
-          />
+        {/* v0.20.0 输入区容器：@ 选择器与引用条都以它为定位锚点。
+            不用 portal / position:fixed —— 聊天页在 SubPage 里滚动，
+            fixed 定位会在键盘弹出时错位。 */}
+        <div className="chat-compose" ref={composeRef}>
+          {mentionOpen && mentionItems.length > 0 && (
+            <div className="mention-picker" role="listbox" aria-label="选择要 @ 的成员">
+              {mentionItems.map((u, i) => (
+                <button
+                  key={u.id}
+                  type="button"
+                  role="option"
+                  aria-selected={i === mentionActive}
+                  className={`mention-item${i === mentionActive ? ' mention-item--active' : ''}`}
+                  // 用 mousedown / touchstart 而不是 click：click 之前 input 会先失焦，
+                  // iOS 上失焦会收键盘、光标位置也没了。
+                  onMouseDown={(ev) => {
+                    ev.preventDefault();
+                    selectMention(u.username);
+                  }}
+                  onTouchStart={(ev) => {
+                    ev.preventDefault();
+                    selectMention(u.username);
+                  }}
+                >
+                  <Avatar objectKey={u.avatar_object} name={u.nickname || u.username} size={28} />
+                  <span className="mention-item-name">
+                    {u.nickname || u.username}
+                    {u.account_kind === 'bot' && <span className="bot-ai-chip">AI</span>}
+                  </span>
+                  <span className="mention-item-username">@{u.username}</span>
+                </button>
+              ))}
+            </div>
+          )}
+          {quoteTarget && (
+            <div className="quote-bar">
+              <div className="quote-bar-main">
+                <span className="quote-bar-name">
+                  {quoteTarget.sender
+                    ? quoteTarget.sender.nickname || quoteTarget.sender.username
+                    : '未知'}
+                </span>
+                <span className="quote-bar-text">
+                  {quoteTarget.kind === 'image'
+                    ? '[图片]'
+                    : truncateRunes(quoteTarget.text, 40)}
+                </span>
+              </div>
+              <button
+                type="button"
+                className="quote-bar-close"
+                aria-label="取消引用"
+                onClick={() => setQuoteTarget(null)}
+              >
+                ×
+              </button>
+            </div>
+          )}
+          <div className="chat-input">
+            <button
+              type="button"
+              className="chat-input-icon"
+              aria-label="发送图片"
+              onClick={() => fileRef.current?.click()}
+              disabled={uploading}
+            >
+              <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                <rect x="3" y="4" width="18" height="16" rx="2" />
+                <circle cx="9" cy="10" r="2" />
+                <path d="M21 16l-5-5L5 20" />
+              </svg>
+            </button>
+            <button
+              type="button"
+              className="chat-input-icon"
+              aria-label={emojiOpen ? '收起表情' : '表情'}
+              aria-expanded={emojiOpen}
+              onClick={() => setEmojiOpen((v) => !v)}
+            >
+              <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                <circle cx="12" cy="12" r="9" />
+                <path d="M8.5 14.5a4.5 4.5 0 0 0 7 0" />
+                <path d="M9 9.5h.01M15 9.5h.01" />
+              </svg>
+            </button>
+            <input
+              className="chat-input-text"
+              ref={textRef}
+              value={text}
+              onChange={onTextChange}
+              onKeyDown={onInputKeyDown}
+              placeholder={uploading ? '图片上传中…' : (isRoom ? '发送消息，@机器人用户名 提问' : '发送消息')}
+              disabled={busy || uploading}
+            />
+            <button
+              type="button"
+              className="chat-send"
+              onClick={() => void sendText()}
+              disabled={busy || uploading || !text.trim()}
+            >
+              发送
+            </button>
+            <input
+              ref={fileRef}
+              type="file"
+              accept="image/*"
+              hidden
+              onChange={(e) => void onPickImage(e.target.files?.[0])}
+            />
+          </div>
         </div>
       </div>
 

@@ -2190,3 +2190,192 @@ textarea.ui-input { height: auto; min-height: 84px; padding: 11px 12px; line-hei
   .bot-header-row .ui-input { flex: 1 1 auto; width: 100%; }
   .bot-header-row .ui-btn { align-self: flex-start; }
 }
+
+/* ══════════════ v0.20.0：@ 提及与消息引用 ══════════════════════
+   三档主题（浅色 / 深色 / 跟随系统）共用文件顶部的设计令牌，颜色一律取变量；
+   深色主题的差异单独覆盖（见 .mention / .msg-quote 的 data-theme 分支）。
+   🔴 定位只用 top/right/bottom/left 四件套，不用 inset 单写（老内核不认）。 */
+
+/* ── 气泡内的引用块 ───────────────────────────────────
+   左竖线 + 次级底色。文字最多两行，再多就把气泡撑成一篇引用。 */
+.msg-quote {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  max-width: 100%;
+  min-width: 0;
+  margin: 0 0 6px;
+  padding: 4px 8px 4px 7px;
+  border-left: 3px solid var(--text-3);
+  border-radius: 4px;
+  background: var(--panel-2);
+}
+.msg-quote-name {
+  font-size: 12px;
+  line-height: 1.4;
+  font-weight: 500;
+  color: var(--text-2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.msg-quote-text {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--text-2);
+  word-break: break-word;
+}
+/* 原消息已撤回 / 已不可解密：整块再退一级，明确「这里本来有内容，只是没了」。 */
+.msg-quote--recalled {
+  border-left-color: var(--line);
+  opacity: 0.7;
+}
+.msg-quote--recalled .msg-quote-text {
+  color: var(--text-3);
+  font-style: italic;
+}
+/* 自己的绿气泡里，次级底色改成极淡的黑罩：白色块在深色主题的绿底上会过曝，
+   而 rgba 黑罩在浅绿 / 深绿两种绿上都只是「暗一点」。 */
+.msg-row.mine .msg-quote {
+  background: rgba(0, 0, 0, 0.07);
+  border-left-color: rgba(0, 0, 0, 0.2);
+}
+.msg-row.mine .msg-quote-name { color: var(--text); opacity: 0.8; }
+.msg-row.mine .msg-quote-text { color: var(--text); opacity: 0.9; }
+
+/* ── @ 提及高亮（<mark> 被重新着色，不用浏览器默认的黄底黑字） ──
+   浅色主题：淡蓝底 + 链接蓝文字（同色系，不盖住正文）。 */
+.mention {
+  padding: 0 1px;
+  border-radius: 3px;
+  background: rgba(87, 107, 149, 0.14);
+  color: var(--link);
+  font-weight: 500;
+}
+/* 绿气泡里换成中性黑罩：蓝字压在绿底上对比度不够。 */
+.msg-row.mine .mention {
+  background: rgba(0, 0, 0, 0.12);
+  color: var(--text);
+}
+/* 深色主题：底色加深一点，文字直接用正文色（深色下的 --link 偏灰，不够醒目）。 */
+:root[data-theme="dark"] .mention {
+  background: rgba(125, 144, 169, 0.28);
+  color: var(--text);
+}
+
+/* ── 输入区容器（@ 选择器与引用条的定位锚点） ── */
+.chat-compose {
+  position: relative;
+  flex: 0 0 auto;
+}
+
+/* ── 引用条（输入框上方） ── */
+.quote-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  background: var(--panel-2);
+  border-top: 1px solid var(--line);
+}
+.quote-bar-main {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.quote-bar-name {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.quote-bar-text {
+  font-size: 12px;
+  color: var(--text-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.quote-bar-close {
+  flex: 0 0 auto;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 18px;
+  line-height: 1;
+  cursor: pointer;
+}
+.quote-bar-close:active { background: var(--line); }
+
+/* ── @ 选择器：绝对定位在输入区上方（不用 portal、不用 position:fixed） ──
+   聊天页在 SubPage 里滚动，fixed 会在键盘弹出时错位。 */
+.mention-picker {
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  bottom: 100%;
+  z-index: 6;
+  max-height: 40vh;
+  margin-bottom: 6px;
+  padding: 4px;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior: contain;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18);
+}
+.mention-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 8px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.mention-item--active,
+.mention-item:active { background: var(--panel-2); }
+.mention-item-name {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 14px;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mention-item-username {
+  flex: 0 0 auto;
+  font-size: 12px;
+  color: var(--text-3);
+}
+
+/* ── 会话列表的「有人 @ 我」标记 ── */
+.badge-mention {
+  margin-right: 4px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--red);
+}

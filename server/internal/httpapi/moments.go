@@ -356,7 +356,9 @@ func (app *App) handleUploadMomentImage(w http.ResponseWriter, r *http.Request, 
 		BlobID: blobID, OwnerID: &a.ID, ConversationKey: conversationKey,
 		StoragePath: rel, ByteSize: len(cipher),
 		Width: decoded.Width, Height: decoded.Height,
-		Mime: "image/jpeg", SHA256: digest,
+		// 与聊天图片一致：GIF/PNG 透传时落库的 MIME 跟着 decoded.Bytes 走，
+		// 下载端 handleGetImage 用这一列写 Content-Type。
+		Mime: decoded.Mime, SHA256: digest,
 		KeyVersion: app.MsgCipher.KeyVersion(), ExpiresAt: expiresAt,
 	}); err != nil {
 		_ = app.Store.EnqueueObjectDelete(r.Context(), rel)

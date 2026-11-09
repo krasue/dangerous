@@ -133,26 +133,26 @@ func TestBotDeleteAuditWrittenAfterSoftDelete(t *testing.T) {
 	if auditAt < deleteAt {
 		t.Error("BUG-04：审计必须在软删成功之后写（账号行仍在，不必先断引用）")
 	}
-	if !strings.Contains(body, `app.auditBot(r, admin.ID, &id, "bot_delete"`) {
+	if !strings.Contains(body, `app.audit(r, admin.ID, &id, "bot_delete"`) {
 		t.Error("软删后账号行仍在，bot_delete 审计的 target_id 必须传 &id")
 	}
-	if strings.Contains(body, `app.auditBot(r, admin.ID, nil, "bot_delete"`) {
+	if strings.Contains(body, `app.audit(r, admin.ID, nil, "bot_delete"`) {
 		t.Error("软删方案不应再把 target_id 传 nil")
 	}
 	if !strings.Contains(body, `"bot_id": id`) || !strings.Contains(body, `"username": b.Username`) {
 		t.Error("bot_delete 的 detail 必须带 bot_id 与 username")
 	}
-	if strings.Contains(body, "_ = app.auditBot") {
+	if strings.Contains(body, "_ = app.audit") {
 		t.Error("审计写失败不得再用 `_ =` 静默吞掉（应 slog.Warn）")
 	}
 	if !strings.Contains(body, "internal_error") {
 		t.Error("删除失败必须回 500 internal_error")
 	}
 	if !strings.Contains(string(raw), `slog.Warn("机器人审计写入失败"`) {
-		t.Error("auditBot 必须在写审计失败时留 Warn 日志")
+		t.Error("audit 必须在写审计失败时留 Warn 日志")
 	}
 	if strings.Contains(string(raw), "_ = app.Store.InsertAudit") {
-		t.Error("auditBot 仍在使用 `_ =` 吞掉审计错误")
+		t.Error("audit 仍在使用 `_ =` 吞掉审计错误")
 	}
 }
 

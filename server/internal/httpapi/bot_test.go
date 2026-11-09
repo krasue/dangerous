@@ -543,7 +543,7 @@ func TestV2PrivacyWordingIsGlobalAndVerbatim(t *testing.T) {
 }
 
 func TestBotAuditDetailHasNoChatContentOrKeys(t *testing.T) {
-	// 审计 detail 只含槽号 / 开关等标识符；静态确认所有 auditBot 调用的
+	// 审计 detail 只含槽号 / 开关等标识符；静态确认所有 audit 调用的
 	// detail map 里不出现正文 / Key / thinking 相关字段。
 	raw, err := os.ReadFile("bot.go")
 	if err != nil {

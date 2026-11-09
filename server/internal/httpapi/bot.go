@@ -157,13 +157,13 @@ func (app *App) botViewFrom(w http.ResponseWriter, bs *bot.Store, r *http.Reques
 	return botView(b, views), true
 }
 
-// auditBot 写审计；detail 是结构化 JSON，只含槽号 / 开关等标识符，
+// audit 写审计；detail 是结构化 JSON，只含槽号 / 开关等标识符，
 // 绝不写 Key / 聊天正文 / thinking。
 //
 // 审计写失败不阻断业务（配置已生效），但必须留 Warn 日志：
 // 静默吞掉会让「谁改了什么」永久缺失，事后无从追责（BUG-01）。
 // 日志只带 action / admin_id / target_id / err，不带 detail（可能含用户名）。
-func (app *App) auditBot(r *http.Request, adminID int64, targetID *int64, action, note string, detail map[string]any) {
+func (app *App) audit(r *http.Request, adminID int64, targetID *int64, action, note string, detail map[string]any) {
 	if app.Store == nil {
 		return
 	}
@@ -342,7 +342,7 @@ func (app *App) handleAdminCreateBot(w http.ResponseWriter, r *http.Request, adm
 		return
 	}
 	id := created.ID
-	app.auditBot(r, admin.ID, &id, "bot_create", "创建机器人", map[string]any{
+	app.audit(r, admin.ID, &id, "bot_create", "创建机器人", map[string]any{
 		"username": username, "primary_slot": primary, "slots": len(slots),
 	})
 	view, ok := app.botViewFrom(w, bs, r, id)
@@ -581,7 +581,7 @@ func (app *App) handleAdminUpdateBot(w http.ResponseWriter, r *http.Request, adm
 		writeError(w, http.StatusBadRequest, "invalid_bot", "参数不合法")
 		return
 	}
-	app.auditBot(r, admin.ID, &id, "bot_update", "修改机器人资料 / 运行策略", map[string]any{
+	app.audit(r, admin.ID, &id, "bot_update", "修改机器人资料 / 运行策略", map[string]any{
 		"bot_id": id,
 	})
 	view, ok := app.botViewFrom(w, bs, r, id)
@@ -637,7 +637,7 @@ func (app *App) handleAdminDeleteBot(w http.ResponseWriter, r *http.Request, adm
 		writeError(w, http.StatusInternalServerError, "internal_error", "服务端错误")
 		return
 	}
-	app.auditBot(r, admin.ID, &id, "bot_delete", "删除机器人（停用并下架）", map[string]any{
+	app.audit(r, admin.ID, &id, "bot_delete", "删除机器人（停用并下架）", map[string]any{
 		"bot_id": id, "username": b.Username,
 	})
 	w.WriteHeader(http.StatusNoContent)
@@ -694,11 +694,11 @@ func (app *App) handleAdminUpsertBotSlot(w http.ResponseWriter, r *http.Request,
 	}
 	// 清除 Key / 自定义头写独立审计（二次确认由前端 ConfirmDialog 保证）。
 	if in.ClearKey {
-		app.auditBot(r, admin.ID, &id, "bot_slot_clear_key", "清除 API Key / 自定义头", map[string]any{
+		app.audit(r, admin.ID, &id, "bot_slot_clear_key", "清除 API Key / 自定义头", map[string]any{
 			"bot_id": id, "slot": slot,
 		})
 	}
-	app.auditBot(r, admin.ID, &id, "bot_slot_upsert", "写入模型槽位配置", map[string]any{
+	app.audit(r, admin.ID, &id, "bot_slot_upsert", "写入模型槽位配置", map[string]any{
 		"bot_id": id, "slot": slot, "protocol": saved.Protocol,
 	})
 	hs, err := bs.HeaderViews(saved)
@@ -739,7 +739,7 @@ func (app *App) handleAdminDeleteBotSlot(w http.ResponseWriter, r *http.Request,
 		writeError(w, http.StatusInternalServerError, "internal", "服务端错误")
 		return
 	}
-	app.auditBot(r, admin.ID, &id, "bot_slot_delete", "删除备用槽", map[string]any{
+	app.audit(r, admin.ID, &id, "bot_slot_delete", "删除备用槽", map[string]any{
 		"bot_id": id, "slot": slot,
 	})
 	w.WriteHeader(http.StatusNoContent)
@@ -782,7 +782,7 @@ func (app *App) handleAdminBotPrimary(w http.ResponseWriter, r *http.Request, ad
 		return
 	}
 	// D2：只改指针，三份槽位配置一个字段都不清空；审计记 from→to，零 Key。
-	app.auditBot(r, admin.ID, &id, "bot_primary_switch", "切换主模型", map[string]any{
+	app.audit(r, admin.ID, &id, "bot_primary_switch", "切换主模型", map[string]any{
 		"bot_id": id, "from_slot": from, "to_slot": req.Slot,
 	})
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -818,7 +818,7 @@ func (app *App) setBotEnabled(w http.ResponseWriter, r *http.Request, admin stor
 	if enabled {
 		action = "bot_enable"
 	}
-	app.auditBot(r, admin.ID, &id, action, "按机器人启停", map[string]any{
+	app.audit(r, admin.ID, &id, action, "按机器人启停", map[string]any{
 		"bot_id": id, "enabled": enabled,
 	})
 	writeJSON(w, http.StatusOK, map[string]any{"enabled": enabled})
@@ -890,12 +890,12 @@ func (app *App) handleAdminPatchBotSettings(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	if req.Enabled != nil {
-		app.auditBot(r, admin.ID, nil, "bot_global_toggle", "全局总开关变更", map[string]any{
+		app.audit(r, admin.ID, nil, "bot_global_toggle", "全局总开关变更", map[string]any{
 			"enabled": *req.Enabled,
 		})
 	}
 	if req.DirectChatEnabled != nil {
-		app.auditBot(r, admin.ID, nil, "bot_direct_toggle", "私聊开关变更", map[string]any{
+		app.audit(r, admin.ID, nil, "bot_direct_toggle", "私聊开关变更", map[string]any{
 			"direct_chat_enabled": *req.DirectChatEnabled,
 		})
 	}

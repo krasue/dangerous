@@ -2,6 +2,65 @@
 
 > 格式：每个发布版本一节，倒序。版本号真源在 `VERSION`；打 tag 前必须先更新本文件。
 
+## v0.21.0 — 2026-11-09
+
+**性质：新增功能。服务端 + 数据库（迁移 `0020`）+ 前端全动，需部署 Pi。**
+
+### 需求
+
+> 登录页面要能显示网站备案和公安部备案，设置由管理员设置。
+
+### 做法
+
+**为什么读取接口不鉴权。** 备案号按规定要展示在面向公众的页面上，而本站最外层那一页就是登录页——未登录状态就要拿到这两串号。所以 `GET /api/v1/site/filing` 匿名可读，它只返回「本来就要公开」的备案号，被扫到也无所谓。
+
+**为什么仍要死守格式。** 这是全站唯一一处「管理员输入的字符串直接上屏、且不受登录保护」的地方。React 会转义，XSS 打不进来，但仍要拒掉尖括号与控制字符——让这类输入一进不来，比指望渲染层每处都写对更可靠。校验规则：
+
+| 项 | 规则 |
+| --- | --- |
+| 长度 | ≤ 64 字（真实备案号约 20 字，留余量容忍「（原 …号）」这类补充说明） |
+| 空白 | 折叠成单空格，首尾剪掉（复制粘贴必带换行，直接拒会让管理员反复试错） |
+| 字符 | 拒 `<` `>` 与所有控制字符 |
+| ICP | 必须含「ICP」（大小写不敏感） |
+| 公安 | 必须含「公网安备」 |
+
+**查询链接在服务端算。** `icp_url` / `police_url` 由服务端拼好返回——哪个平台、哪个参数名，这套知识只该存在于一处。公安备案号里的纯数字段（`\d{10,18}`）抽出来拼成直达链接；抽不出（位数不对）就退回平台首页，不给 `code=` 为空的死链。
+
+**留空 = 关闭。** 不做启用开关：留空本身就是关闭，多一个开关只会产生「开了但没填」这种既显示不出来又让人以为配好了的状态。
+
+### 改动
+
+**服务端**
+
+- `store/migrations/0020_site_filing.sql`（新增）：`site_settings` 单行表（`id=1` CHECK）+ 幂等 seed；**整体重建 `admin_audit_action_check`，36 → 37 值**（逐字保留既有 36 值，追加 `site_filing_update`）。
+- `store/site_settings.go`（新增）：`GetSiteFiling` / `UpdateSiteFiling`。后者用 upsert，seed 行被误删能自愈。无 DB 模式返回零值 + nil。
+- `httpapi/site.go`（新增）：`handleGetSiteFiling`（匿名，读失败降级为「未配置」）、`handleAdminUpdateSiteFiling`（`withAdmin`，写审计）、`normalizeFilingText`。
+- `httpapi/app.go`：注册 `GET /api/v1/site/filing` + `PUT /api/v1/admin/site/filing`。
+- `httpapi/site_test.go`（新增）：14 条归一化用例 + 4 条号码抽取 + 3 条链接拼装。
+- `auditBot` → `audit` 全局改名（18 处）：它早就不是「机器人专用」的审计助手，名字是历史遗留。
+
+**前端**
+
+- `components/SiteFiling.tsx`（新增）：模块级缓存 + inflight 去重（认证页来回切换不反复打接口，这是全站唯一「未登录也发」的请求）；两项都空时 `return null`，不占位。
+- `pages/Login.tsx` / `Register.tsx` / `ChangePassword.tsx` / `Pending.tsx`：卡片底部各挂一处。四个页面都用 `auth-scene`，只挂登录页会造成「注册页看不到备案号」。
+- `pages/sub/admin/SiteFilingPage.tsx`（新增）：两个输入框 + 实时预览 + 保存。预览复用登录页同一套 `.site-filing` 样式，不做仿制品——仿制版一旦和真实渲染分叉，管理员看到的就不是用户看到的。
+- `SubPage.tsx` / `MainLayout.tsx` / `AdminToolsPage.tsx`：「管理」分组新增「备案信息」入口（`admin_site`）。
+- `styles.css`：`.site-filing` / `.site-filing--preview`。
+
+### 验证
+
+| 项 | 结果 |
+| --- | --- |
+| `go build ./...` / `go vet ./...` | 通过 |
+| `go test ./...`（全量） | 通过 |
+| `tsc --noEmit` | 通过 |
+| `npm run build` | 通过 |
+| 迁移 `0020` 落库（真 PG） | 待部署后验 |
+| 匿名 GET 返回备案号 | 待部署后验 |
+| 管理员 PUT 正常写入 + 审计留痕 | 待部署后验 |
+| 非法格式（缺 ICP / 缺公网安备 / 带尖括号）→ 400 | 待部署后验 |
+| 公网 `https://<N0_PUBLIC_HOST>` 登录页可见 | 待部署后验 |
+
 ## v0.20.4 — 2026-11-09
 
 **性质：安卓客户端原生层修缺陷。服务端 / 数据库 / 前端零改动、无新迁移，故本版不部署 Pi。**

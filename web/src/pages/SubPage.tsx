@@ -30,7 +30,9 @@ export type SubPageKey =
   | 'admin_audit'
   // v0.19.0：服务端内置 AI 机器人
   | 'admin_bots'
-  | 'admin_bot_edit';
+  | 'admin_bot_edit'
+  // v0.21.0：站点备案（ICP + 公安联网备案）
+  | 'admin_site';
 
 export interface SubPageStackItem {
   key: SubPageKey;

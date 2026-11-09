@@ -2,6 +2,7 @@ import { useState } from 'react';
 import type { FormEvent } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { api } from '../api';
+import { SiteFiling } from '../components/SiteFiling';
 
 export default function Register() {
   const navigate = useNavigate();
@@ -88,6 +89,7 @@ export default function Register() {
           <button type="submit" className="btn-primary" disabled={busy}>提交注册</button>
         </form>
         <p className="switch">已有账号？<Link to="/login">登录</Link></p>
+        <SiteFiling />
       </div>
     </div>
   );

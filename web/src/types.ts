@@ -55,6 +55,18 @@ export interface PrivacySettings {
   searchable_by_phone: boolean;
 }
 
+/**
+ * 站点备案信息（GET /site/filing 响应，v0.21.0）。
+ * icp_url / police_url 由服务端算好 —— 哪个查询平台、哪个参数名，前端不再抄一遍。
+ * 两串文本都为空表示管理员没配，前端整块不渲染。
+ */
+export interface SiteFilingView {
+  icp_text: string;
+  icp_url: string;
+  police_text: string;
+  police_url: string;
+}
+
 export interface UpdatePrivacyRequest {
   searchable_by_username?: boolean;
   searchable_by_nickname?: boolean;

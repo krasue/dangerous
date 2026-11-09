@@ -144,6 +144,29 @@ ul { padding: 0; list-style: none; }
   color: #fff; font-size: 24px; line-height: 44px; text-align: center;
 }
 
+/* ── 备案信息（v0.21.0）：认证页底部与管理后台预览共用同一套 ──
+   只在配色和间距上分叉，不复制一份「长得像」的样式 —— 管理员在后台看到的
+   预览必须就是访客在登录页看到的东西。 */
+.site-filing {
+  display: flex; flex-wrap: wrap;
+  justify-content: center; align-items: center;
+  gap: 4px 14px;
+  margin-top: 18px; padding-top: 14px;
+  border-top: 1px solid var(--line);
+  font-size: 12px; line-height: 1.6; color: var(--text-3);
+}
+.site-filing-item {
+  color: var(--text-3); text-decoration: none;
+  word-break: break-all;
+}
+a.site-filing-item:hover { color: var(--green); text-decoration: underline; }
+/* 后台预览放在卡片里：卡片本身有边框，不再叠一条分隔线。 */
+.site-filing--preview {
+  margin: 0; padding: 16px 14px;
+  border-top: 0;
+}
+.site-filing-empty { color: var(--text-3); }
+
 .banner {
   margin: 0 0 16px; padding: 11px 12px;
   border-radius: 6px; font-size: 14px; color: var(--text-2);

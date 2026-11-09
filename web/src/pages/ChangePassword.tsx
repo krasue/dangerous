@@ -3,6 +3,7 @@ import type { FormEvent } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { api } from '../api';
 import { useAuth } from '../auth';
+import { SiteFiling } from '../components/SiteFiling';
 
 export default function ChangePassword() {
   const navigate = useNavigate();
@@ -47,6 +48,7 @@ export default function ChangePassword() {
           </label>
           <button type="submit" className="btn-primary" disabled={busy}>修改密码</button>
         </form>
+        <SiteFiling />
       </div>
     </div>
   );

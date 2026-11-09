@@ -155,6 +155,14 @@ export default function AdminToolsPage({ onBack }: { onBack: () => void }) {
               </span>
               <span className="ui-arrow">›</span>
             </button>
+            <button type="button" className="ui-row ui-row--tap" onClick={() => nav.push('admin_site')}>
+              <span className="ui-ico" data-tone="gray"><IconShield /></span>
+              <span className="ui-main">
+                <span className="ui-title">备案信息</span>
+                <span className="ui-sub">登录页展示的 ICP 与公安备案号</span>
+              </span>
+              <span className="ui-arrow">›</span>
+            </button>
           </>
         )}
       </div>

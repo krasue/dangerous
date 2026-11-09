@@ -3,6 +3,7 @@ import type { FormEvent } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { api, ApiError, setToken } from '../api';
 import { useAuth } from '../auth';
+import { SiteFiling } from '../components/SiteFiling';
 import type { LoginResponse } from '../types';
 
 export default function Login() {
@@ -70,6 +71,7 @@ export default function Login() {
             为你生成一次性口令；用该口令登录后会要求你立即设置新密码。
           </div>
         )}
+        <SiteFiling />
       </div>
     </div>
   );

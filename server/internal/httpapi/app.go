@@ -70,6 +70,11 @@ func NewRouter(app *App) http.Handler {
 	mux.HandleFunc("GET /readyz", app.handleReady)
 	mux.HandleFunc("GET /api/readyz", app.handleReady)
 
+	// v0.21.0：站点备案信息（ICP / 公安联网备案）。
+	// 🔴 读取**必须匿名**：登录页在未登录状态下就要展示备案号，鉴权会直接打不开。
+	// 它只返回本来就要公开的备案号，写入侧另走 /admin/site/filing（仅管理员）。
+	mux.HandleFunc("GET /api/v1/site/filing", app.handleGetSiteFiling)
+
 	// 认证。
 	mux.HandleFunc("POST /api/v1/register", app.handleRegister)
 	mux.HandleFunc("POST /api/v1/login", app.handleLogin)
@@ -216,6 +221,9 @@ func NewRouter(app *App) http.Handler {
 	mux.HandleFunc("POST /api/v1/admin/bots/{id}/disable", app.withAdmin(app.handleAdminBotDisable))
 	mux.HandleFunc("POST /api/v1/admin/bots/{id}/slots/{slot}/test", app.withAdmin(app.handleAdminBotTestConnection))
 	mux.HandleFunc("GET /api/v1/admin/bots/{id}/calls", app.withAdmin(app.handleAdminBotCalls))
+
+	// v0.21.0：站点备案信息写入（仅管理员，留痕 site_filing_update）。
+	mux.HandleFunc("PUT /api/v1/admin/site/filing", app.withAdmin(app.handleAdminUpdateSiteFiling))
 
 	return mux
 }

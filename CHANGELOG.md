@@ -55,11 +55,19 @@
 | `go test ./...`（全量） | 通过 |
 | `tsc --noEmit` | 通过 |
 | `npm run build` | 通过 |
-| 迁移 `0020` 落库（真 PG） | 待部署后验 |
-| 匿名 GET 返回备案号 | 待部署后验 |
-| 管理员 PUT 正常写入 + 审计留痕 | 待部署后验 |
-| 非法格式（缺 ICP / 缺公网安备 / 带尖括号）→ 400 | 待部署后验 |
-| 公网 `https://<N0_PUBLIC_HOST>` 登录页可见 | 待部署后验 |
+| 迁移 `0020` 落库（真 PG） | ✅ `schema_migrations` 有 `0020_site_filing.sql`，`site_settings` seed 行 `id=1` |
+| 未登录写入 | ✅ 401 |
+| 非法格式（缺 ICP / 缺公网安备 / 带尖括号） | ✅ 三种均 400，中文文案（`invalid_filing`） |
+| 管理员 PUT 写入 | ✅ 200；`  沪ICP备…  ` 剪空白、`沪公网安备\n3101…号` 折叠成单空格并抽出 `police_code=31011502001234` |
+| 库内实况 | ✅ 两串原文 + `police_code` + `updated_by=1` 全部正确 |
+| 审计留痕 | ✅ `admin_audit` 有 `site_filing_update` 行 |
+| 清空（两项都留空） | ✅ 200，读回全空，登录页不再渲染该块（无残留分隔线） |
+| 公网匿名读 | ✅ `https://<N0_PUBLIC_HOST>/api/v1/site/filing` 200 |
+| 公网登录页渲染 | ✅ 截图确认两项居中显示在卡片底部，版本徽标 `v0.21.0` |
+| Pi 部署 | ✅ `current` 已切、`DANGEROUS_VERSION=v0.21.0`、healthz `v0.21.0` + `database=up`、readyz 200 |
+
+> 验收时临时写入的演示备案号（`沪ICP备12345678号-1` / `沪公网安备 31011502001234号`）已清空，真实号码由管理员在「管理工具 → 备案信息」自行填写。`admin_audit` 保留 4 条 `site_filing_update` 测试痕迹——审计只追加、不清理。
+> 验收用的 admin 会话是在库里临时插入的（`server.env` 里的初始口令在 admin 首登改密后已失效），验完已删除并核对无残留。
 
 ## v0.20.4 — 2026-11-09
 

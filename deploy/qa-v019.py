@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """「服务端内置 AI 机器人」端到端验收（v0.19.0 起，逐版追加断言）。
-v0.19.1：删除改软删；v0.19.2：软删后的写路径守卫（13f）。在树莓派上对**已部署**的实例运行。
+v0.19.1：删除改软删；v0.19.2：软删后的写路径守卫（13f）；
+v0.20.0：图片格式矩阵 / 群头像权限 / 群成员搜索 / @ 提及 / 消息引用（14）。
+在树莓派上对**已部署**的实例运行。
 
 前置条件
 --------
@@ -16,6 +18,9 @@ v0.19.1：删除改软删；v0.19.2：软删后的写路径守卫（13f）。在
      · thinking 三族零泄漏   · failover 真降级且不改主槽
      · 测试连接的错误分类     · 恰好 1 条消息   · R1 防风暴
 5. 需要实例上存在一个可登录的管理员（脚本自己注册并 SQL 提权一个临时管理员）。
+6. 第 14 节（v0.20.0）的全部图片素材都在运行时现场造：PNG / BMP / 单帧 GIF 用
+   标准库拼字节，JPEG / WebP / TIFF / 多帧 GIF 需要 Pillow。**没有 Pillow 不会
+   中断**，对应用例会记进 SKIPPED（打印原因、写进报告），绝不伪造通过。
 
 覆盖（对应设计 §7 / AC-T1…T7 / R1–R7 / D2/D3/D8）
 --------------------------------------------------
@@ -29,16 +34,28 @@ bot_model_slots 全字段指纹，含 updated_at 微秒）；参数校验优先�
 在用机器人四个接口行为不变；用户管理列表只列真人；占用文案区分「已下架的
 机器人」与普通占用。
 
-跑完自动清理测试数据（审计 → 消息 → 好友 → 房间 → 槽位 → 机器人 → 账号）。
+v0.20.0 追加（14）：五类上传接口的图片格式矩阵（GIF 原样透传保动画、PNG 透传保
+透明、webp/bmp/tiff 与超长边 PNG 转码为 JPEG、头像 / 封面 / 群头像恒为 JPEG、
+假 HEIC → 400 unsupported_image_format、超 10MiB → 413）；群头像权限改为
+「群主 / 群管理员 / 站点管理员」；群成员轻量搜索（q + limit 钳制 + 非成员 403）；
+群聊 @ 提及（落库、去重、上限、非成员静默忽略、mention_unread 与已读归零）；
+消息引用（同会话校验、跨会话优先于撤回、撤回降级 recalled、图片引用）。
+
+跑完自动清理测试数据（审计 → 消息 / 提及 / 图片 → 好友 → 房间 → 槽位 → 机器人 → 账号）。
 """
+import hashlib
+import io
 import json
 import os
+import struct
 import subprocess
 import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
+import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 BASE = os.environ.get("BASE", "http://127.0.0.1:8081/api/v1")
@@ -360,6 +377,238 @@ def send_room_text(token, room_id, text):
         "conversation_type": "room", "kind": "text", "text": text,
         "room_id": room_id, "device_key": "qa19-dev",
     })
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# v0.20.0 追加节（14）：图片格式矩阵 / 群头像权限 / 群成员搜索 / @ 提及 / 引用
+#
+# 本节不依赖假的 AI 上游，只打真实接口 + 直查 DB，可以独立阅读。
+# 图片素材全部现场造：PNG / BMP / 单帧 GIF 用标准库（zlib / struct）拼字节，
+# JPEG / WebP / TIFF / 多帧 GIF 用 Pillow —— 绝不把二进制资产塞进仓库，
+# 也绝不在没有 Pillow 的机器上伪造通过（会明确记进 SKIPPED）。
+# ══════════════════════════════════════════════════════════════════════════
+
+V20_ROOM = "qa20 @与引用验收群"
+V20_ROOM2 = "qa20 跨会话引用对照组"
+
+# 账号沿用 `qa_v19_` 前缀：clean() 的清理条件与残留断言都建在这个前缀上，
+# 新账号因此天然被同一套清理覆盖，不新增第二套清理口径。
+U_OWNER = "qa_v19_g_owner"
+U_GADMIN = "qa_v19_g_admin"
+U_MEM = "qa_v19_g_mem"
+U_AT = "qa_v19_g_at"
+U_OUT = "qa_v19_g_out"
+
+# 「本轮未覆盖」清单：每条都必须在最终报告里出现，绝不静默消失、绝不伪造 PASS。
+SKIPPED = []
+
+
+def skip(name, reason):
+    SKIPPED.append((name, reason))
+    print("SKIP " + name + "  → " + reason)
+
+
+def sha(b):
+    return hashlib.sha256(b).hexdigest()
+
+
+def multipart_body(fields, data, filename):
+    """拼 multipart/form-data 请求体（前端所有上传都用 `file` 字段名）。"""
+    boundary = "----qa20" + os.urandom(8).hex()
+    parts = []
+    for k, v in (fields or {}).items():
+        parts.append(("--%s\r\nContent-Disposition: form-data; name=\"%s\"\r\n\r\n%s\r\n"
+                      % (boundary, k, v)).encode())
+    parts.append(("--%s\r\nContent-Disposition: form-data; name=\"file\"; filename=\"%s\"\r\n"
+                  "Content-Type: application/octet-stream\r\n\r\n" % (boundary, filename)).encode())
+    parts.append(data)
+    parts.append(("\r\n--%s--\r\n" % boundary).encode())
+    return b"".join(parts), "multipart/form-data; boundary=" + boundary
+
+
+def upload(path, token, data, fields=None, filename="qa20.bin"):
+    """五类图片上传接口统一入口，返回 (状态码, JSON)。
+
+    不能用 call()：上传必须绕开 decodeJSON 的 1 MiB 限制，且 10MiB 级请求
+    要给足超时（§8.8 #2 / D7）。
+    """
+    body, ctype = multipart_body(fields, data, filename)
+    req = urllib.request.Request(BASE + path, data=body, method="POST")
+    req.add_header("Content-Type", ctype)
+    req.add_header("Authorization", "Bearer " + token)
+    try:
+        with urllib.request.urlopen(req, timeout=180) as resp:
+            raw = resp.read()
+            try:
+                return resp.status, json.loads(raw or b"{}")
+            except ValueError:
+                return resp.status, {"raw": raw[:200].decode("utf-8", "ignore")}
+    except urllib.error.HTTPError as e:
+        raw = e.read()
+        try:
+            return e.code, json.loads(raw or b"{}")
+        except ValueError:
+            return e.code, {"raw": raw[:200].decode("utf-8", "ignore")}
+
+
+def fetch(path, token):
+    """取二进制下发口（图片 / 头像 / 封面），返回 (状态码, Content-Type, 原始字节)。
+
+    图片接口返回的是**解密后的原始图片字节**（不是 JSON），所以只能用
+    resp.content 比对 SHA256 —— 用 json 解析会直接抛异常。
+    """
+    req = urllib.request.Request(BASE + path)
+    req.add_header("Authorization", "Bearer " + token)
+    try:
+        with urllib.request.urlopen(req, timeout=120) as resp:
+            return resp.status, (resp.headers.get("Content-Type") or ""), resp.read()
+    except urllib.error.HTTPError as e:
+        return e.code, (e.headers.get("Content-Type") or ""), e.read()
+
+
+def png_bytes(w, h, rgba):
+    """纯 Python 造合法 PNG（color type 6 = RGBA，带 alpha 通道）。
+
+    自己拼而不用 Pillow：PNG 只需要 zlib + CRC32，标准库就够用。这样
+    「PNG 透传保透明」「超长边 PNG 转码」两组断言在任何环境都能真跑。
+    """
+    raw = (b"\x00" + bytes(rgba) * w) * h  # 每行首字节 0 = filter none
+
+    def chunk(tag, payload):
+        return (struct.pack(">I", len(payload)) + tag + payload
+                + struct.pack(">I", zlib.crc32(tag + payload) & 0xFFFFFFFF))
+
+    ihdr = struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr)
+            + chunk(b"IDAT", zlib.compress(raw, 9)) + chunk(b"IEND", b""))
+
+
+def bmp_bytes(w, h, rgb=(30, 60, 90)):
+    """最小合法 24 位 BMP（行按 4 字节对齐，BMP 像素自底向上存，纯色无影响）。"""
+    rowsize = (w * 3 + 3) // 4 * 4
+    pixels = (bytes(rgb) * w + b"\x00" * (rowsize - w * 3)) * h
+    header = (b"BM" + struct.pack("<IHHI", 54 + len(pixels), 0, 0, 54)
+              + struct.pack("<IiiHHIIiiII", 40, w, h, 1, 24, 0, len(pixels),
+                            2835, 2835, 0, 0))
+    return header + pixels
+
+
+# 最小合法 GIF89a（1x1 单帧）。手写而不依赖 Pillow：GIF 头 + 逻辑屏描述符 +
+# 全局调色板 + 图像控制扩展 + 图像描述符 + LZW 数据，固定 43 字节。
+GIF_1X1 = (b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff"
+           b"!\xf9\x04\x01\x00\x00\x00\x00,\x00\x00\x00\x00\x01\x00\x01\x00\x00"
+           b"\x02\x02D\x01\x00;")
+
+
+def build_image_fixtures():
+    """造格式矩阵要用的全部素材，返回 (fixtures, pillow_version, pillow_error)。
+
+    能造 / 不能造一目了然：返回的字典里没有哪个格式，调用方就 skip 它并写明原因。
+    """
+    fx = {
+        "png": png_bytes(64, 64, (10, 200, 30, 0)),       # 全透明 RGBA
+        "png_big": png_bytes(2000, 8, (200, 0, 0, 255)),  # 长边 2000 > ImageMaxSide 1920
+        "gif": GIF_1X1,
+        "bmp": bmp_bytes(6, 4),
+        # 假 HEIC：只把 ftyp 盒子做成 heic 品牌，后面全是 0 —— 格式探测必然失败。
+        "heic": b"\x00\x00\x00\x20ftypheic" + b"\x00" * 20,
+        # 10MiB + 1 字节：只比 MaxImageSourceBytes 多一个字节，命中的是
+        # 「解出的图片字节 > MaxImageSourceBytes」这条 413（readMultipartImage
+        # 用 LimitReader(max+1) 读，读到 max+1 就判超限），而不是 body 硬拦截
+        # （uploadMaxBytes 是 11MiB）。少传 0.5MiB，树莓派上更省 I/O。
+        "huge": b"A" * (10 * 1024 * 1024 + 1),
+    }
+    ver = ""
+    try:
+        from PIL import Image, features  # noqa: PLC0415
+
+        ver = str(getattr(Image, "__version__", "?"))
+        buf = io.BytesIO()
+        Image.new("RGB", (120, 80), (200, 30, 40)).save(buf, format="JPEG", quality=90)
+        fx["jpeg"] = buf.getvalue()
+
+        buf = io.BytesIO()
+        Image.new("RGB", (64, 64), (12, 34, 56)).save(buf, format="TIFF")
+        fx["tiff"] = buf.getvalue()
+
+        if features.check("webp"):
+            buf = io.BytesIO()
+            Image.new("RGB", (64, 64), (12, 34, 56)).save(buf, format="WEBP")
+            fx["webp"] = buf.getvalue()
+
+        # 两帧动图：用来断言「GIF 透传后动画没被压成静图」。
+        pal = [0, 0, 0, 255, 0, 0] + [0] * 762
+        f1 = Image.new("P", (48, 48), 0)
+        f1.putpalette(pal)
+        f2 = Image.new("P", (48, 48), 1)
+        f2.putpalette([0, 0, 0, 0, 0, 255] + [0] * 762)
+        buf = io.BytesIO()
+        f1.save(buf, format="GIF", save_all=True, append_images=[f2], duration=120, loop=0)
+        fx["gif_anim"] = buf.getvalue()
+    except Exception as e:  # noqa: BLE001  —— 没有 Pillow / 没有 webp 编码器都走这里
+        return fx, ver, "%s: %s" % (type(e).__name__, e)
+    return fx, ver, ""
+
+
+def ensure_user(username, nickname):
+    """注册 → SQL 激活 → 登录，返回 (token, account_id)。
+
+    注册落库是 pending，必须先把 account_status 改成 active 才能登录；
+    提权按**原始** username 匹配（username_norm 会被 normalize 剥掉下划线）。
+    role 显式写成 'user'：站点管理员身份只属于本脚本 ADMIN_USER，测试群主
+    / 群管理员必须是普通用户，否则「只有群主或群管理员可改群头像」验不出真东西。
+    """
+    st, data = call("POST", "/register", body={
+        "username": username, "password": PW, "nickname": nickname,
+        "apply_note": "v0.20.0 验收脚本临时账号，跑完即删",
+    })
+    check("注册测试账号 %s" % username, st in (201, 409), (st, data))
+    sql_expect("激活测试账号 %s（active + 普通用户 role=user）" % username,
+               "UPDATE accounts SET account_status='active', role='user' "
+               "WHERE username='%s' RETURNING id" % username)
+    st, data = call("POST", "/login", body={"username": username, "password": PW})
+    check("测试账号 %s 登录 200" % username, st == 200, (st, data))
+    if st != 200:
+        return "", 0
+    return data["token"], data["account"]["id"]
+
+
+def send_quote(token, room_id, text, quoted_id):
+    """发一条带引用的群消息（引用校验失败时返回 400，不落库）。"""
+    return call("POST", "/messages", token, {
+        "client_msg_id": "qa20_q_" + os.urandom(6).hex(),
+        "conversation_type": "room", "kind": "text", "text": text,
+        "room_id": room_id, "device_key": "qa20-dev",
+        "quoted_message_id": quoted_id,
+    })
+
+
+def send_room_image(token, room_id, blob_id):
+    return call("POST", "/messages", token, {
+        "client_msg_id": "qa20_i_" + os.urandom(6).hex(),
+        "conversation_type": "room", "kind": "image", "text": "",
+        "blob_id": blob_id, "room_id": room_id, "device_key": "qa20-dev",
+    })
+
+
+def mentions_of(view_data):
+    """取消息视图的 mentions（omitempty：没有提及的字段可能整个不存在）。"""
+    return view_data.get("mentions") or []
+
+
+def mention_pairs(view_data):
+    return [(m.get("account_id"), m.get("username")) for m in mentions_of(view_data)]
+
+
+def find_in_history(token, room_id, message_id, limit=50):
+    """在房间历史里按 message_id 找一条消息视图（引用降级 / mentions 回带要用）。"""
+    st, msgs = room_history(token, room_id, limit)
+    if st != 200:
+        return None
+    for mv in msgs:
+        if mv.get("message_id") == message_id:
+            return mv
+    return None
 
 
 def main():
@@ -889,12 +1138,431 @@ def main():
           st == 409 and code_of(data) == "username_taken", (st, data))
     check("B-1 在用机器人占用的文案不含「已下架」", "已下架" not in msg, msg)
 
-    # ── 14) 清理 ────────────────────────────────────────────
+    # ── 14) v0.20.0：图片格式 / 群头像权限 / 群成员搜索 / @ 提及 / 引用 ──
+    #      注意：本节自己建账号与群，互不干扰；用站点管理员 token 验「管理员也可改群头像」。
+    run_v020(TK, ADMIN_ID)
+
+    # ── 15) 清理 ────────────────────────────────────────────
     srv.shutdown()
     clean()
-    print("\n%d 项断言，失败 %d 项" % (len(results), sum(1 for _, ok, _ in results if not ok)))
+    print("\n%d 项断言，失败 %d 项，跳过 %d 项"
+          % (len(results), sum(1 for _, ok, _ in results if not ok), len(SKIPPED)))
     if any(not ok for _, ok, _ in results):
         sys.exit(1)
+
+
+def run_v020(admin_tk, admin_id):
+    """v0.20.0 验收主体：图片格式 / 群头像权限 / 群成员搜索 / @ 提及 / 引用。
+
+    admin_id 仅用于把「站点管理员」这一侧的角色边界说清楚；本节真正打接口时
+    用 admin_tk 验证「站点管理员也能改群头像」（canEditRoomProfile 的 IsAdmin 分支）。
+    """
+    print("\n=== 14) v0.20.0 图片格式 / 好友圈 / @ / 引用 ===")
+
+    # ── 14.0 测试账号 + 两个群 ────────────────────────────────
+    u = {"owner": U_OWNER, "gadmin": U_GADMIN, "mem": U_MEM, "at": U_AT, "out": U_OUT}
+    nn = {"owner": "v20群主", "gadmin": "v20群管", "mem": "v20成员甲",
+          "at": "v20成员乙", "out": "v20路人"}
+    tk, aid = {}, {}
+    for k in ("owner", "gadmin", "mem", "at", "out"):
+        tk[k], aid[k] = ensure_user(u[k], nn[k])
+    if not all(tk.values()):
+        check("14 节前置：5 个测试账号全部就绪", False, tk)
+        return
+
+    st, room = call("POST", "/rooms", tk["owner"], {"name": V20_ROOM})
+    check("创建「@与引用验收群」201", st == 201, (st, room))
+    if st != 201:
+        return
+    ROOM = room["id"]
+    st, room2 = call("POST", "/rooms", tk["owner"], {"name": V20_ROOM2})
+    check("创建跨会话引用对照组群 201", st == 201, (st, room2))
+    if st != 201:
+        return
+    ROOM2 = room2["id"]
+
+    # 群主由 CreateRoom 自动写入 room_members；其余成员用 SQL 直插。
+    # 本轮要验的是「谁能改群头像 / 谁会被 @」，不是邀请链路（v0.9.x 已覆盖）。
+    for k, role in (("gadmin", "admin"), ("mem", "member"), ("at", "member")):
+        sql_expect("把 %s 加入验收群（role=%s）" % (u[k], role),
+                   "INSERT INTO room_members (room_id, account_id, role) "
+                   "VALUES (%d,%d,'%s') ON CONFLICT (room_id, account_id) "
+                   "DO UPDATE SET role=EXCLUDED.role, left_at=NULL "
+                   "RETURNING account_id" % (ROOM, aid[k], role))
+
+    # ── 14.1 图片格式矩阵（POST /images，聊天图片）────────────
+    fx, pil_ver, pil_err = build_image_fixtures()
+    print("（Pillow 探测：版本 %s；不可用原因：%s）"
+          % (pil_ver or "无", pil_err or "无"))
+    conv = {"conversation_type": "room", "room_id": str(ROOM)}
+
+    # (1) JPEG：合格（长边 ≤1920、不带 EXIF 旋转）→ 原样透传，不重编码。
+    if "jpeg" not in fx:
+        skip("聊天图片 JPEG 透传", "环境无 Pillow（手写合法 JPEG 不现实）")
+    else:
+        st, up = upload("/images", tk["owner"], fx["jpeg"], conv, "qa20.jpg")
+        check("聊天图片 JPEG 上传 201", st == 201, (st, up))
+        jb = up.get("blob_id")
+        dst, ct, body = fetch("/images/%s" % jb, tk["owner"])
+        check("JPEG 下发 200", dst == 200, (dst, ct))
+        check("JPEG 下发 Content-Type=image/jpeg", ct.split(";")[0].strip() == "image/jpeg", ct)
+        check("JPEG 合格时原样透传（下载 SHA256 与上传一致；重编码会把体积顶大）",
+              sha(body) == sha(fx["jpeg"]), (len(fx["jpeg"]), len(body)))
+
+    # (2) PNG 合格（长边 ≤1920）→ 原样透传，保住 alpha 通道。
+    st, up = upload("/images", tk["owner"], fx["png"], conv, "qa20.png")
+    check("聊天图片 PNG(RGBA) 上传 201", st == 201, (st, up))
+    BLOB_PNG = up.get("blob_id")
+    dst, ct, body = fetch("/images/%s" % BLOB_PNG, tk["owner"])
+    check("PNG 下发 200", dst == 200, (dst, ct))
+    check("PNG 下发 Content-Type=image/png", ct.split(";")[0].strip() == "image/png", ct)
+    check("PNG 合格时原样透传（下载字节与上传完全一致；转 JPEG 会把透明区刷成白底）",
+          sha(body) == sha(fx["png"]), (len(fx["png"]), len(body)))
+    # PNG 结构校验：signature(8) + 长度(4) + "IHDR"(4) = 16，之后
+    # width(4) 16–19、height(4) 20–23、bitdepth 24、colortype 25。
+    # color type 4/6 才带 alpha 通道 —— 这是「透明真的还在」的客观证据。
+    color_type = body[25] if len(body) > 25 else -1
+    check("PNG 透明通道保留（IHDR color type=%d，属于 4/6 即带 alpha 通道）" % color_type,
+          color_type in (4, 6), color_type)
+
+    # (3) GIF：永远原样透传（解码重编码只剩第一帧，动图会变静图）。
+    gif = fx.get("gif_anim") or fx["gif"]
+    st, up = upload("/images", tk["owner"], gif, conv, "qa20.gif")
+    check("聊天图片 GIF 上传 201", st == 201, (st, up))
+    BLOB_GIF = up.get("blob_id")
+    dst, ct, body = fetch("/images/%s" % BLOB_GIF, tk["owner"])
+    check("GIF 下发 200", dst == 200, (dst, ct))
+    check("GIF 下发 Content-Type=image/gif（不是硬编码 image/jpeg）",
+          ct.split(";")[0].strip() == "image/gif", ct)
+    check("GIF 原样透传：下载字节与上传完全一致（保动画的前提）",
+          sha(body) == sha(gif), (len(gif), len(body)))
+    gif_mime = sql("SELECT mime FROM image_blobs WHERE blob_id='%s'" % BLOB_GIF)
+    check("GIF 落库 image_blobs.mime='image/gif'（下载端靠这一列写 Content-Type）",
+          gif_mime == "image/gif", gif_mime)
+    if "gif_anim" in fx:
+        frames = body.count(b"\x21\xf9\x04")  # 每个图形控制扩展(GCE)对应一帧
+        check("GIF 动画保留（下载字节含 %d 个 GCE 块 ≥ 2，多帧没被压成单帧）" % frames,
+              frames >= 2, frames)
+    else:
+        skip("GIF 多帧动画保留", "环境无 Pillow，无法生成合法多帧 GIF")
+
+    # (4) WebP / BMP / TIFF：白名单放行，但一律转码成 JPEG。
+    if "webp" not in fx:
+        skip("WebP 转码为 JPEG", "Pillow 不可用或未编译 webp 支持（手写合法 WebP 不可行）")
+    else:
+        st, up = upload("/images", tk["owner"], fx["webp"], conv, "qa20.webp")
+        check("聊天图片 WebP 上传 201（白名单已扩到 webp）", st == 201, (st, up))
+        dst, ct, body = fetch("/images/%s" % up.get("blob_id"), tk["owner"])
+        check("WebP 下发 200", dst == 200, (dst, ct))
+        check("WebP 转码为 JPEG（Content-Type=image/jpeg）",
+              ct.split(";")[0].strip() == "image/jpeg", ct)
+        check("WebP 转码结果确实是 JPEG 字节（FF D8 FF 开头）",
+              body.startswith(b"\xff\xd8\xff"), body[:8])
+
+    st, up = upload("/images", tk["owner"], fx["bmp"], conv, "qa20.bmp")
+    check("聊天图片 BMP 上传 201（白名单已扩到 bmp）", st == 201, (st, up))
+    dst, ct, body = fetch("/images/%s" % up.get("blob_id"), tk["owner"])
+    check("BMP 下发 200", dst == 200, (dst, ct))
+    check("BMP 转码为 JPEG（Content-Type=image/jpeg）",
+          ct.split(";")[0].strip() == "image/jpeg", ct)
+    check("BMP 转码结果确实是 JPEG 字节", body.startswith(b"\xff\xd8\xff"), body[:8])
+
+    if "tiff" not in fx:
+        skip("TIFF 转码为 JPEG", "环境无 Pillow（手写合法 TIFF 风险过高）")
+    else:
+        st, up = upload("/images", tk["owner"], fx["tiff"], conv, "qa20.tiff")
+        check("聊天图片 TIFF 上传 201（白名单已扩到 tiff）", st == 201, (st, up))
+        dst, ct, body = fetch("/images/%s" % up.get("blob_id"), tk["owner"])
+        check("TIFF 下发 200", dst == 200, (dst, ct))
+        check("TIFF 转码为 JPEG（Content-Type=image/jpeg）",
+              ct.split(";")[0].strip() == "image/jpeg", ct)
+
+    # (5) 超长边 PNG：格式在名单内，但尺寸超 maxSide → 转码而非透传。
+    st, up = upload("/images", tk["owner"], fx["png_big"], conv, "qa20_big.png")
+    check("超长边 PNG（2000x8 > ImageMaxSide 1920）上传 201", st == 201, (st, up))
+    dst, ct, body = fetch("/images/%s" % up.get("blob_id"), tk["owner"])
+    check("超长边 PNG 下发 200", dst == 200, (dst, ct))
+    check("超长边 PNG 转码为 JPEG（PNG 透传只在长边 ≤ maxSide 时生效）",
+          ct.split(";")[0].strip() == "image/jpeg", ct)
+
+    # (6) 假 HEIC：格式探测失败 → 新错误码 unsupported_image_format。
+    st, up = upload("/images", tk["owner"], fx["heic"], conv, "qa20.heic")
+    check("假 HEIC 上传 → 400 unsupported_image_format（新错误码，旧版统一 invalid_image）",
+          st == 400 and code_of(up) == "unsupported_image_format", (st, up))
+    check("假 HEIC 文案引导换格式（含「图片格式不支持」）",
+          "图片格式不支持" in err_msg(up), err_msg(up))
+
+    # (7) 超 10MiB → 413（命中 MaxImageSourceBytes 二次防御，不是 body 硬拦截）。
+    st, up = upload("/images", tk["owner"], fx["huge"], conv, "qa20_huge.bin")
+    check("图片超过 10MiB → 413 payload_too_large",
+          st == 413 and code_of(up) == "payload_too_large", (st, up))
+
+    # (8) 朋友圈图片：与聊天图片同一条管线（GIF 同样原样透传）。
+    st, up = upload("/moments/images", tk["owner"], gif, {}, "qa20.gif")
+    check("朋友圈图片 GIF 上传 201", st == 201, (st, up))
+    dst, ct, body = fetch("/images/%s" % up.get("blob_id"), tk["owner"])
+    check("朋友圈图片下发 200", dst == 200, (dst, ct))
+    check("朋友圈 GIF 同样原样透传（image/gif + 字节一致）",
+          ct.split(";")[0].strip() == "image/gif" and sha(body) == sha(gif),
+          (ct, len(body), len(gif)))
+
+    # (9) 个人头像：上传 GIF 能成功，但下发**恒为转码后的 JPEG**（走 ResizeBytes）。
+    st, up = upload("/me/avatar", tk["owner"], gif, {}, "qa20.gif")
+    check("上传个人头像接受 GIF（200）", st == 200, (st, up))
+    dst, ct, body = fetch("/avatars/%s" % up.get("avatar_object"), tk["owner"])
+    check("个人头像下发 200", dst == 200, (dst, ct))
+    check("个人头像恒为 image/jpeg（ResizeBytes 256 统一转码，不透传 GIF）",
+          ct.split(";")[0].strip() == "image/jpeg", ct)
+    check("个人头像下发字节是 JPEG（FF D8 FF）", body.startswith(b"\xff\xd8\xff"), body[:8])
+
+    # (10) 朋友圈封面：同样恒为 JPEG（走 FitWidthBytes）。
+    st, up = upload("/me/moments-cover", tk["owner"], gif, {}, "qa20.gif")
+    check("上传朋友圈封面接受 GIF（200）", st == 200, (st, up))
+    dst, ct, body = fetch("/covers/%s" % up.get("cover_object"), tk["owner"])
+    check("朋友圈封面下发 200", dst == 200, (dst, ct))
+    check("朋友圈封面恒为 image/jpeg（FitWidthBytes 统一转码）",
+          ct.split(";")[0].strip() == "image/jpeg", ct)
+    check("朋友圈封面下发字节是 JPEG", body.startswith(b"\xff\xd8\xff"), body[:8])
+
+    # ── 14.2 群头像权限：群主 / 群管理员 / 站点管理员可改，普通成员 403 ──
+    st, d = upload("/rooms/%d/avatar" % ROOM, tk["mem"], fx["png"], {}, "qa20.png")
+    check("普通成员改群头像 → 403（前端死按钮的服务端兜底）", st == 403, (st, d))
+    check("普通成员 403 文案「只有群主或群管理员可以修改群头像」",
+          err_msg(d) == "只有群主或群管理员可以修改群头像", err_msg(d))
+    st, d = upload("/rooms/%d/avatar" % ROOM, tk["out"], fx["png"], {}, "qa20.png")
+    check("非群成员改群头像 → 403（不是 404，不泄露群是否存在）", st == 403, (st, d))
+    st, d = upload("/rooms/%d/avatar" % ROOM, tk["owner"], fx["png"], {}, "qa20.png")
+    check("群主改群头像 → 200（复用 canEditRoomProfile）", st == 200, (st, d))
+    dst, ct, body = fetch("/room-avatars/%s" % d.get("avatar_object"), tk["owner"])
+    check("群头像下发 200", dst == 200, (dst, ct))
+    check("群头像恒为 image/jpeg（与个人头像同一条 ResizeBytes 路径）",
+          ct.split(";")[0].strip() == "image/jpeg", ct)
+    st, d = upload("/rooms/%d/avatar" % ROOM, tk["gadmin"], fx["png"], {}, "qa20.png")
+    check("群管理员（room_members.role=admin）改群头像 → 200（v0.20.0 新增主体）",
+          st == 200, (st, d))
+    st, d = upload("/rooms/%d/avatar" % ROOM, admin_tk, fx["png"], {}, "qa20.png")
+    check("站点管理员改群头像 → 200（canEditRoomProfile 的 IsAdmin 分支未回退）",
+          st == 200, (st, d))
+
+    # ── 14.3 群成员轻量搜索（GET /rooms/{id}/members）──────────
+    st, d = call("GET", "/rooms/%d/members" % ROOM, tk["owner"])
+    check("群成员搜索 200", st == 200, (st, d))
+    check("limit 缺省 30", d.get("limit") == 30, d.get("limit"))
+    member_list = d.get("members") or []
+    need = {"id", "username", "nickname", "avatar_object", "account_kind", "role"}
+    check("响应形状 {members:[{id,username,nickname,avatar_object,account_kind,role}],limit}",
+          bool(member_list) and all(need <= set(m.keys()) for m in member_list),
+          member_list[:2])
+    got_names = sorted(m.get("username") for m in member_list)
+    check("不带 q 时返回群内全部 4 名成员",
+          got_names == sorted([U_OWNER, U_GADMIN, U_MEM, U_AT]), got_names)
+    roles = {m.get("username"): m.get("role") for m in member_list}
+    check("群内角色正确（owner / admin / member 三类都在）",
+          roles.get(U_OWNER) == "owner" and roles.get(U_GADMIN) == "admin"
+          and roles.get(U_MEM) == "member", roles)
+    kinds = [m.get("account_kind") for m in member_list]
+    check("成员项 account_kind 为 human（机器人同列显示 bot）",
+          all(x == "human" for x in kinds), kinds)
+
+    st, d = call("GET", "/rooms/%d/members?q=%s"
+                 % (ROOM, urllib.parse.quote("成员")), tk["owner"])
+    hit = sorted(m.get("username") for m in (d.get("members") or []))
+    check("q 按昵称片段过滤（「成员」只命中甲 / 乙两人）",
+          st == 200 and hit == sorted([U_MEM, U_AT]), (st, hit))
+    st, d = call("GET", "/rooms/%d/members?q=%s" % (ROOM, U_AT), tk["owner"])
+    hit = [m.get("username") for m in (d.get("members") or [])]
+    check("q 按 username 精确匹配（选择器里手打用户名也能搜到）",
+          st == 200 and hit == [U_AT], (st, hit))
+    st, d = call("GET", "/rooms/%d/members?limit=999" % ROOM, tk["owner"])
+    check("limit=999 被钳到上限 50（服务端不信客户端）",
+          st == 200 and d.get("limit") == 50, (st, d.get("limit")))
+    st, d = call("GET", "/rooms/%d/members?limit=1" % ROOM, tk["owner"])
+    check("limit=1 只回 1 条", st == 200 and len(d.get("members") or []) == 1,
+          (st, len(d.get("members") or [])))
+    st, d = call("GET", "/rooms/%d/members" % ROOM, tk["out"])
+    check("非群成员调用成员搜索 → 403 not_room_member",
+          st == 403 and code_of(d) == "not_room_member", (st, d))
+
+    # ── 14.4 @ 提及 ─────────────────────────────────────────
+    # 私聊里 @ 没有语义：只有 conversation_type=room 且 kind=text 才解析。
+    for a, b in ((aid["owner"], aid["mem"]), (aid["mem"], aid["owner"])):
+        sql("INSERT INTO friendships (owner_id, friend_id, status) VALUES (%d,%d,'active') "
+            "ON CONFLICT DO NOTHING" % (a, b))
+    st, dm = call("POST", "/messages", tk["owner"], {
+        "client_msg_id": "qa20_d_" + os.urandom(6).hex(),
+        "conversation_type": "direct", "kind": "text",
+        "text": "@%s 私聊里的 @ 不产生提及" % U_MEM, "peer_id": aid["mem"],
+        "device_key": "qa20-dev",
+    })
+    check("私聊里发 @xxx → 200", st == 200, (st, dm))
+    check("私聊不解析 @：响应里没有 mentions",
+          not mentions_of(dm), dm.get("mentions"))
+
+    st, m = send_room_text(tk["owner"], ROOM, "@%s 你好，请看这条" % U_MEM)
+    check("群内 @ 成员 → 200", st == 200, (st, m))
+    check("@ 命中：mentions = [{account_id, username}]",
+          mention_pairs(m) == [(aid["mem"], U_MEM)], mention_pairs(m))
+    M_MENTION = m.get("message_id")
+
+    st, m = send_room_text(tk["owner"], ROOM, "@%s 你不是群成员" % U_OUT)
+    check("@ 一个非群成员 → 静默忽略：消息照发、mentions 为空",
+          st == 200 and not mentions_of(m), (st, mention_pairs(m)))
+    n_out = sql("SELECT count(*) FROM message_mentions WHERE message_id='%s'"
+                % m.get("message_id"))
+    check("非群成员被 @ 时不落库（不产生永远送不到的提及）", n_out == "0", n_out)
+
+    st, m = send_room_text(tk["owner"], ROOM, "@qa_v20_nobody_zzz 不存在的用户名")
+    check("@ 一个不存在的用户名 → mentions 为空、不报错",
+          st == 200 and not mentions_of(m), (st, mention_pairs(m)))
+
+    st, m = send_room_text(tk["owner"], ROOM, "@%s 第一次 @%s 第二次" % (U_MEM, U_MEM))
+    check("同一消息 @ 同一个人两次 → 去重后只有 1 条",
+          st == 200 and len(mentions_of(m)) == 1, mention_pairs(m))
+    n_dup = sql("SELECT count(*) FROM message_mentions WHERE message_id='%s'"
+                % m.get("message_id"))
+    check("去重在库内同样生效（message_mentions 只有 1 行）", n_dup == "1", n_dup)
+
+    st, m = send_room_text(tk["owner"], ROOM, "@%s @%s 一起看" % (U_MEM, U_AT))
+    pairs = mention_pairs(m)
+    check("一条消息 @ 多个成员 → mentions 含 2 项",
+          st == 200 and sorted(p[0] for p in pairs) == sorted([aid["mem"], aid["at"]]), pairs)
+    check("mentions 数量不超过 32 上限（常规路径远小于上限）", len(pairs) <= 32, len(pairs))
+
+    st, m = send_room_text(tk["owner"], ROOM, "@%s后面没有空格" % U_MEM)
+    check("@username 后面必须跟空格或终止符：紧贴汉字时按最长匹配、不产生提及",
+          st == 200 and not mentions_of(m), (st, mention_pairs(m)))
+
+    st, m = send_room_text(tk["owner"], ROOM, "请看一下这条 @%s" % U_MEM)
+    check("@ 位于正文末尾（终止符 = 正文结尾）仍能命中",
+          st == 200 and mention_pairs(m) == [(aid["mem"], U_MEM)], (st, mention_pairs(m)))
+
+    st, m = send_room_text(tk["owner"], ROOM, "@%s 我自己" % U_OWNER)
+    check("自己 @ 自己 → 不产生提及（不算「有人 @ 我」）",
+          st == 200 and not mentions_of(m), (st, mention_pairs(m)))
+
+    mv = find_in_history(tk["owner"], ROOM, M_MENTION)
+    check("历史接口回带 mentions（不只在发送响应里有）",
+          mv is not None and mention_pairs(mv) == [(aid["mem"], U_MEM)],
+          None if mv is None else mention_pairs(mv))
+
+    st, convs = call("GET", "/conversations", tk["mem"])
+    item = next((c for c in (convs.get("conversations") or [])
+                 if c.get("conversation_key") == "r:%d" % ROOM), None)
+    check("被 @ 的成员会话列表里能查到该群", st == 200 and item is not None, (st, item))
+    check("会话列表 mention_unread > 0（未读里有 @ 我的消息）",
+          item is not None and int(item.get("mention_unread") or 0) > 0,
+          None if item is None else item.get("mention_unread"))
+    check("mention_unread 是 unread 的子集（≤ unread）",
+          item is not None
+          and int(item.get("mention_unread") or 0) <= int(item.get("unread") or 0),
+          None if item is None else (item.get("mention_unread"), item.get("unread")))
+    st, rd = call("POST", "/conversations/read", tk["mem"],
+                  {"conversation_key": "r:%d" % ROOM})
+    check("已读上报 200", st == 200, (st, rd))
+    st, convs = call("GET", "/conversations", tk["mem"])
+    item = next((c for c in (convs.get("conversations") or [])
+                 if c.get("conversation_key") == "r:%d" % ROOM), None)
+    check("已读之后 mention_unread 归零",
+          item is not None and int(item.get("mention_unread") or 0) == 0,
+          None if item is None else item.get("mention_unread"))
+
+    skip("免打扰用户被 @ 时仍收到 Web Push",
+         "本机没有可用的 Push 订阅设备（需真实浏览器订阅 + VAPID 密钥），"
+         "接口层无法构造收件端；推送穿透逻辑见 messages.go 的 MentionBody / "
+         "MentionedAccountIDs，需在浏览器侧人工验证")
+
+    # ── 14.5 消息引用 ───────────────────────────────────────
+    st, q1 = send_room_text(tk["owner"], ROOM, "被引用的第一条消息")
+    check("发送被引用消息 M1 → 200", st == 200, (st, q1))
+    M1 = q1.get("message_id")
+
+    st, q2 = send_quote(tk["mem"], ROOM, "引用 M1 的第二条", M1)
+    check("同会话引用 → 200", st == 200, (st, q2))
+    quoted = q2.get("quoted") or {}
+    check("quoted.message_id 指向被引用消息", quoted.get("message_id") == M1, quoted)
+    check("quoted.sender 是被引用消息的发送者，不是引用者",
+          (quoted.get("sender") or {}).get("id") == aid["owner"], quoted.get("sender"))
+    check("quoted.kind = text", quoted.get("kind") == "text", quoted.get("kind"))
+    check("quoted.text 是被引用消息的摘要", quoted.get("text") == "被引用的第一条消息",
+          quoted.get("text"))
+    check("quoted.recalled = false", quoted.get("recalled") is False, quoted.get("recalled"))
+    M2 = q2.get("message_id")
+
+    st, ql = send_room_text(tk["owner"], ROOM, "字" * 60)
+    M_LONG = ql.get("message_id")
+    st, q3 = send_quote(tk["mem"], ROOM, "引用一条超长消息", M_LONG)
+    qtext = (q3.get("quoted") or {}).get("text") or ""
+    check("引用摘要按 rune 截断到 50 字 + 省略号（不会切半个汉字）",
+          st == 200 and qtext == "字" * 50 + "…",
+          (st, len(qtext), qtext[-3:]))
+
+    # 跨会话引用：拿另一个群的消息 id。
+    st, o1 = send_room_text(tk["owner"], ROOM2, "另一个群里的消息")
+    M_OTHER = o1.get("message_id")
+    st, d = send_quote(tk["owner"], ROOM, "跨会话引用", M_OTHER)
+    check("跨会话引用 → 400 invalid_quote",
+          st == 400 and code_of(d) == "invalid_quote", (st, d))
+    check("跨会话文案「引用的消息不在当前会话」",
+          err_msg(d) == "引用的消息不在当前会话", err_msg(d))
+
+    # 检查顺序：会话一致性优先于已撤回 —— 不能用报错文案去探测别的会话里
+    # 某条消息是否已被撤回（那会变成一条信息泄露侧信道）。
+    st, o2 = send_room_text(tk["owner"], ROOM2, "另一个群里随后被撤回的消息")
+    M_OTHER2 = o2.get("message_id")
+    st, rc = call("POST", "/messages/%s/recall" % M_OTHER2, tk["owner"])
+    check("撤回对照组消息（另一个群）200", st == 200, (st, rc))
+    st, d = send_quote(tk["owner"], ROOM, "引用别群的已撤回消息", M_OTHER2)
+    check("跨会话且已撤回 → 仍报跨会话（证明「跨会话优先于已撤回」）",
+          st == 400 and err_msg(d) == "引用的消息不在当前会话", (st, err_msg(d)))
+
+    # 降级核心：只存 ID 不存快照 —— 原消息撤回后引用块必须自动降级。
+    st, rc = call("POST", "/messages/%s/recall" % M1, tk["owner"])
+    check("A 在 2 分钟内撤回 M1 → 200", st == 200, (st, rc))
+    mv = find_in_history(tk["mem"], ROOM, M2)
+    qb = (mv or {}).get("quoted") or {}
+    check("降级：重新拉取 M2 后 quoted.recalled === true",
+          mv is not None and qb.get("recalled") is True, qb)
+    check("降级：quoted.text 为空串（原文确实没被快照留在引用里）",
+          qb.get("text") == "", qb.get("text"))
+
+    st, d = send_quote(tk["owner"], ROOM, "引用一条已撤回的同会话消息", M1)
+    check("引用同会话已撤回消息 → 400 invalid_quote",
+          st == 400 and code_of(d) == "invalid_quote", (st, d))
+    check("已撤回文案「引用的消息已撤回」", err_msg(d) == "引用的消息已撤回", err_msg(d))
+
+    st, d = send_quote(tk["owner"], ROOM, "引用一条不存在的消息", "msg_qa20_missing")
+    check("引用不存在的 message_id → 400 invalid_quote",
+          st == 400 and code_of(d) == "invalid_quote", (st, d))
+    st, d = send_quote(tk["owner"], ROOM, "引用标识超长", "x" * 200)
+    check("quoted_message_id 超长（>128）→ 400 invalid_quote（不浪费一次 DB 往返）",
+          st == 400 and code_of(d) == "invalid_quote", (st, d))
+
+    # system 消息：当前代码里没有任何接口会产生 system 消息，只能用 DB 造一条
+    # （复制既有消息的密文、kind 改成 system）。覆盖的是 quoteReject 的第三个
+    # 分支 —— 真实链路上不可达，属「代码走查 + 半人工构造」。
+    sql_expect("DB 造一条 system 消息（接口层无法产生，仅覆盖 quoteReject 第三分支）",
+               "INSERT INTO messages (message_id, conversation_type, conversation_key,"
+               " sender_id, room_id, kind, content_cipher)"
+               " SELECT 'msg_qa20_sys01', 'room', conversation_key, sender_id, room_id,"
+               " 'system', content_cipher FROM messages WHERE message_id='%s'"
+               " RETURNING message_id" % M_OTHER)
+    st, d = send_quote(tk["owner"], ROOM2, "引用一条系统消息", "msg_qa20_sys01")
+    check("引用 system 消息 → 400 invalid_quote",
+          st == 400 and code_of(d) == "invalid_quote", (st, d))
+    check("system 消息文案「系统消息不能被引用」",
+          err_msg(d) == "系统消息不能被引用", err_msg(d))
+    # 造出来的 system 行密文 AAD 已不匹配，留着会让该群历史 500，立刻删掉。
+    sql_try("DELETE FROM messages WHERE message_id='msg_qa20_sys01'")
+
+    # 引用图片消息：kind=image、text 恒为空串（前端据 kind 显示「[图片]」）。
+    st, mi = send_room_image(tk["owner"], ROOM, BLOB_PNG)
+    check("发送图片消息（复用前面透传的 PNG blob）→ 200", st == 200, (st, mi))
+    M_IMG = mi.get("message_id")
+    st, q4 = send_quote(tk["mem"], ROOM, "引用一张图片", M_IMG)
+    qb = q4.get("quoted") or {}
+    check("引用图片消息 → quoted.kind = image",
+          st == 200 and qb.get("kind") == "image", (st, qb))
+    check("引用图片消息 → quoted.text 为空串", qb.get("text") == "", qb.get("text"))
 
 
 def clean():
@@ -923,11 +1591,22 @@ def clean():
     sql_try("DELETE FROM bot_profiles WHERE account_id IN (%s)" % idlist)
     sql_try("DELETE FROM messages WHERE conversation_key IN "
             "(SELECT 'r:' || id FROM rooms WHERE name = '%s')" % ROOM_NAME)
+    # v0.20.0 追加：两个验收群的整段会话（@ / 引用 / 图片消息都在里面）。
+    sql_try("DELETE FROM messages WHERE conversation_key IN "
+            "(SELECT 'r:' || id FROM rooms WHERE name IN ('%s','%s'))"
+            % (V20_ROOM, V20_ROOM2))
     sql_try("DELETE FROM messages WHERE sender_id IN (%s) OR peer_id IN (%s)"
             % (idlist, idlist))
+    # image_blobs 有 ON DELETE CASCADE，但显式删更直观；同时把 message_mentions
+    # 的清理写明白 —— 它靠 messages 级联，下面还会单独断言残留为 0。
+    sql_try("DELETE FROM image_blobs WHERE owner_id IN (%s)" % idlist)
+    sql_try("DELETE FROM room_members WHERE room_id IN "
+            "(SELECT id FROM rooms WHERE name IN ('%s','%s')) "
+            "OR account_id IN (%s)" % (V20_ROOM, V20_ROOM2, idlist))
     sql_try("DELETE FROM room_members WHERE room_id IN "
             "(SELECT id FROM rooms WHERE name = '%s') "
             "OR account_id IN (%s)" % (ROOM_NAME, idlist))
+    sql_try("DELETE FROM rooms WHERE name IN ('%s','%s')" % (V20_ROOM, V20_ROOM2))
     sql_try("DELETE FROM rooms WHERE name = '%s'" % ROOM_NAME)
     sql_try("DELETE FROM friendships WHERE owner_id IN (%s) OR friend_id IN (%s)"
             % (idlist, idlist))
@@ -956,6 +1635,23 @@ def clean():
     left_fr = sql("SELECT count(*) FROM friendships "
                   "WHERE owner_id IN (%s) OR friend_id IN (%s)" % (idlist, idlist))
     check("残留：测试账号 friendships 0", left_fr == "0", left_fr)
+
+    # ── v0.20.0 追加的残留断言 ──
+    # message_mentions 靠 messages 级联（ON DELETE CASCADE）清理，这里断言「真的
+    # 一条不剩」：留存下来就等于给测试账号永久挂着「被 @ 未读」。
+    left_mention = sql("SELECT count(*) FROM message_mentions WHERE account_id IN (%s)"
+                       % idlist)
+    check("残留：测试账号的 message_mentions 0（随 messages 级联）",
+          left_mention == "0", left_mention)
+    left_blob = sql("SELECT count(*) FROM image_blobs WHERE owner_id IN (%s)" % idlist)
+    check("残留：测试账号的 image_blobs 0", left_blob == "0", left_blob)
+    left_v20room = sql("SELECT count(*) FROM rooms WHERE name IN ('%s','%s')"
+                       % (V20_ROOM, V20_ROOM2))
+    check("残留：v0.20 验收群 0", left_v20room == "0", left_v20room)
+    # 对象存储里的密文文件 / 头像 jpg 不随行删除（没有对象根路径可写），
+    # 只留提示：残留文件不影响功能，也搜不到明文。
+    print("（提示：image_blobs / avatars / covers / room_avatars 的磁盘文件不会随行删除，"
+          "均为密文或明文头像图，不影响功能）")
 
     total_prof = sql("SELECT count(*) FROM bot_profiles")
     print("（bot_profiles 剩余行数 %s，非 0 说明生产上还有别的机器人，属正常）" % total_prof)

@@ -186,6 +186,26 @@ func (h *Hub) Count() int {
 	return len(h.byDevice)
 }
 
+// OnlineAccounts 返回当前有连接的**账号数**（不是连接数）。
+//
+// v0.22.0：/federation/status 要报「在线用户数」给客户端做选点打分。
+// 用连接数会让「一个人挂三台设备」看起来比「三个各一台」更忙，
+// 而客户端关心的是「这台机器上有多少人」，所以按账号去重。
+func (h *Hub) OnlineAccounts() int {
+	if h == nil {
+		return 0
+	}
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	n := 0
+	for _, devices := range h.byAccount {
+		if len(devices) > 0 {
+			n++
+		}
+	}
+	return n
+}
+
 // Close 优雅关闭：断开全部连接并拒绝后续注册。可重复调用。
 func (h *Hub) Close() {
 	if h == nil {

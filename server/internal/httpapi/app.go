@@ -3,6 +3,7 @@ package httpapi
 
 import (
 	"context"
+	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/json"
 	"net/http"
@@ -58,6 +59,12 @@ type App struct {
 	// v0.19.0：服务端内置 AI 机器人服务。未装配（无 DB / kill switch 关闭）时为 nil，
 	// handleSendMessage 的旁路 Enqueue 与全部 /admin/bots 接口都按「可能不存在」处理。
 	Bot *bot.Service
+
+	// v0.22.0：本节点 ed25519 私钥，常驻内存，**绝不落日志、绝不序列化**。
+	// 为空表示密钥未加载（无 DB 开发模式 / 加载失败）——此时 /federation/manifest
+	// 返回 503，而不是伪造一份没人能验过的清单：客户端拿到无法验签的清单
+	// 会静默回退，故障就变成了「选点偶尔不灵」，比直接报错难查得多。
+	NodePriv ed25519.PrivateKey
 }
 
 // NewRouter 组装全部路由。
@@ -74,6 +81,12 @@ func NewRouter(app *App) http.Handler {
 	// 🔴 读取**必须匿名**：登录页在未登录状态下就要展示备案号，鉴权会直接打不开。
 	// 它只返回本来就要公开的备案号，写入侧另走 /admin/site/filing（仅管理员）。
 	mux.HandleFunc("GET /api/v1/site/filing", app.handleGetSiteFiling)
+
+	// v0.22.0：多节点联邦。两条都**匿名可读**——客户端要先拿到清单才知道该连谁，
+	// 这个请求必然发生在拿到 token 之前；status 是选点打分依据，同理。
+	// 它们只暴露公钥 / URL / 聚合负载，不含任何账号与会话信息。
+	mux.HandleFunc("GET /api/v1/federation/manifest", app.handleFederationManifest)
+	mux.HandleFunc("GET /api/v1/federation/status", app.handleFederationStatus)
 
 	// 认证。
 	mux.HandleFunc("POST /api/v1/register", app.handleRegister)

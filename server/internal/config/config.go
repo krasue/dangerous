@@ -6,9 +6,11 @@ package config
 
 import (
 	"errors"
+	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -98,6 +100,25 @@ type Config struct {
 	BotHTTPTimeoutCeilingMS int
 	// 有界队列容量（异步触发，N1：绝不阻塞真人发送）。
 	BotQueueSize int
+
+	// ── v0.22.0 多节点联邦基座 ──────────────────────────────
+	// 本节点编号（0–1023）。0 = 单节点形态（现有部署），不位移任何序列。
+	// 编号占全局 ID 的高 10 位：newID = NodeID<<43 | local_seq。
+	NodeID int16
+	// 节点显示名，只用于 manifest 与运维识别，不参与任何判定。
+	NodeName string
+	// 信任域：同一主人掌控的节点集合。跨 realm 只互通消息，不共享凭证与角色。
+	// 这是安全边界，不是标签 —— 配错等于把外人拉进自己的信任域。
+	Realm string
+	// owner = 自己的机器（全量目录复制、role 全效）
+	// guest = 别人的机器（只拿公开路由、只能用 ticket 登录）
+	RealmMode string
+	// 本节点对外可达基址（如 https://<N0_PUBLIC_HOST>），写进 manifest
+	// 供客户端 probe 与选点。留空则 manifest 里标 unreachable，客户端跳过它。
+	APIBase string
+	// ed25519 节点私钥路径（0600）。首次启动自动生成；绝不入库、绝不出快照。
+	// 它等同于「可代表本节点签署清单与票据」，泄漏后果与 DB 口令同级。
+	NodeKeyPath string
 }
 
 // Load 从环境变量读取配置，缺省值适用于本机开发。
@@ -150,6 +171,16 @@ func Load() Config {
 		BotRoomRatePerMin:       envInt("DANGEROUS_BOT_ROOM_RATE_PER_MIN", 20, 1, 600),
 		BotHTTPTimeoutCeilingMS: envInt("DANGEROUS_BOT_HTTP_TIMEOUT_CEILING_MS", 120000, 1000, 600000),
 		BotQueueSize:            envInt("DANGEROUS_BOT_QUEUE_SIZE", 256, 1, 4096),
+
+		// v0.22.0 联邦基座。这里只做「去空白 + 小写」，不做兜底纠正：
+		// realm / realm_mode 是安全边界，配错必须启动失败而不是悄悄改成默认值，
+		// 否则「以为在 main，实际在别的域」会一直没人发现。校验见 ValidateFederation。
+		NodeID:      int16(envInt("DANGEROUS_NODE_ID", 0, 0, 1023)),
+		NodeName:    strings.TrimSpace(env("DANGEROUS_NODE_NAME", "")),
+		Realm:       strings.ToLower(strings.TrimSpace(env("DANGEROUS_REALM", "main"))),
+		RealmMode:   strings.ToLower(strings.TrimSpace(env("DANGEROUS_REALM_MODE", "owner"))),
+		APIBase:     strings.TrimRight(strings.TrimSpace(env("DANGEROUS_API_BASE", "")), "/"),
+		NodeKeyPath: env("DANGEROUS_NODE_KEY", defaultNodeKeyPath()),
 	}
 }
 
@@ -168,6 +199,40 @@ func envBool(key string, fallback bool) bool {
 // defaultObjectDir 给出开发用的缺省对象目录；生产由 DANGEROUS_OBJECT_DIR 显式注入。
 func defaultObjectDir() string {
 	return filepath.Join(os.TempDir(), "dangerous-objects")
+}
+
+// realmRe 与 0021 迁移里的 CHECK 保持一致：小写字母数字开头，其余可含 _ 与 -。
+var realmRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,31}$`)
+
+// ValidateFederation 严格校验联邦相关配置，任何一项不合法都必须终止启动。
+//
+// 为什么不用「非法就回退默认值」：Realm 是安全边界。回退会让一台本该属于
+// 「朋友的域」的机器悄悄落进 main，于是它开始接收本不该给它看的账号目录。
+// 这类错误不会报错、不会告警，只会在某天被发现「哈希怎么跑他那去了」。
+func (c Config) ValidateFederation() error {
+	if c.RealmMode != "owner" && c.RealmMode != "guest" {
+		return fmt.Errorf("DANGEROUS_REALM_MODE 只能是 owner 或 guest，当前为 %q", c.RealmMode)
+	}
+	if !realmRe.MatchString(c.Realm) {
+		return fmt.Errorf("DANGEROUS_REALM 须匹配 ^[a-z0-9][a-z0-9_-]{0,31}$，当前为 %q", c.Realm)
+	}
+	if c.NodeID < 0 || c.NodeID > 1023 {
+		return fmt.Errorf("DANGEROUS_NODE_ID 须在 0–1023 之间，当前为 %d", c.NodeID)
+	}
+	if c.APIBase != "" && !strings.HasPrefix(c.APIBase, "https://") && !strings.HasPrefix(c.APIBase, "http://") {
+		return fmt.Errorf("DANGEROUS_API_BASE 须以 http:// 或 https:// 开头，当前为 %q", c.APIBase)
+	}
+	return nil
+}
+
+// defaultNodeKeyPath 给出节点私钥的缺省位置：$XDG_CONFIG_HOME/dangerous/node.key。
+// 与 server.env 同目录，方便运维一起备份、一起设 600。
+func defaultNodeKeyPath() string {
+	dir, err := os.UserConfigDir()
+	if err != nil || dir == "" {
+		dir = os.TempDir()
+	}
+	return filepath.Join(dir, "dangerous", "node.key")
 }
 
 // DatabaseEnabled 区分「未配置数据库」与「配置了但连不上」。

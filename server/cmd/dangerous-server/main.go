@@ -11,7 +11,9 @@ package main
 
 import (
 	"context"
+	"crypto/ed25519"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
@@ -22,6 +24,7 @@ import (
 	"github.com/qclaw/dangerous/internal/bot"
 	"github.com/qclaw/dangerous/internal/config"
 	"github.com/qclaw/dangerous/internal/crypto"
+	"github.com/qclaw/dangerous/internal/federation"
 	"github.com/qclaw/dangerous/internal/httpapi"
 	"github.com/qclaw/dangerous/internal/limiter"
 	"github.com/qclaw/dangerous/internal/media"
@@ -53,6 +56,13 @@ func main() {
 		case errors.Is(err, config.ErrPhoneKEKMissing):
 			slog.Warn("DANGEROUS_PHONE_KEK 未配置：手机号功能不可用")
 		}
+	}
+
+	// v0.22.0：联邦配置校验必须在连库之前 —— realm / realm_mode 是安全边界，
+	// 配错要立刻死，不能先跑起来再说（详见 config.ValidateFederation 注释）。
+	if err := cfg.ValidateFederation(); err != nil {
+		slog.Error("配置错误：联邦参数不合法", "err", err)
+		os.Exit(1)
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -89,6 +99,24 @@ func main() {
 		slog.Info("preset terms ready", "inserted", seedResult.Inserted, "skipped", seedResult.Skipped)
 	} else {
 		slog.Warn("DANGEROUS_DB_DSN not set, running without database")
+	}
+
+	// ── v0.22.0：本节点身份 + 全局 ID 基座 + 签名密钥 ──────────────
+	//
+	// 🔴 顺序不能反，且每一步都有为什么：
+	//   1) UpsertNodeConfig 先落身份 —— 后面所有事都依赖「我是几号节点」；
+	//   2) EnsureGlobalIDBase 再抬序列 —— 必须在**任何业务插入之前**，
+	//      否则新账号会拿到本地段 id，与别的节点撞车；
+	//   3) 密钥文件 I/O 放在 DB 之后 —— 它可能因为权限/磁盘失败，
+	//      不该拖累一个本来能跑的库；反之亦然；
+	//   4) 最后才是首次清单生成，它要同时用到 1) 和 3) 的结果。
+	//
+	// 无 DB 模式：前三步里只有密钥加载能跑（它只碰文件系统），
+	// 于是 /federation/manifest 仍可返回清单——开发机也能验签名，不必先装 PG。
+	nodePriv, err := setupFederation(ctx, cfg, db)
+	if err != nil {
+		slog.Error("联邦初始化失败", "err", err)
+		os.Exit(1)
 	}
 
 	// 手机号 KEK（可选）。未配置时注册/审批中的手机号功能返回 503。
@@ -177,6 +205,9 @@ func main() {
 		Limiter:  searchLimiter,
 		Images:   images,
 		Config:   cfg,
+
+		// v0.22.0：本节点签名私钥。为 nil 时 /federation/manifest 返回 503。
+		NodePriv: nodePriv,
 	}
 
 	// B6：上线补推器实现冻结的 ws.EventHandler；buildMessageViews 由 httpapi 注入，
@@ -282,8 +313,119 @@ func main() {
 	slog.Info("stopped")
 }
 
-// seedAdmin 在尚无管理员时创建一个 active + is_admin + 首登改密 的账号。
-// 管理员 seed 不经过注册校验，手机号用占位值加密（正式账号可后续补录）。
+// setupFederation 建立本节点身份并返回签名私钥（v0.22.0）。
+//
+// 顺序与理由见调用点注释。这里只强调两件「看起来多余、其实不能省」的事：
+//
+//   - accept_new 与节点名在**已存在**时沿用库里的值，不用环境变量覆盖。
+//     accept_new 将来是 P3 排空节点/接管的开关，每次重启都按 env 重置回 true，
+//     会让「我刚把这台设成不接新用户」在重启后静默失效。
+//   - 节点号一旦非 0 就不许改。它是全局 ID 的高 10 位，改了等于把本机已有数据的
+//     归属段弃掉，而别的节点可能已经拿到了那段编号。要重设只能显式清掉
+//     node_config 那一行（破坏性操作，必须人来做）。
+func setupFederation(ctx context.Context, cfg config.Config, db *store.Store) (ed25519.PrivateKey, error) {
+	// ── 1) 身份落库 ──
+	nc := store.NodeConfig{
+		NodeID:    cfg.NodeID,
+		NodeName:  cfg.NodeName,
+		Realm:     cfg.Realm,
+		RealmMode: cfg.RealmMode,
+		Roles:     []string{"relay"},
+		APIBase:   cfg.APIBase,
+		AcceptNew: true,
+	}
+	if db != nil {
+		prevCtx, cancelPrev := context.WithTimeout(ctx, 10*time.Second)
+		prev, prevErr := db.GetNodeConfig(prevCtx)
+		cancelPrev()
+		switch {
+		case prevErr == nil:
+			if prev.NodeID != 0 && prev.NodeID != cfg.NodeID {
+				return nil, fmt.Errorf(
+					"节点号不能从 %d 改成 %d：它决定本机全部新数据的全局 ID 段。"+
+						"确需重设请先人工核对并清空 node_config 单行表", prev.NodeID, cfg.NodeID)
+			}
+			nc.AcceptNew = prev.AcceptNew
+			if nc.NodeName == "" {
+				nc.NodeName = prev.NodeName
+			}
+			if nc.Roles == nil || len(nc.Roles) == 0 {
+				nc.Roles = prev.Roles
+			}
+		case errors.Is(prevErr, store.ErrNotFound), errors.Is(prevErr, store.ErrDisabled):
+			// 首次启动的正常状态，不算异常。
+		default:
+			slog.Warn("读取本节点身份失败，按环境变量覆盖写入", "err", prevErr)
+		}
+		if nc.NodeName == "" {
+			nc.NodeName = "节点 " + federation.NodeIDString(nc.NodeID)
+		}
+
+		writeCtx, cancelWrite := context.WithTimeout(ctx, 10*time.Second)
+		saved, err := db.UpsertNodeConfig(writeCtx, nc)
+		cancelWrite()
+		if err != nil {
+			return nil, fmt.Errorf("写入本节点身份: %w", err)
+		}
+		slog.Info("本节点身份", "node_id", federation.NodeIDString(saved.NodeID),
+			"name", saved.NodeName, "realm", saved.Realm, "realm_mode", saved.RealmMode)
+
+		// ── 2) 全局 ID 基座（必须早于任何业务插入）──
+		baseCtx, cancelBase := context.WithTimeout(ctx, 30*time.Second)
+		err = db.EnsureGlobalIDBase(baseCtx, saved.NodeID)
+		cancelBase()
+		if err != nil {
+			return nil, fmt.Errorf("设置全局 ID 基座: %w", err)
+		}
+	}
+
+	// ── 3) 签名密钥（只碰文件系统，无 DB 也能跑）──
+	priv, err := federation.LoadOrCreateNodeKey(cfg.NodeKeyPath)
+	if err != nil {
+		return nil, err
+	}
+	pub := federation.PublicKeyBase64(priv)
+
+	if db != nil {
+		pubCtx, cancelPub := context.WithTimeout(ctx, 10*time.Second)
+		err = db.SetNodePubKey(pubCtx, pub)
+		cancelPub()
+		if err != nil {
+			return nil, fmt.Errorf("写入节点公钥: %w", err)
+		}
+
+		// ── 4) 首次启动写一版 rev=1 清单 ──
+		// 已有清单就绝不动它：rev 只能由「发布新清单」这一显式动作推进，
+		// 启动流程偷偷改写 rev 会让别的节点以为网络拓扑变了。
+		loadCtx, cancelLoad := context.WithTimeout(ctx, 10*time.Second)
+		_, loadErr := db.LoadLatestManifest(loadCtx)
+		cancelLoad()
+		if errors.Is(loadErr, store.ErrNotFound) {
+			nodeName := nc.NodeName
+			if nodeName == "" {
+				nodeName = "节点 " + federation.NodeIDString(cfg.NodeID)
+			}
+			m := federation.SelfManifest(cfg.NodeID, nodeName, cfg.APIBase, pub,
+				cfg.Realm, cfg.RealmMode, 50, nc.AcceptNew)
+			federation.SignWith(&m, cfg.NodeID, priv)
+			saveCtx, cancelSave := context.WithTimeout(ctx, 10*time.Second)
+			saveErr := db.SaveManifest(saveCtx, m, m.Signatures[len(m.Signatures)-1].Sig)
+			cancelSave()
+			if saveErr != nil {
+				return nil, fmt.Errorf("写入首版清单: %w", saveErr)
+			}
+			slog.Info("已生成首版联邦清单", "rev", m.Rev, "nodes", len(m.Nodes))
+		} else if loadErr != nil {
+			slog.Warn("读取已有清单失败，跳过首版生成", "err", loadErr)
+		}
+	}
+
+	// 只打印公钥指纹长度，不打印任何密钥内容。
+	slog.Info("节点签名密钥就绪", "path", cfg.NodeKeyPath, "pubkey_b64_len", len(pub))
+	return priv, nil
+}
+
+// seedAdmin 在尚无管理员时创建一个 active + is_admin + 首登改密 的账号。// 管理员 seed 不经过注册校验，手机号用占位值加密（正式账号可后续补录）。
 func seedAdmin(ctx context.Context, db *store.Store, phone *crypto.PhoneCipher, username, password string) error {
 	hash, err := crypto.HashPassword(password)
 	if err != nil {

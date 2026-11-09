@@ -463,9 +463,13 @@ func (s *Store) UsernameConflict(ctx context.Context, norm string) UsernameConfl
 	}
 	var kind string
 	var deleted bool
+	// v0.22.0：username_norm 已不再是全表唯一（改由 (home_realm, username_norm) 唯一），
+	// 跨 realm 同名会存在两行。这里加 id 定序只是为了「同一份数据每次问都答一样」，
+	// 否则管理员会看到提示在「人类占用」与「已下架机器人」之间反复横跳。
 	err := s.db.QueryRow(ctx, `
 		SELECT account_kind, deleted_at IS NOT NULL
-		  FROM accounts WHERE username_norm = $1`, norm).Scan(&kind, &deleted)
+		  FROM accounts WHERE username_norm = $1
+		 ORDER BY id LIMIT 1`, norm).Scan(&kind, &deleted)
 	if err != nil {
 		return UsernameConflictUnknown
 	}

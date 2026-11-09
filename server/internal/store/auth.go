@@ -138,11 +138,34 @@ func (s *Store) CreateAccount(ctx context.Context, p CreateAccountParams) (Accou
 	return a, nil
 }
 
-// GetAccountByUsernameNorm 按归一化用户名查账号（含 pending，用于登录与唯一性判断）。
+// GetAccountByUsernameNorm 按归一化用户名查账号（含 pending，用于唯一性判断）。
+//
+// 🔴 v0.22.0：唯一性已从「全表唯一」收敛到 (home_realm, username_norm)，
+// 所以同一个 norm 在不同 realm 各有一条是**合法状态**。这里必须显式定序
+// （id 最小者优先），否则 PostgreSQL 返回哪一行不确定 —— 管理后台按用户名
+// 改角色 / 重置密码时会偶发地改到另一个人，且日志看起来一切正常。
 func (s *Store) GetAccountByUsernameNorm(ctx context.Context, norm string) (Account, error) {
+	return s.getAccountByNorm(ctx, norm, "")
+}
+
+// GetAccountByUsernameNormPreferred 登录专用：优先本信任域，取不到再退回全表。
+//
+// 为什么登录要 realm 感知：跨 realm 重名时若取到别人那一行，密码必然对不上，
+// 用户看到的是「用户名或密码错误」—— 真正的问题（选错了 realm）毫无线索，
+// 只能靠猜。用 ORDER BY 布尔值而不是 WHERE 过滤，是为了**永不锁死**：
+// 即便 realm 配错，本机有账号的人仍能用密码登录，而不是全员登不进。
+func (s *Store) GetAccountByUsernameNormPreferred(ctx context.Context, norm, realm string) (Account, error) {
+	return s.getAccountByNorm(ctx, norm, realm)
+}
+
+func (s *Store) getAccountByNorm(ctx context.Context, norm, preferRealm string) (Account, error) {
 	var a Account
+	// $2 为空串时布尔表达式恒为 false，等价于「纯按 id 定序」，不需要分支 SQL。
 	err := s.pool.QueryRow(ctx,
-		`SELECT `+accountColumns+` FROM accounts WHERE username_norm = $1`, norm,
+		`SELECT `+accountColumns+` FROM accounts
+		  WHERE username_norm = $1
+		  ORDER BY (home_realm = $2) DESC, id
+		  LIMIT 1`, norm, preferRealm,
 	).Scan(scanAccount(&a)...)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Account{}, ErrNotFound
@@ -394,7 +417,12 @@ func mapUniqueErr(err error) error {
 	var pgErr *pgconn.PgError
 	if errors.As(err, &pgErr) && pgErr.Code == "23505" {
 		switch pgErr.ConstraintName {
+		case "accounts_realm_username_uq":
+			// v0.22.0 起的新名字（0021 已把全表唯一收敛到 realm 内唯一）。
+			return ErrUsernameTaken
 		case "accounts_username_norm_uq":
+			// 0021 之前的旧索引名。保留这个分支只为兼容「迁移没跑完」的库：
+			// 漏掉它会表现为「重名注册返回 500」，而不是「该用户名已被占用」。
 			return ErrUsernameTaken
 		case "accounts_phone_hash_uq":
 			// 0009 起该唯一索引已删除（手机号允许重复），此分支只为兼容

@@ -176,7 +176,8 @@ func (app *App) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 
 	norm := normalize.Username(strings.TrimSpace(req.Username))
-	a, err := app.Store.GetAccountByUsernameNorm(r.Context(), norm)
+	// v0.22.0：登录按 (realm, norm) 优先取本域账号 —— 跨 realm 允许重名。
+	a, err := app.Store.GetAccountByUsernameNormPreferred(r.Context(), norm, app.Config.Realm)
 	if err != nil || a.ID == 0 {
 		// 统一文案防用户名枚举。
 		writeError(w, http.StatusUnauthorized, "bad_credentials", "用户名或密码错误")

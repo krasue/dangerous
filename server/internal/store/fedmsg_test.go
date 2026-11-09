@@ -69,6 +69,14 @@ func TestEnqueueOutboxSQLKeepsBackoff(t *testing.T) {
 	if !strings.Contains(sql, "unnest($1::smallint[])") {
 		t.Fatalf("目标节点应走 unnest 批量插入")
 	}
+	// 🔴 INSERT ... SELECT 的 SELECT 列表里参数没有目标列可推断类型，
+	// 必须显式 ::text，否则运行期 42P18（could not determine data type）。
+	// 这条 v0.24.0 部署后真跑才暴露：消息一条都入不了队，单测全绿。
+	for _, ph := range []string{"$3::text", "$4::text", "$5::text"} {
+		if !strings.Contains(sql, ph) {
+			t.Fatalf("🔴 缺少 %s：Postgres 推断不出参数类型，入队会直接失败（42P18）", ph)
+		}
+	}
 }
 
 // TestOutboxKindsAreClosed 出站动作是闭集，新增必须同步改 CHECK 与这里。

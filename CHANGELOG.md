@@ -2,6 +2,53 @@
 
 > 格式：每个发布版本一节，倒序。版本号真源在 `VERSION`；打 tag 前必须先更新本文件。
 
+## v0.24.1 — 2026-11-10
+
+**性质：修 bug（跨节点消息一条都发不出去）+ 补一条守卫单测。服务端改动，需部署 Pi。无迁移。**
+
+v0.24.0 部署后跑 `qa-v024.py`，好友申请那一段（申请 / 同意 / 拒绝 / 好友关系同步）
+全绿，第 11 项「消息 15 秒内出现在对端」红。查 `federation_outbox`：
+
+```
+== n0 outbox ==
+2|1|friend_event|fe_2fcd4380b306238d|0|t|
+1|1|friend_event|fe_eb44b1b56bc3180c|0|t|
+```
+
+**只有好友事件，一条 message 都没有。** 日志里一行：
+
+```
+WARN 联邦：消息入队失败 err="enqueue outbox: ERROR: could not determine data type
+     of parameter $2 (SQLSTATE 42P18)" node=1
+```
+
+### 原因
+
+```sql
+INSERT INTO federation_outbox (target_node, kind, message_id, conversation_key, ...)
+SELECT node, $3, $4, $5, now()          -- ← 这里
+  FROM unnest($1::smallint[]) AS node
+```
+
+`INSERT ... SELECT` 的 **SELECT 列表里，参数没有目标列可以做类型推断**。
+`$1` 有 `::smallint[]` 所以没问题，`$3/$4/$5` 全是裸参数 → Postgres 直接 42P18 拒绝。
+
+改成 `$3::text, $4::text, $5::text` 即可。
+
+### 为什么单测没抓到
+
+这是「无库单测抓不到」的又一例：SQL 字符串本身合法，`go vet` 不管，
+行为测试不连库。而好友事件用的是另一条语句（`INSERT ... VALUES`，
+**有**目标列可推断类型），所以同一批功能里一半通一半不通 ——
+这种「局部正常」最容易让人以为问题在消息路径的业务逻辑上。
+
+补的守卫：`TestEnqueueOutboxSQLKeepsBackoff` 现在逐个断言 `$3::text / $4::text / $5::text`。
+它不测 SQL 正确性（那要靠真库），只测「类型标注还在」——因为这次删掉它的代价
+是整条消息通道静默失效。
+
+> 教训记一笔：**`INSERT ... SELECT` 里的参数一律写显式类型转换。**
+> 靠推断省下的字符，换来的是运行期才发现的全链路静默失败。
+
 ## v0.24.0 — 2026-11-10
 
 **性质：P2 落地。服务端 + 数据库 + 前端均有改动，需部署 Pi。迁移 0025 / 0026。**

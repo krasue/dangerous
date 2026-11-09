@@ -196,10 +196,16 @@ type OutboxItem struct {
 // enqueueOutboxSQL 一行一条目标节点：用 unnest 一次插入多台目标，
 // 冲突时**不重置** next_attempt_at —— 重试节奏由派发器说了算，
 // 反复入队不该把退避打回 0（那会让一个连不上的对端被高频重试）。
+//
+// 🔴 `$3::text` / `$4::text` / `$5::text` 的类型标注不是啰嗦：
+// `INSERT ... SELECT` 的 SELECT 列表里，参数**没有目标列**可以做类型推断，
+// Postgres 会直接报 `could not determine data type of parameter $2`（42P18）。
+// 少了这三个标注，消息一条都入不了队 —— 而现象只是「消息没过去」，
+// 日志里一行 warn，单测全绿（这个错在无库单测里根本触发不到）。
 const enqueueOutboxSQL = `
 		INSERT INTO federation_outbox
 			(target_node, kind, message_id, conversation_key, next_attempt_at)
-		SELECT node, $3, $4, $5, now()
+		SELECT node, $3::text, $4::text, $5::text, now()
 		  FROM unnest($1::smallint[]) AS node
 		ON CONFLICT (target_node, kind, message_id) DO NOTHING`
 

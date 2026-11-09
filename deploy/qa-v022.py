@@ -157,6 +157,10 @@ def main():
           "accounts_realm_username_uq" in names, names)
     check("4b. 旧全表唯一索引 accounts_username_norm_uq 已删除",
           "accounts_username_norm_uq" not in names, names)
+    # v0.22.1：0021 换索引后，只按 username_norm 查的语句会退化成全表扫描。
+    # 这个索引是登录热路径的唯一保障，缺了不会报错、只会越来越慢 —— 必须断言。
+    check("4c. 用户名查询索引 accounts_username_norm_lookup_idx 存在",
+          "accounts_username_norm_lookup_idx" in names, names)
 
     cons = sql("""SELECT pg_get_constraintdef(oid) FROM pg_constraint
                    WHERE conname = 'admin_audit_action_check'""")

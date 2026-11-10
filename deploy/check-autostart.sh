@@ -60,6 +60,26 @@ for u in postgresql nginx cpolar; do
   fi
 done
 
+# ── 2b. 隧道自愈定时器（2026-11-10 502 事故后加）─────────────────
+# cpolar 的故障形态是「进程活着、隧道断了」，systemd 的 Restart 管不到，
+# 只能靠这个 timer 每 60s 从公网视角探一次。它没起来 = 下次隧道断掉没人救。
+sec "2b. 隧道自愈定时器（watch-tunnel）"
+if ! systemctl list-unit-files watch-tunnel.timer >/dev/null 2>&1; then
+  bad "watch-tunnel.timer 未安装（隧道断了不会自愈，见 deploy/tunnel-watch.md）"
+else
+  en=$(systemctl is-enabled watch-tunnel.timer 2>/dev/null)
+  ac=$(systemctl is-active watch-tunnel.timer 2>/dev/null)
+  [ "$en" = "enabled" ] && ok "开机开关：enabled" || bad "开机开关：${en:-unknown}"
+  [ "$ac" = "active" ] && ok "运行状态：active" || bad "运行状态：${ac:-unknown}"
+  next=$(systemctl list-timers watch-tunnel.timer --no-pager 2>/dev/null | sed -n '2p')
+  [ -n "$next" ] && inf "$(echo "$next" | tr -s ' ')"
+fi
+if [ -f /var/log/cpolar/watch.log ]; then
+  ok "/var/log/cpolar/watch.log 存在（末尾：$(tail -1 /var/log/cpolar/watch.log | cut -c1-60)）"
+else
+  inf "（watch.log 还没有内容 —— 正常：只在异常时写）"
+fi
+
 # ── 3. 后端（用户单元）─────────────────────────────────────────
 sec "3. 聊天软件后端（dangerous，用户单元）"
 en=$(systemctl --user is-enabled dangerous 2>/dev/null)
@@ -106,16 +126,31 @@ else
   bad "nginx 8080 不可达"
 fi
 
-pub=$(curl -s --max-time 25 https://<N0_PUBLIC_HOST>/api/healthz 2>/dev/null)
-if [ -z "$pub" ]; then
-  # cpolar 隧道偶有抖动，单次超时不代表挂了，隔 5 秒再试一次
-  sleep 5
-  pub=$(curl -s --max-time 25 https://<N0_PUBLIC_HOST>/api/healthz 2>/dev/null)
-fi
+# 公网探活：本机访问自己的公网域名走 hairpin NAT，实测单次失败率 33%
+# （全是 000、耗时 0.07s，与隧道死活无关），所以打 3 次且区分 502 / 000。
+pub=""
+pub_code=000
+TMPHZ=/tmp/_hz.$$
+for i in 1 2 3; do
+  pub_code=$(curl -s -o "$TMPHZ" -w '%{http_code}' --max-time 20 \
+               https://<N0_PUBLIC_HOST>/api/healthz 2>/dev/null || echo 000)
+  [ -z "$pub_code" ] && pub_code=000
+  case "$pub_code" in
+    200) pub=$(cat "$TMPHZ" 2>/dev/null); break ;;
+    502|503|504) ;;                       # 保留：这是"隧道断"的强信号
+    *) pub_code=000 ;;
+  esac
+  [ "$i" -lt 3 ] && sleep 2
+done
+rm -f "$TMPHZ"
 if [ -n "$pub" ]; then
   ok "公网：$pub"
+elif [ "$pub_code" = "502" ] || [ "$pub_code" = "503" ] || [ "$pub_code" = "504" ]; then
+  bad "公网 ${pub_code} —— 边缘活着但隧道没连上（自愈定时器连续 2 轮后会重启 cpolar）"
+  inf "手动恢复：sudo systemctl restart cpolar"
 else
-  bad "公网 healthz 两次都无响应（先看 cpolar 是否 active；Wi-Fi 也可能还没连上）"
+  inf "⚠ 公网探活 3 次都没连上边缘（${pub_code}）—— 多半是 hairpin 抖动，请从另一台机器复核"
+  inf "  若那边也不通，再查本机出网与 cpolar 状态"
 fi
 
 # ── 5. 启动日志 ───────────────────────────────────────────────

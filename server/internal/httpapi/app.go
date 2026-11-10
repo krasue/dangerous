@@ -104,6 +104,9 @@ func NewRouter(app *App) http.Handler {
 	// 它们只暴露公钥 / URL / 聚合负载，不含任何账号与会话信息。
 	mux.HandleFunc("GET /api/v1/federation/manifest", app.handleFederationManifest)
 	mux.HandleFunc("GET /api/v1/federation/status", app.handleFederationStatus)
+	// v0.31.0：签发节点把新清单**推**过来，秒级生效（拉取仍是 60s 兜底）。
+	// 🔴 必须签名：清单就是全网的信任根，谁能写它等于谁能接管网络。
+	mux.HandleFunc("POST /api/v1/federation/manifest/apply", app.handleFederationManifestApply)
 	// 选点探测的预检（跨源 GET 本不该预检，但自定义头一出现就会，见 handler 注释）。
 	mux.HandleFunc("OPTIONS /api/v1/federation/manifest", app.handleFederationPreflight)
 	mux.HandleFunc("OPTIONS /api/v1/federation/status", app.handleFederationPreflight)

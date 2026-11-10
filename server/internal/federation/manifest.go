@@ -2,6 +2,7 @@ package federation
 
 import (
 	"crypto/ed25519"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -86,6 +87,120 @@ type Signature struct {
 	Sig  string `json:"sig"`
 }
 
+// Authority 是本网络的**唯一签发权**（v0.31.0 / P5-1）。
+//
+// 为什么需要它：v0.30.0 及以前，任何节点的管理员都能签一版新 rev 发出去，
+// 对端只要「签发者在我当前清单里」就采纳 —— 于是「统一设置」在协议层并不存在，
+// n1 的管理员照样能改全网的主机列表。这一层把「谁能改」写进被签名的内容里。
+//
+// 为什么把 PubKey 一起带上：只记节点号的话，攻击者只要造一份「authority=n0、
+// 公钥是攻击者的」清单并在 rev 上压过本地，就能接管整个网络。所以签发权必须
+// 同时钉住公钥，且**验签用的永远是本地记录的那把公钥**，不是来件里带的那把。
+type Authority struct {
+	Node   string `json:"node"`
+	PubKey string `json:"pubkey"`
+}
+
+// HasAuthority 表示这份清单已经确定了唯一签发节点。
+// 空值只出现在 v0.30.0 及更早签的清单里，属于兼容期。
+func (m Manifest) HasAuthority() bool { return strings.TrimSpace(m.Authority.Node) != "" }
+
+// TrustedKeys 取「这份清单里每个节点的公钥」。
+// 它只由我们**本地已采纳**的清单生成 —— 用别人带来的公钥去验别人带来的签名
+// 等于自签名，谁都能造一份。
+func TrustedKeys(m Manifest) map[string]string {
+	out := make(map[string]string, len(m.Nodes))
+	for _, n := range m.Nodes {
+		if n.PubKey != "" {
+			out[n.ID] = n.PubKey
+		}
+	}
+	return out
+}
+
+var (
+	// ErrManifestShape 表示网络名/schema 不符（不是同一个网络，谈不了版本）。
+	ErrManifestShape = errors.New("清单的网络名或 schema 不符")
+	// ErrManifestStale 表示 rev 不比本地新（重放旧清单）。
+	ErrManifestStale = errors.New("清单版本不比本地新")
+	// ErrManifestNoSig 表示没有任何一条签名能用可信公钥验过。
+	ErrManifestNoSig = errors.New("清单没有可信签名")
+	// ErrManifestAuthority 表示来件篡改了签发权（换了节点或换了公钥）。
+	ErrManifestAuthority = errors.New("清单的签发权与本地记录不一致")
+)
+
+// ValidateUpgrade 判断 incoming 能否替换 local。**这是唯一的信任判据**，
+// 轮询采纳（fedsync.AdoptManifest）与推送落地（/federation/manifest/apply）
+// 都走它 —— 两条路径各写一份判断，早晚会出现「轮询拒了、推送收了」。
+//
+// trusted 是本地当前清单的公钥表，只在「本地还没有 authority」的兼容期用到。
+func ValidateUpgrade(local, incoming Manifest, trusted map[string]string) error {
+	if incoming.Schema != Schema || incoming.Network != Network {
+		return fmt.Errorf("%w: schema=%d network=%q", ErrManifestShape, incoming.Schema, incoming.Network)
+	}
+	if incoming.Rev <= local.Rev {
+		return fmt.Errorf("%w: 来件 rev=%d，本地 rev=%d", ErrManifestStale, incoming.Rev, local.Rev)
+	}
+
+	// 验签对象：去掉签名列表后的规范化串（签名不能包含自己）。
+	probe := incoming
+	probe.Signatures = nil
+	canonical := CanonicalString(probe)
+
+	// 情形一：本地已定签发权 —— 只认那一把公钥，且不许换人换钥。
+	if local.HasAuthority() {
+		if incoming.Authority.Node != local.Authority.Node ||
+			incoming.Authority.PubKey != local.Authority.PubKey {
+			return fmt.Errorf("%w: 本地是 %s，来件是 %q",
+				ErrManifestAuthority, local.Authority.Node, incoming.Authority.Node)
+		}
+		for _, sig := range incoming.Signatures {
+			if sig.Node != local.Authority.Node {
+				continue
+			}
+			if Verify(local.Authority.PubKey, canonical, sig.Sig) {
+				return nil
+			}
+			return ErrManifestNoSig
+		}
+		return fmt.Errorf("%w: 缺少 %s 的签名", ErrManifestNoSig, local.Authority.Node)
+	}
+
+	// 情形二：兼容期（本地清单还是 v0.30.0 之前签的，没有 authority）。
+	// 来件若声明了签发权，这个签发权必须落在**已知可信**的节点与公钥上，
+	// 否则任何人自封一个 n9 就能接管。
+	if incoming.HasAuthority() {
+		pub, ok := trusted[incoming.Authority.Node]
+		if !ok || pub == "" || pub != incoming.Authority.PubKey {
+			return fmt.Errorf("%w: 声明签发者为 %s，但它不在可信表里或公钥不符",
+				ErrManifestAuthority, incoming.Authority.Node)
+		}
+		sig, ok := findSig(incoming, incoming.Authority.Node)
+		if !ok || !Verify(pub, canonical, sig) {
+			return ErrManifestNoSig
+		}
+		return nil
+	}
+
+	// 情形三：来件也没有 authority（纯旧版对端）。沿用老判据：任一可信签名即可。
+	for _, sg := range incoming.Signatures {
+		if pub := trusted[sg.Node]; pub != "" && Verify(pub, canonical, sg.Sig) {
+			return nil
+		}
+	}
+	return ErrManifestNoSig
+}
+
+// findSig 取某个节点在这份清单里的签名。
+func findSig(m Manifest, node string) (string, bool) {
+	for _, s := range m.Signatures {
+		if s.Node == node {
+			return s.Sig, true
+		}
+	}
+	return "", false
+}
+
 // Manifest 是节点花名册 + 信任根 + 选点参数，即用户口中的「配置文件」。
 type Manifest struct {
 	Schema     int         `json:"schema"`
@@ -93,6 +208,7 @@ type Manifest struct {
 	Rev        int64       `json:"rev"`
 	IssuedAt   time.Time   `json:"issued_at"`
 	IssuedBy   string      `json:"issued_by"`
+	Authority  Authority   `json:"authority"`
 	Nodes      []NodeEntry `json:"nodes"`
 	Policy     Policy      `json:"policy"`
 	Revoked    []string    `json:"revoked"`
@@ -132,6 +248,7 @@ func ParseNodeID(s string) (int16, error) {
 //	rev=1
 //	issued_at=2026-11-09T15:15:00Z
 //	issued_by=n0
+//	authority=n0;pubkey=...        ← 仅当清单声明了签发权时才有这一行
 //	policy=probe_timeout_ms=800;probe_replicas=6;sticky_minutes=30;max_load_bp=8500;ticket_ttl_hours=720
 //	node=id=n0;name=...;api=...;pubkey=...;realm=main;realm_mode=owner;roles=relay;weight=50;accept_new=true
 //	revoked=
@@ -146,6 +263,12 @@ func CanonicalString(m Manifest) string {
 	// 一律 UTC 且截断到秒：毫秒/时区差异会让签名对不上。
 	b.WriteString("issued_at=" + m.IssuedAt.UTC().Truncate(time.Second).Format(time.RFC3339) + "\n")
 	b.WriteString("issued_by=" + m.IssuedBy + "\n")
+	// 🔴 只在声明了签发权时输出这一行。无条件输出会让 v0.30.0 及更早签的
+	// 清单**全部验签失败** —— 两台机器互相不认，现象是「同步突然全停、
+	// 日志只有一句清单不可信」，而升级动作看起来完全成功。
+	if m.HasAuthority() {
+		b.WriteString("authority=" + m.Authority.Node + ";pubkey=" + m.Authority.PubKey + "\n")
+	}
 	b.WriteString("policy=" + canonicalPolicy(m.Policy) + "\n")
 	for _, n := range m.Nodes {
 		b.WriteString("node=" + canonicalNode(n) + "\n")
@@ -231,6 +354,9 @@ func SelfManifest(nodeID int16, name, apiBase, pubKey, realm, realmMode string, 
 		Rev:      1,
 		IssuedAt: time.Now().UTC().Truncate(time.Second),
 		IssuedBy: NodeIDString(nodeID),
+		// 单节点形态自己就是签发权：此时没有别人能改，把签发权留空
+		// 反而会让它在加入第二台机器时进入兼容期，谁都能自封签发者。
+		Authority: Authority{Node: NodeIDString(nodeID), PubKey: pubKey},
 		Nodes: []NodeEntry{{
 			ID:        NodeIDString(nodeID),
 			Name:      name,

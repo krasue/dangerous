@@ -38,6 +38,10 @@ export interface FedAdminView {
   fed_version: string;
   nodes: FedAdminNode[];
   revoked: string[];
+  /** 本网络的签发节点（v0.31.0）。空串 = 兼容期，还没定签发权。 */
+  authority: string;
+  /** 本节点能不能改清单。false 时整页只读，别给按钮装作能点。 */
+  can_edit: boolean;
   policy: Record<string, number>;
   sync_enabled: boolean;
   api_base_hint: string;
@@ -125,10 +129,19 @@ export interface FedSyncStatusView {
   last: FedSyncStatus;
 }
 
+/** 清单已下发到某个邻居的结果（v0.31.0 的 push）。 */
+export interface FedPushResult {
+  node: string;
+  ok: boolean;
+  rev?: number;
+  reason?: string;
+}
+
 export interface FedAddResult {
   node_id: string;
   rev: number;
   updated: boolean;
+  pushed?: FedPushResult[] | null;
 }
 
 export interface FedPublishResult {
@@ -137,6 +150,8 @@ export interface FedPublishResult {
   api: string;
   issued_at: string;
   signature: string;
+  authority: string;
+  pushed?: FedPushResult[] | null;
 }
 
 export function listFedNodes(): Promise<FedAdminView> {
@@ -170,14 +185,22 @@ export function addFedNode(url: string, expectedPubkey: string, accept: boolean,
   });
 }
 
-export function removeFedNode(nodeID: string): Promise<{ node_id: string; rev: number; revoked: boolean }> {
-  return api<{ node_id: string; rev: number; revoked: boolean }>(
+export function removeFedNode(
+  nodeID: string,
+): Promise<{ node_id: string; rev: number; revoked: boolean; pushed?: FedPushResult[] | null }> {
+  return api<{ node_id: string; rev: number; revoked: boolean; pushed?: FedPushResult[] | null }>(
     '/admin/federation/nodes/' + encodeURIComponent(nodeID),
     { method: 'DELETE' },
   );
 }
 
-/** 重新签一版清单（改过 api_base / 权重后必须走这一步，否则清单还是旧的）。 */
+/**
+ * 重新签一版清单（改过 api_base / 权重后必须走这一步，否则清单还是旧的）。
+ *
+ * v0.31.0 起服务端会在发布成功后**主动推**给所有邻居（pushed 里是每个节点的
+ * 结果），所以不再是「等下一轮同步自动采纳」。推送失败也不影响正确性：
+ * 60 秒的轮询仍然兜底。
+ */
 export function publishFedManifest(): Promise<FedPublishResult> {
   return api<FedPublishResult>('/admin/federation/publish', { method: 'POST', body: '{}' });
 }

@@ -591,12 +591,7 @@ func (s *Syncer) AdoptManifest(ctx context.Context) (bool, int64, error) {
 		return false, 0, err
 	}
 	// 建立「已知可信公钥」表：只来自当前清单。
-	trusted := map[string]string{}
-	for _, n := range cur.Nodes {
-		if n.PubKey != "" {
-			trusted[n.ID] = n.PubKey
-		}
-	}
+	trusted := federation.TrustedKeys(cur)
 	self := federation.NodeIDString(s.cfg.NodeID)
 
 	best := cur
@@ -611,14 +606,11 @@ func (s *Syncer) AdoptManifest(ctx context.Context) (bool, int64, error) {
 		if m.Rev <= best.Rev {
 			continue
 		}
-		if m.Schema != federation.Schema || m.Network != federation.Network {
-			s.log.Warn("联邦：对端清单格式不符，忽略", "node", n.ID, "schema", m.Schema)
-			continue
-		}
-		if !signedByTrusted(m, trusted) {
-			// 要么对方换过密钥（需要在管理端重新 probe + 确认指纹），
-			// 要么这是一份伪造清单。两种情况都不能自动采纳。
-			s.log.Warn("联邦：对端清单没有可信签名，忽略", "node", n.ID, "rev", m.Rev, "issued_by", m.IssuedBy)
+		// 🔴 判据只有一处：federation.ValidateUpgrade。这里曾经自己写一套
+		// 「签发者在可信表里就采纳」，于是 n1 的管理员也能改全网的主机列表。
+		if err := federation.ValidateUpgrade(cur, m, trusted); err != nil {
+			s.log.Warn("联邦：对端清单未通过校验，忽略",
+				"node", n.ID, "rev", m.Rev, "issued_by", m.IssuedBy, "err", err)
 			continue
 		}
 		best = m
@@ -637,21 +629,13 @@ func (s *Syncer) AdoptManifest(ctx context.Context) (bool, int64, error) {
 	return true, best.Rev, nil
 }
 
-// signedByTrusted 要求清单里至少有一条签名，其签名者在我们已知的可信表里，
-// 且用**表里的公钥**（不是清单里的）能验过。
+// signedByTrusted 保留为 ValidateUpgrade 的薄封装，仅用于既有单测的兼容。
+// 生产路径（轮询 / 推送）一律直接调 federation.ValidateUpgrade。
 func signedByTrusted(m federation.Manifest, trusted map[string]string) bool {
-	for _, sig := range m.Signatures {
-		pub, ok := trusted[sig.Node]
-		if !ok || pub == "" {
-			continue
-		}
-		probe := m
-		probe.Signatures = nil
-		if federation.Verify(pub, federation.CanonicalString(probe), sig.Sig) {
-			return true
-		}
-	}
-	return false
+	// 用一份「rev 更低、且没有 authority」的空清单作为本地基线，
+	// 等价于「只看签名可信不可信」这一条判据。
+	local := federation.Manifest{Schema: federation.Schema, Network: federation.Network}
+	return federation.ValidateUpgrade(local, m, trusted) == nil
 }
 
 // mustJSON 把 RawMessage 切片转成一个 JSON 数组字节流。

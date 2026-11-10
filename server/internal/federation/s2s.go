@@ -347,6 +347,34 @@ func (c *Client) FetchManifest(ctx context.Context, apiBase string) (Manifest, e
 	return m, nil
 }
 
+// ManifestApplyAck 是对方对「清单已生效」的答复（v0.31.0 / P5-1）。
+//
+// 带 Reason 而不是只回 200/非 200：推送失败时要能在管理界面直接说清
+// 「n1 拒绝了，因为 rev 不比它新」，而不是让人去翻两台机器的日志。
+type ManifestApplyAck struct {
+	Applied bool   `json:"applied"`
+	Rev     int64  `json:"rev"`
+	Reason  string `json:"reason,omitempty"`
+}
+
+// ApplyManifest 把一份已签名的清单推给对端，让它在**秒级**内生效。
+//
+// 与 FetchManifest 的关系：拉取是兜底（60s 一轮），推送是提速。两条路
+// 走的是同一个校验函数（federation.ValidateUpgrade），所以不存在
+// 「推过去的能过、拉回来的不能过」这种分裂。
+func (c *Client) ApplyManifest(ctx context.Context, apiBase string, m Manifest) (ManifestApplyAck, error) {
+	body, err := json.Marshal(m)
+	if err != nil {
+		return ManifestApplyAck{}, fmt.Errorf("s2s: 序列化清单: %w", err)
+	}
+	var ack ManifestApplyAck
+	if err := c.doWith(ctx, http.MethodPost, apiBase, "/api/v1/federation/manifest/apply",
+		nil, body, &ack); err != nil {
+		return ManifestApplyAck{}, err
+	}
+	return ack, nil
+}
+
 // NodeStatus 是对端 /federation/status 里与「身份」有关的那几个字段。
 //
 // 为什么 probe 要它：清单是**全网一份**的，谁最后发布就由谁签发。

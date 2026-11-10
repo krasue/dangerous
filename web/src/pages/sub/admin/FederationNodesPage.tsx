@@ -30,6 +30,7 @@ import {
   type FedAdminNode,
   type FedAdminView,
   type FedProbeResult,
+  type FedPushResult,
   type FedSyncStatus,
 } from './federationApi';
 
@@ -65,6 +66,27 @@ function syncDoneText(st: FedSyncStatus): string {
   }
   const secs = st.elapsed_ms > 0 ? `（${(st.elapsed_ms / 1000).toFixed(1)}s）` : '';
   return `同步完成${secs}：${bits.join('，')}。`;
+}
+
+/**
+ * 把「清单推给了谁、谁没成功」拼成一句人话（v0.31.0）。
+ *
+ * 为什么要显示这个而不是只说「已发布」：发布成功 ≠ 全网生效。推送失败的
+ * 节点会在 60 秒内由轮询补上，但如果一直失败（地址写错、对端挂了），
+ * 管理员需要在这一刻就看到，而不是等用户报「怎么有的服务器没变」。
+ */
+function pushSummary(pushed?: FedPushResult[] | null): string {
+  if (!pushed || pushed.length === 0) {
+    return '没有需要推送的邻居。';
+  }
+  const ok = pushed.filter((p) => p.ok);
+  const bad = pushed.filter((p) => !p.ok);
+  if (bad.length === 0) {
+    return `${ok.length} 台邻居已即时生效。`;
+  }
+  return `${ok.length} 台即时生效，${bad.length} 台靠轮询补齐（${bad
+    .map((p) => `${p.node}: ${p.reason || '推送失败'}`)
+    .join('；')}）。`;
 }
 
 export default function FederationNodesPage() {
@@ -106,7 +128,7 @@ export default function FederationNodesPage() {
     setError('');
     try {
       const r = await publishFedManifest();
-      setMsg(`已发布清单 rev=${r.rev}，共 ${r.nodes} 个节点；其他节点下一轮同步时会自动采纳。`);
+      setMsg(`已发布清单 rev=${r.rev}，共 ${r.nodes} 个节点，签发节点 ${r.authority}。${pushSummary(r.pushed)}`);
       await load();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -168,7 +190,9 @@ export default function FederationNodesPage() {
     setError('');
     try {
       const r = await removeFedNode(node.id);
-      setMsg(`已移除 ${node.id} 并写入吊销名单（rev=${r.rev}）。它之后的请求会被拒绝。`);
+      setMsg(
+        `已移除 ${node.id} 并写入吊销名单（rev=${r.rev}）。它之后的请求会被拒绝。${pushSummary(r.pushed)}`,
+      );
       setRemoving(null);
       await load();
     } catch (err) {
@@ -182,6 +206,14 @@ export default function FederationNodesPage() {
     <SubPage title="联邦节点" onBack={nav.pop}>
       {error && <div className="banner sub-banner" data-kind="error">{error}</div>}
       {msg && <div className="banner sub-banner" data-kind="info">{msg}</div>}
+      {/* v0.31.0：联邦配置只有签发节点能改。这里**明写**是哪台机器在管，
+          而不是把按钮变灰了事 —— 灰按钮不解释原因，管理员只会以为页面坏了。 */}
+      {view && !view.can_edit && (
+        <div className="banner sub-banner" data-kind="info">
+          本网络的联邦配置由 {view.authority || '另一台服务器'} 统一管理，这里是只读视图。
+          加机器 / 移机器 / 重新发布请到那台服务器上操作；改动会自动同步过来。
+        </div>
+      )}
 
       {view === null ? (
         <div className="ui-empty">加载中…</div>
@@ -222,10 +254,10 @@ export default function FederationNodesPage() {
             <button
               type="button"
               className="ui-btn ui-btn--ghost ui-btn--block"
-              disabled={!!busy}
+              disabled={!!busy || !view.can_edit}
               onClick={() => void doPublish()}
             >
-              {busy === 'publish' ? '发布中…' : '重新发布清单'}
+              {busy === 'publish' ? '发布中…' : view.can_edit ? '重新发布清单' : '由签发节点管理'}
             </button>
             <button
               type="button"
@@ -298,6 +330,7 @@ export default function FederationNodesPage() {
                   open={expanded === n.id}
                   onToggle={() => setExpanded(expanded === n.id ? '' : n.id)}
                   onRemove={() => setRemoving(n)}
+                  readOnly={!view.can_edit}
                 />
               ))
             )}
@@ -324,6 +357,7 @@ export default function FederationNodesPage() {
           )}
 
           <AddNodePanel
+            readOnly={!view.can_edit}
             existing={view.nodes}
             onAdded={(nodeID, updated, rev) => {
               setMsg(`${updated ? '已更新' : '已加入'} ${nodeID}，清单 rev=${rev}。`);
@@ -362,11 +396,13 @@ function NodeRow({
   open,
   onToggle,
   onRemove,
+  readOnly,
 }: {
   node: FedAdminNode;
   open: boolean;
   onToggle: () => void;
   onRemove: () => void;
+  readOnly: boolean;
 }) {
   const tone = node.revoked ? 'red' : node.self ? 'gray' : node.never_synced ? 'amber' : node.fail_count > 0 ? 'red' : 'green';
   const label = node.revoked
@@ -430,8 +466,13 @@ function NodeRow({
           )}
           {!node.self && (
             <div className="ui-actions">
-              <button type="button" className="ui-btn ui-btn--ghost" onClick={onRemove}>
-                移除节点
+              <button
+                type="button"
+                className="ui-btn ui-btn--ghost"
+                onClick={onRemove}
+                disabled={readOnly}
+              >
+                {readOnly ? '需在签发节点上移除' : '移除节点'}
               </button>
             </div>
           )}
@@ -453,9 +494,11 @@ function shortFingerprint(pubkey: string): string {
 
 /** 添加节点：先 probe 看清身份，勾选确认后才允许加入。 */
 function AddNodePanel({
+  readOnly,
   existing,
   onAdded,
 }: {
+  readOnly: boolean;
   existing: FedAdminNode[];
   onAdded: (nodeID: string, updated: boolean, rev: number) => void;
 }) {
@@ -500,6 +543,11 @@ function AddNodePanel({
   }
 
   const already = probe ? existing.some((n) => n.id === probe.node_id) : false;
+
+  // 非签发节点不给表单：能填、能点、最后 403，是最差的一种"只读"。
+  if (readOnly) {
+    return null;
+  }
 
   return (
     <>

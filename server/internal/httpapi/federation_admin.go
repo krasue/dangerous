@@ -20,9 +20,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/qclaw/dangerous/internal/federation"
@@ -98,18 +100,157 @@ func (app *App) selfNodeEntry(ctx context.Context) federation.NodeEntry {
 // 🔴 为什么每次都重建签名列表而不是保留旧的：rev 变了，旧签名覆盖的内容就变了，
 // 它们已经无效。留着只会让客户端验签时「有时过有时不过」——
 // 取决于它先试哪一条签名。宁可只剩发布者这一条有效签名。
+// ErrNotAuthority 表示本节点不是本网络的签发节点（v0.31.0 / P5-1）。
+//
+// 这是「联邦主机由管理员统一设置」在协议层的落点：清单里写死了 authority，
+// 只有它签的新 rev 会被全网接受，所以别的节点连改都不该给出入口。
+var ErrNotAuthority = errors.New("本节点不是本网络的签发节点")
+
+// requireAuthority 判断本节点是否有权改清单。
+// 返回 ErrNotAuthority 时带上是哪台机器在管，前端直接展示这句话。
+func (app *App) requireAuthority(ctx context.Context) error {
+	latest, err := app.currentManifest(ctx)
+	if err != nil {
+		return err
+	}
+	if !latest.HasAuthority() {
+		return nil // 兼容期：还没定签发权，谁先发布谁接管
+	}
+	self := federation.NodeIDString(app.Config.NodeID)
+	if latest.Authority.Node != self {
+		return fmt.Errorf("%w：本网络的联邦配置由 %s 统一管理", ErrNotAuthority, latest.Authority.Node)
+	}
+	return nil
+}
+
+// writeAuthorityErr 把「没有签发权」写成 403，并按 manifest_reject 留痕。
+//
+// 为什么要留痕：这是一次**越权尝试**（即使是无意的 —— 管理员在两台机器上
+// 都打开了这个页面）。审计里能看到「谁、在哪个节点、什么时候想改」，
+// 而线上表现只是一句提示，没人会去翻日志。
+func (app *App) writeAuthorityErr(w http.ResponseWriter, r *http.Request, admin store.Account, err error) {
+	if errors.Is(err, ErrNotAuthority) {
+		if app.Store != nil {
+			_ = app.Store.InsertAudit(r.Context(), admin.ID, nil, "manifest_reject",
+				"试图在非签发节点修改联邦配置", err.Error())
+		}
+		writeError(w, http.StatusForbidden, "not_authority", err.Error())
+		return
+	}
+	writeError(w, http.StatusServiceUnavailable, "federation_unavailable", "清单不可用："+err.Error())
+}
+
+// fedPushResult 是一次「清单已下发到某节点」的结果，直接给管理界面看。
+type fedPushResult struct {
+	Node   string `json:"node"`
+	OK     bool   `json:"ok"`
+	Rev    int64  `json:"rev,omitempty"`
+	Reason string `json:"reason,omitempty"`
+}
+
+// manifestPushTimeout 是单节点推送上限。
+//
+// 6 秒而不是 20 秒：这是一次**热路径**上的管理操作，人要立刻看到结果。
+// 真正推送失败也没关系 —— 60 秒的轮询会兜底把它拉齐，所以宁可早报失败，
+// 也不要让管理页面转圈半分钟。
+const manifestPushTimeout = 6 * time.Second
+
+// pushManifest 把刚签好的清单并发推给所有邻居，让变更**秒级**生效。
+//
+// 为什么拉取之外还要推：轮询是 60 秒一轮，而「加一台机器」这种操作如果
+// 要等一分钟才全网可见，中间这段时间里新节点会被当成陌生人拒掉，
+// 现象是「加进去了但一直连不上」。
+//
+// 失败不回滚：清单已经落库，推不出去只是慢一点，回滚反而会把一次
+// 网络抖动升级成「管理员的操作被撤销」。
+func (app *App) pushManifest(ctx context.Context, m federation.Manifest) []fedPushResult {
+	if app.NodePriv == nil {
+		return nil
+	}
+	self := federation.NodeIDString(app.Config.NodeID)
+	targets := make([]federation.NodeEntry, 0, len(m.Nodes))
+	for _, n := range m.Nodes {
+		if n.ID == self || n.Unreachable() {
+			continue
+		}
+		if containsString(m.Revoked, n.ID) {
+			continue
+		}
+		targets = append(targets, n)
+	}
+	if len(targets) == 0 {
+		return nil
+	}
+
+	client := federation.NewClient(app.Config.NodeID, app.NodePriv)
+	results := make([]fedPushResult, len(targets))
+	var wg sync.WaitGroup
+	for i, n := range targets {
+		wg.Add(1)
+		go func(i int, n federation.NodeEntry) {
+			defer wg.Done()
+			cctx, cancel := context.WithTimeout(ctx, manifestPushTimeout)
+			defer cancel()
+			ack, err := client.ApplyManifest(cctx, n.API, m)
+			res := fedPushResult{Node: n.ID, Rev: m.Rev}
+			switch {
+			case err != nil:
+				res.Reason = err.Error()
+				slog.Warn("联邦清单：推送失败", "node", n.ID, "rev", m.Rev, "err", err)
+			case ack.Applied:
+				res.OK = true
+			default:
+				// 对端 rev 已经不比这份低 → 它自己更新过（或刚被别的路径推过）。
+				// 这不是故障，如实记下原因即可。
+				res.Reason = ack.Reason
+				slog.Info("联邦清单：对端未采纳（已是最新）", "node", n.ID, "rev", ack.Rev, "reason", ack.Reason)
+			}
+			results[i] = res
+		}(i, n)
+	}
+	wg.Wait()
+	return results
+}
+
+// containsString 判断切片里有没有这个值（清单里的吊销名单最多几十项，
+// 线性扫足够，不引入 map 的额外分配）。
+func containsString(list []string, v string) bool {
+	for _, s := range list {
+		if s == v {
+			return true
+		}
+	}
+	return false
+}
+
 func (app *App) publishManifest(ctx context.Context, nodes []federation.NodeEntry,
-	revoked []string, policy federation.Policy) (federation.Manifest, error) {
+	revoked []string, policy federation.Policy) (federation.Manifest, []fedPushResult, error) {
 
 	latest, err := app.Store.LoadLatestManifest(ctx)
 	rev := int64(1)
 	if err == nil {
 		rev = latest.Rev + 1
 	} else if !errors.Is(err, store.ErrNotFound) && !errors.Is(err, store.ErrDisabled) {
-		return federation.Manifest{}, err
+		return federation.Manifest{}, nil, err
 	}
 	if err := policy.Validate(); err != nil {
-		return federation.Manifest{}, err
+		return federation.Manifest{}, nil, err
+	}
+
+	// 🔴 签发权判定。三种情形：
+	//   ① 清单已定 authority 且不是本节点 → 直接拒绝（不能"改了再说"，
+	//      因为改了会 rev+1，全网会把这份非法清单当成更新的版本）；
+	//   ② 清单已定 authority 且是本节点 → 沿用；
+	//   ③ 兼容期（v0.30.0 之前签的清单没有 authority）→ 本节点接管。
+	//      接管只可能发生一次：接管后的清单就有 authority 了。
+	self := federation.NodeIDString(app.Config.NodeID)
+	authority := latest.Authority
+	if authority.Node != "" && authority.Node != self {
+		return federation.Manifest{}, nil,
+			fmt.Errorf("%w：本网络的联邦配置由 %s 统一管理", ErrNotAuthority, authority.Node)
+	}
+	if !latest.HasAuthority() {
+		authority = federation.Authority{Node: self, PubKey: app.selfNodeEntry(ctx).PubKey}
 	}
 
 	m := federation.Manifest{
@@ -117,7 +258,8 @@ func (app *App) publishManifest(ctx context.Context, nodes []federation.NodeEntr
 		Network:    federation.Network,
 		Rev:        rev,
 		IssuedAt:   time.Now().UTC().Truncate(time.Second),
-		IssuedBy:   federation.NodeIDString(app.Config.NodeID),
+		IssuedBy:   self,
+		Authority:  authority,
 		Nodes:      nodes,
 		Policy:     policy,
 		Revoked:    revoked,
@@ -128,9 +270,9 @@ func (app *App) publishManifest(ctx context.Context, nodes []federation.NodeEntr
 	}
 	federation.SignWith(&m, app.Config.NodeID, app.NodePriv)
 	if err := app.Store.SaveManifest(ctx, m, m.Signatures[0].Sig); err != nil {
-		return federation.Manifest{}, err
+		return federation.Manifest{}, nil, err
 	}
-	return m, nil
+	return m, app.pushManifest(ctx, m), nil
 }
 
 // handleAdminListNodes 列出现有节点 + 同步状态。
@@ -170,18 +312,24 @@ func (app *App) handleAdminListNodes(w http.ResponseWriter, r *http.Request, adm
 	for _, id := range m.Revoked {
 		out = append(out, fedNodeView{ID: id, Revoked: true})
 	}
+	// v0.31.0：把签发权一并返回。前端据此决定「能不能改」，
+	// 而不是靠「本节点是不是 n0」这种硬编码 —— 换签发节点时前端不用改。
+	authorityNode := m.Authority.Node
+	canEdit := authorityNode == "" || authorityNode == self
 	writeJSON(w, http.StatusOK, map[string]any{
-		"node_id":       self,
-		"realm":         app.Config.Realm,
-		"rev":           m.Rev,
-		"issued_at":     m.IssuedAt,
-		"issued_by":     m.IssuedBy,
-		"fed_version":   federationProtocolVersion,
-		"nodes":         out,
-		"revoked":       m.Revoked,
-		"policy":        m.Policy,
-		"sync_enabled":  app.FedSync != nil,
-		"api_base_hint": app.Config.APIBase,
+		"node_id":        self,
+		"realm":          app.Config.Realm,
+		"rev":            m.Rev,
+		"issued_at":      m.IssuedAt,
+		"issued_by":      m.IssuedBy,
+		"authority":      authorityNode,
+		"can_edit":       canEdit,
+		"fed_version":    federationProtocolVersion,
+		"nodes":          out,
+		"revoked":        m.Revoked,
+		"policy":         m.Policy,
+		"sync_enabled":   app.FedSync != nil,
+		"api_base_hint":  app.Config.APIBase,
 	})
 }
 
@@ -345,6 +493,12 @@ func (app *App) handleAdminAddNode(w http.ResponseWriter, r *http.Request, admin
 		writeError(w, http.StatusServiceUnavailable, "federation_unavailable", "本节点未就绪")
 		return
 	}
+	// 先判签发权再探测：探测要打对端、最长 20 秒，一个人在没有权限的节点上
+	// 点了「加入」，不该先等 20 秒再被告知「这事不归这台机器管」。
+	if err := app.requireAuthority(r.Context()); err != nil {
+		app.writeAuthorityErr(w, r, admin, err)
+		return
+	}
 
 	client := federation.NewClient(app.Config.NodeID, app.NodePriv)
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
@@ -435,7 +589,7 @@ func (app *App) handleAdminAddNode(w http.ResponseWriter, r *http.Request, admin
 		}
 	}
 
-	m, err := app.publishManifest(ctx, nodes, revoked, latest.Policy)
+	m, pushes, err := app.publishManifest(ctx, nodes, revoked, latest.Policy)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "publish_failed", "发布新清单失败："+err.Error())
 		return
@@ -453,6 +607,7 @@ func (app *App) handleAdminAddNode(w http.ResponseWriter, r *http.Request, admin
 		"node_id": entry.ID,
 		"rev":     m.Rev,
 		"updated": replaced,
+		"pushed":  pushes,
 	})
 }
 
@@ -473,6 +628,10 @@ func (app *App) handleAdminRemoveNode(w http.ResponseWriter, r *http.Request, ad
 		return
 	}
 	ctx := r.Context()
+	if err := app.requireAuthority(ctx); err != nil {
+		app.writeAuthorityErr(w, r, admin, err)
+		return
+	}
 	latest, err := app.currentManifest(ctx)
 	if err != nil {
 		writeError(w, http.StatusServiceUnavailable, "federation_unavailable", "清单不可用")
@@ -494,14 +653,16 @@ func (app *App) handleAdminRemoveNode(w http.ResponseWriter, r *http.Request, ad
 	if !already {
 		revoked = append(revoked, raw)
 	}
-	m, err := app.publishManifest(ctx, keep, revoked, latest.Policy)
+	m, pushes, err := app.publishManifest(ctx, keep, revoked, latest.Policy)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "publish_failed", "发布新清单失败："+err.Error())
 		return
 	}
 	_ = app.Store.InsertAudit(ctx, admin.ID, nil, "node_remove",
 		"联邦节点 "+raw, fmt.Sprintf("rev=%d revoked=true", m.Rev))
-	writeJSON(w, http.StatusOK, map[string]any{"node_id": raw, "rev": m.Rev, "revoked": true})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"node_id": raw, "rev": m.Rev, "revoked": true, "pushed": pushes,
+	})
 }
 
 // handleAdminPublishManifest 重新签一版清单（rev+1），本节点条目按当前配置刷新。
@@ -520,6 +681,10 @@ func (app *App) handleAdminPublishManifest(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	self := app.selfNodeEntry(ctx)
+	if err := app.requireAuthority(ctx); err != nil {
+		app.writeAuthorityErr(w, r, admin, err)
+		return
+	}
 	nodes := make([]federation.NodeEntry, 0, len(latest.Nodes))
 	found := false
 	for _, n := range latest.Nodes {
@@ -535,16 +700,17 @@ func (app *App) handleAdminPublishManifest(w http.ResponseWriter, r *http.Reques
 	}
 	sort.Slice(nodes, func(i, j int) bool { return nodes[i].ID < nodes[j].ID })
 
-	m, err := app.publishManifest(ctx, nodes, latest.Revoked, federation.DefaultPolicy())
+	m, pushes, err := app.publishManifest(ctx, nodes, latest.Revoked, federation.DefaultPolicy())
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "publish_failed", "发布新清单失败："+err.Error())
 		return
 	}
 	_ = app.Store.InsertAudit(ctx, admin.ID, nil, "manifest_publish",
-		"发布联邦清单", fmt.Sprintf("rev=%d nodes=%d", m.Rev, len(m.Nodes)))
+		"发布联邦清单", fmt.Sprintf("rev=%d nodes=%d authority=%s", m.Rev, len(m.Nodes), m.Authority.Node))
 	writeJSON(w, http.StatusOK, map[string]any{
 		"rev": m.Rev, "nodes": len(m.Nodes), "api": self.API,
 		"issued_at": m.IssuedAt, "signature": m.Signatures[0].Sig,
+		"authority": m.Authority.Node, "pushed": pushes,
 	})
 }
 

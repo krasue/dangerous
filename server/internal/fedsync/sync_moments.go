@@ -24,6 +24,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -148,10 +149,10 @@ func (s *Syncer) syncMoments(ctx context.Context, nodeID int16, n federation.Nod
 
 		cursor = p.Cursor
 
-		// 摘要漂移 → 退回全量重拉一次。只触发一次：已经全量了还重来就是死循环。
-		if !full && !restarted && st.Digest != "" && p.Digest != st.Digest {
-			s.log.Warn("联邦：朋友圈目录摘要漂移，转为全量重拉以对账",
-				"node", n.ID, "cursor", cursor, "want_digest", p.Digest, "have_digest", st.Digest)
+		// 只在对端目录**变少**时对账（见 momentCountsDropped）。
+		if !full && !restarted && momentCountsDropped(st.Digest, p.Digest) {
+			s.log.Warn("联邦：朋友圈目录条数减少（有行被硬删），转为全量重拉以对账",
+				"node", n.ID, "cursor", cursor, "now", p.Digest, "before", st.Digest)
 			full = true
 			restarted = true
 			cursor = 0
@@ -327,4 +328,55 @@ func validateRemoteMomentLike(w federation.WireMomentLike, peerNode int16) error
 		return fmt.Errorf("动态 %s 的点赞 fed_seq 非法（%d）", w.MomentID, w.FedSeq)
 	}
 	return nil
+}
+
+// momentCountsDropped 判断对端的目录条数是否**变少**了，也就是「有行被硬删」。
+//
+// 只认减少，不认变化 —— 这是 v0.35.3 的真跑教训：
+//
+//	条数 9-0-0 → 10-0-0（有人发了条动态）被当成"摘要漂移"，
+//	于是下一轮把全部事件重放一遍；再过一轮 10-0-0 → 10-1-0（有人评论）
+//	又重放一遍。一个活跃站点的日志长这样：
+//
+//	  摘要漂移 want=10-1-1 have=10-1-0 → pulled=13
+//	  朋友圈已同步 pulled=1 → 只有真正安静下来的那几轮才是增量
+//
+// 增量游标本来就负责「变多了」这件事，摘要只该管增量永远看不到的那一类：
+// 行从表里消失（硬删除）。软删除（deleted_at / removed_at）行还在，
+// 会以新的事件号出现在游标里。
+//
+// 解析不出来（版本切换期两种格式并存）时按「没减少」处理：宁可漏一次对账，
+// 也不要每分钟全量重拉一次。
+func momentCountsDropped(before, now string) bool {
+	if before == "" {
+		return false
+	}
+	b, ok1 := parseMomentDigest(before)
+	n, ok2 := parseMomentDigest(now)
+	if !ok1 || !ok2 {
+		return false
+	}
+	for i := range b {
+		if n[i] < b[i] {
+			return true
+		}
+	}
+	return false
+}
+
+// parseMomentDigest 解析 "动态数-评论数-点赞数"。
+func parseMomentDigest(s string) ([3]int, bool) {
+	var out [3]int
+	parts := strings.Split(s, "-")
+	if len(parts) != 3 {
+		return out, false
+	}
+	for i, p := range parts {
+		v, err := strconv.Atoi(p)
+		if err != nil {
+			return out, false
+		}
+		out[i] = v
+	}
+	return out, true
 }

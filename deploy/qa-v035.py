@@ -99,15 +99,20 @@ def _api_once(base, method, path, body, token, timeout):
 
 
 def api(base, method, path, body=None, token=None, timeout=60):
-    """带重试的 JSON 调用。cpolar 偶发 TLS EOF，重试两三次就过去了。"""
+    """带重试的 JSON 调用。
+
+    cpolar 隧道偶发 `UNEXPECTED_EOF`，恢复时间从几秒到几十秒不等，
+    所以退避要跟着次数长 —— 4 次 × 2 秒（共 10 秒）在真机上不够，
+    v0.35.3 验收时一次抖动就把「注册 bob」这一步打成失败（alice 已过）。
+    """
     last = (0, {})
-    for i in range(4):
+    for i in range(6):
         st, out = _api_once(base, method, path, body, token, timeout)
         last = (st, out)
         if st != 0:
             return st, out
-        if i < 3:
-            time.sleep(2 + i)
+        if i < 5:
+            time.sleep(3 + i * 3)
     return last
 
 

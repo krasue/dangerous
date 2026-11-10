@@ -137,3 +137,36 @@ func TestValidateRemoteMomentLike(t *testing.T) {
 }
 
 func ptrI64(v int64) *int64 { return &v }
+
+// 对账只认「条数变少」。
+//
+// 这一条是 v0.35.3 真跑出来的：条数从 9 变 10（有人发动态）被当成漂移，
+// 触发整轮全量重放。判据一旦写成「摘要不等」，活跃站点上就等于
+// 「每发一条，全网重放一遍所有朋友圈」。
+func TestMomentCountsDropped(t *testing.T) {
+	cases := []struct {
+		name        string
+		before, now string
+		want        bool
+	}{
+		{"首次同步（没有历史摘要）", "", "9-0-0", false},
+		{"完全没变", "9-0-0", "9-0-0", false},
+		{"有人发了动态", "9-0-0", "10-0-0", false},
+		{"有人评论", "10-0-0", "10-1-0", false},
+		{"有人点赞", "10-1-0", "10-1-1", false},
+		{"动态被硬删", "10-1-1", "9-1-1", true},
+		{"评论被硬删", "10-1-1", "10-0-1", true},
+		{"点赞行被硬删", "10-1-1", "10-1-0", true},
+		// 一增一减同时发生：仍然按"变少"处理 —— 宁可多对一次账。
+		{"一条新增一条删除", "10-1-1", "10-0-2", true},
+		// 版本切换期两种摘要格式并存：解析不了就当没减少，别每分钟重拉。
+		{"旧格式（带最大号）", "10-1-1-30", "9-0-0", false},
+		{"脏数据", "abc", "9-0-0", false},
+	}
+	for _, c := range cases {
+		if got := momentCountsDropped(c.before, c.now); got != c.want {
+			t.Errorf("%s：momentCountsDropped(%q,%q)=%v，应为 %v",
+				c.name, c.before, c.now, got, c.want)
+		}
+	}
+}

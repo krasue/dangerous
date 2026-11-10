@@ -374,7 +374,15 @@ def main():
           st == 200 and desc == "归属节点改的说明", (st, b, desc))
 
     # 12. 出站队列没有卡住的活
-    stuck = sql(SSH0, "SELECT count(*) FROM federation_outbox WHERE done_at IS NULL AND message_id LIKE 'msg_%';")
+    # 轮询而不是立刻断言：投递本来就是异步的（worker 每轮抓一批、失败了退避），
+    # 而 v0.32.0 起每条消息要扇给所有邻居，队列长度比以前大。当场取一次
+    # 必然偶发红 —— 一条「刚发出去 200 毫秒」的消息这时还在队列里等派发。
+    stuck = "?"
+    for _ in range(20):
+        stuck = sql(SSH0, "SELECT count(*) FROM federation_outbox WHERE done_at IS NULL AND message_id LIKE 'msg_%';")
+        if stuck in ("0", ""):
+            break
+        time.sleep(3)
     check("10. n0 的出站队列没有积压（群消息已全部投递完）", stuck in ("0", ""), stuck)
 
     print("\n-- 清理 --")

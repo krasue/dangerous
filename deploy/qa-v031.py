@@ -39,8 +39,10 @@ PW = "QaAuthor2026!zz"
 ADM0 = "qa_m0_admin"
 ADM1 = "qa_m1_admin"
 
-# push 是同步的，publish 返回时邻居就该落库了。给 5 秒是留给隧道与磁盘。
-CONVERGE_SECONDS = 5
+# 发布后推送的收敛窗口。这条断言要证明的是「推」而不是「等轮询」：
+# 轮询周期是 60 秒，所以只要明显小于 60 就足以区分。定成 5 秒太紧 ——
+# 经 cpolar 隧道的一次 POST 抖动就能耗掉 6–7 秒，红的是一个健康的功能。
+CONVERGE_SECONDS = 20
 
 results = []
 
@@ -191,7 +193,14 @@ def main():
     h1 = api(N1, "GET", "/healthz", timeout=20)[1]
     v0, v1 = h0.get("version"), h1.get("version")
     check("0a. 两边版本一致（不一致则下面的结果不可信）", bool(v0) and v0 == v1, (v0, v1))
-    check("0b. 两边都不低于 v0.31.0", v0 == "v0.31.0" and v1 == "v0.31.0", (v0, v1))
+    # 「不低于」要真的按数字比，不能写死等于某个版本 —— 写死的那一次，
+    # 每次做完下一个版本这条就永远红，红久了就没人看了。
+    def _v(s):
+        try:
+            return tuple(int(x) for x in str(s).lstrip("v").split("."))
+        except Exception:
+            return (0, 0, 0)
+    check("0b. 两边都不低于 v0.31.0", _v(v0) >= (0, 31, 0) and _v(v1) >= (0, 31, 0), (v0, v1))
 
     purge()
 

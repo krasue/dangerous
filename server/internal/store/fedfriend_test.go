@@ -47,6 +47,43 @@ func TestUpsertRemoteFriendshipSQLGuardsOwnerHome(t *testing.T) {
 	}
 }
 
+// TestPruneKeepsFreshlyAcceptedMirror 对账不许删「本地反向仍然 active」的镜像行。
+//
+// 这一条守的是一段真实时序（v0.27.1 修）：
+//
+//	B 在 n1 同意 → n1 立刻写双向两行（bob→alice 自己的 + alice→bob 镜像）
+//	→ accept 事件推给 n0，n0 落 a→b 要一两秒
+//	→ 中间某个同步周期 n1 拉 n0 的 friendships，n0 还没有 a→b
+//	→ 镜像行被当成「对端已解除」删掉
+//	→ A 的消息到了 n1，⑥ 判 AreFriends(a,b)=假 → 403，而 403 是永久失败
+//	→ 第一条消息凭空消失，两边只有一行 warn。
+//
+// 判据必须落在「关系状态」上，不能落在时间上：时间判据会被同步间隔、
+// 重试退避、两台机器的时钟一起影响，而关系状态只有 active/dissolved 两种。
+func TestPruneKeepsFreshlyAcceptedMirror(t *testing.T) {
+	sql := pruneRemoteFriendshipsSQL
+	if !strings.Contains(sql, "FROM friendships rev") {
+		t.Fatalf("🔴 缺少反向关系守卫：刚同意的好友第一条消息会在对账窗口里被永久丢掉")
+	}
+	if !strings.Contains(sql, "rev.owner_id = f.friend_id") ||
+		!strings.Contains(sql, "rev.friend_id = f.owner_id") {
+		t.Fatalf("🔴 反向守卫必须按 (friend_id, owner_id) 取反查，写成同向等于没写")
+	}
+	if !strings.Contains(sql, "rev.status = 'active'") {
+		t.Fatalf("🔴 反向守卫必须只看 active：真解除时反向行先变 dissolved，守卫要随之失效")
+	}
+	// 反向守卫与「本轮拉到的键」必须是两个独立的 NOT EXISTS：
+	// 合进一个会把「反向 active」也算成「本轮拉到过」，对账就永远不删任何东西。
+	if strings.Count(sql, "NOT EXISTS") != 2 {
+		t.Fatalf("🔴 应当是两条独立的 NOT EXISTS（反向守卫 + 本轮键集），实际 %d 条",
+			strings.Count(sql, "NOT EXISTS"))
+	}
+	// 时间判据是错误的方向，别被后人「优化」回来。
+	if strings.Contains(sql, "created_at") || strings.Contains(sql, "interval") {
+		t.Fatalf("🔴 不要用时间窗口当判据：它同时受同步间隔、退避与时钟偏差影响")
+	}
+}
+
 // TestPruneRemoteFriendshipsScopedToPeer 对账只许删「owner 属于对端」的行。
 //
 // 这是全项目唯一一条会**物理删除** friendships 行的同步路径。

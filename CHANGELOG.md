@@ -2,6 +2,62 @@
 
 > 格式：每个发布版本一节，倒序。版本号真源在 `VERSION`；打 tag 前必须先更新本文件。
 
+## v0.27.1 — 2026-11-10
+
+**性质：修 v0.24.0 起就存在的联邦好友对账时序缺陷。服务端改动，需部署 Pi；前端零改动。
+无新迁移。** 由 v0.27.0 的双节点图片验收（`deploy/qa-v027.py` 第 6 项）撞出来。
+
+### 现象
+
+跨节点加好友，B 点了「同意」，A 立刻发第一条消息 —— 消息**永久丢失**：
+
+```
+n0: level=WARN msg=联邦：消息投递失败 node=1 kind=message attempts=1 permanent=true
+    err="s2s: /api/v1/federation/message 返回 403: not_friend「双方不是好友」"
+n1: level=INFO msg=联邦：对端已解除的好友关系，本地副本已删除 node=n0 pruned=1
+```
+
+界面上 A 显示「已发送」，B 什么也收不到；两边日志里只有一行 warn。
+等十秒再发就好了，所以这类问题极难被用户说清楚。
+
+### 成因是一段时序，不是数据不一致
+
+1. n1 上 B 点「同意」→ `AcceptFriendRequest` 立刻写**双向两行**：
+   `bob→alice`（自己的）与 `alice→bob`（镜像，给接收端第 ⑥ 步校验用）；
+2. n1 把 accept 事件推给 n0，n0 落 `a→b` 要一两秒（outbox 2 秒一轮，
+   失败还要 5 分钟退避）；
+3. 这中间的某个同步周期，n1 去拉 n0 的 `friendships`，n0 还没有 `a→b`；
+4. `PruneRemoteFriendships` 的范围是「owner 属于对端」，于是把刚写的镜像行
+   当成「对端已解除」删掉了；
+5. A 的消息此刻到达 n1 → ⑥ `AreFriends(a,b)` 为假 → **403 not_friend**，
+   而 403 是永久失败，n0 的 outbox 不再重发。
+
+### 修法
+
+对账加一条守卫：**本地反向那一行仍然 `active` 时，不许删这条副本。**
+
+```sql
+AND NOT EXISTS (
+    SELECT 1 FROM friendships rev
+     WHERE rev.owner_id = f.friend_id
+       AND rev.friend_id = f.owner_id
+       AND rev.status = 'active')
+```
+
+判据选「反向关系状态」而不是「行是不是刚建的」：前者与同步间隔、重试退避、
+两台机器的时钟全都无关，而且自愈 —— 真解除时反向行先变 `dissolved`，
+守卫随之失效，下一轮照删不误。时间窗口（`created_at > now() - 10min`）看着更简单，
+但它把「多慢算慢」写死进 SQL，退避一拉长就又漏。
+
+守卫钉在 `TestPruneKeepsFreshlyAcceptedMirror`：两条独立的 `NOT EXISTS`、
+反向键序、只看 `active`、且**不许**出现 `created_at` / `interval`。
+
+### 为什么 v0.24.0 的验收没抓到
+
+`qa-v024.py` 从「同意」到「发第一条消息」之间还有两步（取收件箱、等好友关系
+两边都在），总共十几秒 —— 恰好躲过了那个窗口。只有这次「加完好友立刻发一张图」
+才把窗口压到一两秒以内。
+
 ## v0.27.0 — 2026-11-10
 
 **性质：P4-2 第 2 项。图片跨节点（懒回源）。服务端改动，需部署 Pi；前端零改动。

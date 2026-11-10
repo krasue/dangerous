@@ -115,11 +115,35 @@ func (s *Store) UpsertRemoteFriendship(ctx context.Context, peerNode int16, r Fr
 // 🔴 范围严格限定 `a.home_node = $1`：本节点用户自己的好友关系永不在删除范围。
 // 少了这个条件，一次不完整的拉取就会把所有人的好友列表清空 ——
 // 而现象是「好友全没了」，比「同步不到」严重得多。
+//
+// 🔴 第二条守卫（v0.27.1）：**本地反过来还认为他们是好友时，不许删这条副本**。
+//
+// 成因是一段真实的时序，而不是数据不一致：
+//  1. B 在 n1 点「同意」→ n1 的 AcceptFriendRequest 立刻写**双向两行**
+//     （bob→alice 是自己的，alice→bob 是给接收端 ⑥ 校验用的镜像）；
+//  2. n1 把 accept 事件推给 n0，n0 落库 a→b 需要一两秒（outbox 2s 一轮，
+//     失败还要退避重试）；
+//  3. 这中间的某个同步周期，n1 去拉 n0 的 friendships，n0 还没有 a→b；
+//  4. 于是 prune 把刚写的那行镜像当「对端已解除」删掉。
+//
+// 后果不是「晚一点再同步回来」那么简单：这期间 A 发的消息到了 n1，
+// ⑥ 判 AreFriends(a,b) 为假 → 403 not_friend，而 403 是**永久失败**，
+// n0 的 outbox 不会重发 —— 第一条消息就这么没了，两边日志只有一行 warn。
+//
+// 判据选「反向那一行是否仍然 active」而不是「行是不是刚建的」：前者是
+// 关系本身的状态，与两台的时钟、同步间隔、重试退避全都无关。而且它自愈 ——
+// 真的解除时反向行会先变成 dissolved，守卫随之失效，下一轮照删不误。
 const pruneRemoteFriendshipsSQL = `
 		DELETE FROM friendships f
 		 USING accounts a
 		 WHERE a.id = f.owner_id
 		   AND a.home_node = $1
+		   AND NOT EXISTS (
+		       SELECT 1
+		         FROM friendships rev
+		        WHERE rev.owner_id = f.friend_id
+		          AND rev.friend_id = f.owner_id
+		          AND rev.status = 'active')
 		   AND NOT EXISTS (
 		       SELECT 1
 		         FROM unnest($2::bigint[], $3::bigint[]) AS k(owner_id, friend_id)

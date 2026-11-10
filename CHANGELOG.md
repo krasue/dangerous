@@ -2,6 +2,26 @@
 
 > 格式：每个发布版本一节，倒序。版本号真源在 `VERSION`；打 tag 前必须先更新本文件。
 
+## v0.35.1 — 2026-11-11
+
+**性质：v0.35.0 首发即中的一处真库错误。无迁移。服务端一行修复。**
+
+`GET /api/v1/federation/moments` 在 n0 上稳定 500，日志是：
+
+```
+federation: list moments failed  err="scan moment event: can't scan into dest[2]
+(col: ref_b): cannot scan NULL into *int64"
+```
+
+根因：目录游标把三类事件 UNION 在一起，动态与评论那两段的第二个键是
+`NULL::bigint`（它们不像点赞那样有 `(moment_id, account_id)` 复合键），
+扫进 `int64` 直接失败。修法是外层 `COALESCE(ref_b, 0)`。
+
+**为什么单测抓不到**：这是「SQL 结果的形状」问题，不是逻辑问题 ——
+不连库的测试只能钉住「函数被调用了」，钉不住「这一列在某些分支是 NULL」。
+现象也有欺骗性：n0 侧只有一行 ERROR，n1 侧表现成「朋友圈同步失败 500」，
+看上去像接收端的问题。**上线后必须真打接口**，这条又添一个例证。
+
 ## v0.35.0 — 2026-11-11
 
 **性质：P5-4 收尾。新增迁移 `0035_moments_fed.sql`。服务端 + 前端零改动。**

@@ -108,8 +108,13 @@ func (s *Store) ListDirectoryMoments(ctx context.Context, since int64, limit int
 	}
 
 	// 多取一条用来判断「还有没有下一页」，比 COUNT 一次便宜。
+	//
+	// 🔴 `COALESCE(ref_b, 0)` 不能省：动态与评论那两段的 ref_b 是
+	//    `NULL::bigint`（它们没有第二个键），扫进 int64 会直接报
+	//    `cannot scan NULL into *int64` —— 接口 500，现象是「朋友圈一条都
+	//    同步不过去」，而单测（不连库）永远是绿的。v0.35.0 首发即踩。
 	rows, qerr := s.pool.Query(ctx, `
-		SELECT kind, ref_a, ref_b, fed_seq FROM (
+		SELECT kind, ref_a, COALESCE(ref_b, 0), fed_seq FROM (
 			SELECT 'm'::text AS kind, moment_id AS ref_a, NULL::bigint AS ref_b, fed_seq
 			  FROM moments WHERE origin_node IS NULL AND fed_seq > $1
 			UNION ALL

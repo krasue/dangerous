@@ -330,8 +330,10 @@ def main():
         check("0. 两个节点都在线", False, {"n0": [st0, h0], "n1": [st1, h1]})
         return
     check("0. 两个节点都在线（%s / %s）" % (h0.get("version"), h1.get("version")), True)
-    check("0a. 🔴 n1 也是 v0.27.0（半新半旧比全旧还难查）",
-          h1.get("version") == h0.get("version"),
+    # 标签里不写死版本号：写死的话每次升版都要改脚本，而「忘了改」的样子
+    # 是「上一版也通过」—— 比红还糟。
+    check("0a. 🔴 两节点同版本（半新半旧比全旧还难查）",
+          bool(h1.get("version")) and h1.get("version") == h0.get("version"),
           {"n0": h0.get("version"), "n1": h1.get("version")})
 
     NODE0, NODE1 = self_id(N0), self_id(N1)

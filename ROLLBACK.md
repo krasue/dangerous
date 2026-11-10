@@ -48,8 +48,18 @@ git checkout "$PREV_TAG"
 ssh user@host 'ln -sfn /opt/dangerous/<上一快照目录名> /opt/dangerous/current && sudo systemctl restart dangerous'
 
 # 4) 验证
-ssh user@host 'curl -fsS http://127.0.0.1:8081/healthz'
+ssh user@host '/opt/dangerous/current/deploy/check-live.sh /opt/dangerous 8081'
 ```
+
+> 🔴 **切完软链必须跑 `deploy/check-live.sh`，不要只看 healthz。**
+> 2026-11-10 的真事故：v0.27.0 是「服务端改动、前端零改动」的版本，部署时只编译了
+> 二进制、忘了把 `web/dist` 带进新 release 目录，而 nginx 的 root 指向
+> `current/web/dist` —— **整个站点 404 了十几分钟，healthz 一直是绿的**。
+> `dist` 不进 Git、也不由 `make-release.sh` 生成，它是这套流程里唯一没有来源保证的
+> 产物，只能靠「从上一版拷过来」或「本机 `npm run build`」。
+>
+> 另外记住：`healthz` 里的 `version` 取自 `DANGEROUS_VERSION` 环境变量，
+> **不是二进制自带**，所以它能证明「配置改了」，不能证明「二进制换了」。
 
 > 部署目录建议始终用 `current` 软链，回滚就是改一次链接 + 重启，**不会丢上一版文件**。
 > `sync-to-server.sh` 不使用 `--delete`，不会清掉目标机上的旧快照。
@@ -82,6 +92,7 @@ ssh user@host 'curl -fsS http://127.0.0.1:8081/healthz'
 
 - [ ] `./deploy/verify-release.sh <快照>` 的 SHA256 全通过
 - [ ] `MANIFEST.json` 里的 tag / commit 与预期一致
+- [ ] 目标机 `deploy/check-live.sh` 全绿（含 `current/web/dist/index.html` 存在、首页 200）
 - [ ] 目标机 `/healthz` 返回的 `version` 是上一版
 - [ ] `VERSION` 文件与 `CHANGELOG.md` 已按实际状态回写（若走 revert 发新版）
 - [ ] 凭据未被快照携带（快照内只有 `*.example` 模板）

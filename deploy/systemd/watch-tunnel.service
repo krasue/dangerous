@@ -1,0 +1,9 @@
+[Unit]
+Description=Dangerous 隧道自愈巡检（cpolar 断了会自己重启）
+After=network-online.target cpolar.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/watch-tunnel.sh
+# 脚本自身最长约 45 秒（3s 重试 + 30s 等隧道重建），留足余量
+TimeoutStartSec=120

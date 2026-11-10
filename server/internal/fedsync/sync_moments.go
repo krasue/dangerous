@@ -1,0 +1,309 @@
+// 朋友圈的跨节点拉取（v0.35.0 / P5-4 收尾）。
+//
+// 结构照抄 sync_articles.go，包括那三条「不能顺手简化」的铁律：
+//
+//  1. `declared` 类的东西（这里没有点名的删除对账，但有摘要）必须在翻页循环
+//     之外最后比，不能拿最后一页去比全量；
+//  2. `complete` 只在翻到最后一页才成立；
+//  3. 只有 `full && complete` 才允许对账。
+//
+// 与文章的两处重要差别：
+//
+//   - **一页里三种事件混排**（动态 / 评论 / 点赞）。落库顺序必须是
+//     动态 → 评论 → 点赞：后两者都有指向 moments 的外键，颠倒顺序直接 23503。
+//   - **失败要能自愈**。评论的外键依赖父动态，万一游标被人为改过、导致
+//     「先拉到评论后拉到动态」，本轮会失败并**不推进游标** —— 下一轮还是
+//     同一条卡住。所以遇到外键类错误时退回全量重拉一次（`restarted` 只置一次，
+//     全量还不行就是真坏了，交给告警）。
+//
+// 🔴 落库前必须用**本机 KEK 重新加密**：各机 KEK 不同，搬密文解不开。
+package fedsync
+
+import (
+	"context"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/qclaw/dangerous/internal/crypto"
+	"github.com/qclaw/dangerous/internal/federation"
+	"github.com/qclaw/dangerous/internal/store"
+)
+
+// momentPageLimit 是单页事件数。一页最多 50 条动态（各带 9 张图元数据），
+// 再多会让一轮同步撞上隧道超时，而超时是整轮重来。
+const momentPageLimit = 50
+
+// maxMomentPagesPerPeer 是一轮里单个对端最多翻多少页（50 × 200 = 1 万条事件）。
+// 有上限不是为了性能，是为了避免对端 bug 导致的死循环。
+const maxMomentPagesPerPeer = 200
+
+// syncMoments 拉一个对端的朋友圈事件，返回本轮写入的条数。
+//
+// 失败**不推进游标**：推进了等于永久跳过那批内容，现象是
+// 「有些动态在别的机器上就是没有」，而日志里只有一行"同步中断"。
+func (s *Syncer) syncMoments(ctx context.Context, nodeID int16, n federation.NodeEntry) (int, error) {
+	if s.sealer == nil {
+		// 没有消息密钥就没法把对端明文加密落库。明确跳过而不是落明文 ——
+		// 那会让「最严格加密存储」在配置缺一项时静默失效。
+		return 0, errors.New("缺少消息密钥，跳过朋友圈同步")
+	}
+	st, err := s.store.GetPeerMomentState(ctx, nodeID)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return 0, fmt.Errorf("读取朋友圈同步进度失败：%w", err)
+	}
+
+	cursor := st.Cursor
+	full := cursor == 0
+	pulled := 0
+	var lastDigest string
+	restarted := false
+
+	for page := 0; page < maxMomentPagesPerPeer; page++ {
+		p, ferr := s.client.FetchMoments(ctx, n.API, cursor, momentPageLimit)
+		if ferr != nil {
+			return pulled, ferr
+		}
+		if p.Realm != s.cfg.Realm {
+			return pulled, fmt.Errorf("对端 realm=%q 与本节点 %q 不一致", p.Realm, s.cfg.Realm)
+		}
+		lastDigest = p.Digest
+
+		empty := len(p.Moments) == 0 && len(p.Comments) == 0 && len(p.Likes) == 0
+		if empty && p.More {
+			return pulled, errors.New("对端本页为空却声称还有更多，已中止本轮")
+		}
+
+		// 顺序不能换：评论与点赞都靠外键挂在动态上。
+		for i := range p.Moments {
+			w := p.Moments[i]
+			if verr := validateRemoteMoment(w, nodeID); verr != nil {
+				return pulled, verr
+			}
+			if aerr := s.applyRemoteMoment(ctx, w, nodeID); aerr != nil {
+				if restarted || full {
+					return pulled, fmt.Errorf("写入动态 %s 失败：%w", w.ID, aerr)
+				}
+				// 可能是父行顺序问题：退回全量重拉一次。
+				s.log.Warn("联邦：朋友圈写入失败，转为全量重拉", "node", n.ID, "moment", w.ID, "err", aerr)
+				full, restarted, cursor = true, true, 0
+				break
+			}
+			pulled++
+		}
+		if restarted && cursor == 0 {
+			continue
+		}
+		for i := range p.Comments {
+			w := p.Comments[i]
+			if verr := validateRemoteMomentComment(w, nodeID); verr != nil {
+				return pulled, verr
+			}
+			if aerr := s.applyRemoteMomentComment(ctx, w, nodeID); aerr != nil {
+				return pulled, fmt.Errorf("写入评论 %s 失败：%w", w.ID, aerr)
+			}
+			pulled++
+		}
+		for i := range p.Likes {
+			w := p.Likes[i]
+			if verr := validateRemoteMomentLike(w, nodeID); verr != nil {
+				return pulled, verr
+			}
+			if aerr := s.applyRemoteMomentLike(ctx, w, nodeID); aerr != nil {
+				return pulled, fmt.Errorf("写入点赞 %s/%d 失败：%w", w.MomentID, w.AccountID, aerr)
+			}
+			pulled++
+		}
+
+		if p.More {
+			if p.Cursor <= cursor {
+				return pulled, errors.New("对端分页游标未推进，已中止本轮")
+			}
+			cursor = p.Cursor
+			continue
+		}
+
+		cursor = p.Cursor
+
+		// 摘要漂移 → 退回全量重拉一次。只触发一次：已经全量了还重来就是死循环。
+		if !full && !restarted && st.Digest != "" && p.Digest != st.Digest {
+			s.log.Warn("联邦：朋友圈目录摘要漂移，转为全量重拉以对账",
+				"node", n.ID, "cursor", cursor, "want_digest", p.Digest, "have_digest", st.Digest)
+			full = true
+			restarted = true
+			cursor = 0
+			continue
+		}
+		break
+	}
+
+	if err := s.store.SavePeerMomentProgress(ctx, nodeID, cursor, lastDigest); err != nil {
+		return pulled, fmt.Errorf("保存朋友圈同步进度失败：%w", err)
+	}
+	if pulled > 0 {
+		s.log.Info("联邦：朋友圈已同步", "node", n.ID, "pulled", pulled, "cursor", cursor)
+	}
+	return pulled, nil
+}
+
+// applyRemoteMoment 把一条对端动态落到本地：重新加密 → 登记图片 → 写正文 → 覆盖图片引用。
+//
+// 顺序：先登记图片元数据再写动态。理由与文章那条一样 —— 动态落库后游标
+// 就前进了，不会重来；此时缺图片元数据就永远缺。
+func (s *Syncer) applyRemoteMoment(ctx context.Context, w federation.WireMoment, peerNode int16) error {
+	if w.HomeNode != peerNode {
+		return fmt.Errorf("对端 %d 送来了归属为 %d 的动态 %s（越权）", peerNode, w.HomeNode, w.ID)
+	}
+	origin := peerNode
+	ct, err := s.sealer.Seal([]byte(w.Text), crypto.MomentAAD(w.ID))
+	if err != nil {
+		return err
+	}
+
+	blobIDs := make([]string, 0, len(w.Images))
+	for _, b := range w.Images {
+		if b.ID == "" {
+			continue
+		}
+		if err := s.registerMomentBlob(ctx, w.AuthorID, b, origin); err != nil {
+			return err
+		}
+		blobIDs = append(blobIDs, b.ID)
+	}
+
+	row := store.FedMomentRow{
+		MomentID: w.ID, AuthorID: w.AuthorID, ContentCipher: ct,
+		KeyVersion: s.sealer.KeyVersion(), HitCount: w.HitCount,
+		Visibility: w.Visibility, HomeNode: w.HomeNode, FedSeq: w.FedSeq,
+		OriginNode: &origin, CreatedAt: w.CreatedAt, DeletedAt: w.DeletedAt,
+	}
+	if err := s.store.UpsertRemoteMoment(ctx, row); err != nil {
+		return err
+	}
+	return s.store.ReplaceMomentImages(ctx, w.ID, blobIDs)
+}
+
+// registerMomentBlob 登记一张来自对端的图片（只登记元数据，字节按需回源）。
+//
+// 归属键按作者算（m:<author_id>），与本地上传路径一致。
+// origin_node 必须写上：v0.34.0 的 RunReplicator 靠「storage_path 为空 +
+// origin_node 非空」找出「还没把字节拉回来」的图。
+func (s *Syncer) registerMomentBlob(ctx context.Context, authorID int64, b federation.PushBlob, origin int16) error {
+	exp := b.ExpiresAt
+	cap := time.Now().UTC().Add(s.cfg.MomentImageTTL())
+	if exp.IsZero() || exp.After(cap) {
+		exp = cap
+	}
+	var sha []byte
+	if h := strings.TrimSpace(strings.ToLower(b.SHA256)); h != "" {
+		if d, derr := hex.DecodeString(h); derr == nil && len(d) == 32 {
+			sha = d
+		}
+	}
+	owner := authorID
+	org := origin
+	return s.store.InsertRemoteImageBlob(ctx, store.ImageBlobRow{
+		BlobID:          b.ID,
+		OwnerID:         &owner,
+		ConversationKey: store.MomentConversationKey(authorID),
+		Width:           b.Width, Height: b.Height, Mime: b.Mime,
+		ByteSize: b.ByteSize, SHA256: sha,
+		KeyVersion: s.sealer.KeyVersion(),
+		ExpiresAt:  exp,
+		OriginNode: &org,
+	})
+}
+
+// applyRemoteMomentComment 落地一条对端评论。
+func (s *Syncer) applyRemoteMomentComment(ctx context.Context, w federation.WireMomentComment, peerNode int16) error {
+	ct, err := s.sealer.Seal([]byte(w.Text), crypto.MomentCommentAAD(w.ID))
+	if err != nil {
+		return err
+	}
+	origin := peerNode
+	return s.store.UpsertRemoteMomentComment(ctx, store.FedMomentCommentRow{
+		CommentID: w.ID, MomentID: w.MomentID, AuthorID: w.AuthorID,
+		ContentCipher: ct, KeyVersion: s.sealer.KeyVersion(), HitCount: w.HitCount,
+		HomeNode: w.HomeNode, FedSeq: w.FedSeq, OriginNode: &origin,
+		CreatedAt: w.CreatedAt, DeletedAt: w.DeletedAt,
+	})
+}
+
+// applyRemoteMomentLike 落地一个赞 / 一条取消赞。
+func (s *Syncer) applyRemoteMomentLike(ctx context.Context, w federation.WireMomentLike, peerNode int16) error {
+	origin := peerNode
+	var removedAt *time.Time
+	if w.Removed {
+		t := w.CreatedAt
+		removedAt = &t
+	}
+	return s.store.UpsertRemoteMomentLike(ctx, store.FedMomentLikeRow{
+		MomentID: w.MomentID, AccountID: w.AccountID, HomeNode: w.HomeNode,
+		OriginNode: &origin, FedSeq: w.FedSeq, RemovedAt: removedAt,
+		CreatedAt: w.CreatedAt,
+	})
+}
+
+// validateRemoteMoment 是「这条远端动态能不能落库」的最后一道闸。
+//
+// 签名只证明「是清单里那台机器发的」，不证明「它发的东西合法」：
+// 一台有 bug 或已被改过的节点可以送来任意归属、任意可见性、任意长度的正文。
+func validateRemoteMoment(w federation.WireMoment, peerNode int16) error {
+	if w.ID == "" || !strings.HasPrefix(w.ID, "mom_") {
+		return fmt.Errorf("对端送来的动态 id 非法：%q", w.ID)
+	}
+	if w.HomeNode != peerNode {
+		return fmt.Errorf("动态 %s 的归属 %d 与对端 %d 不符（越权）", w.ID, w.HomeNode, peerNode)
+	}
+	if w.AuthorID <= 0 {
+		return fmt.Errorf("动态 %s 的作者 %d 非法", w.ID, w.AuthorID)
+	}
+	switch w.Visibility {
+	case store.MomentVisibilityFriends, store.MomentVisibilityPrivate:
+	default:
+		return fmt.Errorf("动态 %s 的可见性 %q 非法", w.ID, w.Visibility)
+	}
+	if w.FedSeq <= 0 {
+		// 0 号永远落在「游标 > 0」之后，对端一条都拉不到。
+		return fmt.Errorf("动态 %s 的 fed_seq 非法（%d）", w.ID, w.FedSeq)
+	}
+	return nil
+}
+
+func validateRemoteMomentComment(w federation.WireMomentComment, peerNode int16) error {
+	if w.ID == "" || !strings.HasPrefix(w.ID, "cmt_") {
+		return fmt.Errorf("对端送来的评论 id 非法：%q", w.ID)
+	}
+	if w.HomeNode != peerNode {
+		return fmt.Errorf("评论 %s 的归属 %d 与对端 %d 不符（越权）", w.ID, w.HomeNode, peerNode)
+	}
+	if w.MomentID == "" {
+		return fmt.Errorf("评论 %s 没有所属动态", w.ID)
+	}
+	if w.AuthorID != nil && *w.AuthorID <= 0 {
+		return fmt.Errorf("评论 %s 的作者非法", w.ID)
+	}
+	if w.FedSeq <= 0 {
+		return fmt.Errorf("评论 %s 的 fed_seq 非法（%d）", w.ID, w.FedSeq)
+	}
+	return nil
+}
+
+func validateRemoteMomentLike(w federation.WireMomentLike, peerNode int16) error {
+	if w.MomentID == "" {
+		return errors.New("对端送来了没有所属动态的点赞")
+	}
+	if w.AccountID <= 0 {
+		return fmt.Errorf("动态 %s 的点赞账号 %d 非法", w.MomentID, w.AccountID)
+	}
+	if w.HomeNode != peerNode {
+		return fmt.Errorf("动态 %s 的点赞归属 %d 与对端 %d 不符（越权）",
+			w.MomentID, w.HomeNode, peerNode)
+	}
+	if w.FedSeq <= 0 {
+		return fmt.Errorf("动态 %s 的点赞 fed_seq 非法（%d）", w.MomentID, w.FedSeq)
+	}
+	return nil
+}

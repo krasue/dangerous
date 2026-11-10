@@ -33,6 +33,10 @@ var ErrDisabled = errors.New("database disabled")
 type Store struct {
 	pool    *pgxpool.Pool
 	timeout time.Duration
+	// nodeID 是本机节点号。写入「归属节点」这类联邦字段时要用它 ——
+	// 在 n1 上新建的动态必须声称自己归属 n1，否则对端会按越权拒收，
+	// 而本机自己又会把它当成「n0 的东西」不去声明，两边都静默。
+	nodeID int16
 }
 
 // Open 在未配置 DSN 时返回 (nil, nil)，让服务以无数据库模式启动。
@@ -50,7 +54,7 @@ func Open(ctx context.Context, cfg config.Config) (*Store, error) {
 	if err != nil {
 		return nil, fmt.Errorf("create connection pool: %w", err)
 	}
-	return &Store{pool: pool, timeout: cfg.DBTimeout}, nil
+	return &Store{pool: pool, timeout: cfg.DBTimeout, nodeID: cfg.NodeID}, nil
 }
 
 // Ping 用独立超时探测，避免健康检查被慢查询拖死。

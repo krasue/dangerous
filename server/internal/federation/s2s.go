@@ -471,6 +471,23 @@ func (c *Client) FetchArticles(ctx context.Context, apiBase string, since int64,
 	return page, nil
 }
 
+// FetchMoments 拉一页对端权威的朋友圈事件（v0.35.0）。
+//
+// 一页里三种事件（动态 / 评论 / 点赞）混排，由对端按共享事件号切好 ——
+// 调用方不需要自己判断"下一件事在哪个表里"。
+func (c *Client) FetchMoments(ctx context.Context, apiBase string, since int64, limit int) (MomentPage, error) {
+	var page MomentPage
+	q := url.Values{}
+	q.Set("since", fmt.Sprintf("%d", since))
+	if limit > 0 {
+		q.Set("limit", fmt.Sprintf("%d", limit))
+	}
+	if err := c.do(ctx, apiBase, "/api/v1/federation/moments", q, &page); err != nil {
+		return MomentPage{}, err
+	}
+	return page, nil
+}
+
 // FetchFriendships 拉一页本节点用户的好友关系（v0.24.0）。
 // afterOwner/afterFriend 为键集游标，传 0,0 表示第一页。
 // 调用方一直拉到 more=false 为止；**中途失败就整轮放弃**，

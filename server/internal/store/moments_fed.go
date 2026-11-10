@@ -1,0 +1,475 @@
+// 朋友圈的跨节点复制（v0.35.0 / P5-4 收尾）。
+//
+// 与公众号（articles.go 的联邦段）同构，差别集中在三处：
+//
+//  1. **三类事件共用一条游标**。发动态、写评论、点赞各自一张表，
+//     但共用一个 `moment_fed_seq` 序列（见 0035 迁移的 A 段），
+//     所以增量拉取是「按事件号升序取一段」，而不是三份游标各翻各的。
+//  2. **取消赞留墓碑**。抖音式的硬删会让增量同步永远看不到「他取消了」，
+//     这里落 `removed_at`，读取端过滤。
+//  3. **归属判定看 origin_node，不看 fed_seq**。各机序号互不可比，
+//     只有「本机产生（origin_node IS NULL）」的行才由本机说了算。
+package store
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+)
+
+// 事件类型。用单字母是为了压缩线上体积：一页 50 条，字母占的字节可忽略，
+// 但读日志时 `kind=m` 比 `kind=moment` 好扫。
+const (
+	FedEventMoment  = "m"
+	FedEventComment = "c"
+	FedEventLike    = "l"
+)
+
+// FedMomentRow 是一条动态的联邦视图。与 MomentRow 分开：
+// 那个是给读接口用的（不含归属/序号），这个是给同步用的。
+type FedMomentRow struct {
+	MomentID      string
+	AuthorID      int64
+	ContentCipher []byte
+	KeyVersion    int
+	HitCount      int
+	Visibility    string
+	HomeNode      int16
+	FedSeq        int64
+	OriginNode    *int16
+	CreatedAt     time.Time
+	DeletedAt     *time.Time
+}
+
+// FedMomentCommentRow 是一条评论的联邦视图。
+type FedMomentCommentRow struct {
+	CommentID     string
+	MomentID      string
+	AuthorID      *int64
+	ContentCipher []byte
+	KeyVersion    int
+	HitCount      int
+	HomeNode      int16
+	FedSeq        int64
+	OriginNode    *int16
+	CreatedAt     time.Time
+	DeletedAt     *time.Time
+}
+
+// FedMomentLikeRow 是一个赞的联邦视图。RemovedAt 非空 = 已经取消。
+type FedMomentLikeRow struct {
+	MomentID  string
+	AccountID int64
+	HomeNode  int16
+	// OriginNode 在副本上等于来源节点；本机产生的行是 NULL。
+	// 与 HomeNode 恒等（校验保证了 home_node == 对端号），但分开写出来，
+	// 免得以后有人以为「赞的归属和来源可以是两个节点」。
+	OriginNode *int16
+	FedSeq     int64
+	RemovedAt  *time.Time
+	CreatedAt  time.Time
+}
+
+// fedMomentEvent 是游标扫描出来的一个「事件指针」。
+type fedMomentEvent struct {
+	Kind   string
+	RefA   string
+	RefB   int64
+	FedSeq int64
+}
+
+const fedMomentColumns = `moment_id, author_id, content_cipher, key_version, hit_count,
+	visibility, home_node, fed_seq, origin_node, created_at, deleted_at`
+
+const fedMomentCommentColumns = `comment_id, moment_id, author_id, content_cipher,
+	key_version, hit_count, home_node, fed_seq, origin_node, created_at, deleted_at`
+
+// ListDirectoryMoments 增量返回本机权威的朋友圈事件（动态 / 评论 / 点赞混排）。
+//
+// since / cursor 是**共享事件号**：三类事件由同一个序列编号，因此
+// 「取 fed_seq > since 的前 N 条」天然就是全局发生顺序的一段。
+//
+// 返回的三段数据按类型分开：接收端必须先落动态、再落评论与点赞 ——
+// 后两者都有指向 moments 的外键，顺序颠倒会直接 23503。
+func (s *Store) ListDirectoryMoments(ctx context.Context, since int64, limit int) (
+	moments []FedMomentRow, comments []FedMomentCommentRow, likes []FedMomentLikeRow,
+	cursor int64, more bool, err error) {
+	if s == nil || s.pool == nil {
+		return nil, nil, nil, since, false, ErrDisabled
+	}
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	if since < 0 {
+		since = 0
+	}
+
+	// 多取一条用来判断「还有没有下一页」，比 COUNT 一次便宜。
+	rows, qerr := s.pool.Query(ctx, `
+		SELECT kind, ref_a, ref_b, fed_seq FROM (
+			SELECT 'm'::text AS kind, moment_id AS ref_a, NULL::bigint AS ref_b, fed_seq
+			  FROM moments WHERE origin_node IS NULL AND fed_seq > $1
+			UNION ALL
+			SELECT 'c'::text, comment_id, NULL::bigint, fed_seq
+			  FROM moment_comments WHERE origin_node IS NULL AND fed_seq > $1
+			UNION ALL
+			SELECT 'l'::text, moment_id, account_id, fed_seq
+			  FROM moment_likes WHERE origin_node IS NULL AND fed_seq > $1
+		) t ORDER BY fed_seq LIMIT $2`, since, limit+1)
+	if qerr != nil {
+		return nil, nil, nil, since, false, fmt.Errorf("list directory moments: %w", qerr)
+	}
+	defer rows.Close()
+
+	events := make([]fedMomentEvent, 0, limit+1)
+	for rows.Next() {
+		var e fedMomentEvent
+		if serr := rows.Scan(&e.Kind, &e.RefA, &e.RefB, &e.FedSeq); serr != nil {
+			return nil, nil, nil, since, false, fmt.Errorf("scan moment event: %w", serr)
+		}
+		events = append(events, e)
+	}
+	if rerr := rows.Err(); rerr != nil {
+		return nil, nil, nil, since, false, rerr
+	}
+	more = false
+	if len(events) > limit {
+		events = events[:limit]
+		more = true
+	}
+	cursor = since
+	if n := len(events); n > 0 {
+		cursor = events[n-1].FedSeq
+	}
+	if len(events) == 0 {
+		return nil, nil, nil, cursor, false, nil
+	}
+
+	var momentIDs, commentIDs []string
+	var likeMoments []string
+	var likeAccounts []int64
+	for _, e := range events {
+		switch e.Kind {
+		case FedEventMoment:
+			momentIDs = append(momentIDs, e.RefA)
+		case FedEventComment:
+			commentIDs = append(commentIDs, e.RefA)
+		case FedEventLike:
+			likeMoments = append(likeMoments, e.RefA)
+			likeAccounts = append(likeAccounts, e.RefB)
+		}
+	}
+
+	if moments, err = s.fedMomentsByIDs(ctx, momentIDs); err != nil {
+		return nil, nil, nil, since, false, err
+	}
+	if comments, err = s.fedMomentCommentsByIDs(ctx, commentIDs); err != nil {
+		return nil, nil, nil, since, false, err
+	}
+	if likes, err = s.fedMomentLikesByKeys(ctx, likeMoments, likeAccounts); err != nil {
+		return nil, nil, nil, since, false, err
+	}
+	return moments, comments, likes, cursor, more, nil
+}
+
+func (s *Store) fedMomentsByIDs(ctx context.Context, ids []string) ([]FedMomentRow, error) {
+	out := make([]FedMomentRow, 0, len(ids))
+	if len(ids) == 0 {
+		return out, nil
+	}
+	rows, err := s.pool.Query(ctx, `SELECT `+fedMomentColumns+`
+		  FROM moments WHERE moment_id = ANY($1)`, ids)
+	if err != nil {
+		return nil, fmt.Errorf("fed moments by ids: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var r FedMomentRow
+		if err := rows.Scan(&r.MomentID, &r.AuthorID, &r.ContentCipher, &r.KeyVersion,
+			&r.HitCount, &r.Visibility, &r.HomeNode, &r.FedSeq, &r.OriginNode,
+			&r.CreatedAt, &r.DeletedAt); err != nil {
+			return nil, fmt.Errorf("scan fed moment: %w", err)
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) fedMomentCommentsByIDs(ctx context.Context, ids []string) ([]FedMomentCommentRow, error) {
+	out := make([]FedMomentCommentRow, 0, len(ids))
+	if len(ids) == 0 {
+		return out, nil
+	}
+	rows, err := s.pool.Query(ctx, `SELECT `+fedMomentCommentColumns+`
+		  FROM moment_comments WHERE comment_id = ANY($1)`, ids)
+	if err != nil {
+		return nil, fmt.Errorf("fed moment comments: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var r FedMomentCommentRow
+		if err := rows.Scan(&r.CommentID, &r.MomentID, &r.AuthorID, &r.ContentCipher,
+			&r.KeyVersion, &r.HitCount, &r.HomeNode, &r.FedSeq, &r.OriginNode,
+			&r.CreatedAt, &r.DeletedAt); err != nil {
+			return nil, fmt.Errorf("scan fed moment comment: %w", err)
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// fedMomentLikesByKeys 按 (moment_id, account_id) 复合键批量取赞。
+//
+// 用 unnest 把两个数组拼成「值表」再 JOIN：点赞没有代理主键，
+// 拿 `moment_id||':'||account_id` 拼字符串再拆回来既慢又容易在
+// 含冒号的历史数据上出错（moment_id 由本机生成、目前不含冒号，
+// 但那是实现细节，不该被同步层依赖）。
+func (s *Store) fedMomentLikesByKeys(ctx context.Context, moments []string, accounts []int64) ([]FedMomentLikeRow, error) {
+	out := make([]FedMomentLikeRow, 0, len(moments))
+	if len(moments) == 0 || len(moments) != len(accounts) {
+		return out, nil
+	}
+	rows, err := s.pool.Query(ctx, `
+		SELECT l.moment_id, l.account_id, l.home_node, l.fed_seq, l.removed_at, l.created_at
+		  FROM moment_likes l
+		  JOIN (SELECT * FROM unnest($1::text[], $2::bigint[])) AS k(mid, aid)
+		    ON k.mid = l.moment_id AND k.aid = l.account_id`, moments, accounts)
+	if err != nil {
+		return nil, fmt.Errorf("fed moment likes: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var r FedMomentLikeRow
+		if err := rows.Scan(&r.MomentID, &r.AccountID, &r.HomeNode, &r.FedSeq,
+			&r.RemovedAt, &r.CreatedAt); err != nil {
+			return nil, fmt.Errorf("scan fed moment like: %w", err)
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// MomentDirectoryDigest 是本机朋友圈目录的摘要（三类事件条数 + 最大事件号）。
+//
+// 与文章目录摘要同款：增量游标看不到「被硬删掉的行」，靠摘要漂移触发
+// 一次全量重拉。对朋友圈来说，硬删只可能来自人工改库或清理任务 ——
+// 正常业务路径（含取消赞）都留行。
+func (s *Store) MomentDirectoryDigest(ctx context.Context) (string, int64, error) {
+	if s == nil || s.pool == nil {
+		return "", 0, ErrDisabled
+	}
+	var nm, nc, nl int64
+	var maxSeq int64
+	err := s.pool.QueryRow(ctx, `
+		SELECT (SELECT count(*) FROM moments         WHERE origin_node IS NULL),
+		       (SELECT count(*) FROM moment_comments WHERE origin_node IS NULL),
+		       (SELECT count(*) FROM moment_likes    WHERE origin_node IS NULL),
+		       (SELECT COALESCE(max(fed_seq), 0) FROM (
+		          SELECT fed_seq FROM moments         WHERE origin_node IS NULL
+		          UNION ALL
+		          SELECT fed_seq FROM moment_comments WHERE origin_node IS NULL
+		          UNION ALL
+		          SELECT fed_seq FROM moment_likes    WHERE origin_node IS NULL
+		        ) t)`).Scan(&nm, &nc, &nl, &maxSeq)
+	if err != nil {
+		return "", 0, fmt.Errorf("moment digest: %w", err)
+	}
+	return fmt.Sprintf("%d-%d-%d-%d", nm, nc, nl, maxSeq), maxSeq, nil
+}
+
+// UpsertRemoteMoment 落地一条对端送来的动态。
+//
+// 🔴 `ON CONFLICT ... WHERE moments.origin_node IS NOT NULL` 这一句是整段
+// 代码的要害：本机自己发的那条动态 origin_node 是 NULL，任何远端副本都
+// 改不动它。少了这个 WHERE，一台机器上的旧副本会把用户刚发的正文盖回去，
+// 而且两边都不会报错。
+func (s *Store) UpsertRemoteMoment(ctx context.Context, r FedMomentRow) error {
+	if s == nil || s.pool == nil {
+		return ErrDisabled
+	}
+	_, err := s.pool.Exec(ctx, `
+		INSERT INTO moments (moment_id, author_id, content_cipher, key_version, hit_count,
+			visibility, home_node, fed_seq, origin_node, created_at, deleted_at)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9, COALESCE($10, now()), $11)
+		ON CONFLICT (moment_id) DO UPDATE
+		   SET content_cipher = EXCLUDED.content_cipher,
+		       key_version    = EXCLUDED.key_version,
+		       hit_count      = EXCLUDED.hit_count,
+		       visibility     = EXCLUDED.visibility,
+		       deleted_at     = EXCLUDED.deleted_at,
+		       fed_seq        = EXCLUDED.fed_seq
+		 WHERE moments.origin_node IS NOT NULL`,
+		r.MomentID, r.AuthorID, r.ContentCipher, r.KeyVersion, r.HitCount,
+		r.Visibility, r.HomeNode, r.FedSeq, r.OriginNode, r.CreatedAt, r.DeletedAt)
+	if err != nil {
+		return fmt.Errorf("upsert remote moment %s: %w", r.MomentID, err)
+	}
+	return nil
+}
+
+// UpsertRemoteMomentComment 落地一条对端送来的评论。
+//
+// 不复刻对端的自增 id：两台机器各自发评论必然撞号，而 comment_id 才是
+// 对外标识。本地排序改用 created_at（见 moments.go 的 ListMomentComments）。
+func (s *Store) UpsertRemoteMomentComment(ctx context.Context, r FedMomentCommentRow) error {
+	if s == nil || s.pool == nil {
+		return ErrDisabled
+	}
+	_, err := s.pool.Exec(ctx, `
+		INSERT INTO moment_comments (comment_id, moment_id, author_id, content_cipher,
+			key_version, hit_count, home_node, fed_seq, origin_node, created_at, deleted_at)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9, COALESCE($10, now()), $11)
+		ON CONFLICT (comment_id) DO UPDATE
+		   SET content_cipher = EXCLUDED.content_cipher,
+		       key_version    = EXCLUDED.key_version,
+		       hit_count      = EXCLUDED.hit_count,
+		       author_id      = EXCLUDED.author_id,
+		       deleted_at     = EXCLUDED.deleted_at,
+		       fed_seq        = EXCLUDED.fed_seq
+		 WHERE moment_comments.origin_node IS NOT NULL`,
+		r.CommentID, r.MomentID, r.AuthorID, r.ContentCipher, r.KeyVersion,
+		r.HitCount, r.HomeNode, r.FedSeq, r.OriginNode, r.CreatedAt, r.DeletedAt)
+	if err != nil {
+		return fmt.Errorf("upsert remote moment comment %s: %w", r.CommentID, err)
+	}
+	return nil
+}
+
+// UpsertRemoteMomentLike 落地对端的一个赞（或一条取消赞的墓碑）。
+func (s *Store) UpsertRemoteMomentLike(ctx context.Context, r FedMomentLikeRow) error {
+	if s == nil || s.pool == nil {
+		return ErrDisabled
+	}
+	_, err := s.pool.Exec(ctx, `
+		INSERT INTO moment_likes (moment_id, account_id, removed_at, home_node, fed_seq, origin_node, created_at)
+		VALUES ($1,$2,$3,$4,$5,$6, COALESCE($7, now()))
+		ON CONFLICT (moment_id, account_id) DO UPDATE
+		   SET removed_at = EXCLUDED.removed_at,
+		       home_node  = EXCLUDED.home_node,
+		       fed_seq    = EXCLUDED.fed_seq
+		 WHERE moment_likes.origin_node IS NOT NULL`,
+		r.MomentID, r.AccountID, r.RemovedAt, r.HomeNode, r.FedSeq,
+		r.OriginNode, r.CreatedAt)
+	if err != nil {
+		return fmt.Errorf("upsert remote moment like %s/%d: %w", r.MomentID, r.AccountID, err)
+	}
+	return nil
+}
+
+// ReplaceMomentImages 用对端给的顺序覆盖一条**副本**动态的图片引用。
+//
+// 先判归属再动：本机自己发的动态，图片由本机上传路径维护，
+// 任何远端覆盖都是错的方向。
+//
+// ⚠️ 判据不能写成 `DELETE ... RETURNING` 看影响行数：副本动态本来就可能
+// 一张图都没有（纯文字动态），删 0 行会被误判成「这不是副本」，
+// 结果后续的图片永远插不进去。
+func (s *Store) ReplaceMomentImages(ctx context.Context, momentID string, blobIDs []string) error {
+	if s == nil || s.pool == nil {
+		return ErrDisabled
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var replica bool
+	switch err := tx.QueryRow(ctx, `
+		SELECT origin_node IS NOT NULL FROM moments WHERE moment_id = $1`,
+		momentID).Scan(&replica); {
+	case errors.Is(err, pgx.ErrNoRows):
+		// 父行还没到（不该发生：调用方先落动态）。当成"什么都没做"，
+		// 让调用方按外键/顺序问题去报错，而不是在这里猜。
+		return fmt.Errorf("动态 %s 尚未落地，无法写入图片引用", momentID)
+	case err != nil:
+		return fmt.Errorf("check moment owner: %w", err)
+	}
+	if !replica {
+		return nil
+	}
+
+	if _, err := tx.Exec(ctx, `DELETE FROM moment_images WHERE moment_id = $1`, momentID); err != nil {
+		return fmt.Errorf("clear moment images: %w", err)
+	}
+	for i, b := range blobIDs {
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO moment_images (moment_id, blob_id, position)
+			VALUES ($1,$2,$3) ON CONFLICT (moment_id, position) DO NOTHING`,
+			momentID, b, i); err != nil {
+			return fmt.Errorf("insert moment image: %w", err)
+		}
+	}
+	return tx.Commit(ctx)
+}
+
+// PeerMomentState 是某个对端的朋友圈同步进度。
+type PeerMomentState struct {
+	Cursor int64
+	Digest string
+}
+
+// GetPeerMomentState 读对端的朋友圈同步进度。
+func (s *Store) GetPeerMomentState(ctx context.Context, nodeID int16) (PeerMomentState, error) {
+	var st PeerMomentState
+	if s == nil || s.pool == nil {
+		return st, ErrDisabled
+	}
+	err := s.pool.QueryRow(ctx,
+		`SELECT moment_cursor, moment_digest FROM federation_peers WHERE node_id = $1`,
+		nodeID).Scan(&st.Cursor, &st.Digest)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return PeerMomentState{}, nil
+	}
+	if err != nil {
+		return st, fmt.Errorf("get peer moment state %d: %w", nodeID, err)
+	}
+	return st, nil
+}
+
+// SavePeerMomentProgress 推进朋友圈同步游标。
+func (s *Store) SavePeerMomentProgress(ctx context.Context, nodeID int16, cursor int64, digest string) error {
+	if s == nil || s.pool == nil {
+		return ErrDisabled
+	}
+	_, err := s.pool.Exec(ctx, `
+		INSERT INTO federation_peers (node_id, moment_cursor, moment_digest)
+		VALUES ($1, $2, $3)
+		ON CONFLICT (node_id) DO UPDATE
+		   SET moment_cursor = EXCLUDED.moment_cursor,
+		       moment_digest = EXCLUDED.moment_digest,
+		       updated_at = now()`, nodeID, cursor, digest)
+	if err != nil {
+		return fmt.Errorf("save peer moment progress %d: %w", nodeID, err)
+	}
+	return nil
+}
+
+// RepairMomentHomeNode 把「本机权威但没有归属号」的存量行补上归属节点。
+//
+// 为什么需要它：0035 之前写入的朋友圈行 home_node 一律是默认值 0。
+// 在 n1 上这意味着「我这儿用户发的动态声称自己归属 n0」——
+// 对端会按越权拒收，而本机自己又不认，结果是这些行一条都同步不出去。
+// 迁移文件是静态 SQL、拿不到本机 NodeID，所以这一步放在启动时做。
+//
+// 只在 self != 0 时动手：n0 的默认值本来就是对的，让它空跑。
+// 判据用 origin_node IS NULL（本机权威），副本永不参与。
+func (s *Store) RepairMomentHomeNode(ctx context.Context, self int16) error {
+	if s == nil || s.pool == nil || self == 0 {
+		return nil
+	}
+	stmts := []string{
+		`UPDATE moments         SET home_node = $1 WHERE origin_node IS NULL AND home_node = 0`,
+		`UPDATE moment_comments SET home_node = $1 WHERE origin_node IS NULL AND home_node = 0`,
+		`UPDATE moment_likes    SET home_node = $1 WHERE origin_node IS NULL AND home_node = 0`,
+	}
+	for _, q := range stmts {
+		if _, err := s.pool.Exec(ctx, q, self); err != nil {
+			return fmt.Errorf("repair moment home node: %w", err)
+		}
+	}
+	return nil
+}

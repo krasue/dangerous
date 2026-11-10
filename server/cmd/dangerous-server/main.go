@@ -98,6 +98,18 @@ func main() {
 			os.Exit(1)
 		}
 		slog.Info("preset terms ready", "inserted", seedResult.Inserted, "skipped", seedResult.Skipped)
+
+		// v0.35.0：把「本机权威但归属号还是默认 0」的朋友圈存量行补上归属。
+		// 0035 之前写库的行 home_node 一律是 0；在 n1 上这意味着它们
+		// 既不会被本机声明、又会被对端按越权拒收 —— 一条都同步不出去，
+		// 而且不报错。迁移文件是静态 SQL、拿不到本机 NodeID，所以这里补。
+		// n0 上这一步是空跑（0 本来就是对的）。
+		repairCtx, cancelRepair := context.WithTimeout(ctx, 30*time.Second)
+		if err := db.RepairMomentHomeNode(repairCtx, cfg.NodeID); err != nil {
+			// 不退出：修不了只影响朋友圈跨节点，不该让整个服务起不来。
+			slog.Warn("repair moment home_node failed", "err", err)
+		}
+		cancelRepair()
 	} else {
 		slog.Warn("DANGEROUS_DB_DSN not set, running without database")
 	}

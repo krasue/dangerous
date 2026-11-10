@@ -332,3 +332,65 @@ type ArticlePage struct {
 	More     bool          `json:"more"`
 	Articles []WireArticle `json:"articles"`
 }
+
+// ─────────────────────────── 朋友圈复制（v0.35.0 / P5-4）───────────────────────────
+//
+// 朋友圈比公众号多一层结构：一件事有三种形态（动态 / 评论 / 点赞），
+// 三张表共用一个事件号序列，所以一页响应里三种都可能有 —— 接收端必须
+// 先落动态、再落评论与点赞（后两者都有指向 moments 的外键）。
+//
+// 与文章同一条铁律：正文传的是**明文**，接收端用自己的 KEK 重新加密落库。
+// 各机 KEK 不同，搬密文过去只会得到「打开是乱码」。
+
+// WireMoment 是一条动态。AAD 绑 moment:<id>，接收端按同一个字符串重加密。
+type WireMoment struct {
+	ID       string `json:"id"`
+	AuthorID int64  `json:"author_id"`
+	HomeNode int16  `json:"home_node"`
+	// Text 是**敏感词已替换**的正文（源节点那一步已经做过）。
+	// 传原话会绕过接收端的词库，两家机器上的替换结果就不一样了。
+	Text string `json:"text"`
+	// HitCount 是替换命中数，纯元数据，不含任何原词。
+	HitCount   int        `json:"hit_count"`
+	Visibility string     `json:"visibility"`
+	Images     []PushBlob `json:"images"`
+	CreatedAt  time.Time  `json:"created_at"`
+	DeletedAt  *time.Time `json:"deleted_at,omitempty"`
+	FedSeq     int64      `json:"fed_seq"`
+}
+
+// WireMomentComment 是一条评论。AAD 绑 comment:<comment_id>。
+type WireMomentComment struct {
+	ID       string `json:"id"`
+	MomentID string `json:"moment_id"`
+	// AuthorID 可空：账号被硬删后评论保留，作者置 NULL（与本地表一致）。
+	AuthorID  *int64     `json:"author_id,omitempty"`
+	HomeNode  int16      `json:"home_node"`
+	Text      string     `json:"text"`
+	HitCount  int        `json:"hit_count"`
+	CreatedAt time.Time  `json:"created_at"`
+	DeletedAt *time.Time `json:"deleted_at,omitempty"`
+	FedSeq    int64      `json:"fed_seq"`
+}
+
+// WireMomentLike 是一个赞。Removed=true 表示这条是「取消赞」的墓碑。
+type WireMomentLike struct {
+	MomentID  string    `json:"moment_id"`
+	AccountID int64     `json:"account_id"`
+	HomeNode  int16     `json:"home_node"`
+	Removed   bool      `json:"removed"`
+	CreatedAt time.Time `json:"created_at"`
+	FedSeq    int64     `json:"fed_seq"`
+}
+
+// MomentPage 是 GET /api/v1/federation/moments 的响应体。
+type MomentPage struct {
+	Node     string              `json:"node"`
+	Realm    string              `json:"realm"`
+	Digest   string              `json:"digest"`
+	Cursor   int64               `json:"cursor"`
+	More     bool                `json:"more"`
+	Moments  []WireMoment        `json:"moments"`
+	Comments []WireMomentComment `json:"comments"`
+	Likes    []WireMomentLike    `json:"likes"`
+}

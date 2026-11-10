@@ -99,10 +99,10 @@ func (s *Store) CreateMoment(ctx context.Context, p CreateMomentParams) (MomentR
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	err = scanMoment(tx.QueryRow(ctx, `
-		INSERT INTO moments (moment_id, author_id, content_cipher, key_version, hit_count, visibility)
-		VALUES ($1,$2,$3,$4,$5,$6)
+		INSERT INTO moments (moment_id, author_id, content_cipher, key_version, hit_count, visibility, home_node)
+		VALUES ($1,$2,$3,$4,$5,$6,$7)
 		RETURNING `+momentColumns,
-		p.MomentID, p.AuthorID, p.ContentCipher, p.KeyVersion, p.HitCount, visibility), &m)
+		p.MomentID, p.AuthorID, p.ContentCipher, p.KeyVersion, p.HitCount, visibility, s.nodeID), &m)
 	if err != nil {
 		return m, fmt.Errorf("insert moment: %w", err)
 	}
@@ -227,7 +227,7 @@ func (s *Store) ListMomentLikes(ctx context.Context, momentIDs []string) (map[st
 		SELECT l.moment_id, l.account_id, l.created_at
 		  FROM moment_likes l
 		  JOIN accounts a ON a.id = l.account_id AND a.deleted_at IS NULL
-		 WHERE l.moment_id = ANY($1)
+		 WHERE l.moment_id = ANY($1) AND l.removed_at IS NULL
 		 ORDER BY l.created_at ASC`, momentIDs)
 	if err != nil {
 		return nil, fmt.Errorf("list moment likes: %w", err)
@@ -244,6 +244,11 @@ func (s *Store) ListMomentLikes(ctx context.Context, momentIDs []string) (map[st
 }
 
 // ListMomentComments 批量取未删除的评论（按时间升序，符合「先来后到」的阅读习惯）。
+//
+// 🔴 排序用 created_at 而不是自增 id（v0.35.0 改）：副本的 id 是**本地**
+// BIGSERIAL，两条来自不同节点的评论谁先到谁号小，跨节点重放时就可能
+// 把「后写的评论」排到前面。created_at 是来源节点的时间戳，跟内容一起搬，
+// 顺序才是唯一确定的。
 func (s *Store) ListMomentComments(ctx context.Context, momentIDs []string) (map[string][]MomentCommentRow, error) {
 	out := make(map[string][]MomentCommentRow, len(momentIDs))
 	if s == nil || s.pool == nil || len(momentIDs) == 0 {
@@ -253,7 +258,7 @@ func (s *Store) ListMomentComments(ctx context.Context, momentIDs []string) (map
 		SELECT id, comment_id, moment_id, author_id, content_cipher, key_version, hit_count, created_at
 		  FROM moment_comments
 		 WHERE moment_id = ANY($1) AND deleted_at IS NULL
-		 ORDER BY moment_id, id ASC`, momentIDs)
+		 ORDER BY moment_id, created_at ASC, comment_id ASC`, momentIDs)
 	if err != nil {
 		return nil, fmt.Errorf("list moment comments: %w", err)
 	}
@@ -270,24 +275,32 @@ func (s *Store) ListMomentComments(ctx context.Context, momentIDs []string) (map
 }
 
 // ToggleMomentLike 切换点赞，返回操作后是否处于「已赞」状态。
-// 单条 CTE 完成「有则删、无则插」，避免读改写竞态（连点两下不会插出两行）。
+//
+// 🔴 v0.35.0 起取消赞**不再删行**，改为置 `removed_at`（墓碑）。
+// 原因是联邦：跨节点同步是按事件号增量拉的，一个从表里消失的行
+// 永远不会出现在任何一页里 —— 对端会一直显示那个赞，两边都不报错。
+// 墓碑行继续参与 fed_seq 编号，对端拉到后把本地那份也置为已取消。
+//
+// 单条 CTE 完成「切换」，避免读改写竞态（连点两下不会插出两行）。
 func (s *Store) ToggleMomentLike(ctx context.Context, momentID string, accountID int64) (bool, error) {
 	if s == nil || s.pool == nil {
 		return false, ErrNotFound
 	}
 	var liked bool
 	err := s.pool.QueryRow(ctx, `
-		WITH del AS (
-			DELETE FROM moment_likes
+		WITH upd AS (
+			UPDATE moment_likes
+			   SET removed_at = CASE WHEN removed_at IS NULL THEN now() ELSE NULL END
 			 WHERE moment_id = $1 AND account_id = $2
-			 RETURNING 1
+			 RETURNING removed_at
 		), ins AS (
-			INSERT INTO moment_likes (moment_id, account_id)
-			SELECT $1, $2 WHERE NOT EXISTS (SELECT 1 FROM del)
+			INSERT INTO moment_likes (moment_id, account_id, home_node)
+			SELECT $1, $2, $3 WHERE NOT EXISTS (SELECT 1 FROM upd)
 			ON CONFLICT (moment_id, account_id) DO NOTHING
-			RETURNING 1
+			RETURNING removed_at
 		)
-		SELECT EXISTS (SELECT 1 FROM ins)`, momentID, accountID).Scan(&liked)
+		SELECT COALESCE((SELECT removed_at FROM upd), (SELECT removed_at FROM ins)) IS NULL`,
+		momentID, accountID, s.nodeID).Scan(&liked)
 	if err != nil {
 		return false, fmt.Errorf("toggle moment like: %w", err)
 	}
@@ -311,11 +324,11 @@ func (s *Store) AddMomentComment(ctx context.Context, p AddMomentCommentParams) 
 		return c, ErrNotFound
 	}
 	err := s.pool.QueryRow(ctx, `
-		INSERT INTO moment_comments (comment_id, moment_id, author_id, content_cipher, key_version, hit_count)
-		SELECT $1, $2, $3, $4, $5, $6
+		INSERT INTO moment_comments (comment_id, moment_id, author_id, content_cipher, key_version, hit_count, home_node)
+		SELECT $1, $2, $3, $4, $5, $6, $7
 		 WHERE EXISTS (SELECT 1 FROM moments WHERE moment_id = $2 AND deleted_at IS NULL)
 		RETURNING id, comment_id, moment_id, author_id, content_cipher, key_version, hit_count, created_at`,
-		p.CommentID, p.MomentID, p.AuthorID, p.ContentCipher, p.KeyVersion, p.HitCount,
+		p.CommentID, p.MomentID, p.AuthorID, p.ContentCipher, p.KeyVersion, p.HitCount, s.nodeID,
 	).Scan(&c.ID, &c.CommentID, &c.MomentID, &c.AuthorID, &c.ContentCipher,
 		&c.KeyVersion, &c.HitCount, &c.CreatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {

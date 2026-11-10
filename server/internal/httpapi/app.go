@@ -128,6 +128,10 @@ func NewRouter(app *App) http.Handler {
 	// 节点身份完全由已签名清单决定。
 	mux.HandleFunc("GET /api/v1/federation/articles", app.handleFederationArticles)
 
+	// v0.35.0：朋友圈的三类事件（动态 / 评论 / 点赞）混在一页里。
+	// 与文章一样是「签名通过就返回明文」，只对清单内的节点开放。
+	mux.HandleFunc("GET /api/v1/federation/moments", app.handleFederationMoments)
+
 	// v0.30.0：群邀请的三个跨节点动作。三条都必须签名。
 	//   room-invite        镜像节点把「邀请」转给归属节点执行（成员权威在那里）
 	//   room-invite-handle 镜像节点把「接受/拒绝」转给归属节点执行

@@ -95,8 +95,18 @@ func TestMomentTimelineFiltersVisibilityInSQL(t *testing.T) {
 	if !strings.Contains(s, "a.deleted_at IS NULL") {
 		t.Error("时间线应过滤已软删账号的动态")
 	}
-	if !strings.Contains(s, "WITH del AS") {
-		t.Error("点赞切换应用单条 CTE（有则删/无则插），读改写会在连点时插重")
+	// 🔴 v0.35.0 改变：点赞切换从「有则删、无则插」改为**置墓碑**
+	// （removed_at）。仍然是单条 CTE（读改写会在连点时插重），但取消赞
+	// 必须留行 —— 联邦同步是按事件号增量拉的，被删掉的行永远不会出现在
+	// 任何一页里，对端会一直显示那个赞，而且两边都不报错。
+	if !strings.Contains(s, "WITH upd AS") {
+		t.Error("点赞切换应用单条 CTE（切换 + 兜底插入），读改写会在连点时插重")
+	}
+	if !strings.Contains(s, "SET removed_at = CASE WHEN removed_at IS NULL") {
+		t.Error("取消赞必须置 removed_at 留墓碑，硬删会让跨节点同步永远学不到「他取消了」")
+	}
+	if strings.Contains(s, "DELETE FROM moment_likes") {
+		t.Error("moment_likes 不该再用 DELETE：删掉的行不参与 fed_seq 编号，对端无法感知")
 	}
 	// 🔴 v0.10.0 首发事故：时间线 JOIN accounts 后 SELECT 列没加表前缀，
 	// moments 与 accounts 都有 id / created_at ⇒ PostgreSQL 报

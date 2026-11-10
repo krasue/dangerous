@@ -59,7 +59,10 @@ type PeerResult struct {
 	// Articles 是本轮写入的文章副本数（v0.33.0）。同样单独计数与单独报错。
 	Articles      int    `json:"articles"`
 	ArticlesError string `json:"articles_error,omitempty"`
-	Error      string `json:"error,omitempty"`
+	// Moments 是本轮写入的朋友圈事件数（动态 + 评论 + 点赞，v0.35.0）。
+	Moments      int    `json:"moments"`
+	MomentsError string `json:"moments_error,omitempty"`
+	Error        string `json:"error,omitempty"`
 }
 
 // Options 是构造同步器所需的依赖。
@@ -534,6 +537,16 @@ func (s *Syncer) syncPeer(ctx context.Context, nodeID int16, n federation.NodeEn
 		res.ArticlesError = aerr.Error()
 	} else {
 		res.Articles = ac
+	}
+
+	// 朋友圈放在文章之后（v0.35.0）：它比文章更"日常"、体量更小，
+	// 但同样不是「能不能登录」的一环。顺序上排在最后的好处是 ——
+	// 前面几步出问题时，这里还没动手，不会留下半份数据。
+	if mc, merr := s.syncMoments(ctx, nodeID, n); merr != nil {
+		s.log.Warn("联邦：朋友圈同步失败", "node", n.ID, "err", merr)
+		res.MomentsError = merr.Error()
+	} else {
+		res.Moments = mc
 	}
 	return res
 }

@@ -163,11 +163,16 @@ var ErrRoomOwnership = errors.New("store: 对端试图改写不属于自己的�
 //
 // 少了 `WHERE rooms.home_node = EXCLUDED.home_node`，n1 只要知道 n0 某个群的 id，
 // 就能把群名改成任意内容、把 owner 换成自己人（而群主权限是踢人/解散的根）。
+//
+// 🔴 avatar_object / description / announcement 是 `NOT NULL DEFAULT ”`
+// （0007 / 0015 建的），**不能**写 NULLIF(”)：空串是它们的合法值，
+// 转成 NULL 会直接撞 23502，而故障表现是「群一个都同步不过来」，
+// 日志里只有一句 null value in column。2026-11-10 真跑双节点时栽在这里。
 const upsertRemoteRoomSQL = `
 		INSERT INTO rooms (id, name, description, avatar_object, announcement,
 		                   announcement_updated_at, owner_id, status, max_members,
 		                   home_node, fed_seq, created_at, dissolved_at)
-		VALUES ($1,$2,$3,NULLIF($4,''),$5,$6,$7,$8,$9,$10,$11,$12,$13)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
 		ON CONFLICT (id) DO UPDATE SET
 			name = EXCLUDED.name,
 			description = EXCLUDED.description,

@@ -46,11 +46,15 @@ func TestUpsertRemoteRoomSQLGuardsHomeNode(t *testing.T) {
 	if strings.Contains(sql, "$14") {
 		t.Fatalf("出现了 $14：参数多于 13 个，与函数实参不一致")
 	}
-	// 空串要落成 NULL：avatar_object / announcement 在库里是可空列，
-	// 而线上格式用 omitempty 把空值省掉，JSON 解出来就是 ""。
-	// 不转 NULL 的话，`IS NOT NULL` 的查询（比如「有没有设群头像」）会全部判真。
-	if !strings.Contains(sql, "NULLIF($4,'')") {
-		t.Fatalf("avatar_object 必须 NULLIF($4,'')：空串落库会让「有没有头像」永远判真")
+	// 🔴 avatar_object / description / announcement 都是 `NOT NULL DEFAULT ''`
+	// （0007 / 0015 建的），空串是合法值。写成 NULLIF(x,'') 会直接撞 23502，
+	// 而故障表现是「群一个都同步不过来」，日志里只有一句 null value in column ——
+	// 2026-11-10 真跑双节点时正是这么栽的。单测当时还把这行错的东西钉成了"正确"，
+	// 所以现在反过来钉：这几个字段只能原样写进去。
+	for _, bad := range []string{"NULLIF($4", "NULLIF($5", "NULLIF($3", "NULLIF($2"} {
+		if strings.Contains(sql, bad) {
+			t.Fatalf("🔴 %s 把空串转成了 NULL：avatar_object/description/announcement 是 NOT NULL DEFAULT ''", bad)
+		}
 	}
 }
 

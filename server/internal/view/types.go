@@ -140,6 +140,15 @@ type RoomView struct {
 	// v0.13.0 群公告（≤500 字）与最后更新时间（没有公告时为 nil）。
 	Announcement          string  `json:"announcement"`
 	AnnouncementUpdatedAt *string `json:"announcement_updated_at"`
+	// HomeNode 是群的归属节点号（v0.28.0）。
+	//
+	// 🔴 必须下发给前端：只有归属节点能改群资料 / 加人踢人 / 解散，
+	// 其余节点是只读副本。少这个字段，前端就只能靠"改一下看看会不会被覆盖"
+	// 来判断——用户会看到"改成功了"，十几秒后又变回去，而中间没有任何提示。
+	//
+	// 用字符串 `"n0"` 而不是数字：与清单、status 里的节点号同一个表示法，
+	// 前端要拿它跟「当前连的是哪台」比较，两处类型不一致必然出错。
+	HomeNode string `json:"home_node"`
 }
 
 // RoomMemberView 是房间成员项。

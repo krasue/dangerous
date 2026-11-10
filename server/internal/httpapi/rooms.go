@@ -9,6 +9,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/qclaw/dangerous/internal/crypto"
+	"github.com/qclaw/dangerous/internal/federation"
 	"github.com/qclaw/dangerous/internal/media"
 	"github.com/qclaw/dangerous/internal/normalize"
 	"github.com/qclaw/dangerous/internal/sensitive"
@@ -33,6 +34,8 @@ func (app *App) viewRoom(r *http.Request, room store.RoomRow) *view.RoomView {
 		// v0.13.0 群公告
 		Announcement:          room.Announcement,
 		AnnouncementUpdatedAt: store.RFC3339(room.AnnouncementUpdatedAt),
+		// v0.28.0 归属节点。前端拿它跟「当前连的是哪台」比，决定群管理是否置灰。
+		HomeNode: federation.NodeIDString(room.HomeNode),
 	}
 	if room.OwnerID != nil && app.Store != nil {
 		if p, err := app.Store.GetPublicAccountByID(r.Context(), *room.OwnerID); err == nil {

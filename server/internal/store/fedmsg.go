@@ -261,7 +261,13 @@ func (s *Store) EnqueueOutbox(ctx context.Context, targets []int16, kind, messag
 	if err != nil {
 		return 0, fmt.Errorf("enqueue outbox: %w", err)
 	}
-	return tag.RowsAffected(), nil
+	n := tag.RowsAffected()
+	// 只有真的排进去了才叫醒派发器：重复入队（ON CONFLICT DO NOTHING）什么都没变，
+	// 唤醒只会让派发器白跑一趟。
+	if n > 0 && s.onOutboxEnqueue != nil {
+		s.onOutboxEnqueue()
+	}
+	return n, nil
 }
 
 // ListDueOutbox 取一批到点的任务。

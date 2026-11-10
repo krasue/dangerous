@@ -296,6 +296,11 @@ func main() {
 			slog.Warn("联邦目录同步未启用（节点密钥未加载）")
 		} else {
 			app.FedSync = syncer
+			// v0.36.0：把「出站队列有新任务」直接接到派发器的唤醒通道上。
+			// 没有这一行，消息就只能等下一个 2 秒 tick —— 用户说的「发出去对方
+			// 半天没反应」有一半是它。钩子必须在这里装：单机模式（下面的 else）
+			// 不装，也就没有任何唤醒开销。
+			db.SetOutboxHook(syncer.NudgeOutbox)
 			go syncer.Run(ctx)
 			// 出站派发用独立循环：目录是分钟级，消息是秒级，节奏差两个数量级。
 			go syncer.RunOutbox(ctx)

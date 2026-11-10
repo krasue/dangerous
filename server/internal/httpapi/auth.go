@@ -1,10 +1,12 @@
 package httpapi
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"log/slog"
 	"net/http"
 	"strings"
 	"time"
@@ -14,6 +16,53 @@ import (
 	"github.com/qclaw/dangerous/internal/sensitive"
 	"github.com/qclaw/dangerous/internal/store"
 )
+
+// loginPullBudget 是登录兜底拉取的时间上限。
+//
+// 不能给太长：用户此刻正盯着登录按钮。2.5 秒足够一次跨公网隧道往返加落库，
+// 超过就当作「对端也拉不到」，照常返回 401 —— 那时用户重试一次即可，
+// 而轻推通常早已把账号送过来了，兜底只是保险。
+const loginPullBudget = 2500 * time.Millisecond
+
+// pullDirectoryForLogin 为「本机查不到这个用户名」的登录请求，向对端补拉一次目录。
+//
+// 返回 true 表示确实写入了新账号，调用方应重试一次查询。
+//
+// 三道闸：联邦没开（单机部署）直接返回；上一次还在跑就跳过；距上次不足
+// loginPullMinGap 也跳过 —— 见 App 里 loginPullMinGap 的注释（防放大攻击）。
+func (app *App) pullDirectoryForLogin(ctx context.Context) bool {
+	if app.FedSync == nil {
+		return false
+	}
+	app.loginPullMu.Lock()
+	if app.loginPullBusy || time.Since(app.loginPullAt) < loginPullMinGap {
+		app.loginPullMu.Unlock()
+		return false
+	}
+	app.loginPullAt = time.Now()
+	app.loginPullBusy = true
+	app.loginPullMu.Unlock()
+	defer func() {
+		app.loginPullMu.Lock()
+		app.loginPullBusy = false
+		app.loginPullMu.Unlock()
+	}()
+
+	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), loginPullBudget)
+	defer cancel()
+	start := time.Now()
+	n, err := app.FedSync.PullDirectoryOnly(cctx)
+	if err != nil {
+		// 对端挂着是常态，不是错误路径：这里只留一条 info 级的痕迹。
+		slog.Info("登录兜底：向对端补拉目录未成功", "err", err)
+		return false
+	}
+	if n > 0 {
+		slog.Info("登录兜底：已从对端补到账号", "accounts", n,
+			"elapsed_ms", time.Since(start).Milliseconds())
+	}
+	return n > 0
+}
 
 // containsRejectTerm 用统一词库快照判断归一化用户名/昵称是否命中 reject 词。
 // 命中词本身绝不进入日志 / 错误详情。
@@ -155,6 +204,13 @@ func (app *App) handleRegister(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusCreated, registerResponse{ID: a.ID, Username: a.Username, Status: a.Status})
+
+	// v0.36.0：刚建的账号要**立刻**让对端知道，否则用户跑到另一台去登录，
+	// 得到的是「用户名或密码错误」——而它其实只是还没同步过去。
+	// 放在 writeJSON 之后：响应先出去，轻推是尽力而为，绝不拖慢注册。
+	if app.FedSync != nil {
+		app.FedSync.NotifyDirectoryChanged()
+	}
 }
 
 type loginRequest struct {
@@ -182,6 +238,14 @@ func (app *App) handleLogin(w http.ResponseWriter, r *http.Request) {
 	norm := normalize.Username(strings.TrimSpace(req.Username))
 	// v0.22.0：登录按 (realm, norm) 优先取本域账号 —— 跨 realm 允许重名。
 	a, err := app.Store.GetAccountByUsernameNormPreferred(r.Context(), norm, app.Config.Realm)
+	if err != nil || a.ID == 0 {
+		// v0.36.0：本机没有这个人 —— 但可能是刚在**另一台**注册/审批的。
+		// 当场向对端要一次目录增量，拿到就重试一次。这样「一个服务器注册，
+		// 另一个马上能用它登录」不再依赖轻推是否送达。
+		if app.pullDirectoryForLogin(r.Context()) {
+			a, err = app.Store.GetAccountByUsernameNormPreferred(r.Context(), norm, app.Config.Realm)
+		}
+	}
 	if err != nil || a.ID == 0 {
 		// 统一文案防用户名枚举。
 		writeError(w, http.StatusUnauthorized, "bad_credentials", "用户名或密码错误")

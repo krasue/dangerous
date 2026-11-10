@@ -91,6 +91,12 @@ func (app *App) handleAdminReview(w http.ResponseWriter, r *http.Request, operat
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+
+	// v0.36.0：审批/封禁/解封都会改 account_status，而对端的登录判据就是它 ——
+	// 不推这一下，刚批准的人在另一台还是「等待管理员批准」。
+	if app.FedSync != nil {
+		app.FedSync.NotifyDirectoryChanged()
+	}
 }
 
 type setRoleRequest struct {

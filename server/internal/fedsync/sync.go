@@ -99,6 +99,10 @@ type Syncer struct {
 	// runner 是「一轮只跑一次」的闸门与状态寄存器（v0.26.2）。
 	// 后台循环与手点强制同步共用它，见 status.go。
 	runner *runner
+	// nudge / dirNudge 是两条「立刻动手」的唤醒通道（v0.36.0），见 nudge.go。
+	// 容量 1 + 非阻塞写：连点一百下也只排队一次，不会把请求线程堵住。
+	nudge    chan struct{}
+	dirNudge chan struct{}
 }
 
 // New 构造同步器。priv 长度不对时返回 nil，调用方按「未启用」处理。
@@ -123,6 +127,8 @@ func New(o Options) *Syncer {
 		cipher:   o.Cipher,
 		sealer:   o.Sealer,
 		runner:   newRunner(),
+		nudge:    make(chan struct{}, 1),
+		dirNudge: make(chan struct{}, 1),
 	}
 }
 
@@ -146,6 +152,11 @@ func (s *Syncer) Run(ctx context.Context) {
 			return
 		case <-t.C:
 			s.cycle(ctx)
+		case <-s.dirNudge:
+			// 本机刚发生账号变化 → 通知所有对端「现在就来拉一次」（v0.36.0）。
+			// 注意方向：**推的是通知，不是数据**。数据仍只走拉渠道，
+			// 游标、对账、自愈那套一个字都不用改。
+			s.broadcastDirectoryNotice(ctx)
 		}
 	}
 }

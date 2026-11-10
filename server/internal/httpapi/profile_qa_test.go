@@ -739,7 +739,12 @@ func TestQAMeTabHasNoDeadButtonsAndLayoutContract(t *testing.T) {
 		"function popSub()",
 		// v0.9.4：Array.prototype.at 需 iOS 15.4 / Chrome 92，改写为下标访问。
 		"const current = stack.length > 0 ? stack[stack.length - 1] : null;",
-		"renderSub(current.key, popSub)",
+		// v0.35.5：renderSub 由「只收 key」改为收整个栈顶项 —— 聊天分支要用
+		// params 里的 conversation_key 做 React key，否则桌面端换会话不重建实例。
+		"renderSub(current, popSub)",
+		// v0.35.5：桌面端点第二个会话仍显示第一个人的消息 —— 修法就是给 chat 分支
+		// 一个随会话变化的 key（换会话 = 换实例）。这条一旦被删掉，bug 会原样回来。
+		"key={chatKeyOf(current.params)}",
 		// v0.8.4：宽屏（≥1024px）改为「导航 + 列表 + 详情」三栏，侧栏必须与二级页并存，
 		// 故侧栏条件由 `!current` 放宽为 `!current || wide`。
 		"{(!current || wide) && (",

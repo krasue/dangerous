@@ -39,6 +39,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -199,10 +200,25 @@ type Client struct {
 // NewClient 构造出站客户端。超时按「一个目录批次」给：太小会在 Pi 的
 // cpolar 隧道上频繁超时，太大则一次故障要等很久才重试。
 func NewClient(nodeID int16, priv ed25519.PrivateKey) *Client {
+	// v0.36.0：**必须复用连接**。默认的 http.DefaultTransport 每台主机只留
+	// 2 条空闲连接，而我们按节点并发投递 —— 第 3 条起每条消息都要重新做一次
+	// TLS 握手（对 cpolar 隧道就是 100~300ms 的纯开销），用户感知成「发出去
+	// 要等一下才到」。这里把 idle 连接数提到 16 并延长保留时间，让「连续聊天」
+	// 全程都跑在同一条已建立的连接上。
+	tr := &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		DialContext:           (&net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          64,
+		MaxIdleConnsPerHost:   16,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   5 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+	}
 	return &Client{
 		NodeID: nodeID,
 		Priv:   priv,
-		HTTP:   &http.Client{Timeout: 20 * time.Second},
+		HTTP:   &http.Client{Timeout: 20 * time.Second, Transport: tr},
 	}
 }
 
@@ -431,6 +447,32 @@ func DecodeAccounts(raws []json.RawMessage, dst any) error {
 		return err
 	}
 	return json.Unmarshal(b, dst)
+}
+
+// 通知的种类（v0.36.0）。目前只有「目录变了」，留成字符串而不是 bool，
+// 是为了将来加「清单变了」「某某上线了」时不用改端点。
+const (
+	NoticeDirectory = "directory"
+)
+
+// Notice 是节点间的「轻推」：不含数据，只是请对端**现在**去拉一次。
+//
+// 它与其它 S2S 请求一样要签名（复用 doWith 那条通道）：不签名的话任何人都能
+// 对着我们的目录端点刷「去拉一次」，把「低延迟」变成「低延迟 DoS」。
+type Notice struct {
+	Kind string `json:"kind"`
+}
+
+// SendNotice 请对端立刻做一件事（目前只支持「拉目录」）。
+//
+// 语义是尽力而为：对端不在、超时、返回错误都只是「退回原来的轮询延迟」，
+// 调用方不该因为它的失败而回滚任何东西 —— 所以这里不重试、不入队。
+func (c *Client) SendNotice(ctx context.Context, apiBase, kind string) error {
+	body, err := json.Marshal(Notice{Kind: kind})
+	if err != nil {
+		return fmt.Errorf("s2s: 序列化通知: %w", err)
+	}
+	return c.doWith(ctx, http.MethodPost, apiBase, "/api/v1/federation/notice", nil, body, nil)
 }
 
 // FetchRooms 拉一段房间目录（v0.28.0）。

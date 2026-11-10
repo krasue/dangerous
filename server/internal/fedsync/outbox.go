@@ -20,6 +20,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"sync"
 	"time"
 
 	"github.com/qclaw/dangerous/internal/crypto"
@@ -65,17 +66,57 @@ func (s *Syncer) RunOutbox(ctx context.Context) {
 			return
 		case <-t.C:
 			s.dispatchOnce(ctx)
+		case <-s.nudge:
+			// 有消息刚入队（v0.36.0）：立刻发，不等下一个 tick。
+			// ticker 保留成兜底 —— 轻推丢了、进程刚起来、或者某条任务到了重试时间，
+			// 都还有它。
+			s.dispatchOnce(ctx)
 		}
 	}
 }
 
-// dispatchOnce 处理一整批到期任务。
+// dispatchWorkers 是**同时在飞的节点数**上限。
 //
-// 清单只读一次：一次 tick 里各条任务的地址不该各不相同 —— 那意味着清单正在
+// 为什么按节点并发、而不是按任务：同一对端的消息必须保持顺序 —— 两条连着发的
+// 「在吗」「在」如果乱序到达，对方的聊天窗口里就是一句莫名其妙的对话。
+// 所以：**组内串行（按 id 升序），组间并行**。
+//
+// 原先全部串行的问题在于：一个卡住的 cpolar 对端（单任务 25 秒超时）能把同批
+// 后面所有节点、所有消息一起按在那里，用户看到的就是「有时候好几秒才到」。
+const dispatchWorkers = 4
+
+// maxDispatchRounds 是一次唤醒最多排空几批（每批 outboxBatch 条）。
+//
+// 有上限是为了不在异常情况下死循环：正常情况下一个节点积压几万条时，
+// 每轮 50 条 × 20 轮 = 1000 条已经够快；再多就该让 ticker 接着做，
+// 而不是让一次唤醒霸占整个派发循环、把新消息的唤醒也堵在后面。
+const maxDispatchRounds = 20
+
+// dispatchOnce 排空当前到期的任务（可能不止一批）。
+//
+// 清单每轮只读一次：同一轮里各条任务的地址不该各不相同 —— 那意味着清单正在
 // 被别人改，而这轮用哪个版本都说得过去。
 func (s *Syncer) dispatchOnce(ctx context.Context) {
-	items, err := s.store.ListDueOutbox(ctx, outboxBatch)
-	if err != nil || len(items) == 0 {
+	for round := 0; round < maxDispatchRounds; round++ {
+		items, err := s.store.ListDueOutbox(ctx, outboxBatch)
+		if err != nil || len(items) == 0 {
+			return
+		}
+		s.dispatchBatch(ctx, items)
+		// 没取满一批 = 已经排空；取满了再试一轮，把积压当场消化掉，
+		// 而不是留给 2 秒后的 ticker（那会让排在后面的消息整整晚 2 秒）。
+		if len(items) < outboxBatch {
+			return
+		}
+		if ctx.Err() != nil {
+			return
+		}
+	}
+}
+
+// dispatchBatch 把一批任务按目标节点分组后并行投递，组内保持 id 升序。
+func (s *Syncer) dispatchBatch(ctx context.Context, items []store.OutboxItem) {
+	if len(items) == 0 {
 		return
 	}
 	m, err := s.store.LoadLatestManifest(ctx)
@@ -91,10 +132,35 @@ func (s *Syncer) dispatchOnce(ctx context.Context) {
 		apiByNode[id] = n.API
 	}
 
+	// 分组时保持每个节点内部的原始顺序（items 已按 id 升序）。
+	byNode := map[int16][]store.OutboxItem{}
+	order := make([]int16, 0, len(items))
 	for _, it := range items {
-		// 单条失败不影响同批其他条：继续循环。
-		s.dispatchOne(ctx, it, apiByNode)
+		if _, seen := byNode[it.TargetNode]; !seen {
+			order = append(order, it.TargetNode)
+		}
+		byNode[it.TargetNode] = append(byNode[it.TargetNode], it)
 	}
+
+	sem := make(chan struct{}, dispatchWorkers)
+	var wg sync.WaitGroup
+	for _, node := range order {
+		group := byNode[node]
+		sem <- struct{}{}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer func() { <-sem }()
+			for _, it := range group {
+				if ctx.Err() != nil {
+					return
+				}
+				// 单条失败只影响它自己：dispatchOne 内部已经吞掉错误并记退避。
+				s.dispatchOne(ctx, it, apiByNode)
+			}
+		}()
+	}
+	wg.Wait()
 }
 
 func (s *Syncer) dispatchOne(ctx context.Context, it store.OutboxItem, apiByNode map[int16]string) {

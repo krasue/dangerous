@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/qclaw/dangerous/internal/bot"
@@ -77,7 +78,24 @@ type App struct {
 	// 用具体类型而不是接口：fedsync 不依赖 httpapi，引用它不会成环；
 	// 而 nil 接口值的坑（存了一个 nil 指针但接口不等于 nil）不值得踩一次。
 	FedSync *fedsync.Syncer
+
+	// v0.36.0：登录兜底拉取的节流闸（见 auth.go 的 pullDirectoryForLogin）。
+	//
+	// 为什么要节流：兜底是「本机查不到这个用户名 → 当场向对端要一次目录」，
+	// 而它对**任何**用户名都会触发。不设闸，攻击者拿随机用户名刷 /login
+	// 就能让我们按请求量放大成对每个节点各一次出站请求 —— 低延迟优化直接
+	// 变成放大器。这里只允许每 loginPullMinGap 触发一次，其余请求走原来的 401。
+	loginPullMu  sync.Mutex
+	loginPullAt  time.Time
+	loginPullBusy bool
 }
+
+// loginPullMinGap 是兜底拉取的最小间隔。
+//
+// 500ms 的依据：真人连续输错密码的最短间隔约 1s；而两个人同时在一台新服务器
+// 上登录同一个新注册账号的概率极低。真撞上了，第二个人最多再等 500ms 后的
+// 下一次尝试 —— 这远好于把闸开成「每个请求一次」。
+const loginPullMinGap = 500 * time.Millisecond
 
 // NewRouter 组装全部路由。
 func NewRouter(app *App) http.Handler {
@@ -131,6 +149,11 @@ func NewRouter(app *App) http.Handler {
 	// v0.35.0：朋友圈的三类事件（动态 / 评论 / 点赞）混在一页里。
 	// 与文章一样是「签名通过就返回明文」，只对清单内的节点开放。
 	mux.HandleFunc("GET /api/v1/federation/moments", app.handleFederationMoments)
+
+	// v0.36.0：轻推。对端注册/审批完一个人，敲这里让我们**立刻**去拉目录，
+	// 而不是等 60 秒的 ticker。🔴 必须验签：不验签的话谁都能让我们对着所有
+	// 节点发起出站请求，是个免费的放大器。
+	mux.HandleFunc("POST /api/v1/federation/notice", app.handleFederationNotice)
 
 	// v0.30.0：群邀请的三个跨节点动作。三条都必须签名。
 	//   room-invite        镜像节点把「邀请」转给归属节点执行（成员权威在那里）

@@ -37,6 +37,26 @@ type Store struct {
 	// 在 n1 上新建的动态必须声称自己归属 n1，否则对端会按越权拒收，
 	// 而本机自己又会把它当成「n0 的东西」不去声明，两边都静默。
 	nodeID int16
+	// onOutboxEnqueue 是「有东西进了出站队列」的回调（v0.36.0）。
+	//
+	// 存在的理由只有一个：**别让消息等下一个 2 秒 tick**。派发器本身是轮询的，
+	// 而入队发生在请求线程里 —— 入队完顺手敲一下派发器，延迟就从「最多 2s」
+	// 掉到一个网络往返。
+	//
+	// 放在 store 而不是让每个调用点自己敲：入队点有六处（消息、撤回、好友事件、
+	// 群邀请、动态…），漏一处就是「那个人发消息特别慢」，而且谁也查不出来。
+	//
+	// 约定：必须是非阻塞的（目前实现是一次 buffered channel 的 select/default）。
+	// 这里跑在请求线程上，任何阻塞都会被用户感知成「发送变慢」。
+	onOutboxEnqueue func()
+}
+
+// SetOutboxHook 注册「出站队列有新任务」的唤醒回调。只应在装配阶段调用一次。
+func (s *Store) SetOutboxHook(fn func()) {
+	if s == nil {
+		return
+	}
+	s.onOutboxEnqueue = fn
 }
 
 // Open 在未配置 DSN 时返回 (nil, nil)，让服务以无数据库模式启动。

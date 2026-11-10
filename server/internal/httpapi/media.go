@@ -5,12 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"path"
 	"strings"
 	"time"
 
 	"github.com/qclaw/dangerous/internal/crypto"
+	"github.com/qclaw/dangerous/internal/federation"
 	"github.com/qclaw/dangerous/internal/media"
 	"github.com/qclaw/dangerous/internal/store"
 )
@@ -409,6 +411,24 @@ func (app *App) handleGetImage(w http.ResponseWriter, r *http.Request, a store.A
 		writeError(w, http.StatusForbidden, "blob_forbidden", "无权查看该图片")
 		return
 	}
+	// 跨节点图片（v0.27.0）：本机只有元数据，字节在源节点。
+	// 先做用户级鉴权**再**回源 —— 顺序不能反。反过来的话，任何登录用户
+	// 都能让本节点去替他要一张无关的图，等于给了一个免费的内网探测器，
+	// 还会把「谁在试什么」写进对端的访问日志。
+	if b.StoragePath == "" && b.Remote(app.Config.NodeID) {
+		fetched, ferr := app.fetchBlobIntoLocal(r.Context(), b)
+		if ferr != nil {
+			app.writeBlobFetchError(w, ferr)
+			return
+		}
+		b = fetched
+	}
+	if b.StoragePath == "" {
+		// 既没有本地文件，也没有可回源的出处：这一行是坏数据。
+		// 明确按「不存在」处理，而不是 500 —— 用户看到的应该是「图片没了」。
+		writeError(w, http.StatusNotFound, "not_found", "图片不存在")
+		return
+	}
 	cipher, err := app.Objects.Get(b.StoragePath)
 	if err != nil {
 		writeError(w, http.StatusNotFound, "not_found", "图片不存在")
@@ -423,6 +443,28 @@ func (app *App) handleGetImage(w http.ResponseWriter, r *http.Request, a store.A
 	// GIF 透传（保动画）与 PNG 透传（保透明）都靠这一列。历史行 mime 为空，
 	// 那时的实现只会写 image/jpeg，所以回落到 image/jpeg 是安全的。
 	writeBinary(w, http.StatusOK, imageMimeOf(b), plain)
+}
+
+// writeBlobFetchError 把回源失败翻译成用户能理解的状态码。
+//
+// 三条分支的处置完全不同，混成一个 502 会让人一直重试一件永远不会成的事：
+//   - 源说 404（过期 / 清理 / 它也没有）→ 410 image_expired。这与本地过期同义，
+//     前端已有的「图片已过期」提示可以直接复用。**不要重试**。
+//   - 网络层失败（超时、连不上、对端 5xx）→ 502 blob_fetch_failed。
+//     这是可重试的：下一次点开会再试一次，且不缓存失败。
+//   - 其它（清单里没这个节点、摘要不符）→ 502 但记 warn：这类问题要人看。
+func (app *App) writeBlobFetchError(w http.ResponseWriter, err error) {
+	var s2e *federation.S2SError
+	switch {
+	case errors.As(err, &s2e) && s2e.Status == http.StatusNotFound:
+		writeError(w, http.StatusGone, "image_expired", "图片已过期或源节点已清理")
+	case errors.As(err, &s2e):
+		slog.Warn("联邦：图片回源被拒", "status", s2e.Status, "body", s2e.Body)
+		writeError(w, http.StatusBadGateway, "blob_fetch_failed", "图片暂时取不到，请稍后再试")
+	default:
+		slog.Warn("联邦：图片回源失败", "err", err)
+		writeError(w, http.StatusBadGateway, "blob_fetch_failed", "图片暂时取不到，请稍后再试")
+	}
 }
 
 // handleProbeImage SHA256 幂等重传探测（P1-09）。

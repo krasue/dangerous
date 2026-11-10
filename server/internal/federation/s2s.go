@@ -41,6 +41,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -468,4 +469,68 @@ func (c *Client) PushRecall(ctx context.Context, apiBase string, r PushRecall) (
 		return PushAck{}, err
 	}
 	return ack, nil
+}
+
+// BlobPayload 是回源拿到的图片字节及其元数据。
+type BlobPayload struct {
+	// Bytes 是**明文**（源节点已解密）。见 httpapi/federation_blob.go 顶部：
+	// 各节点 KEK 不同，传密文等于传一堆解不开的字节。
+	Bytes     []byte
+	Mime      string
+	Width     int
+	Height    int
+	ExpiresAt time.Time
+}
+
+// blobMaxBytes 是单张图片回源的上限，与上传侧的同级限制对齐（留一点余量）。
+// 没有上限的 io.ReadAll 等于把内存交给对端控制。
+const blobMaxBytes = 16 << 20
+
+// FetchBlob 从源节点拉一张图片的明文（v0.27.0）。
+//
+// 与 doWith 分开实现：那个函数按 JSON 解析响应，而这里要的是原始字节。
+// 但签名通道完全相同 —— 同一份 Canonical（method + path + query + sha256(body)），
+// 服务端读到的字节必须和签名的字节一模一样，所以 GET 不带 body。
+func (c *Client) FetchBlob(ctx context.Context, apiBase, blobID string) (BlobPayload, error) {
+	if err := checkScheme(apiBase); err != nil {
+		return BlobPayload{}, err
+	}
+	p := "/api/v1/federation/blobs/" + url.PathEscape(blobID)
+	u := strings.TrimRight(apiBase, "/") + p
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return BlobPayload{}, fmt.Errorf("s2s: 构造回源请求: %w", err)
+	}
+	ts, nonce, sig, err := SignS2S(c.Priv, http.MethodGet, p, "", nil)
+	if err != nil {
+		return BlobPayload{}, err
+	}
+	req.Header.Set(hdrNode, NodeIDString(c.NodeID))
+	req.Header.Set(hdrTs, ts)
+	req.Header.Set(hdrNonce, nonce)
+	req.Header.Set(hdrSig, sig)
+
+	resp, err := c.HTTP.Do(req)
+	if err != nil {
+		return BlobPayload{}, fmt.Errorf("s2s: 回源请求: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<10))
+		return BlobPayload{}, &S2SError{Path: p, Status: resp.StatusCode, Body: snippet(raw)}
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, blobMaxBytes+1))
+	if err != nil {
+		return BlobPayload{}, fmt.Errorf("s2s: 读回源响应: %w", err)
+	}
+	if len(data) > blobMaxBytes {
+		return BlobPayload{}, fmt.Errorf("s2s: 回源响应超过 %d 字节上限", blobMaxBytes)
+	}
+	out := BlobPayload{Bytes: data, Mime: resp.Header.Get("X-Blob-Mime")}
+	out.Width, _ = strconv.Atoi(resp.Header.Get("X-Blob-Width"))
+	out.Height, _ = strconv.Atoi(resp.Header.Get("X-Blob-Height"))
+	if t, terr := time.Parse(time.RFC3339, resp.Header.Get("X-Blob-Expires")); terr == nil {
+		out.ExpiresAt = t
+	}
+	return out, nil
 }

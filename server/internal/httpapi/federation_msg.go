@@ -113,11 +113,25 @@ func (app *App) handleFederationMessage(w http.ResponseWriter, r *http.Request) 
 			"群消息跨节点尚未支持（需要房间成员联邦）")
 		return
 	}
-	// ③ 图片要能读得到才能显示。blob 存在源节点、用它自己的 KEK 加密，
-	//    本节点既没有密文也解不开，所以图片跨节点要等 blob 回源（v0.24.1）。
-	if in.Kind != "text" {
+	// ③ kind 只能是 text / image（v0.27.0 起图片可以跨节点，但只同步元数据）。
+	//    别的 kind（未来的语音 / 文件）在这里明确拒绝，不静默落库 ——
+	//    落库之后前端拿到一个不认识的 kind 只会显示成空消息。
+	switch in.Kind {
+	case "text":
+	case "image":
+		if in.Blob == nil || in.Blob.ID == "" {
+			writeError(w, http.StatusBadRequest, federation.FedErrBadMessage,
+				"图片消息缺少 blob 元数据")
+			return
+		}
+		if !validBlobID(in.Blob.ID) {
+			writeError(w, http.StatusBadRequest, federation.FedErrBadMessage,
+				"图片标识不合法")
+			return
+		}
+	default:
 		writeError(w, http.StatusConflict, federation.FedErrUnsupported,
-			"目前只支持跨节点投递文字消息")
+			"目前只支持跨节点投递文字与图片消息")
 		return
 	}
 	if in.Text != "" && utf8.RuneCountInString(in.Text) > maxMessageRunes {
@@ -191,6 +205,48 @@ func (app *App) handleFederationMessage(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
+	// ⑦.5 图片：先登记元数据，再落消息（v0.27.0）。
+	//
+	// 顺序不能反：消息落库成功后会直接 ack，对端把任务标成完成再也不会重发；
+	// 此时如果元数据登记失败，这一行就永远缺元数据 —— 界面上是「图片不存在」，
+	// 而消息明明在。先登记元数据的话，落库失败还能靠对端重试补救，
+	// 因为 InsertRemoteImageBlob 自己也是幂等的。
+	//
+	// 只写元数据、不写字节：字节在源节点，等有人真的查看时再说（懒拉）。
+	if in.Kind == "image" {
+		exp := in.Blob.ExpiresAt
+		ttlCap := time.Now().UTC().Add(app.Config.ImageTTL())
+		if exp.IsZero() || exp.After(ttlCap) {
+			// 源节点的 TTL 比本机更长（或没给）：按本机的来。
+			// 反过来也一样 —— 取两者较小值，免得源已经删了这边还挂着一条永远 404 的记录。
+			exp = ttlCap
+		}
+		origin := mustParseNodeID(peer.ID)
+		var sha []byte
+		if s := strings.TrimSpace(in.Blob.SHA256); s != "" {
+			if b, herr := hexDecode(strings.ToLower(s)); herr == nil && len(b) == 32 {
+				sha = b
+			}
+		}
+		if berr := app.Store.InsertRemoteImageBlob(r.Context(), store.ImageBlobRow{
+			BlobID:          in.Blob.ID,
+			OwnerID:         &in.SenderID,
+			ConversationKey: in.ConversationKey,
+			Width:           in.Blob.Width,
+			Height:          in.Blob.Height,
+			Mime:            in.Blob.Mime,
+			ByteSize:        in.Blob.ByteSize,
+			SHA256:          sha,
+			KeyVersion:      app.MsgCipher.KeyVersion(),
+			ExpiresAt:       exp,
+			OriginNode:      &origin,
+		}); berr != nil {
+			slog.Error("联邦：远端图片元数据登记失败", "err", berr, "blob", in.Blob.ID)
+			writeError(w, http.StatusServiceUnavailable, "db_unavailable", "图片元数据登记失败")
+			return
+		}
+	}
+
 	createdAt := in.CreatedAt
 	if createdAt.IsZero() || createdAt.After(time.Now().Add(5*time.Minute)) {
 		// 对端时钟不可信（树莓派没有 RTC）。未来的时间会让它永远排在会话最上面。
@@ -206,11 +262,17 @@ func (app *App) handleFederationMessage(w http.ResponseWriter, r *http.Request) 
 		quoted = &v
 	}
 
+	var blobID *string
+	if in.Kind == "image" {
+		id := in.Blob.ID
+		blobID = &id
+	}
+
 	created, ierr := app.Store.InsertRemoteMessage(r.Context(), store.IncomingMessage{
 		MessageID: in.MessageID, ClientMsgID: clientMsgID,
 		ConversationType: "direct", ConversationKey: in.ConversationKey,
-		SenderID: in.SenderID, PeerID: in.PeerID, Kind: "text",
-		ContentCipher: cipher, KeyVersion: app.MsgCipher.KeyVersion(),
+		SenderID: in.SenderID, PeerID: in.PeerID, Kind: in.Kind,
+		ContentCipher: cipher, BlobID: blobID, KeyVersion: app.MsgCipher.KeyVersion(),
 		HitCount: in.HitCount, CreatedAt: createdAt,
 		QuotedMessageID: quoted,
 		OriginNode:      mustParseNodeID(peer.ID),
@@ -264,11 +326,17 @@ func (app *App) notifyInboundMessage(r *http.Request, in federation.PushMessage,
 	if name == "" {
 		name = "新消息"
 	}
+	// 通知正文：图片消息的正文是空串（原本就没内容），
+	// 直接塞空串进去，锁屏上会出现一条「某某：」后面什么都没有的通知。
+	body := in.Text
+	if in.Kind == "image" && body == "" {
+		body = "[图片]"
+	}
 	app.Push.Enqueue(push.Job{
 		ConversationKey: in.ConversationKey,
 		Conv:            push.ConvRef{Type: "direct", PeerID: in.SenderID, Title: name},
 		Title:           name,
-		Body:            in.Text,
+		Body:            body,
 		Recipients:      []int64{in.PeerID},
 	})
 }

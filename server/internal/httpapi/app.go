@@ -300,6 +300,9 @@ func NewRouter(app *App) http.Handler {
 	mux.HandleFunc("POST /api/v1/admin/federation/sync", app.withAdmin(app.handleAdminForceSync))
 	// v0.26.2：强制同步改异步（202 + 轮询）。这条只读，供前端看进度。
 	mux.HandleFunc("GET /api/v1/admin/federation/sync/status", app.withAdmin(app.handleAdminSyncStatus))
+	// v0.27.0：图片字节回源（S2S，节点级鉴权；用户级鉴权在接收端）。
+	// 返回的是原始字节而不是 JSON —— 多套一层 base64 只是白白多 33% 流量。
+	mux.HandleFunc("GET /api/v1/federation/blobs/{blob_id}", app.handleFederationBlob)
 
 	return mux
 }

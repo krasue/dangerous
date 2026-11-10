@@ -36,6 +36,17 @@ type ImageBlobRow struct {
 	ExpiresAt       time.Time
 	CreatedAt       time.Time
 	PurgedAt        *time.Time
+	// OriginNode 是字节所在节点（v0.27.0 图片跨节点）。
+	// nil 表示字节就在本机；非 nil 表示这是「只同步了元数据」的远端副本，
+	// 第一次有人查看时回源拉取并落盘。**不要用 0 表示本机**：0 是合法节点号。
+	OriginNode *int16
+	// FetchedAt 是回源成功的时刻（nil = 还没拉过）。
+	FetchedAt *time.Time
+}
+
+// Remote 报告这一行是否需要回源。
+func (b ImageBlobRow) Remote(selfNode int16) bool {
+	return b.OriginNode != nil && *b.OriginNode != selfNode
 }
 
 // InsertAvatar 写入头像元数据；同一账号旧头像由 handler 在返回后删除对象。
@@ -165,6 +176,47 @@ func (s *Store) InsertImageBlob(ctx context.Context, b ImageBlobRow) error {
 	return err
 }
 
+// InsertRemoteImageBlob 登记一条「只有元数据、字节在对端」的图片（v0.27.0）。
+//
+// 与 InsertImageBlob 的区别只有两点：storage_path 为空、origin_node 有值。
+// 幂等靠 blob_id 唯一：同一条消息被重复投递时不会产生第二行；
+// 若本地已经存在这一行（先收到图片、后来才收到消息），保留本地那份，
+// 因为本地那份一定带 storage_path —— 有字节的行永远比没字节的行更有价值。
+func (s *Store) InsertRemoteImageBlob(ctx context.Context, b ImageBlobRow) error {
+	if s == nil || s.pool == nil {
+		return ErrNotFound
+	}
+	if b.OriginNode == nil {
+		// 没有源节点的「远端副本」是一个无法满足的承诺：看起来有图，永远拉不到。
+		return fmt.Errorf("store: 远端 blob 必须带 origin_node")
+	}
+	_, err := s.pool.Exec(ctx, `
+		INSERT INTO image_blobs
+			(blob_id, owner_id, conversation_key, storage_path, byte_size,
+			 width, height, mime, sha256, key_version, expires_at, origin_node)
+		VALUES ($1,$2,$3,'',$4,$5,$6,$7,$8,$9,$10,$11)
+		ON CONFLICT (blob_id) DO NOTHING`,
+		b.BlobID, b.OwnerID, b.ConversationKey, b.ByteSize,
+		b.Width, b.Height, b.Mime, b.SHA256, b.KeyVersion, b.ExpiresAt, b.OriginNode)
+	return err
+}
+
+// MarkBlobFetched 记下「回源成功、字节已落盘」。
+//
+// 这里把 origin_node 置回 NULL 而不是留着当出处：`Remote()` 的判据是
+// 「origin_node 非空且不是本机」，留着会让每一次查看都重新回源一次 ——
+// 一个只在跨节点图片上出现的流量放大器。出处改由 fetched_at 记录。
+func (s *Store) MarkBlobFetched(ctx context.Context, blobID, storagePath string, byteSize int) error {
+	if s == nil || s.pool == nil {
+		return ErrNotFound
+	}
+	_, err := s.pool.Exec(ctx, `
+		UPDATE image_blobs
+		   SET storage_path = $2, byte_size = $3, origin_node = NULL, fetched_at = now()
+		 WHERE blob_id = $1`, blobID, storagePath, byteSize)
+	return err
+}
+
 // GetImageBlob 按 blob_id 查元数据（含过期 / 清理标记，由 handler 判定 410）。
 func (s *Store) GetImageBlob(ctx context.Context, blobID string) (ImageBlobRow, error) {
 	var b ImageBlobRow
@@ -173,11 +225,12 @@ func (s *Store) GetImageBlob(ctx context.Context, blobID string) (ImageBlobRow, 
 	}
 	err := s.pool.QueryRow(ctx, `
 		SELECT blob_id, owner_id, conversation_key, storage_path, byte_size,
-		       width, height, mime, sha256, key_version, expires_at, created_at, purged_at
+		       width, height, mime, sha256, key_version, expires_at, created_at, purged_at,
+		       origin_node, fetched_at
 		  FROM image_blobs WHERE blob_id = $1`, blobID,
 	).Scan(&b.BlobID, &b.OwnerID, &b.ConversationKey, &b.StoragePath, &b.ByteSize,
 		&b.Width, &b.Height, &b.Mime, &b.SHA256, &b.KeyVersion,
-		&b.ExpiresAt, &b.CreatedAt, &b.PurgedAt)
+		&b.ExpiresAt, &b.CreatedAt, &b.PurgedAt, &b.OriginNode, &b.FetchedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return b, ErrNotFound
 	}

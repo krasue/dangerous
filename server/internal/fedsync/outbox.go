@@ -17,6 +17,7 @@ package fedsync
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"time"
@@ -185,7 +186,21 @@ func backoffFor(attempts int) time.Duration {
 //
 // 返回 OutboxKindMessage / OutboxKindRecall；空串表示这条不该由派发器动。
 func outboundKindFor(row store.MessageRow) string {
-	if row.ConversationType != "direct" || row.Kind != "text" {
+	// v0.27.0：kind 从「只认 text」放宽到 text + image。
+	// 图片仍然只带元数据过网（见 federation.PushBlob），字节走回源。
+	if row.ConversationType != "direct" {
+		return ""
+	}
+	switch row.Kind {
+	case "text":
+		// ok
+	case "image":
+		// 没有 blob_id 的图片消息是坏数据：对端拿到也只能显示一个空框，
+		// 而且「看起来发出去了」。宁可在本机留痕失败，不要制造对端的幽灵消息。
+		if row.BlobID == nil || *row.BlobID == "" {
+			return ""
+		}
+	default:
 		return ""
 	}
 	if row.SenderID == nil || row.PeerID == nil {
@@ -230,11 +245,29 @@ func (s *Syncer) pushMessage(ctx context.Context, api string, it store.OutboxIte
 		ConversationKey:  row.ConversationKey,
 		SenderID:         *row.SenderID,
 		PeerID:           *row.PeerID,
-		Kind:             "text",
+		Kind:             row.Kind,
 		Text:             string(plain),
 		CreatedAt:        row.CreatedAt,
 		HitCount:         row.HitCount,
 		OriginNode:       federation.NodeIDString(s.cfg.NodeID),
+	}
+	// 图片：只带元数据。元数据读不到（被清理了）就别发 ——
+	// 发一条「有图但拉不到」的消息，比对端根本没收到更糟：
+	// 用户看到的是一个永远转圈的图片框，而两边日志都干净。
+	if row.Kind == "image" {
+		blob, berr := s.store.GetImageBlob(ctx, *row.BlobID)
+		if berr != nil {
+			return &federation.S2SError{Path: "local", Status: 404, Body: "图片元数据已不存在"}
+		}
+		pb := &federation.PushBlob{
+			ID: blob.BlobID, Width: blob.Width, Height: blob.Height,
+			Mime: blob.Mime, ByteSize: blob.ByteSize,
+			SHA256:    hex.EncodeToString(blob.SHA256),
+			ExpiresAt: blob.ExpiresAt,
+		}
+		msg.Blob = pb
+		// 图片消息的正文是空串（上传时 Seal("")），对端拿到也不需要它。
+		msg.Text = ""
 	}
 	if row.ClientMsgID != nil {
 		msg.ClientMsgID = *row.ClientMsgID

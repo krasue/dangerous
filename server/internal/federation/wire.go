@@ -39,6 +39,32 @@ type PushMessage struct {
 	// OriginNode 必须等于签名者的节点号。接收端会逐一比对：
 	// 允许「来源自称是别人」等于允许任何节点伪造他人消息。
 	OriginNode string `json:"origin_node"`
+	// Blob 只在 kind=image 时出现（v0.27.0）。
+	// **只带元数据，不带字节**：字节由接收端在有人真的查看时回源拉取
+	// （见 httpapi/federation_blob.go）。一张 2MB 的图扇给五个节点、
+	// 而四个人根本不点开，是把隧道带宽当免费资源用。
+	Blob *PushBlob `json:"blob,omitempty"`
+}
+
+// PushBlob 是图片消息随消息同步的那一点元数据。
+//
+// 刻意不含 storage_path / key_version / conversation_key：
+//   - storage_path 是**源节点**的磁盘布局，对接收端毫无意义；
+//   - key_version 是源节点 KEK 的版本，接收端用不上（它会用本机 KEK 重新加密）；
+//   - conversation_key 由接收端从本地 messages 行推导，绝不让发送方指定
+//     —— 那等于让对方自己扩权。
+type PushBlob struct {
+	ID       string `json:"id"`
+	Width    int    `json:"width"`
+	Height   int    `json:"height"`
+	Mime     string `json:"mime"`
+	ByteSize int    `json:"byte_size"`
+	// SHA256 是明文摘要（十六进制），接收端回源后可以校验：
+	// 拉回来的东西和当初约定的是不是同一张图。
+	SHA256 string `json:"sha256,omitempty"`
+	// ExpiresAt 是**源节点**的过期时刻。接收端的 TTL 取两者较小值，
+	// 免得源已经删了、这边还挂着一条永远 404 的记录。
+	ExpiresAt time.Time `json:"expires_at"`
 }
 
 // PushRecall 是 POST /api/v1/federation/recall 的请求体。

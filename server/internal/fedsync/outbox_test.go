@@ -48,6 +48,7 @@ func TestOutboundKindFor(t *testing.T) {
 		ConversationType: "direct", Kind: "text",
 		SenderID: &sender, PeerID: &peer,
 	}
+	blobID := "blob_abc"
 
 	cases := []struct {
 		name string
@@ -57,7 +58,16 @@ func TestOutboundKindFor(t *testing.T) {
 		{"正常文字私聊", func(m *store.MessageRow) {}, store.OutboxKindMessage},
 		{"已撤回", func(m *store.MessageRow) { m.RecalledAt = &recalled }, store.OutboxKindRecall},
 		{"群消息", func(m *store.MessageRow) { m.ConversationType = "room" }, ""},
-		{"图片", func(m *store.MessageRow) { m.Kind = "image" }, ""},
+		// v0.27.0：图片可以跨节点了，但必须带 blob_id —— 没有 blob 的图片
+		// 到了对端只能显示一个空框，而发送方看起来「已发出」。
+		{"图片（有 blob）", func(m *store.MessageRow) { m.Kind = "image"; m.BlobID = &blobID }, store.OutboxKindMessage},
+		{"图片（缺 blob）", func(m *store.MessageRow) { m.Kind = "image" }, ""},
+		{"图片（空 blob）", func(m *store.MessageRow) {
+			empty := ""
+			m.Kind = "image"
+			m.BlobID = &empty
+		}, ""},
+		{"未知 kind", func(m *store.MessageRow) { m.Kind = "voice" }, ""},
 		{"没有发送者", func(m *store.MessageRow) { m.SenderID = nil }, ""},
 		{"没有接收者", func(m *store.MessageRow) { m.PeerID = nil }, ""},
 		{"群消息且已撤回", func(m *store.MessageRow) {

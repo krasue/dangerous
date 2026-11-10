@@ -172,14 +172,9 @@ func (app *App) handleSendMessage(w http.ResponseWriter, r *http.Request, a stor
 				remotePeerNode, remotePeer = n, true
 			}
 		}
-		if remotePeer && req.Kind == "image" {
-			// 图片的 blob 在源节点、用它自己的 KEK 加密。本节点既没有密文也解不开，
-			// 只能等 blob 回源（v0.24.1）。**在落库前就拒绝**，而不是让它入库后
-			// 显示成一张坏图 —— 后者会让用户以为图片丢了，还查不出原因。
-			writeError(w, http.StatusBadRequest, "cross_node_image_unsupported",
-				"图片暂不支持跨服务器发送，可以先发文字")
-			return
-		}
+		// v0.27.0：这里原来有一条 `if remotePeer && req.Kind == "image"` 的硬拒，
+		// 理由是「图片的 blob 在源节点、本节点解不开」。现在 blob 走懒回源
+		// （httpapi/federation_blob.go），所以放行 —— 但仍然只带元数据过网。
 	} else {
 		if req.RoomID <= 0 {
 			writeError(w, http.StatusBadRequest, "invalid_message", "缺少 room_id")

@@ -13,6 +13,12 @@ import (
 // 时间比较一律用参数化的 now()，不依赖数据库时钟，便于测试与多时区部署。
 
 // ExpiredBlobs 返回 expires_at < now 且 purged_at IS NULL 的图片 blob，最多 limit 条。
+//
+// v0.27.0：多了一条「storage_path 非空」的条件。跨节点图片在**没被查看过之前**
+// 只有元数据、没有本地文件（见 0029_blob_origin.sql），此时 storage_path 是空串。
+// 把它们放进删除队列的后果是拿空路径去删文件 —— 轻则报错刷日志，
+// 重则删到对象根目录。这些行过期后没有东西可清理（本来就没下过），
+// 由后续的批量 GC 直接标 purged 即可。
 func (s *Store) ExpiredBlobs(ctx context.Context, now time.Time, limit int) ([]media.ExpiredBlob, error) {
 	if s == nil || s.pool == nil {
 		return nil, nil
@@ -24,6 +30,7 @@ func (s *Store) ExpiredBlobs(ctx context.Context, now time.Time, limit int) ([]m
 		SELECT blob_id, storage_path
 		  FROM image_blobs
 		 WHERE purged_at IS NULL AND expires_at < $1
+		   AND storage_path <> ''
 		 ORDER BY expires_at ASC
 		 LIMIT $2`, now, limit)
 	if err != nil {

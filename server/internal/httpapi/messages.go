@@ -131,11 +131,6 @@ func (app *App) handleSendMessage(w http.ResponseWriter, r *http.Request, a stor
 	var conversationKey string
 	var recipients []int64
 	var peerID, roomID *int64
-	// v0.24.0：对端在别的节点上时要入出站队列。
-	var remotePeerNode int16
-	var remotePeer bool
-	// v0.29.0：群消息的扇出目标（成员归属节点，去重、不含本节点）。
-	var roomTargets []int16
 	// v0.14.0 推送用的上下文：通知标题（群名 / 对方昵称）、点击落点、收件人（不含自己）。
 	var pushTitle string
 	var pushConv push.ConvRef
@@ -166,17 +161,9 @@ func (app *App) handleSendMessage(w http.ResponseWriter, r *http.Request, a stor
 		pushConv = push.ConvRef{Type: "direct", PeerID: pid, Title: pushTitle}
 		pushRecipients = []int64{pid}
 
-		// ── v0.24.0：这条路要不要跨节点 ──
-		// 归属节点查不到（账号还没同步过来）时按本地处理：宁可在本机失败，
-		// 也不能猜一个节点号把消息塞过去。
-		if homes, herr := app.Store.AccountsHomeNodes(r.Context(), []int64{pid}); herr == nil {
-			if n, ok := homes[pid]; ok && n != app.Config.NodeID {
-				remotePeerNode, remotePeer = n, true
-			}
-		}
-		// v0.27.0：这里原来有一条 `if remotePeer && req.Kind == "image"` 的硬拒，
-		// 理由是「图片的 blob 在源节点、本节点解不开」。现在 blob 走懒回源
-		// （httpapi/federation_blob.go），所以放行 —— 但仍然只带元数据过网。
+		// v0.32.0：不再在这里判断「对端在哪台机器」——消息广播给所有邻居。
+		// 这里曾经有一条 `remotePeer && kind=='image'` 的硬拒（v0.27.0 拆掉），
+		// 理由都是「按节点定向投递」这个前提；前提变了，判断也就不需要了。
 	} else {
 		if req.RoomID <= 0 {
 			writeError(w, http.StatusBadRequest, "invalid_message", "缺少 room_id")
@@ -213,13 +200,9 @@ func (app *App) handleSendMessage(w http.ResponseWriter, r *http.Request, a stor
 				pushRecipients = append(pushRecipients, id)
 			}
 		}
-		// ── v0.29.0：群消息跨节点扇出 ──
-		// 目标 = 群成员归属的、非本节点的那些节点（去重）。
-		// 房间与成员表自 v0.28.0 起会整份复制到同域节点，所以对端有能力
-		// 自己判断「谁是本群成员」，这里只负责「这条消息该送到哪几台机器」。
-		// 成员归属节点查不到（账号还没同步过来）时不发 —— 猜一个节点号
-		// 只会把消息塞给不该收的人。
-		roomTargets = app.remoteNodesOf(r.Context(), recipients)
+		// v0.32.0：群消息同样广播给所有邻居，不再按「成员住在哪台」定向扇出。
+		// 定向投递的后果是「换台机器登录，这个群的历史是空的」，而用户要的是
+		// 任何一台都像同一台机器。
 	}
 
 	// 禁言判定式：全局禁言禁任何私聊 + 任何房间；房间禁言只作用该房间。
@@ -351,17 +334,21 @@ func (app *App) handleSendMessage(w http.ResponseWriter, r *http.Request, a stor
 		return
 	}
 
-	// ── v0.24.0：把这条消息排进跨节点出站队列 ──
-	// 放在落库成功之后、返回之前：本地已经成功（用户看到「已发送」），
-	// 对端送达交给后台派发器。入队失败不回滚消息 —— 消息在本机是真实存在的，
-	// 为了一次投递失败把它删掉，代价比晚一点送达大得多。
+	// ── v0.32.0：把这条消息排进**所有**邻居的出站队列 ──
 	//
-	// v0.29.0：群消息同样走这条路，只是目标是一组节点（成员归属去重后）。
-	if remotePeer {
-		app.enqueueFederationMessage(r.Context(), conversationKey, messageID, []int16{remotePeerNode})
-	}
-	if len(roomTargets) > 0 {
-		app.enqueueFederationMessage(r.Context(), conversationKey, messageID, roomTargets)
+	// 不再只发给「参与者所在节点」。用户的原话是「加入联邦的服务器对外看起来
+	// 如同一台机器……现在我登录阿里云发现聊天记录啥的都没有」。只要目标仍是
+	// 「谁的节点」，就必然出现「换个域名登录，历史空了」——因为那台机器上
+	// 根本没有这条消息。
+	//
+	// 代价是每条消息多一次落库（N 个节点就多 N-1 份密文），换来的是
+	// **任何一台机器都能回答任何一次登录**。这是一个明确的产品选择（D-P5-2），
+	// 不是性能上的疏忽。
+	//
+	// 放在落库成功之后、返回之前：本地已经成功（用户看到「已发送」），
+	// 对端送达交给后台派发器。入队失败不回滚消息。
+	if targets := app.allPeerNodes(r.Context()); len(targets) > 0 {
+		app.enqueueFederationMessage(r.Context(), conversationKey, messageID, targets)
 	}
 
 	// 下发视图：sender 是当前账号，text 是内存中的替换后文本（不重新解密）。
@@ -539,16 +526,11 @@ func (app *App) handleRecallMessage(w http.ResponseWriter, r *http.Request, a st
 	// 用的是**此刻**的成员表而不是发送那一刻的 —— 撤回的语义是「让看到过的人
 	// 都看不到」，用旧名单会漏掉中途入群的人（他们那条消息也会收到，因为
 	// 那条消息的扇出发生在他们入群之后）。
-	var recallTargets []int16
-	if row.PeerID != nil {
-		recallTargets = app.remoteNodesOf(r.Context(), []int64{*row.PeerID})
-	} else if row.RoomID != nil {
-		if members, merr := app.Store.ListRoomMemberIDs(r.Context(), *row.RoomID); merr == nil {
-			recallTargets = app.remoteNodesOf(r.Context(), members)
-		}
-	}
-	if len(recallTargets) > 0 {
-		app.enqueueFederationRecall(r.Context(), row.ConversationKey, row.MessageID, recallTargets)
+	// v0.32.0：撤回也广播给所有邻居。理由与发送相同 —— 副本现在存在于每一台
+	// 机器上，只通知「参与者所在的节点」会留下若干台仍然显示原文的机器，
+	// 而用户以为撤回是全网生效的。
+	if targets := app.allPeerNodes(r.Context()); len(targets) > 0 {
+		app.enqueueFederationRecall(r.Context(), row.ConversationKey, row.MessageID, targets)
 	}
 	writeJSON(w, http.StatusOK, views[0])
 }

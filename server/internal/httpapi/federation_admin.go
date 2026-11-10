@@ -603,11 +603,41 @@ func (app *App) handleAdminAddNode(w http.ResponseWriter, r *http.Request, admin
 		fmt.Sprintf("api=%s realm=%s fingerprint=%s rev=%d", entry.API, entry.Realm,
 			federation.Fingerprint(entry.PubKey), m.Rev))
 
+	// ── 加入即降级（v0.32.0）──
+	//
+	// 产品规则：一台机器加入联邦后，它上面的管理员全部降级成普通成员。
+	// 否则「统一治理」立刻退化成「三台机器各管一摊」，用户看到的是
+	// 「我在这台批了人，那台还显示待审」。
+	//
+	// 失败不阻断加入：对端可能还没收敛到含本节点的新清单（S2S 鉴权会拒），
+	// 这时降级会 403。如实把这个结果带回去，管理界面显示「需重试」，
+	// 由 handleAdminDemoteNodeAdmins 补做 —— 把「降级失败」升级成「加入失败」
+	// 会让一次时序问题变成一次功能不可用。
+	demoted := int64(0)
+	demoteErr := ""
+	if !replaced {
+		dctx, dcancel := context.WithTimeout(ctx, 20*time.Second)
+		ack, derr := client.DemoteAdmins(dctx, entry.API, federation.DemoteAdminsRequest{
+			Node: entry.ID, Reason: "加入联邦：管理权统一到 " + federation.NodeIDString(app.Config.NodeID),
+		})
+		dcancel()
+		if derr != nil {
+			demoteErr = derr.Error()
+			slog.Warn("联邦：加入后降级对端管理员失败，需重试", "node", entry.ID, "err", derr)
+		} else {
+			demoted = ack.Demoted
+			_ = app.Store.InsertAudit(ctx, admin.ID, nil, "node_demote_admins",
+				"降级 "+entry.ID+" 的管理员", fmt.Sprintf("demoted=%d (加入时自动)", ack.Demoted))
+		}
+	}
+
 	writeJSON(w, http.StatusOK, map[string]any{
-		"node_id": entry.ID,
-		"rev":     m.Rev,
-		"updated": replaced,
-		"pushed":  pushes,
+		"node_id":       entry.ID,
+		"rev":           m.Rev,
+		"updated":       replaced,
+		"pushed":        pushes,
+		"demoted":       demoted,
+		"demote_error":  demoteErr,
 	})
 }
 
@@ -770,4 +800,76 @@ func (app *App) handleAdminSyncStatus(w http.ResponseWriter, r *http.Request, ad
 		"current": cur,
 		"last":    last,
 	})
+}
+
+// handleAdminDemoteNodeAdmins 让某台邻居把自己的管理员降级成普通成员。
+//
+// 为什么是「让它自己做」而不是「我直接改它的行」：账号的归属节点是它的家，
+// 在别人机器上改 replica，下一轮目录同步就被真实值盖回去 —— 现象是
+// 「降级成功了两分钟又变回管理员」，两边日志都干净。
+//
+// 加入节点时会自动调一次（见 handleAdminAddNode 末尾）；这个入口是给
+// 「当时对端还没上线 / 请求丢了」准备的补做按钮，也是它唯一的用途。
+func (app *App) handleAdminDemoteNodeAdmins(w http.ResponseWriter, r *http.Request, admin store.Account) {
+	raw := r.PathValue("node")
+	nodeID, err := federation.ParseNodeID(raw)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	if nodeID == app.Config.NodeID {
+		writeError(w, http.StatusConflict, "self_node", "降级本节点请直接改账号角色")
+		return
+	}
+	ctx := r.Context()
+	if err := app.requireAuthority(ctx); err != nil {
+		app.writeAuthorityErr(w, r, admin, err)
+		return
+	}
+	api, err := app.fedAPIToNode(ctx, nodeID)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, "node_unreachable", "拿不到该节点的地址："+err.Error())
+		return
+	}
+	client := federation.NewClient(app.Config.NodeID, app.NodePriv)
+	cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	ack, err := client.DemoteAdmins(cctx, api, federation.DemoteAdminsRequest{
+		Node: raw, Reason: "加入联邦：管理权统一到 " + federation.NodeIDString(app.Config.NodeID),
+	})
+	if err != nil {
+		writeError(w, http.StatusBadGateway, "demote_failed",
+			"没能让 "+raw+" 降级（对端可能还没收敛到新清单）："+err.Error())
+		return
+	}
+	_ = app.Store.InsertAudit(ctx, admin.ID, nil, "node_demote_admins",
+		"降级 "+raw+" 的管理员", fmt.Sprintf("demoted=%d", ack.Demoted))
+	writeJSON(w, http.StatusOK, map[string]any{"node": raw, "demoted": ack.Demoted})
+}
+
+// handleAdminBackfillMessages 把本节点原创的历史消息补排进所有邻居的队列。
+//
+// 存在理由：v0.32.0 起新消息会广播给所有邻居，但**在此之前**产生的消息只存在于
+// 「参与者所在节点」。用户登录另一台机器，历史是空的 —— 这正是他报的那个问题。
+// 补推走的是已有的出站队列（重试、退避、幂等都在里面），不新开一条分发链路。
+func (app *App) handleAdminBackfillMessages(w http.ResponseWriter, r *http.Request, admin store.Account) {
+	if app.Store == nil {
+		writeError(w, http.StatusServiceUnavailable, "federation_unavailable", "本节点未就绪")
+		return
+	}
+	ctx := r.Context()
+	targets := app.allPeerNodes(ctx)
+	if len(targets) == 0 {
+		writeError(w, http.StatusConflict, "no_peers", "清单里没有可推送的邻居")
+		return
+	}
+	n, err := app.Store.BackfillMessageOutbox(ctx, targets, app.Config.NodeID)
+	if err != nil {
+		slog.Error("联邦：补推历史消息失败", "err", err)
+		writeError(w, http.StatusInternalServerError, "backfill_failed", "补推失败："+err.Error())
+		return
+	}
+	_ = app.Store.InsertAudit(ctx, admin.ID, nil, "message_backfill",
+		"补推历史消息到所有邻居", fmt.Sprintf("queued=%d nodes=%v", n, targets))
+	writeJSON(w, http.StatusOK, map[string]any{"queued": n, "nodes": targets})
 }

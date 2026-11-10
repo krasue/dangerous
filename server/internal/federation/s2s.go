@@ -600,6 +600,38 @@ func (c *Client) NotifyRoomInvite(ctx context.Context, apiBase string, n RoomInv
 		nil, body, &ack)
 }
 
+// DemoteAdminsRequest 是「请把你自己的管理员降级」的请求（v0.32.0 / P5）。
+//
+// 为什么不是「把 list 里的这些人降级」：账号的归属节点才知道谁是谁。
+// 请求方只说「这个节点加入联邦了」，具体降级哪些行由**接收方**自己算 ——
+// 让请求方指定账号 id 等于把「改谁的权限」这个能力交给了对端。
+type DemoteAdminsRequest struct {
+	// Node 是发起方认为正在加入的节点号。接收方必须校验它等于自己
+	// （否则一个节点可以要求另一台机器降级别人）。
+	Node string `json:"node"`
+	// Reason 只用于审计，不参与判定。
+	Reason string `json:"reason,omitempty"`
+}
+
+// DemoteAdminsAck 返回被降级的行数，用来在管理界面如实显示「降了 0 个」。
+type DemoteAdminsAck struct {
+	Demoted int64 `json:"demoted"`
+}
+
+// DemoteAdmins 请对端把它自己的管理类账号降级成普通成员。
+func (c *Client) DemoteAdmins(ctx context.Context, apiBase string, req DemoteAdminsRequest) (DemoteAdminsAck, error) {
+	body, err := json.Marshal(req)
+	if err != nil {
+		return DemoteAdminsAck{}, fmt.Errorf("s2s: 序列化降级请求: %w", err)
+	}
+	var ack DemoteAdminsAck
+	if err := c.doWith(ctx, http.MethodPost, apiBase, "/api/v1/federation/demote-admins",
+		nil, body, &ack); err != nil {
+		return DemoteAdminsAck{}, err
+	}
+	return ack, nil
+}
+
 // BlobPayload 是回源拿到的图片字节及其元数据。
 type BlobPayload struct {
 	// Bytes 是**明文**（源节点已解密）。见 httpapi/federation_blob.go 顶部：

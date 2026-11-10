@@ -535,6 +535,38 @@ func (app *App) enqueueFederationRecall(ctx context.Context, convKey, messageID 
 	}
 }
 
+// allPeerNodes 返回清单里所有**邻居**的节点号（排除自己、已吊销、没有对外地址的）。
+//
+// v0.32.0 起消息不再按「参与者住在哪台」定向投递，而是广播给所有邻居：
+// 用户要的是「加入联邦的服务器对外看起来如同一台机器」，而只要投递目标是
+// 参与者的节点，就必然出现「换一个域名登录，历史空了」。代价是每条消息
+// 多存 N-1 份密文，这是一个明确的产品选择，不是漏优化。
+//
+// 排除 Unreachable 的节点：它们的 API 是空串，排进队列只会让派发器每次都
+// 撞一次「地址为空」的错，把真正的失败埋在噪声里。
+func (app *App) allPeerNodes(ctx context.Context) []int16 {
+	if app.Store == nil {
+		return nil
+	}
+	m, err := app.currentManifest(ctx)
+	if err != nil {
+		return nil
+	}
+	self := federation.NodeIDString(app.Config.NodeID)
+	out := make([]int16, 0, len(m.Nodes))
+	for _, n := range m.Nodes {
+		if n.ID == self || n.Unreachable() || containsString(m.Revoked, n.ID) {
+			continue
+		}
+		id, perr := federation.ParseNodeID(n.ID)
+		if perr != nil {
+			continue
+		}
+		out = append(out, id)
+	}
+	return out
+}
+
 // remoteNodesOf 把一组账号归约成「它们所属的、且不是本节点的那些节点」。
 //
 // 群消息扇出就靠这一个函数：群里的人分布在哪些节点上，消息就发给哪几台。

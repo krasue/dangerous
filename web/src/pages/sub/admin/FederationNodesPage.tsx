@@ -21,6 +21,8 @@ import { ConfirmDialog } from '../../../components/ConfirmDialog';
 import { IconNodes } from '../../../components/UiIcons';
 import {
   addFedNode,
+  backfillFedMessages,
+  demoteFedNodeAdmins,
   forceFedSync,
   getFedSyncStatus,
   listFedNodes,
@@ -130,6 +132,45 @@ export default function FederationNodesPage() {
       const r = await publishFedManifest();
       setMsg(`已发布清单 rev=${r.rev}，共 ${r.nodes} 个节点，签发节点 ${r.authority}。${pushSummary(r.pushed)}`);
       await load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy('');
+    }
+  }
+
+  /** 把本节点原创的历史消息补推给所有邻居（v0.32.0）。 */
+  async function doBackfill() {
+    if (busy) return;
+    setBusy('backfill');
+    setMsg('');
+    setError('');
+    try {
+      const r = await backfillFedMessages();
+      setMsg(
+        `已把 ${r.queued} 条历史消息排进队列，将陆续推送到 ${r.nodes.length} 台邻居。` +
+          `队列是后台派发的，进度可以看下面的同步结果；消息按原始时间排序，不会乱。`,
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy('');
+    }
+  }
+
+  /** 让某台邻居降级它的管理员（v0.32.0，加入时已自动做过一次）。 */
+  async function doDemote(node: FedAdminNode) {
+    if (busy) return;
+    setBusy('demote');
+    setMsg('');
+    setError('');
+    try {
+      const r = await demoteFedNodeAdmins(node.id);
+      setMsg(
+        r.demoted > 0
+          ? `${node.id} 上 ${r.demoted} 个管理类账号已降级为普通成员。`
+          : `${node.id} 上没有需要降级的账号（已经都是普通成员）。`,
+      );
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -267,9 +308,19 @@ export default function FederationNodesPage() {
             >
               {busy === 'sync' ? syncNote || '同步中…' : '立即同步一次'}
             </button>
+            <button
+              type="button"
+              className="ui-btn ui-btn--ghost ui-btn--block"
+              disabled={!!busy}
+              onClick={() => void doBackfill()}
+            >
+              {busy === 'backfill' ? '补推中…' : '把历史消息补推给所有服务器'}
+            </button>
             <div className="ui-hint">
               同步在服务端后台跑，这里只显示进度；节点多、账号多也不会中途断掉。
               改了对外地址或权重后才需要重新发布；加入/移除节点会自动发布，不用再点一次。
+              历史补推只在从旧版本升级、或某台机器长期离线后需要点一次 —— 之后的新消息
+              会自动广播到每一台，换任何域名登录都看到同一份聊天记录。
             </div>
           </div>
 
@@ -330,6 +381,8 @@ export default function FederationNodesPage() {
                   open={expanded === n.id}
                   onToggle={() => setExpanded(expanded === n.id ? '' : n.id)}
                   onRemove={() => setRemoving(n)}
+                  onDemote={() => void doDemote(n)}
+                  demoting={busy === 'demote'}
                   readOnly={!view.can_edit}
                 />
               ))
@@ -396,12 +449,16 @@ function NodeRow({
   open,
   onToggle,
   onRemove,
+  onDemote,
+  demoting,
   readOnly,
 }: {
   node: FedAdminNode;
   open: boolean;
   onToggle: () => void;
   onRemove: () => void;
+  onDemote: () => void;
+  demoting: boolean;
   readOnly: boolean;
 }) {
   const tone = node.revoked ? 'red' : node.self ? 'gray' : node.never_synced ? 'amber' : node.fail_count > 0 ? 'red' : 'green';
@@ -466,6 +523,14 @@ function NodeRow({
           )}
           {!node.self && (
             <div className="ui-actions">
+              <button
+                type="button"
+                className="ui-btn ui-btn--ghost"
+                onClick={onDemote}
+                disabled={readOnly || demoting}
+              >
+                {demoting ? '降级中…' : '降级该节点的管理员'}
+              </button>
               <button
                 type="button"
                 className="ui-btn ui-btn--ghost"

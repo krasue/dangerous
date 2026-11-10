@@ -107,6 +107,9 @@ func NewRouter(app *App) http.Handler {
 	// v0.31.0：签发节点把新清单**推**过来，秒级生效（拉取仍是 60s 兜底）。
 	// 🔴 必须签名：清单就是全网的信任根，谁能写它等于谁能接管网络。
 	mux.HandleFunc("POST /api/v1/federation/manifest/apply", app.handleFederationManifestApply)
+	// v0.32.0：加入联邦即降级 —— 请求方说「这个节点加入了」，降谁由接收方自己算
+	// （账号的归属节点才知道谁是谁；在别人机器上改 replica 会被下一轮同步盖回去）。
+	mux.HandleFunc("POST /api/v1/federation/demote-admins", app.handleFederationDemoteAdmins)
 	// 选点探测的预检（跨源 GET 本不该预检，但自定义头一出现就会，见 handler 注释）。
 	mux.HandleFunc("OPTIONS /api/v1/federation/manifest", app.handleFederationPreflight)
 	mux.HandleFunc("OPTIONS /api/v1/federation/status", app.handleFederationPreflight)
@@ -305,6 +308,12 @@ func NewRouter(app *App) http.Handler {
 	mux.HandleFunc("POST /api/v1/admin/federation/nodes", app.withAdmin(app.handleAdminAddNode))
 	mux.HandleFunc("DELETE /api/v1/admin/federation/nodes/{node}", app.withAdmin(app.handleAdminRemoveNode))
 	mux.HandleFunc("POST /api/v1/admin/federation/publish", app.withAdmin(app.handleAdminPublishManifest))
+	// v0.32.0：把某台邻居的管理员降级（加入时自动调一次，这里是补做入口）；
+	// 以及把本节点原创的历史消息补推给所有邻居（换台机器登录不能是空的）。
+	mux.HandleFunc("POST /api/v1/admin/federation/nodes/{node}/demote-admins",
+		app.withAdmin(app.handleAdminDemoteNodeAdmins))
+	mux.HandleFunc("POST /api/v1/admin/federation/backfill",
+		app.withAdmin(app.handleAdminBackfillMessages))
 	mux.HandleFunc("POST /api/v1/admin/federation/sync", app.withAdmin(app.handleAdminForceSync))
 	// v0.26.2：强制同步改异步（202 + 轮询）。这条只读，供前端看进度。
 	mux.HandleFunc("GET /api/v1/admin/federation/sync/status", app.withAdmin(app.handleAdminSyncStatus))

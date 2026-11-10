@@ -219,3 +219,30 @@ export function forceFedSync(): Promise<FedSyncAccepted> {
 export function getFedSyncStatus(): Promise<FedSyncStatusView> {
   return api<FedSyncStatusView>('/admin/federation/sync/status');
 }
+
+/**
+ * 让某台邻居把它的管理员降级成普通成员（v0.32.0）。
+ *
+ * 加入节点时会自动调一次；这个函数是「当时对端还没收敛到新清单、请求被 403」
+ * 时的补做入口。失败会抛异常 —— 调用方需要把原因显示出来，
+ * 因为最常见的失败原因是时序，而不是权限。
+ */
+export function demoteFedNodeAdmins(nodeID: string): Promise<{ node: string; demoted: number }> {
+  return api<{ node: string; demoted: number }>(
+    '/admin/federation/nodes/' + encodeURIComponent(nodeID) + '/demote-admins',
+    { method: 'POST', body: '{}' },
+  );
+}
+
+/**
+ * 把本节点原创的历史消息补推给所有邻居（v0.32.0）。
+ *
+ * 用户报的问题是「登录阿里云发现聊天记录啥的都没有」：v0.32.0 之前消息只发给
+ * 参与者所在的节点。这个动作把历史排进已有的出站队列，由后台派发器慢慢送。
+ */
+export function backfillFedMessages(): Promise<{ queued: number; nodes: number[] }> {
+  return api<{ queued: number; nodes: number[] }>('/admin/federation/backfill', {
+    method: 'POST',
+    body: '{}',
+  });
+}

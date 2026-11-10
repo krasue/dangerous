@@ -46,7 +46,14 @@ func (s *Store) DemoteNodeAdmins(ctx context.Context, nodeID int16) (int64, erro
 //     消息由它自己的归属节点推，否则 N 台机器会把同一条消息各推 N-1 遍。
 //   - `recalled_at IS NULL`：已撤回的不补。对端若从未收到过这条，它本就不该看到；
 //     若收到过，撤回事件会单独走 recall 队列。
-//   - ON CONFLICT DO NOTHING：正在正常投递的消息不重复排队。
+//
+// 🔴 补推必须能**重发已完成的队列行**（DO UPDATE ... done_at=NULL），
+// 不能只是 DO NOTHING。v0.32.0 第一版写的就是 DO NOTHING，真跑才发现：
+// 历史清空的那台机器，它对应的 outbox 行早就 done_at 非空了，于是补推
+// 报告「排入 0 条」、界面显示成功、对端依旧空白 —— 一个纯粹由
+// 「成功的空操作」构成的假修复。接收端是 `ON CONFLICT (message_id) DO NOTHING`，
+// 重发一万次也只落一行，所以重发是安全的；漏发没有兜底，重发有。
+// 未完成的行（done_at IS NULL）仍 DO NOTHING：它们本来就在队列里等重试。
 func (s *Store) BackfillMessageOutbox(ctx context.Context, targets []int16, self int16) (int64, error) {
 	if s == nil || s.pool == nil {
 		return 0, ErrDisabled
@@ -61,7 +68,13 @@ func (s *Store) BackfillMessageOutbox(ctx context.Context, targets []int16, self
 		 CROSS JOIN unnest($1::smallint[]) AS t(n)
 		 WHERE (m.origin_node IS NULL OR m.origin_node = $2)
 		   AND m.recalled_at IS NULL
-		ON CONFLICT (target_node, kind, message_id) DO NOTHING`,
+		ON CONFLICT (target_node, kind, message_id) DO UPDATE
+		   SET done_at = NULL,
+		       attempts = 0,
+		       next_attempt_at = now(),
+		       last_error = '',
+		       updated_at = now()
+		 WHERE federation_outbox.done_at IS NOT NULL`,
 		targets, self)
 	if err != nil {
 		return 0, fmt.Errorf("补推历史消息: %w", err)

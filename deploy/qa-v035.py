@@ -458,6 +458,16 @@ def main():
     stuck = sql(SSH1, "SELECT count(*) FROM federation_outbox WHERE done_at IS NULL;")
     check("20. n1 的出站队列干净（副本不会反向制造投递任务）", stuck == "0", stuck)
 
+    # v0.35.1 的坑：游标在打转时「数据其实都同步过去了」，只是每轮从 0 重来一遍
+    # （日志里 pulled=1991，库里一条没多）。只看「副本在不在」发现不了，
+    # 必须看游标有没有真的推进。
+    cur = sql(SSH1, "SELECT moment_cursor FROM federation_peers WHERE node_id=0;")
+    try:
+        cur_ok = int(cur or 0) > 0
+    except Exception:
+        cur_ok = False
+    check("21. 🔴 n1 的朋友圈游标真的推进了（不是每轮从 0 重拉）", cur_ok, cur)
+
     print("\n-- 清理 --")
     purge()
     print("  已清空")

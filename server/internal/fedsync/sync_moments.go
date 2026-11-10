@@ -60,8 +60,28 @@ func (s *Syncer) syncMoments(ctx context.Context, nodeID int16, n federation.Nod
 	pulled := 0
 	var lastDigest string
 	restarted := false
+	// restartPage 表示「这一页因为写入失败要作废，从 0 重来」。
+	//
+	// 🔴 不能用 `restarted && cursor == 0` 当判据（v0.35.1 犯过）：
+	// cursor 要到本页末尾才更新，摘要漂移分支把 cursor 置 0 并 continue 之后，
+	// 下一页走到这里 cursor 仍是 0，于是一次又一次地 "继续"，
+	// 每页重放同样的 9 条事件直到 200 页上限 —— 真实现象是
+	// `pulled=1991 cursor=0`：看起来很忙，其实一直在原地打转。
+	restartPage := false
+
+	// 同一个 since 被请求超过两次 = 游标在打转。
+	//
+	// 允许两次是因为「全量重拉」这个动作本身会把 since 重新走一遍 0；
+	// 第三次出现就是 bug（对端分页不推进、或本地游标被谁改回去了）。
+	// 没有这道闸，症状是「日志里 pulled 上千、库里的行数没变」——
+	// 从外面完全看不出它在空转，只看得出"同步很忙"。
+	seen := map[int64]int{}
 
 	for page := 0; page < maxMomentPagesPerPeer; page++ {
+		seen[cursor]++
+		if seen[cursor] > 2 {
+			return pulled, fmt.Errorf("朋友圈同步游标 %d 重复请求，已中止本轮（分页未推进）", cursor)
+		}
 		p, ferr := s.client.FetchMoments(ctx, n.API, cursor, momentPageLimit)
 		if ferr != nil {
 			return pulled, ferr
@@ -88,12 +108,13 @@ func (s *Syncer) syncMoments(ctx context.Context, nodeID int16, n federation.Nod
 				}
 				// 可能是父行顺序问题：退回全量重拉一次。
 				s.log.Warn("联邦：朋友圈写入失败，转为全量重拉", "node", n.ID, "moment", w.ID, "err", aerr)
-				full, restarted, cursor = true, true, 0
+				full, restarted, cursor, restartPage = true, true, 0, true
 				break
 			}
 			pulled++
 		}
-		if restarted && cursor == 0 {
+		if restartPage {
+			restartPage = false
 			continue
 		}
 		for i := range p.Comments {

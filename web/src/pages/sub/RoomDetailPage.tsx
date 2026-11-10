@@ -199,6 +199,10 @@ export default function RoomDetailPage() {
   // v0.29.0：再与「本节点是不是这个群的归属节点」相与。群资料与成员表由归属节点
   // 整份复制过来，本地那份是只读镜像 —— 在这儿改，下一轮同步就把它盖回去了。
   // 只置灰不够，服务端也拒（requireRoomHome）；这里的置灰只是别让人白点一次。
+  //
+  // v0.30.0：**邀请不再受这条限制**。邀请/接受/拒绝会被服务端转发给归属节点执行
+  // （成员权威在那里），所以镜像节点上也能拉人 —— 之前挡掉它，等于让在阿里云
+  // 登录的群管理员只能跑到树莓派的域名下重登一次才能做这件事。
   const isHomeRoom = room.is_home !== false;
   const hasEditRight = isOwner || myRole === 'admin' || !!account?.is_admin;
   const canEditProfile = hasEditRight && isHomeRoom;
@@ -436,11 +440,13 @@ export default function RoomDetailPage() {
 
       {/* 只读副本提示（v0.29.0）。没有这一条，界面表现是「编辑按钮忽然没了」，
           用户会当成 bug 报过来，而真正的原因是「这个群不归这台服务器管」。
-          说清楚归属，比让人猜要省一个来回。 */}
+          说清楚归属，比让人猜要省一个来回。
+          v0.30.0：措辞收窄 —— 邀请已经能跨节点做了（服务端转发给归属节点），
+          还把它列在「不能改」里会让人以为加不了人。 */}
       {!isHomeRoom && (
         <div className="banner sub-banner" data-kind="info">
-          这个群归属 {room.home_node || '其他'} 服务器，群资料与成员只能在归属服务器上修改。
-          聊天、发图、撤回不受影响。
+          这个群归属 {room.home_node || '其他'} 服务器，群名 / 群说明 / 群公告 / 成员管理要在归属服务器上改。
+          聊天、发图、撤回、邀请好友进群都不受影响。
         </div>
       )}
 
@@ -607,10 +613,10 @@ export default function RoomDetailPage() {
 
       <div className="ui-sec"><span className="ui-sec-title">管理</span></div>
       <div className="ui-card">
-        {/* 邀请成员只在归属节点上做（v0.29.0）：room_invitations 是本节点私有的，
-            在镜像节点发出的邀请被接受时会往 room_members 写一行，而那张表
-            由归属节点整份覆盖 —— 人会「加进去又消失」。 */}
-        {isMember && isHomeRoom && (
+        {/* 邀请成员（v0.30.0 起镜像节点也能做）：服务端会把请求转发给归属节点执行，
+            因为成员的权威只在那里。之前这条被 isHomeRoom 挡住，等于让在阿里云登录的
+            群管理员只能跑到树莓派的域名下重登一次才能拉人。 */}
+        {isMember && (
           <button
             type="button"
             className="ui-row ui-row--tap"

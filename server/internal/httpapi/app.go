@@ -116,6 +116,14 @@ func NewRouter(app *App) http.Handler {
 	// 关系图加上完整成员名单，比消息内容更敏感（内容是密文，图谱不是）。
 	mux.HandleFunc("GET /api/v1/federation/rooms", app.handleFederationRooms)
 
+	// v0.30.0：群邀请的三个跨节点动作。三条都必须签名。
+	//   room-invite        镜像节点把「邀请」转给归属节点执行（成员权威在那里）
+	//   room-invite-handle 镜像节点把「接受/拒绝」转给归属节点执行
+	//   room-invite-notify 归属节点请被邀请人所在节点点亮界面（只提示，不写库）
+	mux.HandleFunc("POST /api/v1/federation/room-invite", app.handleFederationRoomInvite)
+	mux.HandleFunc("POST /api/v1/federation/room-invite-handle", app.handleFederationRoomInviteHandle)
+	mux.HandleFunc("POST /api/v1/federation/room-invite-notify", app.handleFederationRoomInviteNotify)
+
 	// v0.24.0：跨节点消息投递。🔴 同样必须签名 —— 请求体里是**明文正文**。
 	// 这也是本方案里唯一一处「正文离开源节点」的地方：TLS 之内是明文，
 	// 落库前后两端都只存各自 KEK 加密的密文（详见 federation/wire.go 的说明）。

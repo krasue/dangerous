@@ -130,5 +130,18 @@ func toWireRoom(r store.DirectoryRoom) federation.WireRoom {
 			LeftAt:    m.LeftAt,
 		})
 	}
+	// v0.30.0：待处理邀请跟着房间一起下发，理由与成员表相同 ——
+	// 被邀请人可能住在别的节点，他得在自己那台机器上看见「有人邀我进群」。
+	// 同样是「空切片 = 确实没有」，nil 只有旧版本对端才会产生。
+	out.Invitations = make([]federation.WireRoomInvite, 0, len(r.Invitations))
+	for _, inv := range r.Invitations {
+		out.Invitations = append(out.Invitations, federation.WireRoomInvite{
+			ID:        inv.ID,
+			InviterID: inv.InviterID,
+			InviteeID: inv.InviteeID,
+			CreatedAt: inv.CreatedAt,
+			ExpiresAt: inv.ExpiresAt,
+		})
+	}
 	return out
 }

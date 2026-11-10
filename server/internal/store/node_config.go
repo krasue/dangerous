@@ -120,8 +120,9 @@ func needsRaise(last, base int64) bool { return last < base }
 // 下一次插入直接主键冲突。所以放在启动流程里，并以「当前值 < 起点」为守卫，
 // 天然幂等：跑一百次结果都一样。
 //
-// 🔴 为什么只抬这三张表：accounts / messages / rooms 的 id 会出现在
-// conversation_key（'d:<lo>:<hi>'）、peer_id、room_id 里，被别的节点引用。
+// 🔴 白名单的判据只有一条：**这个 id 会不会出现在发给别的节点的数据里**。
+// accounts / messages / rooms 的 id 会出现在 conversation_key（'d:<lo>:<hi>'）、
+// peer_id、room_id 里；room_invitations 的 id 从 v0.30.0 起随房间目录复制过去。
 // sessions / devices / admin_audit 等是本节点私有的，抬了只会让 id 变丑，
 // 而且会把「这个数字是全局的还是本地的」这件事搞混。
 func (s *Store) EnsureGlobalIDBase(ctx context.Context, nodeID int16) error {
@@ -140,6 +141,10 @@ func (s *Store) EnsureGlobalIDBase(ctx context.Context, nodeID int16) error {
 		{"accounts", "accounts_id_seq"},
 		{"messages", "messages_id_seq"},
 		{"rooms", "rooms_id_seq"},
+		// v0.30.0：邀请行会随房间目录复制到别的节点，所以它的 id 也会被跨节点引用。
+		// 不加这一行，n0 的第 7 条邀请与 n1 的第 7 条邀请撞号 ——
+		// 复制过去会覆盖别人的行，而现象是「某些邀请莫名其妙消失了」。
+		{"room_invitations", "room_invitations_id_seq"},
 	}
 	for _, t := range targets {
 		var last int64

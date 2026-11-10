@@ -62,6 +62,33 @@ type RoomInvitationRow struct {
 	CreatedAt time.Time
 	ExpiresAt time.Time
 	HandledAt *time.Time
+	// HomeNode 是这条邀请的归属节点（= 房间的归属节点，v0.30.0）。
+	// 镜像节点上读到它就知道「这条得转发给谁执行」。
+	HomeNode int16
+}
+
+// GetRoomInvitation 按 id 读一条邀请（含归属节点）。
+//
+// 单独加这个而不是复用 ListRoomInvitations：镜像节点处理接受/拒绝时手里只有
+// 邀请 id，而列表接口是按账号查的 —— 为了拿一条记录去拉整个收件箱，
+// 既慢又会因为收件箱里恰好没有它（比如已被处理）而误判成「不存在」。
+func (s *Store) GetRoomInvitation(ctx context.Context, id int64) (RoomInvitationRow, error) {
+	var row RoomInvitationRow
+	if s == nil || s.pool == nil {
+		return row, ErrDisabled
+	}
+	err := s.pool.QueryRow(ctx, `
+		SELECT id, room_id, inviter_id, invitee_id, status, created_at, expires_at, handled_at, home_node
+		  FROM room_invitations WHERE id = $1`, id).
+		Scan(&row.ID, &row.RoomID, &row.InviterID, &row.InviteeID, &row.Status,
+			&row.CreatedAt, &row.ExpiresAt, &row.HandledAt, &row.HomeNode)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return row, ErrNotFound
+	}
+	if err != nil {
+		return row, fmt.Errorf("get room invitation %d: %w", id, err)
+	}
+	return row, nil
 }
 
 // CreateRoom 创建持久房间（无 60s 回收），房主自动成为 owner 成员。
@@ -285,11 +312,14 @@ func (s *Store) CreateRoomInvitations(ctx context.Context, roomID, inviterID int
 			continue
 		}
 		var id int64
+		// v0.30.0：home_node 取**房间的**归属，不是「我住在哪」。
+		// 镜像节点转发过来的邀请，创建者在镜像上，但这条邀请仍然归归属节点管 ——
+		// 接受的落点（room_members）只在那里权威。
 		err = tx.QueryRow(ctx, `
-			INSERT INTO room_invitations (room_id, inviter_id, invitee_id, status)
-			VALUES ($1,$2,$3,'pending')
+			INSERT INTO room_invitations (room_id, inviter_id, invitee_id, status, home_node)
+			VALUES ($1,$2,$3,'pending',$4)
 			ON CONFLICT (room_id, invitee_id) WHERE status = 'pending' DO NOTHING
-			RETURNING id`, roomID, inviterID, inviteeID).Scan(&id)
+			RETURNING id`, roomID, inviterID, inviteeID, room.HomeNode).Scan(&id)
 		if errors.Is(err, pgx.ErrNoRows) {
 			skipped = append(skipped, inviteeID)
 			continue
@@ -399,6 +429,27 @@ func (s *Store) AcceptRoomInvitation(ctx context.Context, invitationID, accountI
 		return time.Time{}, err
 	}
 	return joinedAt, nil
+}
+
+// DeleteReplicatedInvitation 删掉一条**复制来的**待处理邀请（v0.30.0）。
+//
+// 用在「镜像节点上刚接受/拒绝了、归属节点已经执行完」那一刻：本地这份快照
+// 此刻已经过时，留着它用户会看到邀请还在列表里、还能再点一次（点第二次会拿到
+// already_handled，但那是把一次成功的操作做成了一条报错）。
+//
+// `home_node <> self` 是硬条件：这个函数只能删副本，绝不允许被拿来删掉本节点
+// 自己的邀请 —— 那等于绕过了 accept/reject 的状态机。
+func (s *Store) DeleteReplicatedInvitation(ctx context.Context, id int64, self int16) (int64, error) {
+	if s == nil || s.pool == nil {
+		return 0, ErrDisabled
+	}
+	tag, err := s.pool.Exec(ctx, `
+		DELETE FROM room_invitations
+		 WHERE id = $1 AND status = 'pending' AND home_node <> $2`, id, self)
+	if err != nil {
+		return 0, fmt.Errorf("delete replicated invitation %d: %w", id, err)
+	}
+	return tag.RowsAffected(), nil
 }
 
 // RejectRoomInvitation 拒绝邀请。

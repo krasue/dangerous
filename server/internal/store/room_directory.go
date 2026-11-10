@@ -29,6 +29,24 @@ type DirectoryRoomMember struct {
 	LeftAt    *time.Time `json:"left_at,omitempty"`
 }
 
+// DirectoryRoomInvite 是一条**待处理**的入群邀请（v0.30.0）。
+//
+// 为什么邀请要跟着房间一起复制：被邀请人的账号可能住在别的节点上，
+// 他在自己那台机器上登录时，必须能看见「有人邀我进群」这件事 ——
+// 否则迁移到镜像节点以后，邀请就永远只有跑到归属节点才看得见（等于没有）。
+//
+// 只复制 status='pending' 的行：已处理（accepted/rejected）的记录是归属节点的历史，
+// 镜像上留着它既没有用处，又会让目录页体积随使用年限单调增长。
+// 被邀请人换到归属节点登录时，完整历史仍然在那里。
+type DirectoryRoomInvite struct {
+	ID        int64      `json:"id"`
+	InviterID int64      `json:"inviter_id"`
+	InviteeID int64      `json:"invitee_id"`
+	CreatedAt time.Time  `json:"created_at"`
+	ExpiresAt time.Time  `json:"expires_at"`
+	HandledAt *time.Time `json:"handled_at,omitempty"`
+}
+
 // DirectoryRoom 是一个房间 + 它的完整成员表。
 //
 // 成员随房间一起下发，而不是单开一个端点：成员变更一定会顶起房间的 fed_seq
@@ -49,6 +67,7 @@ type DirectoryRoom struct {
 	CreatedAt             time.Time             `json:"created_at"`
 	DissolvedAt           *time.Time            `json:"dissolved_at,omitempty"`
 	Members               []DirectoryRoomMember `json:"members"`
+	Invitations           []DirectoryRoomInvite `json:"invitations"`
 }
 
 // RoomDirectoryDigest 返回本节点房间目录的指纹（"行数:最大序号"），并附带最大序号。
@@ -110,6 +129,7 @@ func (s *Store) ListDirectoryRooms(ctx context.Context, nodeID int16, since int6
 			return nil, since, false, fmt.Errorf("scan room: %w", err)
 		}
 		r.Members = []DirectoryRoomMember{}
+		r.Invitations = []DirectoryRoomInvite{}
 		out = append(out, r)
 		ids = append(ids, r.ID)
 	}
@@ -151,6 +171,38 @@ func (s *Store) ListDirectoryRooms(ctx context.Context, nodeID int16, since int6
 	for i := range out {
 		if ms, ok := byRoom[out[i].ID]; ok {
 			out[i].Members = ms
+		}
+	}
+
+	// 待处理邀请同样一次取完。只取 pending：
+	// 镜像节点需要的是「还能点的那几条」，历史留在归属节点。
+	// 过期但还没被扫成 expired 的也一起发 —— 让被邀请人自己看到「已过期」，
+	// 而不是在镜像上凭空消失（后者会被当成「邀请被人偷偷撤了」）。
+	irows, err := s.pool.Query(ctx, `
+		SELECT room_id, id, inviter_id, invitee_id, created_at, expires_at, handled_at
+		  FROM room_invitations
+		 WHERE room_id = ANY($1::bigint[]) AND status = 'pending'
+		 ORDER BY room_id, created_at DESC`, ids)
+	if err != nil {
+		return nil, since, false, fmt.Errorf("list room invitations: %w", err)
+	}
+	defer irows.Close()
+	invByRoom := make(map[int64][]DirectoryRoomInvite, len(ids))
+	for irows.Next() {
+		var roomID int64
+		var inv DirectoryRoomInvite
+		if err := irows.Scan(&roomID, &inv.ID, &inv.InviterID, &inv.InviteeID,
+			&inv.CreatedAt, &inv.ExpiresAt, &inv.HandledAt); err != nil {
+			return nil, since, false, fmt.Errorf("scan room invitation: %w", err)
+		}
+		invByRoom[roomID] = append(invByRoom[roomID], inv)
+	}
+	if err := irows.Err(); err != nil {
+		return nil, since, false, fmt.Errorf("iterate room invitations: %w", err)
+	}
+	for i := range out {
+		if invs, ok := invByRoom[out[i].ID]; ok {
+			out[i].Invitations = invs
 		}
 	}
 	return out, cursor, len(out) == limit, nil
@@ -210,8 +262,42 @@ const upsertRoomMemberSQL = `
 		       joined_at = EXCLUDED.joined_at,
 		       left_at = EXCLUDED.left_at`
 
-// replicaGUC 是「本次事务正在写入联邦副本」的标记，只作用于当前事务。
+// replaceRoomInvitesSQL 删掉「这一版邀请集里没有」的 pending 邀请。
 //
+// 与成员表的区别：这里只动 pending 行。镜像节点上可能还留着本地处理过的
+// accepted/rejected 记录（用户在接受后、下一轮同步前看到的那个状态），
+// 那几条不该被对端的快照抹掉。
+const replaceRoomInvitesSQL = `
+		DELETE FROM room_invitations ri
+		 WHERE ri.room_id = $1
+		   AND ri.status = 'pending'
+		   AND NOT EXISTS (
+		       SELECT 1 FROM unnest($2::bigint[]) AS k(invite_id)
+		        WHERE k.invite_id = ri.id)`
+
+// upsertRoomInviteSQL 写一条复制来的邀请。
+//
+// 三处兜底，每一处都对应一种真实会发生的状态：
+//   1. `WHERE EXISTS (accounts ...)`：邀请人或被邀请人的账号还没同步到本节点时
+//      跳过这一行，而不是让整批撞 23503 —— 与成员表同款。
+//   2. `WHERE EXISTS (rooms ... AND home_node = $7)`：只允许给「确实是这个对端的房间」
+//      写邀请。少了它，知道房间号就能往别人家的群塞邀请。
+//   3. `ON CONFLICT ... WHERE room_invitations.status = 'pending'`：
+//      本地已经处理过（accepted/rejected）的那条，不能被一份**过期快照**
+//      复活成待处理 —— 否则用户点过的邀请会自己回来，还能再点一次。
+const upsertRoomInviteSQL = `
+		INSERT INTO room_invitations (id, room_id, inviter_id, invitee_id, status, created_at, expires_at, home_node)
+		SELECT $1, $2, $3, $4, 'pending', $5, $6, $7
+		 WHERE EXISTS (SELECT 1 FROM accounts WHERE id = $3)
+		   AND EXISTS (SELECT 1 FROM accounts WHERE id = $4)
+		   AND EXISTS (SELECT 1 FROM rooms WHERE id = $2 AND home_node = $7)
+		ON CONFLICT (id) DO UPDATE
+		   SET inviter_id = EXCLUDED.inviter_id,
+		       expires_at = EXCLUDED.expires_at,
+		       home_node  = EXCLUDED.home_node
+		 WHERE room_invitations.status = 'pending'`
+
+// replicaGUC 是「本次事务正在写入联邦副本」的标记，只作用于当前事务。//
 // 它存在的唯一理由是省掉一类无意义的写放大：room_members 的 AFTER 触发器
 // 每次变更都会 UPDATE 一次父房间的 fed_seq，而复制一个 2000 人的群会写 2000 行成员
 // —— 2000 次对同一行的 UPDATE 纯属自伤，且副本的 fed_seq 永远不会被读取。
@@ -270,6 +356,11 @@ func (s *Store) UpsertRemoteRoom(ctx context.Context, peerNode int16, r Director
 	// 所有群的成员表被整份删掉 —— 群里的人全部失去收发权限，
 	// 而日志里一行都没有（DELETE 成功、upsert 循环 0 次，看起来一切正常）。
 	if r.Members == nil {
+		// 成员表没给 —— 但邀请表可能是给了的（两者在协议上是独立字段）。
+		// 所以这里不能直接 commit 走人，仍要过一遍邀请。
+		if err := applyRoomInvites(ctx, tx, r); err != nil {
+			return 0, 0, err
+		}
 		if err := tx.Commit(ctx); err != nil {
 			return 0, 0, fmt.Errorf("commit remote room %d: %w", r.ID, err)
 		}
@@ -296,10 +387,42 @@ func (s *Store) UpsertRemoteRoom(ctx context.Context, peerNode int16, r Director
 		}
 		applied++
 	}
+	if err := applyRoomInvites(ctx, tx, r); err != nil {
+		return 0, 0, err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return 0, 0, fmt.Errorf("commit remote room %d: %w", r.ID, err)
 	}
 	return applied, skipped, nil
+}
+
+// applyRoomInvites 把对端这一个房间的 pending 邀请集写到本地（同事务）。
+//
+// 🔴 `r.Invitations == nil`（对端是本版之前的版本，压根没这个字段）时**一个字都不动**：
+// 一个字段缺失的旧版对端同步一轮，所有群的待处理邀请就会在镜像上集体消失 ——
+// 用户看到的现象是「刚才还提示我进群，现在邀请没了」，而服务端没有任何报错。
+// 空切片才表示「这个群确实没有待处理邀请」，那时才允许清空。
+func applyRoomInvites(ctx context.Context, tx pgx.Tx, r DirectoryRoom) error {
+	if r.Invitations == nil {
+		return nil
+	}
+	ids := make([]int64, 0, len(r.Invitations))
+	for _, inv := range r.Invitations {
+		ids = append(ids, inv.ID)
+	}
+	if _, err := tx.Exec(ctx, replaceRoomInvitesSQL, r.ID, ids); err != nil {
+		return fmt.Errorf("replace room invites %d: %w", r.ID, err)
+	}
+	for _, inv := range r.Invitations {
+		// 逐个写而不是批量：被邀请人的账号可能还没同步过来（外键兜底会跳过这一行），
+		// 批量插入时一行失败会让整批回滚，而跳过一行只影响一个人、下一轮就补上。
+		if _, err := tx.Exec(ctx, upsertRoomInviteSQL,
+			inv.ID, r.ID, inv.InviterID, inv.InviteeID,
+			inv.CreatedAt, inv.ExpiresAt, r.HomeNode); err != nil {
+			return fmt.Errorf("upsert room invite %d: %w", inv.ID, err)
+		}
+	}
+	return nil
 }
 
 // DemoteMissingRemoteRooms 把对端这一轮没有声明的副本置为已解散。

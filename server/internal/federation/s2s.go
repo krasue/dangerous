@@ -490,6 +490,88 @@ func (c *Client) PushRecall(ctx context.Context, apiBase string, r PushRecall) (
 	return ack, nil
 }
 
+// ────────── v0.30.0：镜像节点把群邀请动作转发给归属节点 ──────────
+//
+// 为什么是「转发」而不是「复制邀请、谁都能写」：成员表的权威只在房间的归属节点，
+// 镜像节点整份接收成员表。如果镜像自己往 room_invitations 里写一行被接受，
+// 加进 room_members 的那一列下一轮就会被归属节点的快照抹掉 ——
+// 用户看到的是「进群了，过一分钟又没了」，而两边日志都是干净的。
+
+// RoomInviteRequest 是「请替我在这个群里发邀请」。
+//
+// 不带 realm / 节点号之类的身份字段：它们已经在签名头里，重复一遍只会
+// 出现「头里说是 n1、体里写 n0」这种谁也不知道该信哪个的状态。
+type RoomInviteRequest struct {
+	RoomID     int64   `json:"room_id"`
+	InviterID  int64   `json:"inviter_id"`
+	InviteeIDs []int64 `json:"invitee_ids"`
+}
+
+// RoomInviteAck 返回落地结果：created 是新建的邀请 id，skipped 是被跳过的对象。
+type RoomInviteAck struct {
+	Created []int64 `json:"invitations"`
+	Skipped []int64 `json:"skipped"`
+}
+
+// ApplyRoomInvite 让归属节点执行一次邀请（镜像节点调用）。
+func (c *Client) ApplyRoomInvite(ctx context.Context, apiBase string, req RoomInviteRequest) (RoomInviteAck, error) {
+	body, err := json.Marshal(req)
+	if err != nil {
+		return RoomInviteAck{}, fmt.Errorf("s2s: 序列化群邀请: %w", err)
+	}
+	var ack RoomInviteAck
+	if err := c.doWith(ctx, http.MethodPost, apiBase, "/api/v1/federation/room-invite",
+		nil, body, &ack); err != nil {
+		return RoomInviteAck{}, err
+	}
+	return ack, nil
+}
+
+// RoomInviteHandleRequest 是「请替我把这条邀请接受/拒绝掉」。
+//
+// 用 InvitationID 而不是 (room, invitee)：接受的对象就是某一条具体的邀请，
+// 用房间号会需要再查一次「这个人的 pending 是哪一条」，而中间可能刚好过期。
+type RoomInviteHandleRequest struct {
+	InvitationID int64  `json:"invitation_id"`
+	InviteeID    int64  `json:"invitee_id"`
+	Action       string `json:"action"` // accept | reject
+}
+
+// HandleRoomInvite 让归属节点执行接受/拒绝（镜像节点调用）。
+func (c *Client) HandleRoomInvite(ctx context.Context, apiBase string, req RoomInviteHandleRequest) (map[string]any, error) {
+	body, err := json.Marshal(req)
+	if err != nil {
+		return nil, fmt.Errorf("s2s: 序列化邀请处理: %w", err)
+	}
+	var out map[string]any
+	if err := c.doWith(ctx, http.MethodPost, apiBase, "/api/v1/federation/room-invite-handle",
+		nil, body, &out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// RoomInviteNotice 是一条「有人被邀请了」的实时通知。
+//
+// 只用于把在线用户的界面点亮：邀请的权威数据走房间目录复制，
+// 这条通知丢了不影响正确性（下一轮同步照样看得到），所以不做重试、不落库。
+type RoomInviteNotice struct {
+	RoomID   int64   `json:"room_id"`
+	Inviter  int64   `json:"inviter_id"`
+	Invitees []int64 `json:"invitee_ids"`
+}
+
+// NotifyRoomInvite 请对端给它本地的在线用户推一条实时通知。
+func (c *Client) NotifyRoomInvite(ctx context.Context, apiBase string, n RoomInviteNotice) error {
+	body, err := json.Marshal(n)
+	if err != nil {
+		return fmt.Errorf("s2s: 序列化邀请通知: %w", err)
+	}
+	var ack PushAck
+	return c.doWith(ctx, http.MethodPost, apiBase, "/api/v1/federation/room-invite-notify",
+		nil, body, &ack)
+}
+
 // BlobPayload 是回源拿到的图片字节及其元数据。
 type BlobPayload struct {
 	// Bytes 是**明文**（源节点已解密）。见 httpapi/federation_blob.go 顶部：

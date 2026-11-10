@@ -251,6 +251,28 @@ type WireRoom struct {
 	CreatedAt             time.Time        `json:"created_at"`
 	DissolvedAt           *time.Time       `json:"dissolved_at,omitempty"`
 	Members               []WireRoomMember `json:"members"`
+	// Invitations 是这个群里**待处理**的入群邀请（v0.30.0）。
+	//
+	// 为什么不是单独一个端点：邀请与成员是同一类东西 —— 都只能由房间的归属节点
+	// 决定，都要让另一台机器上的人看得见。合成一页的好处是快照自洽：
+	// 不会出现「成员拉到新的、邀请还是旧的」这种中间态。
+	//
+	// 不带 omitempty：空数组与「字段缺失」在接收端含义完全不同
+	// （前者=确实没有待处理邀请，后者=对端是旧版本，别动本地的），
+	// 一个 omitempty 就能把这两件事悄悄合并掉。
+	Invitations []WireRoomInvite `json:"invitations"`
+}
+
+// WireRoomInvite 是一条待处理的入群邀请。
+//
+// 不带 status 字段：这个通道只传 pending。已处理的历史留在归属节点，
+// 传过去只会让「同步」和「历史」两件事混在一起。
+type WireRoomInvite struct {
+	ID        int64     `json:"id"`
+	InviterID int64     `json:"inviter_id"`
+	InviteeID int64     `json:"invitee_id"`
+	CreatedAt time.Time `json:"created_at"`
+	ExpiresAt time.Time `json:"expires_at"`
 }
 
 // RoomPage 是 GET /api/v1/federation/rooms 的响应体。

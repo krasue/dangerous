@@ -238,12 +238,22 @@ func (app *App) handleInviteRoom(w http.ResponseWriter, r *http.Request, a store
 		writeError(w, http.StatusConflict, "room_dissolved", "聊天群已解散")
 		return
 	}
-	// v0.29.0：邀请也要在归属节点做。room_invitations 是**本节点私有**的，
-	// 在镜像节点发出的邀请，一旦被接受就会往 room_members 里加一行，
-	// 而那张表由归属节点整份覆盖 —— 人会莫名其妙地被「加进去又消失」。
+	// v0.29.0：邀请要在归属节点落库（成员表由它整份覆盖）。
+	// v0.30.0：镜像节点不再直接拒绝，而是**转发**给归属节点执行 ——
+	// 否则在阿里云登录的群管理员根本拉不了人，只能跑去树莓派的域名下重登一次。
 	if room.HomeNode != app.Config.NodeID {
-		writeError(w, http.StatusForbidden, "room_not_home",
-			"这个群归属 "+federation.NodeIDString(room.HomeNode)+" 服务器，邀请成员只能在归属服务器上操作")
+		ack, ferr := app.forwardRoomInvite(r.Context(), room.HomeNode,
+			federation.RoomInviteRequest{
+				RoomID: roomID, InviterID: a.ID, InviteeIDs: req.InviteeIDs,
+			})
+		if ferr != nil {
+			writeError(w, http.StatusBadGateway, "room_invite_forward_failed",
+				"邀请需要由 "+federation.NodeIDString(room.HomeNode)+" 服务器处理，这次没能送达，请稍后重试")
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"invitations": ack.Created, "skipped": ack.Skipped, "forwarded_to": federation.NodeIDString(room.HomeNode),
+		})
 		return
 	}
 	created, skipped, err := app.Store.CreateRoomInvitations(r.Context(), roomID, a.ID, req.InviteeIDs)
@@ -255,14 +265,10 @@ func (app *App) handleInviteRoom(w http.ResponseWriter, r *http.Request, a store
 		writeError(w, http.StatusInternalServerError, "internal", "服务端错误")
 		return
 	}
-	for _, inviteeID := range req.InviteeIDs {
-		if containsInt64(skipped, inviteeID) {
-			continue
-		}
-		app.pushNotice(inviteeID, ws.NoticeRoomInvite, marshalPayload(map[string]any{
-			"room_id": roomID, "inviter_id": a.ID,
-		}))
-	}
+	// v0.30.0：通知集中到 notifyRoomInvitees —— 它会把「被邀请人住在别的节点」
+	// 的那部分转给对方的归属节点，而不是像原来那样只推本机在线连接
+	// （那样一来，在阿里云登录的人其实收不到任何提示）。
+	app.notifyRoomInvitees(r.Context(), roomID, a.ID, req.InviteeIDs, skipped)
 	writeJSON(w, http.StatusOK, map[string]any{"invitations": created, "skipped": skipped})
 }
 
@@ -312,6 +318,34 @@ func (app *App) handleAcceptRoomInvitation(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusNotFound, "not_found", "邀请不存在")
 		return
 	}
+	// v0.30.0：邀请的权威在房间归属节点。镜像节点上这条记录是复制来的只读快照，
+	// 直接在这里改会在下一轮目录同步时被抹掉（「进群了，过一分钟又没了」）。
+	// 所以判一下归属，不是自己的就转发。
+	if inv, err := app.Store.GetRoomInvitation(r.Context(), id); err == nil {
+		if inv.InviteeID != a.ID {
+			// 越权判据放在转发之前：镜像节点不能替别人把请求送出去。
+			writeError(w, http.StatusConflict, "already_handled", "邀请已处理")
+			return
+		}
+		if inv.HomeNode != app.Config.NodeID {
+			if _, ferr := app.forwardRoomInviteHandle(r.Context(), inv.HomeNode,
+				federation.RoomInviteHandleRequest{
+					InvitationID: id, InviteeID: a.ID, Action: "accept",
+				}); ferr != nil {
+				writeError(w, http.StatusBadGateway, "invite_forward_failed",
+					"这条邀请需要由 "+federation.NodeIDString(inv.HomeNode)+" 服务器处理，这次没能送达，请稍后重试")
+				return
+			}
+			// 本地这份待处理快照已经过时了，立刻清掉：
+			// 留着它用户会看到「已接受」但邀请还在列表里，还能再点一次。
+			_, _ = app.Store.DeleteReplicatedInvitation(r.Context(), id, app.Config.NodeID)
+			writeJSON(w, http.StatusOK, map[string]any{"status": "accepted"})
+			return
+		}
+	} else if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "not_found", "邀请不存在")
+		return
+	}
 	joinedAt, err := app.Store.AcceptRoomInvitation(r.Context(), id, a.ID)
 	if err != nil {
 		switch {
@@ -331,6 +365,32 @@ func (app *App) handleAcceptRoomInvitation(w http.ResponseWriter, r *http.Reques
 
 func (app *App) handleRejectRoomInvitation(w http.ResponseWriter, r *http.Request, a store.Account) {
 	id := pathID(r, "id")
+	if id <= 0 {
+		writeError(w, http.StatusNotFound, "not_found", "邀请不存在")
+		return
+	}
+	if inv, err := app.Store.GetRoomInvitation(r.Context(), id); err == nil {
+		if inv.InviteeID != a.ID {
+			writeError(w, http.StatusConflict, "already_handled", "邀请已处理")
+			return
+		}
+		if inv.HomeNode != app.Config.NodeID {
+			if _, ferr := app.forwardRoomInviteHandle(r.Context(), inv.HomeNode,
+				federation.RoomInviteHandleRequest{
+					InvitationID: id, InviteeID: a.ID, Action: "reject",
+				}); ferr != nil {
+				writeError(w, http.StatusBadGateway, "invite_forward_failed",
+					"这条邀请需要由 "+federation.NodeIDString(inv.HomeNode)+" 服务器处理，这次没能送达，请稍后重试")
+				return
+			}
+			_, _ = app.Store.DeleteReplicatedInvitation(r.Context(), id, app.Config.NodeID)
+			writeJSON(w, http.StatusOK, map[string]string{"status": "rejected"})
+			return
+		}
+	} else if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "not_found", "邀请不存在")
+		return
+	}
 	if err := app.Store.RejectRoomInvitation(r.Context(), id, a.ID); err != nil {
 		writeError(w, http.StatusConflict, "already_handled", "邀请已处理")
 		return

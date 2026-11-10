@@ -205,6 +205,19 @@ func validateRemoteRoom(w federation.WireRoom, peerNode int16) error {
 			return fmt.Errorf("房间 %d 的成员 %d 角色 %q 非法", w.ID, m.AccountID, m.Role)
 		}
 	}
+	// v0.30.0：邀请也要在这里判，理由与上面几个长度检查完全一样 ——
+	// `room_invitations` 上有 CHECK (inviter_id <> invitee_id)，脏数据会在事务里
+	// 抛 23514 —— 那不是「这条邀请没落库」，而是**整页房间同步整体回滚**，
+	// 而错误信息只说 new row violates check constraint，指不到是谁送来的。
+	for _, inv := range w.Invitations {
+		if inv.ID <= 0 || inv.InviterID <= 0 || inv.InviteeID <= 0 {
+			return fmt.Errorf("房间 %d 的邀请 %d 字段非法（inviter=%d invitee=%d）",
+				w.ID, inv.ID, inv.InviterID, inv.InviteeID)
+		}
+		if inv.InviterID == inv.InviteeID {
+			return fmt.Errorf("房间 %d 的邀请 %d 自己邀请自己（%d）", w.ID, inv.ID, inv.InviterID)
+		}
+	}
 	return nil
 }
 
@@ -234,6 +247,9 @@ func toDirectoryRoom(w federation.WireRoom) store.DirectoryRoom {
 		DissolvedAt:           w.DissolvedAt,
 	}
 	if w.Members == nil {
+		// 成员表没给：把邀请也留成 nil，交给 store 一并跳过。
+		// 两者都是「旧版对端没带这个字段」的同一种情形，分开判会让
+		// 一段代码认为成员不可信、另一段却照旧清空邀请。
 		return out
 	}
 	out.Members = make([]store.DirectoryRoomMember, 0, len(w.Members))
@@ -243,6 +259,19 @@ func toDirectoryRoom(w federation.WireRoom) store.DirectoryRoom {
 			Role:      m.Role,
 			JoinedAt:  m.JoinedAt,
 			LeftAt:    m.LeftAt,
+		})
+	}
+	if w.Invitations == nil {
+		return out
+	}
+	out.Invitations = make([]store.DirectoryRoomInvite, 0, len(w.Invitations))
+	for _, inv := range w.Invitations {
+		out.Invitations = append(out.Invitations, store.DirectoryRoomInvite{
+			ID:        inv.ID,
+			InviterID: inv.InviterID,
+			InviteeID: inv.InviteeID,
+			CreatedAt: inv.CreatedAt,
+			ExpiresAt: inv.ExpiresAt,
 		})
 	}
 	return out

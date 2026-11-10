@@ -27,6 +27,11 @@ func room() federation.WireRoom {
 			{AccountID: (int64(1) << 43) + 1, Role: "owner"},
 			{AccountID: 3, Role: "member"},
 		},
+		// v0.30.0：待处理邀请跟着房间一起同步，样本里带上一条，
+		// 否则「邀请的校验与复制」永远不会被这组测试碰到。
+		Invitations: []federation.WireRoomInvite{
+			{ID: (int64(1) << 43) + 11, InviterID: (int64(1) << 43) + 1, InviteeID: 3},
+		},
 	}
 }
 
@@ -68,6 +73,14 @@ func TestValidateRemoteRoomRejects(t *testing.T) {
 		{"fed_seq 为 0", func(w *federation.WireRoom) { w.FedSeq = 0 }, "fed_seq"},
 		{"成员账号非法", func(w *federation.WireRoom) { w.Members[0].AccountID = 0 }, "成员账号"},
 		{"成员角色非法", func(w *federation.WireRoom) { w.Members[0].Role = "root" }, "角色"},
+		// v0.30.0：邀请的 id 缺了高位不算错（n0 的号段就是从 0 开始），
+		// 但 0 / 负数一定是脏数据 —— 而库里有 CHECK (inviter_id <> invitee_id)，
+		// 一旦放进去就是 23514 → **整页房间同步回滚**，不是「这条邀请没落库」。
+		{"邀请 id 非法", func(w *federation.WireRoom) { w.Invitations[0].ID = 0 }, "邀请"},
+		{"邀请人非法", func(w *federation.WireRoom) { w.Invitations[0].InviterID = -1 }, "邀请"},
+		{"自己邀请自己", func(w *federation.WireRoom) {
+			w.Invitations[0].InviteeID = w.Invitations[0].InviterID
+		}, "自己邀请自己"},
 	}
 	for _, c := range cases {
 		w := room()
@@ -123,6 +136,50 @@ func TestRoomMembersNilVsEmptySurviveJSON(t *testing.T) {
 	}
 	if missing.Members != nil {
 		t.Fatalf("🔴 字段缺失必须解成 nil")
+	}
+}
+
+// TestRoomInvitationsNilVsEmptySurviveJSON 🔴 邀请表的 nil / 空切片同样必须分得开。
+//
+// 与成员表那条是一个道理，但后果不同：成员表误清空是「群里的人发不了消息」，
+// 邀请表误清空是「刚才还提示我进群，现在邀请没了」—— 后者用户会以为被人撤回了，
+// 而且不会有人报障。所以 `invitations` 字段在 wire 上**不能带 omitempty**，
+// 否则空数组会被省略，接收端解成 nil，于是「确实没有邀请」被当成「对端没说」。
+func TestRoomInvitationsNilVsEmptySurviveJSON(t *testing.T) {
+	// 发送侧：空邀请表必须编码成 []，不能被 omitempty 吃掉。
+	raw, err := json.Marshal(federation.WireRoom{Invitations: []federation.WireRoomInvite{}})
+	if err != nil {
+		t.Fatalf("序列化失败：%v", err)
+	}
+	if !strings.Contains(string(raw), `"invitations":[]`) {
+		t.Fatalf("🔴 空邀请表被省略了，对端会当成「没告诉我」而不清空：%s", raw)
+	}
+
+	// 接收侧：字段缺失（旧版本对端）→ nil，转换后仍是 nil，store 才会跳过。
+	// 这里必须同时给出 members：否则 toDirectoryRoom 会在成员表那一关就提前返回，
+	// 于是「邀请表缺失」这条根本没被走到，测试假绿。
+	var missing federation.WireRoom
+	if err := json.Unmarshal([]byte(`{"id":1,"name":"x","max_members":3,"status":"active","fed_seq":1,"members":[]}`), &missing); err != nil {
+		t.Fatalf("解析失败：%v", err)
+	}
+	if missing.Invitations != nil {
+		t.Fatalf("🔴 字段缺失必须解成 nil")
+	}
+	if d := toDirectoryRoom(missing); d.Invitations != nil {
+		t.Fatalf("🔴 缺失的邀请表在转换后变成了空切片：清空保护会失效")
+	}
+
+	// 显式空数组 → 非 nil 空切片，才能让 store 执行「清空待处理邀请」。
+	var empty federation.WireRoom
+	if err := json.Unmarshal([]byte(`{"id":1,"name":"x","members":[],"invitations":[]}`), &empty); err != nil {
+		t.Fatalf("解析失败：%v", err)
+	}
+	d := toDirectoryRoom(empty)
+	if d.Invitations == nil {
+		t.Fatalf("🔴 \"invitations\": [] 必须解成非 nil 空切片（= 这个群确实没有待处理邀请）")
+	}
+	if len(d.Invitations) != 0 {
+		t.Fatalf("空邀请表不该凭空长出邀请：%+v", d.Invitations)
 	}
 }
 

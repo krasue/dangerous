@@ -158,6 +158,25 @@ def png_bytes(w, h, rgba):
 
 
 def upload(base, path, data, token, filename="qa33.png"):
+    """multipart 上传，带重试。
+
+    🔴 重试不是可选项（v0.34.1 学到的）：cpolar 隧道在 TLS 握手后偶发
+    `UNEXPECTED_EOF`。上传没有重试时，一次抖动会让**后面所有**依赖它的断言
+    一起红（正文图片 404、字节不一致、回源没落盘），而产品完全正常 ——
+    一个准备动作失败被读成「功能坏了」，是最容易带偏排查方向的一种假红。
+    """
+    last = (0, {})
+    for i in range(5):
+        st, out = _upload_once(base, path, data, token, filename)
+        last = (st, out)
+        if st != 0:
+            return st, out
+        if i < 4:
+            time.sleep(3 + i * 2)
+    return last
+
+
+def _upload_once(base, path, data, token, filename="qa33.png"):
     boundary = "----qa33" + os.urandom(8).hex()
     parts = [("--%s\r\nContent-Disposition: form-data; name=\"file\"; filename=\"%s\"\r\n"
               "Content-Type: application/octet-stream\r\n\r\n" % (boundary, filename)).encode()]

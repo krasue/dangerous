@@ -195,7 +195,13 @@ export default function RoomDetailPage() {
   const isMember = isOwner || room.members.some((m) => m.user.id === account?.id);
   const myRole = room.members.find((m) => m.user.id === account?.id)?.role ?? '';
   // 群资料 / 公告的编辑权：群主、群管理员、站点管理员三者任一（与后端 canEditRoomProfile 对齐）。
-  const canEditProfile = isOwner || myRole === 'admin' || !!account?.is_admin;
+  //
+  // v0.29.0：再与「本节点是不是这个群的归属节点」相与。群资料与成员表由归属节点
+  // 整份复制过来，本地那份是只读镜像 —— 在这儿改，下一轮同步就把它盖回去了。
+  // 只置灰不够，服务端也拒（requireRoomHome）；这里的置灰只是别让人白点一次。
+  const isHomeRoom = room.is_home !== false;
+  const hasEditRight = isOwner || myRole === 'admin' || !!account?.is_admin;
+  const canEditProfile = hasEditRight && isHomeRoom;
 
   function toggleInvitee(c: InviteCandidate) {
     if (c.already_member) return; // 已在群里：置灰，不参与勾选
@@ -428,6 +434,16 @@ export default function RoomDetailPage() {
       {error && <div className="banner sub-banner" data-kind="error">{error}</div>}
       {notice && <div className="banner sub-banner" data-kind="info">{notice}</div>}
 
+      {/* 只读副本提示（v0.29.0）。没有这一条，界面表现是「编辑按钮忽然没了」，
+          用户会当成 bug 报过来，而真正的原因是「这个群不归这台服务器管」。
+          说清楚归属，比让人猜要省一个来回。 */}
+      {!isHomeRoom && (
+        <div className="banner sub-banner" data-kind="info">
+          这个群归属 {room.home_node || '其他'} 服务器，群资料与成员只能在归属服务器上修改。
+          聊天、发图、撤回不受影响。
+        </div>
+      )}
+
       {/* 群资料头：头像 + 群名 + 人数。头像角标做成右下角小相机，不再是一个黑底「换」方块。
           权限与群名 / 群说明 / 群公告统一为 canEditProfile（群主 / 群管理员 / 站点管理员，
           与后端 canEditRoomProfile 一致）。无权限时按钮仍然可点 —— 用 disabled 做「不可点」
@@ -557,7 +573,7 @@ export default function RoomDetailPage() {
       <div className="ui-sec">
         <span className="ui-sec-title">群成员</span>
         <span className="ui-sec-note">
-          {room.members.length} 人{isOwner ? ' · 长按可设管理员' : ''}
+          {room.members.length} 人{isOwner && isHomeRoom ? ' · 长按可设管理员' : ''}
         </span>
       </div>
       <div className="ui-card">
@@ -566,7 +582,8 @@ export default function RoomDetailPage() {
           // 移除权限与后端 handleRemoveRoomMember 对齐：
           //   群主 / 站点管理员 → 除自己与群主外都能移除（含其他管理员）；
           //   群管理员 → 只能移除普通成员（不能互踢，v0.9.0 收口结论不变）。
-          const canRemove = !targetIsSelf && m.role !== 'owner' && (isOwner || !!account?.is_admin || (myRole === 'admin' && m.role === 'member'));
+          const canRemove = isHomeRoom && !targetIsSelf && m.role !== 'owner' &&
+            (isOwner || !!account?.is_admin || (myRole === 'admin' && m.role === 'member'));
           return (
             <MemberRow
               key={m.user.id}
@@ -590,7 +607,10 @@ export default function RoomDetailPage() {
 
       <div className="ui-sec"><span className="ui-sec-title">管理</span></div>
       <div className="ui-card">
-        {isMember && (
+        {/* 邀请成员只在归属节点上做（v0.29.0）：room_invitations 是本节点私有的，
+            在镜像节点发出的邀请被接受时会往 room_members 写一行，而那张表
+            由归属节点整份覆盖 —— 人会「加进去又消失」。 */}
+        {isMember && isHomeRoom && (
           <button
             type="button"
             className="ui-row ui-row--tap"
@@ -621,7 +641,7 @@ export default function RoomDetailPage() {
             <span className="ui-arrow">›</span>
           </button>
         )}
-        {isOwner && (
+        {isOwner && isHomeRoom && (
           <button type="button" className="ui-row ui-row--tap" onClick={() => setTransferOpen(true)}>
             <span className="ui-ico" data-tone="purple"><IconShield /></span>
             <span className="ui-main"><span className="ui-title">转让群主</span></span>
@@ -633,7 +653,7 @@ export default function RoomDetailPage() {
             <span className="ui-main"><span className="ui-title" style={{ color: 'var(--red)' }}>退出群聊</span></span>
           </button>
         )}
-        {isOwner && (
+        {isOwner && isHomeRoom && (
           <button type="button" className="ui-row ui-row--tap" onClick={() => setConfirmDissolve(true)}>
             <span className="ui-main"><span className="ui-title" style={{ color: 'var(--red)' }}>解散群聊</span></span>
           </button>

@@ -106,11 +106,14 @@ func (app *App) handleFederationMessage(w http.ResponseWriter, r *http.Request) 
 			"来源节点与签名者不一致")
 		return
 	}
-	// ② 只有私聊能跨节点。群消息需要房间成员联邦（v0.25.0），现在明确拒绝，
-	//    不静默丢弃 —— 静默丢弃会让「群里有人收不到」变成一个没人发现的 bug。
-	if in.ConversationType != "direct" {
+	// ② 只认私聊与群聊两种。别的会话类型（未来的频道 / 广播）明确拒绝，
+	//    不静默丢弃 —— 静默丢弃会让「有人收不到」变成一个没人发现的 bug。
+	//
+	//    群消息自 v0.29.0 起放行：房间与成员表从 v0.28.0 起会整份复制到同域节点，
+	//    接收端有能力自己判断「谁是本群成员」。下面的 ④～⑥ 因此按会话类型分岔。
+	if in.ConversationType != "direct" && in.ConversationType != "room" {
 		writeError(w, http.StatusConflict, federation.FedErrUnsupported,
-			"群消息跨节点尚未支持（需要房间成员联邦）")
+			"该会话类型尚未支持跨节点投递")
 		return
 	}
 	// ③ kind 只能是 text / image（v0.27.0 起图片可以跨节点，但只同步元数据）。
@@ -143,15 +146,14 @@ func (app *App) handleFederationMessage(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	// ④ 归属校验：发送者必须是**对端**的账号，接收者必须是**本节点**的账号。
-	//    这一条挡住的是「n1 代替 n0 的用户发消息」与「把消息写进第三方的会话」。
+	// ④ 发送者归属：必须是**签名节点**的账号。这一条对私聊群聊都一样 ——
+	//    它挡住的是「n1 代替 n0 的用户发消息」。
 	homes, err := app.Store.AccountsHomeNodes(r.Context(), []int64{in.SenderID, in.PeerID})
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal", "服务端错误")
 		return
 	}
 	senderNode, okSender := homes[in.SenderID]
-	peerNode, okPeer := homes[in.PeerID]
 	if !okSender {
 		// 🔴 必须 503（可重试）而不是 4xx（永久失败）。
 		// 这个分支的真实成因几乎总是「本节点的目录还没同步到这个人」——
@@ -167,33 +169,82 @@ func (app *App) handleFederationMessage(w http.ResponseWriter, r *http.Request) 
 			"发送者不属于签名节点")
 		return
 	}
-	if !okPeer {
-		// 同上：多半是目录没同步到，而不是「这个人不属于我们」。
-		writeError(w, http.StatusServiceUnavailable, federation.FedErrDirPending,
-			"接收者尚未同步到本节点，请稍后重试")
-		return
-	}
-	if peerNode != app.Config.NodeID {
-		writeError(w, http.StatusConflict, federation.FedErrUnknownPeer,
-			"接收者不属于本节点")
-		return
-	}
-	// ⑤ 会话键必须是这两个人之间的那一个。不校验的话，对端可以把消息写进
-	//    任意会话键（例如别人和第三人的私聊），越权出现在别人的聊天记录里。
-	if in.ConversationKey != store.DirectConversationKey(in.SenderID, in.PeerID) {
-		writeError(w, http.StatusBadRequest, federation.FedErrBadMessage, "会话标识不匹配")
-		return
-	}
-	// ⑥ 好友关系在接收端**再判一次**。源节点已经判过，但那是它说的；
-	//    关系一旦被解除，对端还在重试队列里的消息不该继续流进来。
-	friend, err := app.Store.AreFriends(r.Context(), in.SenderID, in.PeerID)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "internal", "服务端错误")
-		return
-	}
-	if !friend {
-		writeError(w, http.StatusForbidden, federation.FedErrNotFriend, "双方不是好友")
-		return
+
+	// ⑤ 会话校验 + 本机投递名单。
+	//
+	// 两种会话的判据**不同**，而且都必须落在「本机自己的数据」上：
+	//   - 私聊：接收者必须属于本节点，会话键必须是这两人之间的那一个，
+	//     并且好友关系在接收端再判一次（关系解除后，对端队列里的旧消息不该继续流进来）；
+	//   - 群聊：群必须在本节点存在（v0.28.0 起房间整份复制）、发送者必须是本机成员表里的
+	//     成员、会话键必须是 r:<room_id>。**成员名单一律从本机查**，绝不采信发送方
+	//     附带的任何名单 —— 那等于让发送方决定「这条消息该给谁看」。
+	var recipients []int64
+	if in.ConversationType == "direct" {
+		peerNode, okPeer := homes[in.PeerID]
+		if !okPeer {
+			// 同上：多半是目录没同步到，而不是「这个人不属于我们」。
+			writeError(w, http.StatusServiceUnavailable, federation.FedErrDirPending,
+				"接收者尚未同步到本节点，请稍后重试")
+			return
+		}
+		if peerNode != app.Config.NodeID {
+			writeError(w, http.StatusConflict, federation.FedErrUnknownPeer,
+				"接收者不属于本节点")
+			return
+		}
+		// 会话键必须是这两个人之间的那一个。不校验的话，对端可以把消息写进
+		// 任意会话键（例如别人和第三人的私聊），越权出现在别人的聊天记录里。
+		if in.ConversationKey != store.DirectConversationKey(in.SenderID, in.PeerID) {
+			writeError(w, http.StatusBadRequest, federation.FedErrBadMessage, "会话标识不匹配")
+			return
+		}
+		friend, ferr := app.Store.AreFriends(r.Context(), in.SenderID, in.PeerID)
+		if ferr != nil {
+			writeError(w, http.StatusInternalServerError, "internal", "服务端错误")
+			return
+		}
+		if !friend {
+			writeError(w, http.StatusForbidden, federation.FedErrNotFriend, "双方不是好友")
+			return
+		}
+		recipients = []int64{in.PeerID}
+	} else {
+		if in.RoomID <= 0 {
+			writeError(w, http.StatusBadRequest, federation.FedErrBadMessage, "群消息缺少 room_id")
+			return
+		}
+		if in.ConversationKey != store.RoomConversationKey(in.RoomID) {
+			writeError(w, http.StatusBadRequest, federation.FedErrBadMessage, "会话标识不匹配")
+			return
+		}
+		room, rerr := app.Store.GetRoom(r.Context(), in.RoomID)
+		if rerr != nil {
+			// 群还没同步过来。房间目录是分钟级复制，比账号晚一轮是常态，
+			// 所以这里同样必须 503（可重试）—— 用 4xx 会让这条消息永久丢掉。
+			writeError(w, http.StatusServiceUnavailable, federation.FedErrDirPending,
+				"该群尚未同步到本节点，请稍后重试")
+			return
+		}
+		if room.Status != "active" {
+			writeError(w, http.StatusConflict, "room_dissolved", "聊天群已解散")
+			return
+		}
+		member, merr := app.Store.IsRoomMember(r.Context(), in.RoomID, in.SenderID)
+		if merr != nil {
+			writeError(w, http.StatusInternalServerError, "internal", "服务端错误")
+			return
+		}
+		if !member {
+			// 退群、被移出、或伪造的 sender_id —— 三种情况在这里长得一样，
+			// 处置也一样：这条消息不该进本节点。
+			writeError(w, http.StatusForbidden, federation.FedErrNotFriend, "发送者不是该群成员")
+			return
+		}
+		recipients, merr = app.Store.ListRoomMemberIDs(r.Context(), in.RoomID)
+		if merr != nil {
+			writeError(w, http.StatusInternalServerError, "internal", "服务端错误")
+			return
+		}
 	}
 
 	// ⑦ 用**本机** KEK 重新加密。AAD 绑 conversation_key + message_id，
@@ -270,20 +321,20 @@ func (app *App) handleFederationMessage(w http.ResponseWriter, r *http.Request) 
 
 	created, ierr := app.Store.InsertRemoteMessage(r.Context(), store.IncomingMessage{
 		MessageID: in.MessageID, ClientMsgID: clientMsgID,
-		ConversationType: "direct", ConversationKey: in.ConversationKey,
-		SenderID: in.SenderID, PeerID: in.PeerID, Kind: in.Kind,
+		ConversationType: in.ConversationType, ConversationKey: in.ConversationKey,
+		SenderID: in.SenderID, PeerID: in.PeerID, RoomID: in.RoomID, Kind: in.Kind,
 		ContentCipher: cipher, BlobID: blobID, KeyVersion: app.MsgCipher.KeyVersion(),
 		HitCount: in.HitCount, CreatedAt: createdAt,
 		QuotedMessageID: quoted,
 		OriginNode:      mustParseNodeID(peer.ID),
-		RecipientIDs:    []int64{in.PeerID},
+		RecipientIDs:    recipients,
 	})
 	if ierr != nil {
 		// 🔴 必须记原文。只回 503 的话，对端只会一遍遍重试，而本机日志里
 		// 除了一句「消息落库失败」什么都没有 —— 排查只能靠猜。
 		slog.Error("联邦：远端消息落库失败",
 			"err", ierr, "message", in.MessageID,
-			"sender", in.SenderID, "peer", in.PeerID)
+			"sender", in.SenderID, "peer", in.PeerID, "room", in.RoomID)
 		// 写不进去就让对端重试：错的是本机的瞬时状态，不该让它以为已送达。
 		writeError(w, http.StatusServiceUnavailable, "db_unavailable", "消息落库失败")
 		return
@@ -294,7 +345,7 @@ func (app *App) handleFederationMessage(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	app.notifyInboundMessage(r, in, createdAt)
+	app.notifyInboundMessage(r, in, createdAt, recipients)
 	writeJSON(w, http.StatusOK, federation.PushAck{Created: true})
 }
 
@@ -302,7 +353,7 @@ func (app *App) handleFederationMessage(w http.ResponseWriter, r *http.Request) 
 //
 // 跳过 WS 也不丢：消息已在库里，客户端下次上线时由补推（sync_batch）补齐 ——
 // 这正是「推送是尽力而为、数据库是权威」的分工。
-func (app *App) notifyInboundMessage(r *http.Request, in federation.PushMessage, createdAt time.Time) {
+func (app *App) notifyInboundMessage(r *http.Request, in federation.PushMessage, createdAt time.Time, recipients []int64) {
 	row, err := app.Store.GetMessageByPublicID(r.Context(), in.MessageID)
 	if err != nil {
 		return
@@ -312,7 +363,9 @@ func (app *App) notifyInboundMessage(r *http.Request, in federation.PushMessage,
 		return
 	}
 	if app.Sync != nil {
-		app.Sync.NotifyNewMessage(r.Context(), []int64{in.PeerID}, views[0])
+		// recipients 是**本机**该收到这条消息的账号（私聊一个、群聊是本机成员）。
+		// 不能用 in.PeerID —— 群消息里它是 0，等于谁都没通知。
+		app.Sync.NotifyNewMessage(r.Context(), recipients, views[0])
 	}
 	if app.Push == nil {
 		return
@@ -332,12 +385,26 @@ func (app *App) notifyInboundMessage(r *http.Request, in federation.PushMessage,
 	if in.Kind == "image" && body == "" {
 		body = "[图片]"
 	}
+	// 群聊的通知标题该是群名，正文前缀发信人；私聊则是「发信人 + 正文」。
+	// 与本地发送路径（messages.go 的 pushConv / pushTitle）保持同一口径，
+	// 否则同一条消息从哪台机器发的决定了锁屏上长什么样。
+	conv := push.ConvRef{Type: "direct", PeerID: in.SenderID, Title: name}
+	title := name
+	if in.ConversationType == "room" {
+		rtitle := name
+		if room, rerr := app.Store.GetRoom(r.Context(), in.RoomID); rerr == nil {
+			rtitle = room.Name
+		}
+		conv = push.ConvRef{Type: "room", RoomID: in.RoomID, Title: rtitle}
+		title = rtitle
+		body = name + "：" + body
+	}
 	app.Push.Enqueue(push.Job{
 		ConversationKey: in.ConversationKey,
-		Conv:            push.ConvRef{Type: "direct", PeerID: in.SenderID, Title: name},
-		Title:           name,
+		Conv:            conv,
+		Title:           title,
 		Body:            body,
-		Recipients:      []int64{in.PeerID},
+		Recipients:      recipients,
 	})
 }
 
@@ -444,55 +511,57 @@ func mustParseNodeID(id string) int16 {
 // 表现是「我这边显示已发送，对方永远收不到」——最难查的一类问题。
 const fedEnqueueTimeout = 5 * time.Second
 
-func (app *App) enqueueFederationMessage(ctx context.Context, convKey, messageID string, target int16) {
-	if app.Store == nil {
+func (app *App) enqueueFederationMessage(ctx context.Context, convKey, messageID string, targets []int16) {
+	if app.Store == nil || len(targets) == 0 {
 		return
 	}
 	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), fedEnqueueTimeout)
 	defer cancel()
-	if _, err := app.Store.EnqueueOutbox(cctx, []int16{target},
+	if _, err := app.Store.EnqueueOutbox(cctx, targets,
 		store.OutboxKindMessage, messageID, convKey); err != nil {
-		slog.Warn("联邦：消息入队失败", "err", err, "node", target)
+		slog.Warn("联邦：消息入队失败", "err", err, "nodes", targets)
 	}
 }
 
-func (app *App) enqueueFederationRecall(ctx context.Context, convKey, messageID string, target int16) {
-	if app.Store == nil {
+func (app *App) enqueueFederationRecall(ctx context.Context, convKey, messageID string, targets []int16) {
+	if app.Store == nil || len(targets) == 0 {
 		return
 	}
 	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), fedEnqueueTimeout)
 	defer cancel()
-	if _, err := app.Store.EnqueueOutbox(cctx, []int16{target},
+	if _, err := app.Store.EnqueueOutbox(cctx, targets,
 		store.OutboxKindRecall, messageID, convKey); err != nil {
-		slog.Warn("联邦：撤回入队失败", "err", err, "node", target)
+		slog.Warn("联邦：撤回入队失败", "err", err, "nodes", targets)
 	}
 }
 
-// warnRemoteRoomMembers 在「群里有别的节点的成员」时记一次警告。
+// remoteNodesOf 把一组账号归约成「它们所属的、且不是本节点的那些节点」。
 //
-// 这一版群消息不做跨节点扇出（缺房间/成员联邦）。静默不发是绝对不能接受的：
-// 群里那几个人会以为「消息发了只是没人回」，而实际上他们根本没收到。
-func (app *App) warnRemoteRoomMembers(r *http.Request, roomID int64, members []int64) {
-	if app.Store == nil || len(members) == 0 {
-		return
+// 群消息扇出就靠这一个函数：群里的人分布在哪些节点上，消息就发给哪几台。
+// 三条刻意的取舍：
+//   - **归属查不到就不发**（而不是发给自己）：账号还没同步过来时，
+//     它到底属于哪台机器我们并不知道，猜一个节点号只会把消息塞给不该收的人。
+//   - **去重**：一个群 30 个人可能来自 3 台机器，扇出单位是节点不是人。
+//   - **排除本节点**：本地成员由本地投递负责（CreateMessage 的 recipients），
+//     这里再来一遍会产生重复的 outbox 行。
+func (app *App) remoteNodesOf(ctx context.Context, ids []int64) []int16 {
+	if app.Store == nil || len(ids) == 0 {
+		return nil
 	}
-	homes, err := app.Store.AccountsHomeNodes(r.Context(), members)
+	homes, err := app.Store.AccountsHomeNodes(ctx, ids)
 	if err != nil {
-		return
+		slog.Warn("联邦：查询成员归属节点失败，本条消息不跨节点扇出", "err", err)
+		return nil
 	}
-	remote := 0
-	for _, id := range members {
-		if n, ok := homes[id]; ok && n != app.Config.NodeID {
-			remote++
+	out := make([]int16, 0, 4)
+	seen := make(map[int16]bool, 4)
+	for _, id := range ids {
+		n, ok := homes[id]
+		if !ok || n == app.Config.NodeID || seen[n] {
+			continue
 		}
+		seen[n] = true
+		out = append(out, n)
 	}
-	if remote == 0 {
-		return
-	}
-	if _, seen := app.fedRoomWarned.LoadOrStore(roomID, true); seen {
-		return
-	}
-	slog.Warn("联邦：群内有成员归属其他节点，本版群消息不做跨节点扇出",
-		"room", roomID, "remote_members", remote, "total", len(members),
-		"fix", "群消息跨节点需要房间成员联邦（v0.25.0）")
+	return out
 }

@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/qclaw/dangerous/internal/bot"
@@ -78,12 +77,6 @@ type App struct {
 	// 用具体类型而不是接口：fedsync 不依赖 httpapi，引用它不会成环；
 	// 而 nil 接口值的坑（存了一个 nil 指针但接口不等于 nil）不值得踩一次。
 	FedSync *fedsync.Syncer
-
-	// v0.24.0：群消息跨节点的告警去重。
-	// 群消息在 v0.24.0 还不做跨节点扇出（需要房间成员联邦），但「群里有人的
-	// 归属节点不是本机」这件事必须让人看见一次 —— 每次发消息都 Warn 会把日志刷满，
-	// 一次不说则等于静默丢消息。所以按群 id 只报第一次。
-	fedRoomWarned sync.Map
 }
 
 // NewRouter 组装全部路由。

@@ -28,8 +28,14 @@ type PushMessage struct {
 	ConversationType string `json:"conversation_type"`
 	ConversationKey  string `json:"conversation_key"`
 	SenderID         int64  `json:"sender_id"`
-	PeerID           int64  `json:"peer_id"`
-	Kind             string `json:"kind"`
+	// PeerID 只在私聊里出现。群消息填 0（零值即「不适用」），
+	// 接收端按 conversation_type 决定读哪个字段 —— 不看「哪个字段非零」，
+	// 因为 0 号节点 / 0 号账号这类哨兵用法在本项目里已经埋过太多坑（v0.29.0）。
+	PeerID int64 `json:"peer_id,omitempty"`
+	// RoomID 只在群消息里出现（v0.29.0）。接收端必须用它去本地查群与成员，
+	// **不能用消息里的成员列表**：那等于让发送方决定「这条消息该给谁看」。
+	RoomID int64  `json:"room_id,omitempty"`
+	Kind   string `json:"kind"`
 	// Text 是替换过敏感词的明文（敏感词替换只在源节点做一次，
 	// 接收端不再替换：重复替换会把「已替换」的内容再切一刀）。
 	Text            string    `json:"text,omitempty"`

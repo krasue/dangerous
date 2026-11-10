@@ -318,3 +318,24 @@ func TestSyncReconcileScopeIsGuarded(t *testing.T) {
 		t.Fatalf("🔴 摘要漂移重拉时没有清空 declared")
 	}
 }
+
+// TestPeerProgressAfterRound 钉住「跳过即不得推进游标」这条不变量。
+//
+// 背景（v0.28.3 真跑撞出来的）：跨节点同名时同步器不覆盖也不改名，只报错跳过，
+// 但游标照常推进、摘要照存。于是那条账号被永久丢失 —— 增量永远看不到它，
+// 摘要又等于对端当前摘要所以不会漂移，日志里让人「改名后重试」却没有重试入口。
+// 实测改名后等 20 分钟，两边账号集合仍永久不对称。
+func TestPeerProgressAfterRound(t *testing.T) {
+	// 无跳过：进度照常推进。
+	if c, d := peerProgressAfterRound(456, "10:456", 0); c != 456 || d != "10:456" {
+		t.Fatalf("无跳过时不该改动进度，得到 cursor=%d digest=%q", c, d)
+	}
+	// 有跳过：必须回到「整份重拉」，且摘要清空（否则下一轮不漂移、不会重拉）。
+	c, d := peerProgressAfterRound(456, "10:456", 1)
+	if c != 0 {
+		t.Fatalf("有账号被跳过时游标必须压回 0，得到 %d —— 推进它等于永久丢那条账号", c)
+	}
+	if d != "" {
+		t.Fatalf("有账号被跳过时摘要必须清空，得到 %q —— 留着它下一轮不会触发全量重拉", d)
+	}
+}

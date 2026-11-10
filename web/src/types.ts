@@ -233,6 +233,18 @@ export interface RoomView {
   announcement: string;
   /** 群公告最后更新时间；没设过公告时为 null。 */
   announcement_updated_at: string | null;
+  /** 群的归属节点号（v0.28.0），如 "n0"。仅用于展示，判断"能不能改"请用 is_home。 */
+  home_node?: string;
+  /**
+   * 这个群是否**归属本节点**（v0.29.0）。
+   *
+   * 只有归属节点能改群资料 / 头像 / 加人踢人 / 解散，其余节点是只读镜像。
+   * 由服务端算好下发 —— 前端不需要知道"我连的是哪台服务器"，
+   * 那件事在选点切换、会话交接之后会变，前端自己算必然有时机差。
+   *
+   * 老服务端不返回该字段时为 undefined，按"可编辑"处理（向后兼容）。
+   */
+  is_home?: boolean;
 }
 
 /** 房间成员项。 */

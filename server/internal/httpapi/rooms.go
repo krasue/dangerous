@@ -36,6 +36,7 @@ func (app *App) viewRoom(r *http.Request, room store.RoomRow) *view.RoomView {
 		AnnouncementUpdatedAt: store.RFC3339(room.AnnouncementUpdatedAt),
 		// v0.28.0 归属节点。前端拿它跟「当前连的是哪台」比，决定群管理是否置灰。
 		HomeNode: federation.NodeIDString(room.HomeNode),
+		IsHome:   room.HomeNode == app.Config.NodeID,
 	}
 	if room.OwnerID != nil && app.Store != nil {
 		if p, err := app.Store.GetPublicAccountByID(r.Context(), *room.OwnerID); err == nil {
@@ -237,6 +238,14 @@ func (app *App) handleInviteRoom(w http.ResponseWriter, r *http.Request, a store
 		writeError(w, http.StatusConflict, "room_dissolved", "聊天群已解散")
 		return
 	}
+	// v0.29.0：邀请也要在归属节点做。room_invitations 是**本节点私有**的，
+	// 在镜像节点发出的邀请，一旦被接受就会往 room_members 里加一行，
+	// 而那张表由归属节点整份覆盖 —— 人会莫名其妙地被「加进去又消失」。
+	if room.HomeNode != app.Config.NodeID {
+		writeError(w, http.StatusForbidden, "room_not_home",
+			"这个群归属 "+federation.NodeIDString(room.HomeNode)+" 服务器，邀请成员只能在归属服务器上操作")
+		return
+	}
 	created, skipped, err := app.Store.CreateRoomInvitations(r.Context(), roomID, a.ID, req.InviteeIDs)
 	if err != nil {
 		if errors.Is(err, store.ErrRoomFull) {
@@ -357,6 +366,9 @@ func (app *App) handleRemoveRoomMember(w http.ResponseWriter, r *http.Request, a
 		writeError(w, http.StatusNotFound, "not_room_member", "成员不存在")
 		return
 	}
+	if !app.requireRoomHome(w, r, roomID) {
+		return
+	}
 	// v0.9.0 权限收口：房管只能移除普通成员；移除房管 / 房主须房主或站点管理员。
 	// 历史实现放行 role='admin' 且 SQL 只挡 role<>'owner' ⇒ 房管可互踢。
 	operatorRole, err := app.Store.RoomMemberRole(r.Context(), roomID, a.ID)
@@ -392,6 +404,9 @@ func (app *App) handleTransferRoom(w http.ResponseWriter, r *http.Request, a sto
 	if !decodeJSON(w, r, &req) {
 		return
 	}
+	if !app.requireRoomHome(w, r, roomID) {
+		return
+	}
 	if err := app.Store.TransferRoom(r.Context(), roomID, a.ID, req.ToAccountID); err != nil {
 		writeError(w, http.StatusForbidden, "forbidden", "无权转让或目标不是成员")
 		return
@@ -404,6 +419,9 @@ func (app *App) handleDissolveRoom(w http.ResponseWriter, r *http.Request, a sto
 	roomID := pathID(r, "id")
 	if roomID <= 0 {
 		writeError(w, http.StatusNotFound, "room_not_found", "聊天群不存在")
+		return
+	}
+	if !app.requireRoomHome(w, r, roomID) {
 		return
 	}
 	// v0.9.0 权限收口：解散是不可逆操作，只允许房主与站点管理员。
@@ -431,6 +449,28 @@ func (app *App) handleDissolveRoom(w http.ResponseWriter, r *http.Request, a sto
 	w.WriteHeader(http.StatusNoContent)
 }
 
+// requireRoomHome 拦住「在本节点修改非本节点归属的群」（v0.29.0）。
+//
+// 群资料与成员表由归属节点整份复制过来（v0.28.0），本地那份是**只读镜像**：
+// 在这里改会立刻被下一轮同步覆盖回去，用户看到的是「改完自己又变回去了」——
+// 比直接拒绝更让人困惑，而且没人能解释。
+//
+// 🔴 必须在服务端拦，不能只靠前端置灰：前端置灰只是提示，接口是公开的，
+// 任何人打一次 POST 就能在只读镜像上留下一段注定被覆盖的改动。
+func (app *App) requireRoomHome(w http.ResponseWriter, r *http.Request, roomID int64) bool {
+	room, err := app.Store.GetRoom(r.Context(), roomID)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "room_not_found", "聊天群不存在")
+		return false
+	}
+	if room.HomeNode != app.Config.NodeID {
+		writeError(w, http.StatusForbidden, "room_not_home",
+			"这个群归属 "+federation.NodeIDString(room.HomeNode)+" 服务器，群资料只能在归属服务器上修改")
+		return false
+	}
+	return true
+}
+
 // handlePatchRoom 改群资料（v0.9.0 群名 + 说明，v0.13.0 加群公告）。
 //
 // 权限（v0.13.0 起放宽一档）：群主、**群管理员**、站点管理员。
@@ -441,6 +481,9 @@ func (app *App) handlePatchRoom(w http.ResponseWriter, r *http.Request, a store.
 	roomID := pathID(r, "id")
 	if roomID <= 0 {
 		writeError(w, http.StatusNotFound, "room_not_found", "聊天群不存在")
+		return
+	}
+	if !app.requireRoomHome(w, r, roomID) {
 		return
 	}
 	var req struct {
@@ -539,6 +582,9 @@ func (app *App) handleSetRoomMemberRole(w http.ResponseWriter, r *http.Request, 
 		writeError(w, http.StatusNotFound, "not_room_member", "成员不存在")
 		return
 	}
+	if !app.requireRoomHome(w, r, roomID) {
+		return
+	}
 	var req struct {
 		Role string `json:"role"`
 	}
@@ -590,6 +636,11 @@ func (app *App) handleUploadRoomAvatar(w http.ResponseWriter, r *http.Request, a
 	room, err := app.Store.GetRoom(r.Context(), roomID)
 	if err != nil || room.Status != "active" {
 		writeError(w, http.StatusNotFound, "room_not_found", "聊天群不存在")
+		return
+	}
+	if room.HomeNode != app.Config.NodeID {
+		writeError(w, http.StatusForbidden, "room_not_home",
+			"这个群归属 "+federation.NodeIDString(room.HomeNode)+" 服务器，群头像只能在归属服务器上修改")
 		return
 	}
 	// 权限与群资料 / 群公告完全一致（站点管理员 / 群主 / 群管理员）。

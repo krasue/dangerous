@@ -302,6 +302,22 @@ func planPeers(m federation.Manifest, self string, revoked map[string]bool) ([]p
 	return out, bad
 }
 
+// peerProgressAfterRound 决定一轮结束后给对端记下什么进度。
+//
+// 正常情况就是「游标推到哪、摘要是多少」。但只要有账号因跨节点同名没写进去，
+// 就必须把游标压回 0、摘要清空 —— 那个账号此刻在本地**并不存在**，
+// 而游标表达的是「已经完整消费到哪」。推进一个没消费完的游标等于永久丢这条记录；
+// 摘要不清空则会让下一轮误判「对端没变」，连漂移对账都不会触发。
+//
+// 单独抽出来是为了能被单测钉住：这段逻辑一旦退回去，现象是「某个账号在别的
+// 节点上永远不存在」，日志里几乎看不出来 —— 只能靠一条无人值守的断言兜住。
+func peerProgressAfterRound(cursor int64, digest string, skipped int) (int64, string) {
+	if skipped > 0 {
+		return 0, ""
+	}
+	return cursor, digest
+}
+
 // syncPeer 拉一个对端：增量为主，必要时全量。
 func (s *Syncer) syncPeer(ctx context.Context, nodeID int16, n federation.NodeEntry) PeerResult {
 	res := PeerResult{Node: n.ID}
@@ -328,6 +344,9 @@ func (s *Syncer) syncPeer(ctx context.Context, nodeID int16, n federation.NodeEn
 	declared := make([]int64, 0, pageLimit)
 	complete := false
 	restarted := false
+	// skipped 记录本轮因跨节点同名而没写进去的账号数（v0.29.0）。
+	// 它决定游标能不能推进，见 peerProgressAfterRound 的注释。
+	skipped := 0
 
 	for page := 0; page < maxPagesPerPeer; page++ {
 		p, err := s.client.FetchDirectory(ctx, n.API, cursor, pageLimit)
@@ -385,6 +404,7 @@ func (s *Syncer) syncPeer(ctx context.Context, nodeID int16, n federation.NodeEn
 						s.log.Error("联邦：跨节点用户名冲突，已跳过该账号",
 							"node", n.ID, "account", a.ID, "username", a.Username,
 							"fix", "请在其中一侧改名后重试")
+						skipped++
 						continue
 					default:
 						res.Error = fmt.Sprintf("写入账号 %d 失败：%v", a.ID, err)
@@ -442,6 +462,24 @@ func (s *Syncer) syncPeer(ctx context.Context, nodeID int16, n federation.NodeEn
 			s.log.Info("联邦：对端已无这些账号，本地副本置为停用",
 				"node", n.ID, "count", demoted)
 		}
+	}
+
+	// 🔴 有账号被跳过时，**游标必须压回 0**（v0.29.0 修，v0.28.3 真跑撞出来的）。
+	//
+	// 原来的写法是「跳过但照常推进游标 + 照存对端摘要」。后果是那条账号被永久丢失，
+	// 而且**没有任何办法补回来**：游标已经越过它的 seq，增量永远看不到它；
+	// 摘要存的又是对端当前摘要，所以下一轮也不会漂移、不会触发全量重拉。
+	// 日志让管理员「改名后重试」，可根本没有重试的入口。
+	// （实测：2026-11-10 在阿里云把 admin 改名 <ACCOUNT_ALIAS> 后等了 20 分钟，
+	//  n0 的 account 1 依然不在 n1 上，两边永久不对称。）
+	//
+	// 压回 0 的语义与「首次同步」一致（`full := cursor == 0`）：下一轮整份重拉，
+	// 冲突没解决就每分钟重拉一次并继续报错——这是应该的，它是个待人工处理的故障；
+	// 一旦改完名，下一轮自动补上并恢复增量。
+	cursor, lastDigest = peerProgressAfterRound(cursor, lastDigest, skipped)
+	if skipped > 0 {
+		s.log.Warn("联邦：有账号因同名冲突被跳过，下一轮将重新全量拉取",
+			"node", n.ID, "count", skipped)
 	}
 
 	if err := s.store.SavePeerProgress(ctx, nodeID, cursor, lastDigest); err != nil {

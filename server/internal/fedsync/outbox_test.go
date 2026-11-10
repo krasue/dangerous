@@ -49,6 +49,7 @@ func TestOutboundKindFor(t *testing.T) {
 		SenderID: &sender, PeerID: &peer,
 	}
 	blobID := "blob_abc"
+	room := int64((int64(1) << 43) | 7)
 
 	cases := []struct {
 		name string
@@ -57,7 +58,18 @@ func TestOutboundKindFor(t *testing.T) {
 	}{
 		{"正常文字私聊", func(m *store.MessageRow) {}, store.OutboxKindMessage},
 		{"已撤回", func(m *store.MessageRow) { m.RecalledAt = &recalled }, store.OutboxKindRecall},
-		{"群消息", func(m *store.MessageRow) { m.ConversationType = "room" }, ""},
+		// v0.29.0：群消息可以跨节点了，但**必须带 room_id** ——
+		// 接收端靠它查本地群与成员，缺了它这条消息不知道该落进哪个群。
+		{"群消息（带 room_id）", func(m *store.MessageRow) {
+			m.ConversationType, m.PeerID, m.RoomID = "room", nil, &room
+		}, store.OutboxKindMessage},
+		{"群消息（缺 room_id）", func(m *store.MessageRow) {
+			m.ConversationType, m.PeerID = "room", nil
+		}, ""},
+		// 群里的图片同样只带元数据过网，判据与私聊一致。
+		{"群消息图片（有 blob）", func(m *store.MessageRow) {
+			m.ConversationType, m.PeerID, m.RoomID, m.Kind, m.BlobID = "room", nil, &room, "image", &blobID
+		}, store.OutboxKindMessage},
 		// v0.27.0：图片可以跨节点了，但必须带 blob_id —— 没有 blob 的图片
 		// 到了对端只能显示一个空框，而发送方看起来「已发出」。
 		{"图片（有 blob）", func(m *store.MessageRow) { m.Kind = "image"; m.BlobID = &blobID }, store.OutboxKindMessage},
@@ -71,9 +83,9 @@ func TestOutboundKindFor(t *testing.T) {
 		{"没有发送者", func(m *store.MessageRow) { m.SenderID = nil }, ""},
 		{"没有接收者", func(m *store.MessageRow) { m.PeerID = nil }, ""},
 		{"群消息且已撤回", func(m *store.MessageRow) {
-			m.ConversationType = "room"
+			m.ConversationType, m.PeerID, m.RoomID = "room", nil, &room
 			m.RecalledAt = &recalled
-		}, ""},
+		}, store.OutboxKindRecall},
 	}
 	for _, c := range cases {
 		m := base

@@ -134,6 +134,8 @@ func (app *App) handleSendMessage(w http.ResponseWriter, r *http.Request, a stor
 	// v0.24.0：对端在别的节点上时要入出站队列。
 	var remotePeerNode int16
 	var remotePeer bool
+	// v0.29.0：群消息的扇出目标（成员归属节点，去重、不含本节点）。
+	var roomTargets []int16
 	// v0.14.0 推送用的上下文：通知标题（群名 / 对方昵称）、点击落点、收件人（不含自己）。
 	var pushTitle string
 	var pushConv push.ConvRef
@@ -211,12 +213,13 @@ func (app *App) handleSendMessage(w http.ResponseWriter, r *http.Request, a stor
 				pushRecipients = append(pushRecipients, id)
 			}
 		}
-		// ── v0.24.0：群消息暂不跨节点扇出 ──
-		// 群消息要发给「所有成员的归属节点」，而房间成员表目前只在建群的那个节点上
-		// 完整（P1 只同步了账号，没同步房间与成员）。所以这里**不假装支持**：
-		// 检测到群里有别的节点的成员就记一次警告，让人知道「他们收不到」。
-		// 每个群只报第一次 —— 每发一条都报会把日志刷满，等于没人看。
-		app.warnRemoteRoomMembers(r, rid, recipients)
+		// ── v0.29.0：群消息跨节点扇出 ──
+		// 目标 = 群成员归属的、非本节点的那些节点（去重）。
+		// 房间与成员表自 v0.28.0 起会整份复制到同域节点，所以对端有能力
+		// 自己判断「谁是本群成员」，这里只负责「这条消息该送到哪几台机器」。
+		// 成员归属节点查不到（账号还没同步过来）时不发 —— 猜一个节点号
+		// 只会把消息塞给不该收的人。
+		roomTargets = app.remoteNodesOf(r.Context(), recipients)
 	}
 
 	// 禁言判定式：全局禁言禁任何私聊 + 任何房间；房间禁言只作用该房间。
@@ -352,8 +355,13 @@ func (app *App) handleSendMessage(w http.ResponseWriter, r *http.Request, a stor
 	// 放在落库成功之后、返回之前：本地已经成功（用户看到「已发送」），
 	// 对端送达交给后台派发器。入队失败不回滚消息 —— 消息在本机是真实存在的，
 	// 为了一次投递失败把它删掉，代价比晚一点送达大得多。
+	//
+	// v0.29.0：群消息同样走这条路，只是目标是一组节点（成员归属去重后）。
 	if remotePeer {
-		app.enqueueFederationMessage(r.Context(), conversationKey, messageID, remotePeerNode)
+		app.enqueueFederationMessage(r.Context(), conversationKey, messageID, []int16{remotePeerNode})
+	}
+	if len(roomTargets) > 0 {
+		app.enqueueFederationMessage(r.Context(), conversationKey, messageID, roomTargets)
 	}
 
 	// 下发视图：sender 是当前账号，text 是内存中的替换后文本（不重新解密）。
@@ -526,12 +534,21 @@ func (app *App) handleRecallMessage(w http.ResponseWriter, r *http.Request, a st
 	// v0.24.0：撤回也要过边界。放在 broadcastRecall 之后 —— 本地先立刻生效，
 	// 对端晚几秒看到「已撤回」是可以接受的，反过来不行。
 	// 幂等重复撤回时也照样入队：上一次推送可能丢在隧道里，这里顺手自愈。
+	//
+	// v0.29.0：群消息的撤回同样要扇给成员所在的其他节点。这里重新查一次成员，
+	// 用的是**此刻**的成员表而不是发送那一刻的 —— 撤回的语义是「让看到过的人
+	// 都看不到」，用旧名单会漏掉中途入群的人（他们那条消息也会收到，因为
+	// 那条消息的扇出发生在他们入群之后）。
+	var recallTargets []int16
 	if row.PeerID != nil {
-		if homes, herr := app.Store.AccountsHomeNodes(r.Context(), []int64{*row.PeerID}); herr == nil {
-			if n, ok := homes[*row.PeerID]; ok && n != app.Config.NodeID {
-				app.enqueueFederationRecall(r.Context(), row.ConversationKey, row.MessageID, n)
-			}
+		recallTargets = app.remoteNodesOf(r.Context(), []int64{*row.PeerID})
+	} else if row.RoomID != nil {
+		if members, merr := app.Store.ListRoomMemberIDs(r.Context(), *row.RoomID); merr == nil {
+			recallTargets = app.remoteNodesOf(r.Context(), members)
 		}
+	}
+	if len(recallTargets) > 0 {
+		app.enqueueFederationRecall(r.Context(), row.ConversationKey, row.MessageID, recallTargets)
 	}
 	writeJSON(w, http.StatusOK, views[0])
 }

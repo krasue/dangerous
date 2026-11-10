@@ -187,8 +187,23 @@ func backoffFor(attempts int) time.Duration {
 // 返回 OutboxKindMessage / OutboxKindRecall；空串表示这条不该由派发器动。
 func outboundKindFor(row store.MessageRow) string {
 	// v0.27.0：kind 从「只认 text」放宽到 text + image。
-	// 图片仍然只带元数据过网（见 federation.PushBlob），字节走回源。
-	if row.ConversationType != "direct" {
+	// v0.29.0：会话类型从「只认 direct」放宽到 direct + room。
+	//
+	// 群消息跨节点在这一版才成立：房间与成员表自 v0.28.0 起会整份复制到同域节点，
+	// 接收端有能力**自己**判断「谁是本群成员」，因此不需要发送方附成员清单
+	// （附了反而危险：等于把「谁能看到」交给发送方决定）。
+	switch row.ConversationType {
+	case "direct":
+		if row.SenderID == nil || row.PeerID == nil {
+			return ""
+		}
+	case "room":
+		// 群消息必须带 room_id：接收端靠它查本地群与成员。
+		// 没有 room_id 的群消息是坏数据，发出去对端也不知道该落进哪个群。
+		if row.SenderID == nil || row.RoomID == nil || *row.RoomID <= 0 {
+			return ""
+		}
+	default:
 		return ""
 	}
 	switch row.Kind {
@@ -201,9 +216,6 @@ func outboundKindFor(row store.MessageRow) string {
 			return ""
 		}
 	default:
-		return ""
-	}
-	if row.SenderID == nil || row.PeerID == nil {
 		return ""
 	}
 	if row.RecalledAt != nil {
@@ -241,15 +253,20 @@ func (s *Syncer) pushMessage(ctx context.Context, api string, it store.OutboxIte
 	}
 	msg := federation.PushMessage{
 		MessageID:        row.MessageID,
-		ConversationType: "direct",
+		ConversationType: row.ConversationType,
 		ConversationKey:  row.ConversationKey,
 		SenderID:         *row.SenderID,
-		PeerID:           *row.PeerID,
 		Kind:             row.Kind,
 		Text:             string(plain),
 		CreatedAt:        row.CreatedAt,
 		HitCount:         row.HitCount,
 		OriginNode:       federation.NodeIDString(s.cfg.NodeID),
+	}
+	// 私聊填 peer_id、群聊填 room_id —— 按会话类型分支，不看哪个字段恰好非零。
+	if row.ConversationType == "room" {
+		msg.RoomID = *row.RoomID
+	} else {
+		msg.PeerID = *row.PeerID
 	}
 	// 图片：只带元数据。元数据读不到（被清理了）就别发 ——
 	// 发一条「有图但拉不到」的消息，比对端根本没收到更糟：

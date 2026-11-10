@@ -31,14 +31,20 @@ type IncomingMessage struct {
 	ConversationType string
 	ConversationKey  string
 	SenderID         int64
-	PeerID           int64
-	Kind             string
-	ContentCipher    []byte
-	BlobID           *string
-	KeyVersion       int
-	HitCount         int
-	CreatedAt        time.Time
-	QuotedMessageID  *string
+	// PeerID 只对私聊有意义；群消息填 0，落库时写成 NULL。
+	// 靠 conversation_type 决定，不靠「哪个为 0」（0 是合法账号号段的一部分？不是，
+	// 但 0 是合法**节点**号，为免下一个人在这里也犯同样的错，显式判类型）。
+	PeerID int64
+	// RoomID 只对群消息有意义（v0.29.0）。两列互斥：私聊 peer_id 有值 room_id 为 NULL，
+	// 群聊反过来 —— 与本地写入路径（CreateMessage）保持同一形状。
+	RoomID          int64
+	Kind            string
+	ContentCipher   []byte
+	BlobID          *string
+	KeyVersion      int
+	HitCount        int
+	CreatedAt       time.Time
+	QuotedMessageID *string
 	// OriginNode 是消息的来源节点（对端），写进 messages.origin_node。
 	// 写成 NULL 表示「本节点产生」，所以这个字段永远是非负的 —— **0 是合法值**
 	// （0 号节点常常就是网络里的第一台）。负数才是「未设置」，见下面的守卫。
@@ -81,12 +87,13 @@ func (s *Store) InsertRemoteMessage(ctx context.Context, m IncomingMessage) (boo
 			(message_id, client_msg_id, conversation_type, conversation_key,
 			 sender_id, peer_id, room_id, kind, content_cipher, blob_id,
 			 key_version, hit_count, created_at, quoted_message_id, origin_node)
-		VALUES ($1,$2,$3,$4,$5,$6,NULL,$7,$8,$9,$10,$11,$12,$13,$14)
+		VALUES ($1,$2,$3,$4,$5,NULLIF($6,0),NULLIF($15,0),$7,$8,$9,$10,$11,$12,$13,$14)
 		ON CONFLICT (message_id) DO NOTHING
 		RETURNING id`,
 		m.MessageID, m.ClientMsgID, m.ConversationType, m.ConversationKey,
 		m.SenderID, m.PeerID, m.Kind, m.ContentCipher, m.BlobID,
 		m.KeyVersion, m.HitCount, m.CreatedAt, m.QuotedMessageID, m.OriginNode,
+		m.RoomID,
 	).Scan(&localID)
 
 	switch {

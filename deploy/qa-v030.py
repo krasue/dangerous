@@ -157,6 +157,21 @@ def login(base, username):
 LAST_INBOX = {}
 
 
+def invite_room_id(item):
+    """从一条邀请里取房间号。
+
+    🔴 接口返回的是**嵌套结构**：`{id, room: {id, name, ...}, inviter, ...}`。
+       按扁平的 `room_id` 取会永远拿到 None，于是「邀请明明在列表里」
+       也被判成「没有邀请」—— 失败现象与真丢数据一模一样。
+       这是本项目第四次栽在「取错字段名」上，所以留在这里当提醒。
+    """
+    room = (item or {}).get("room") or {}
+    try:
+        return int(room.get("id") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
 def inbox(base, token):
     """收件箱。失败时把最后响应留下来，供断言明细使用。"""
     st, body = api(base, "GET", "/api/v1/room-invitations?box=inbox", token=token)
@@ -182,8 +197,11 @@ def purge(usernames, room_names):
                     (SELECT id FROM messages WHERE room_id IN ({r}));
                 DELETE FROM federation_outbox WHERE message_id IN
                     (SELECT message_id FROM messages WHERE room_id IN ({r}));
+                -- 🔴 message_mentions.message_id 是 **text**（存的是 msg_xxx 串），
+                --    而 messages.id 是 bigint —— 写 `IN (SELECT id ...)` 会报
+                --    `operator does not exist: text = bigint`，整段清理静默失败。
                 DELETE FROM message_mentions WHERE message_id IN
-                    (SELECT id FROM messages WHERE room_id IN ({r}));
+                    (SELECT message_id FROM messages WHERE room_id IN ({r}));
                 DELETE FROM messages WHERE room_id IN ({r});
                 DELETE FROM room_invitations WHERE room_id IN ({r});
                 DELETE FROM room_members WHERE room_id IN ({r});
@@ -200,6 +218,7 @@ def purge(usernames, room_names):
                 OR message_id IN (SELECT id FROM messages WHERE sender_id IN ({i}) OR peer_id IN ({i}));
             DELETE FROM federation_outbox WHERE message_id IN
                 (SELECT message_id FROM messages WHERE sender_id IN ({i}) OR peer_id IN ({i}));
+            -- 同上：这一张表存的是 msg_xxx 串，不是 messages.id。
             DELETE FROM message_mentions WHERE account_id IN ({i});
             DELETE FROM messages WHERE sender_id IN ({i}) OR peer_id IN ({i});
             DELETE FROM friendships WHERE owner_id IN ({i}) OR friend_id IN ({i});
@@ -297,7 +316,7 @@ def main():
     check("6. alice 在 n0 邀请本地成员 carol", st == 200, (st, b))
     items, _ = inbox(N0, tc)
     check("6b. carol 在 n0 的收件箱里看到了邀请",
-          bool(items) and any(int(i.get("room_id") or 0) == rid for i in items), LAST_INBOX)
+          bool(items) and any(invite_room_id(i) == rid for i in items), LAST_INBOX)
 
     # 7. 远端被邀请人：alice 在 n0 邀请住在 n1 的 bob
     st, b = api(N0, "POST", "/api/v1/rooms/%d/invitations" % rid,
@@ -310,7 +329,7 @@ def main():
         if not items:
             return None
         for i in items:
-            if int(i.get("room_id") or 0) == rid:
+            if invite_room_id(i) == rid:
                 return i
         return None
 
@@ -375,7 +394,7 @@ def main():
         if not items:
             return None
         for i in items:
-            if int(i.get("room_id") or 0) == rid:
+            if invite_room_id(i) == rid:
                 return i
         return None
 
@@ -395,7 +414,7 @@ def main():
         items, _ = inbox(N1, tb)
         if items is None:
             return None
-        return True if not any(int(i.get("room_id") or 0) == rid for i in items) else None
+        return True if not any(invite_room_id(i) == rid for i in items) else None
 
     ok, _ = wait_for(bob_inbox_clean, timeout=120, step=3)
     check("15. 处理过的邀请已从镜像收件箱消失", ok, LAST_INBOX)

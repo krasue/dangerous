@@ -1,6 +1,7 @@
 package fedsync
 
 import (
+	"errors"
 	"testing"
 	"time"
 
@@ -114,6 +115,50 @@ func TestS2SErrorRetryable(t *testing.T) {
 		e := &federation.S2SError{Status: st}
 		if e.Retryable() {
 			t.Fatalf("状态 %d 应视为永久失败，不该无限重试", st)
+		}
+	}
+}
+
+// TestOutboxOutcomeDeadOrRetry 把「判据」和「处置」接上线。
+//
+// 🔴 这是 v0.33.1 补的一条，因为上面那个测试**一直在通过，而线上一直在错**：
+// Retryable() 早就正确回答了「这个 4xx 不值得重试」，可派发器拿到这个答案后
+// 只是把下次重试时间推到 5 分钟后 —— 判据说对了话，没有人照它做。
+// 单测钉住了判据的形状，钉不住「拿到判据之后干了什么」。
+//
+// 真实事故：n0 上 92 行 `409 unknown_peer`，attempts=10，每 5 分钟重来一次，
+// 队列永不归零。所以这条测试断言的不是「Retryable 返回什么」，
+// 而是「这条失败最终会不会从队列里消失」。
+func TestOutboxOutcomeDeadOrRetry(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		dead bool
+	}{
+		{"409 接收者不属于本节点（v0.32.0 广播的必然产物）",
+			&federation.S2SError{Path: "/api/v1/federation/message", Status: 409,
+				Body: `{"error":{"code":"unknown_peer","message":"接收者不属于本节点"}}`}, true},
+		{"403 双方不是好友", &federation.S2SError{Status: 403, Body: "not_friend"}, true},
+		{"400 消息内容不合法", &federation.S2SError{Status: 400}, true},
+		{"404 本机消息已不存在", &federation.S2SError{Path: "local", Status: 404}, true},
+		// 可重试的一侧：判死就是「把一次重启变成一条永久丢失的消息」。
+		{"503 目录还没同步到本节点", &federation.S2SError{Status: 503}, false},
+		{"401 时钟漂移 / 对端换了密钥", &federation.S2SError{Status: 401}, false},
+		{"429 对端限流", &federation.S2SError{Status: 429}, false},
+		{"500 对端内部错误", &federation.S2SError{Status: 500}, false},
+		// 网络层错误根本不是 S2SError，必须留在重试队伍里。
+		{"网络错误", errors.New("dial tcp 10.0.0.2:8080: i/o timeout"), false},
+	}
+	for _, c := range cases {
+		dead, next := outboxOutcome(c.err, 3)
+		if dead != c.dead {
+			t.Fatalf("%s：dead = %v，期望 %v", c.name, dead, c.dead)
+		}
+		if !dead && next <= 0 {
+			t.Fatalf("%s：不判死就必须给出正的重试间隔，实际 %v", c.name, next)
+		}
+		if dead && next != 0 {
+			t.Fatalf("%s：判死的行不该再带重试间隔，实际 %v", c.name, next)
 		}
 	}
 }

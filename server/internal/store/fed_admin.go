@@ -54,6 +54,10 @@ func (s *Store) DemoteNodeAdmins(ctx context.Context, nodeID int16) (int64, erro
 // 「成功的空操作」构成的假修复。接收端是 `ON CONFLICT (message_id) DO NOTHING`，
 // 重发一万次也只落一行，所以重发是安全的；漏发没有兜底，重发有。
 // 未完成的行（done_at IS NULL）仍 DO NOTHING：它们本来就在队列里等重试。
+//
+// v0.33.1 补上 dead_at = NULL：判死的行必须能被补推救回来，否则「对端拒收」
+// 就成了一条单行道 —— 而拒收的真实原因常常是暂时的（对方当时还没同步到这个人、
+// 群还没复制过去、语义后来又放宽了）。重发是幂等的，漏发没有兜底。
 func (s *Store) BackfillMessageOutbox(ctx context.Context, targets []int16, self int16) (int64, error) {
 	if s == nil || s.pool == nil {
 		return 0, ErrDisabled
@@ -70,6 +74,7 @@ func (s *Store) BackfillMessageOutbox(ctx context.Context, targets []int16, self
 		   AND m.recalled_at IS NULL
 		ON CONFLICT (target_node, kind, message_id) DO UPDATE
 		   SET done_at = NULL,
+		       dead_at = NULL,
 		       attempts = 0,
 		       next_attempt_at = now(),
 		       last_error = '',

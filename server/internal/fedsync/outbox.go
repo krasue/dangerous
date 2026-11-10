@@ -141,21 +141,54 @@ func (s *Syncer) dispatchOne(ctx context.Context, it store.OutboxItem, apiByNode
 		return
 	}
 
-	var s2sErr *federation.S2SError
-	permanent := errors.As(err, &s2sErr) && !s2sErr.Retryable()
-	next := backoffFor(it.Attempts)
-	if permanent {
-		next = maxOutboxBackoff
-	}
-	_ = s.store.MarkOutboxFailed(ctx, it.ID, err.Error(), next)
-	// 永久失败单独用 Error 级别：那是「有一条消息永远送不到」，
-	// 必须有人看见；而普通重试只值得 Warn（而且只在头几次说）。
-	if permanent || it.Attempts < 3 || it.Attempts%10 == 0 {
-		s.log.Warn("联邦：消息投递失败",
+	dead, next := outboxOutcome(err, it.Attempts)
+	if dead {
+		// 🔴 「不重试」必须是**真的不重试**，不能只是「晚 5 分钟再重试」。
+		//
+		// 文件头第 2 条规则从 v0.24.0 就写着「永久失败不重试」，实现却一直是
+		// `next = maxOutboxBackoff` —— 于是 4xx 的行每 5 分钟重来一次，
+		// 永远不离开队列。这个偏差不会让任何单测变红，只会让运维面板上的
+		// 「积压」变成一串永远不归零的数字；而人一旦习惯忽略它，
+		// 真正的积压就再也看不见了。
+		//
+		// 判死要留痕，并且用 Error 级别：这是「有一条消息永远送不到」，
+		// 必须有人看见，而不是淹没在每 2 秒一轮的 info 里。
+		if derr := s.store.MarkOutboxDead(ctx, it.ID, err.Error()); derr != nil {
+			s.log.Warn("联邦：标记出站判死失败（下一轮会再试）", "err", derr, "id", it.ID)
+		}
+		s.log.Error("联邦：出站任务被判死，不再重试",
 			"node", it.TargetNode, "kind", it.Kind, "message", it.MessageID,
-			"attempts", it.Attempts+1, "permanent", permanent,
-			"retry_in", next.String(), "err", err)
+			"attempts", it.Attempts+1, "err", err)
+		return
 	}
+
+	_ = s.store.MarkOutboxFailed(ctx, it.ID, err.Error(), next)
+	// 普通重试只值得 Warn，而且只在头几次说 —— 对端挂一夜是常态，
+	// 每条消息每 5 分钟刷一行日志只会把真正的故障埋掉。
+	if it.Attempts < 3 || it.Attempts%10 == 0 {
+		s.log.Warn("联邦：消息投递失败，稍后重试",
+			"node", it.TargetNode, "kind", it.Kind, "message", it.MessageID,
+			"attempts", it.Attempts+1, "retry_in", next.String(), "err", err)
+	}
+}
+
+// outboxOutcome 把一次派发失败分成两种命运：**判死**，还是**等一会儿再试**。
+//
+// 单独抽成纯函数，理由和 outboundKindFor 一样：这是本文件里唯一
+// 「判错了不会报错、只会安静地做错事」的分支，而它又必须真库真跑才看得见。
+// 抽出来之后，单测可以只覆盖判据本身，不必造一个假 store。
+//
+// 三个必须判死的形状：
+//   - 4xx（除 401/429）：对端说「这条我不收」，重发一万次也是同一句话；
+//   - 401 反而**要重试**：那多半是时钟漂移或对端换了密钥后重新入网，
+//     两分钟后自己就好了 —— 判死等于把「对端重启了一次」变成「消息永久丢失」；
+//   - 429 同理，是「你太快了」，不是「内容不对」。
+func outboxOutcome(err error, attempts int) (dead bool, retryAfter time.Duration) {
+	var s2sErr *federation.S2SError
+	if errors.As(err, &s2sErr) && !s2sErr.Retryable() {
+		return true, 0
+	}
+	return false, backoffFor(attempts)
 }
 
 // backoffFor 是指数退避：1s, 2s, 4s … 直到上限。

@@ -336,6 +336,44 @@ func (s *Store) MarkOutboxDone(ctx context.Context, id int64) error {
 	return nil
 }
 
+// MarkOutboxDead 把一条任务**判死**：不再派发，但留痕。
+//
+// 与 MarkOutboxFailed 的区别不是程度，是性质：Failed 是「这次没成，
+// 待会儿再试」，Dead 是「对端明确说了不收，再试一万次也是同一句话」。
+//
+// 两者的实现差异只有一处、但很关键：**done_at 同时置位**。
+// 全项目判定「还在排队」的地方（ListDueOutbox、CountPendingOutbox、
+// 运维面板）一律是 `WHERE done_at IS NULL`，让死行也满足这个条件，
+// 就等于把它永远留在队列里 —— 那正是 v0.32.0 的真实事故：
+// 92 行 409 每 5 分钟重试一次，积压面板上永远显示 92。
+//
+// dead_at 单独一列而不是「done_at 非空 且 last_error 非空」这种约定：
+// 判据要能被 SQL 直接表达。靠约定拼出来的状态，第一个不知道这条约定的人
+// 就会写出一个把「判死」当成「成功」的查询。
+func (s *Store) MarkOutboxDead(ctx context.Context, id int64, msg string) error {
+	if s == nil || s.pool == nil {
+		return ErrDisabled
+	}
+	if len(msg) > 400 {
+		msg = msg[:400]
+	}
+	if msg == "" {
+		// 死因必须留下。一行判死却不说为什么，排查时等于没有这条记录。
+		msg = "对端拒绝且未给出原因"
+	}
+	if _, err := s.pool.Exec(ctx, `
+		UPDATE federation_outbox
+		   SET attempts = attempts + 1,
+		       last_error = $2,
+		       done_at = now(),
+		       dead_at = now(),
+		       updated_at = now()
+		 WHERE id = $1`, id, msg); err != nil {
+		return fmt.Errorf("mark outbox dead: %w", err)
+	}
+	return nil
+}
+
 // MarkOutboxFailed 记一次失败并安排下次重试时间。
 //
 // attempts 在这条语句里自增（而不是由调用方算），避免「两个派发器同时捡到同一行」

@@ -272,7 +272,8 @@ def main():
     check("1. 读者账号已同步到 n0（跨节点可见的前提）", ok)
 
     # ── ① 传图 + 发文 ──
-    st, up = upload(N0, "/articles/images", png_bytes(48, 32, (200, 60, 60, 255)), ta)
+    png = png_bytes(64, 48, (200, 60, 60, 255))
+    st, up = upload(N0, "/articles/images", png, ta)
     check("2. 文章图片上传成功", st in (200, 201) and bool(up.get("blob_id")), (st, up))
     blob = up.get("blob_id") or ""
 
@@ -309,13 +310,20 @@ def main():
 
     # ── ④ 图片：n1 上没有字节，必须懒回源 ──
     st, img = raw_get(N1, "/api/v1/images/%s" % blob, tr)
-    check("8. 🔴 读者在 n1 能取到正文图片（懒回源 + 本机 KEK 重加密）", st == 200 and img > 1000,
+    # 阈值不能拍一个「看起来像图片」的数字：一张 64×48 的纯色 PNG 压缩后只有
+    # 一百多字节，写 >1000 会让一个完全正常的功能永远红（这一版就红过一次）。
+    check("8. 🔴 读者在 n1 能取到正文图片（懒回源 + 本机 KEK 重加密）", st == 200 and img > 40,
           (st, img))
+    check("8b. 取回的字节与上传的一致（PNG 在服务端透传、回源没有二次编码）",
+          st == 200 and img == len(png), (img, len(png)))
     has_bytes = sql(SSH1, "SELECT count(*) FROM image_blobs WHERE blob_id='%s' AND storage_path <> '';" % blob)
     check("9. 回源后 n1 本地确实落了密文字节", has_bytes == "1", has_bytes)
 
     # ── ⑤ 落库是密文 ──
-    leak = sql(SSH0, "SELECT count(*) FROM articles WHERE id='%s' AND position('%s' in convert_from(body_cipher,'UTF8')) > 0;" % (aid, MARK))
+    # 🔴 不能 convert_from(body_cipher,'UTF8') —— 密文不是合法 UTF-8，
+    # psql 会直接 22021 invalid byte sequence，把一次正常检查变成脚本崩溃。
+    # 要问的是「密文里有没有明文那串字节」，position(bytea in bytea) 正好。
+    leak = sql(SSH0, "SELECT count(*) FROM articles WHERE id='%s' AND position(convert_to('%s','UTF8') in body_cipher) > 0;" % (aid, MARK))
     check("10. 🔴 库里正文是密文（搜不到明文关键词）", leak == "0", leak)
 
     # ── ⑥ 草稿只有作者可见 ──
@@ -338,17 +346,28 @@ def main():
     # ── ⑧ 管理员下架 / 恢复 ──
     st, td = api(N0, "POST", "/api/v1/articles/%s/takedown" % aid, {"action": "takedown"}, token=tadm)
     check("13. 管理员下架成功", st == 200 and td.get("status") == "taken_down", (st, td))
-    st_reader, _ = api(N1, "GET", "/api/v1/articles/%s" % aid, token=tr)
+
+    # 🔴 下架要先同步到 n1 才拦得住那边的读者。文章的跨节点同步是**拉模式**
+    # （fedsync 一轮 60 秒），所以这里必须轮询 —— 一锤子断言会把
+    # 「同步还没跑到」判成「下架没生效」，而这两件事的处置完全不同。
+    # 同时这也是本版的一个已知边界：下架在另一台机器上最长延迟一个同步周期。
+    def reader_blocked():
+        s2, _ = api(N1, "GET", "/api/v1/articles/%s" % aid, token=tr)
+        return s2 == 404
+
+    ok_block, last_block = wait_for(reader_blocked, timeout=150, step=5)
     st_author, det2 = api(N0, "GET", "/api/v1/articles/%s" % aid, token=ta)
-    check("14. 🔴 下架后读者 404、作者仍能看到（且状态是 taken_down）",
-          st_reader == 404 and st_author == 200 and (det2.get("article") or {}).get("status") == "taken_down",
-          (st_reader, st_author))
+    check("14. 🔴 下架同步到 n1 后读者 404、作者仍能看到（且状态是 taken_down）",
+          ok_block and st_author == 200
+          and (det2.get("article") or {}).get("status") == "taken_down",
+          (last_block, st_author))
     aud = sql(SSH0, "SELECT count(*) FROM admin_audit WHERE action='article_takedown';")
     check("15. 下架留了审计（article_takedown）", aud not in ("", "0"), aud)
 
     st, rs = api(N0, "POST", "/api/v1/articles/%s/takedown" % aid, {"action": "restore"}, token=tadm)
-    st_reader, _ = api(N1, "GET", "/api/v1/articles/%s" % aid, token=tr)
-    check("16. 恢复后读者又能读", st == 200 and st_reader == 200, (st, st_reader))
+    ok_back, last_back = wait_for(
+        lambda: api(N1, "GET", "/api/v1/articles/%s" % aid, token=tr)[0] == 200, timeout=150, step=5)
+    check("16. 恢复后读者又能读（同样等一次同步）", st == 200 and ok_back, (st, last_back))
 
     # ── ⑨ 删除 ──
     st, _ = api(N0, "DELETE", "/api/v1/articles/%s" % did, token=ta)

@@ -163,8 +163,27 @@ function NavItem({ active, onClick, label, icon, badge }: { active: boolean; onC
   );
 }
 
-function renderSub(key: SubPageKey, onBack: () => void): ReactNode {
-  switch (key) {
+function renderSub(current: SubPageStackItem, onBack: () => void): ReactNode {
+  // 🔴 桌面端「点了 A 又点 B，界面还是 A」的根因就在这里（v0.35.5 修）。
+  //
+  // `push('chat', B)` 之后栈顶仍然是 `chat`，renderSub 返回的仍是同一种元素
+  // `<ChatWindowPage />`。React 的调和只看「类型 + 位置」，类型没变就不重建
+  // 实例 —— 于是 `openChat` 那支 `useEffect(..., [])` 再也不跑一次，
+  // 组件里的 `key` 还是 A，`messagesFor(A)` 自然还是 A 的消息。
+  //
+  // 修法不是给那个 effect 加依赖：那个效应里还牵着 scroll 锚点、草稿、
+  // 待发照片等一堆 per-会话状态，靠"就地切"很容易漏掉某处没重置。
+  // 让**换会话 = 换实例**最省心：旧实例的 cleanup 会 `setActiveKey(null)`，
+  // 新实例挂载时重新 openChat，所有状态天然归零。
+  //
+  // key 取 conversation_key（列表页一定会带），退化时用类型 + 对方的 id。
+  const chatKeyOf = (p?: Record<string, string>): string => {
+    if (!p) return 'chat';
+    if (p.conversation_key) return 'chat:' + p.conversation_key;
+    return 'chat:' + (p.conversation_type ?? 'direct') + ':' + (p.peer_id ?? p.room_id ?? '');
+  };
+
+  switch (current.key) {
     case 'profile':
       return <ProfilePage onBack={onBack} />;
     case 'qrcode':
@@ -174,7 +193,7 @@ function renderSub(key: SubPageKey, onBack: () => void): ReactNode {
     case 'admin-tools':
       return <AdminToolsPage onBack={onBack} />;
     case 'chat':
-      return <ChatWindowPage />;
+      return <ChatWindowPage key={chatKeyOf(current.params)} />;
     case 'friend_requests':
       return <FriendRequestsPage />;
     case 'search_user':
@@ -254,7 +273,17 @@ function MainShell() {
   }
 
   function pushSub(key: SubPageKey, params?: Record<string, string>) {
-    setStack((s) => [...s, { key, params }]);
+    setStack((s) => {
+      // 聊天窗口之间是**平级切换**，不是逐级深入：桌面端左边列表一直可见，
+      // 点完 A 再点 B 属于「换一个看」，不该在栈里叠出两层 chat ——
+      // 否则返回键会先退回上一个人的聊天，越点越深。
+      // 替换栈顶之后，返回键仍然回到列表（配合 renderSub 里的 key，
+      // 换会话会重建实例，见那里的注释）。
+      if (key === 'chat' && s.length > 0 && s[s.length - 1].key === 'chat') {
+        return [...s.slice(0, -1), { key, params }];
+      }
+      return [...s, { key, params }];
+    });
     setMenuOpen(false);
   }
 
@@ -427,11 +456,11 @@ function MainShell() {
             <>
               <div className="pane-list">{listPane}</div>
               <div className="pane-detail">
-                {current ? renderSub(current.key, popSub) : <div className="pane-empty">选择一个会话开始聊天</div>}
+                {current ? renderSub(current, popSub) : <div className="pane-empty">选择一个会话开始聊天</div>}
               </div>
             </>
           ) : current ? (
-            renderSub(current.key, popSub)
+            renderSub(current, popSub)
           ) : (
             listPane
           )}

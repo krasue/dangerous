@@ -714,3 +714,64 @@ func (c *Client) FetchBlob(ctx context.Context, apiBase, blobID string) (BlobPay
 	}
 	return out, nil
 }
+
+// AccountMedia 是一次账号媒体（头像 / 封面）回源的产物。
+type AccountMedia struct {
+	// Bytes 是**原样字节**。头像与封面本来就是明文落盘（登录可见），
+	// 没有 KEK 参与，所以这里不需要像图片那样「源解密、本机重加密」。
+	Bytes  []byte
+	Mime   string
+	Width  int
+	Height int
+}
+
+// FetchAccountMedia 从归属节点拉一个账号的头像或封面（v0.34.0）。
+//
+// 为什么头像要单独一条通道，而不是复用 /federation/blobs：
+// 图片 blob 有 `image_blobs` 行、有 TTL、有源节点指针；头像没有这些 ——
+// 它只是一个对象键挂在 `accounts.avatar_object` 上。硬塞进 blob 通道
+// 就得给头像伪造一张 TTL 表，30 天后把头像清掉（那是数据丢失，不是清理）。
+func (c *Client) FetchAccountMedia(ctx context.Context, apiBase string, accountID int64, kind, objectKey string) (AccountMedia, error) {
+	if err := checkScheme(apiBase); err != nil {
+		return AccountMedia{}, err
+	}
+	if kind != "avatar" && kind != "cover" {
+		return AccountMedia{}, fmt.Errorf("s2s: 未知的账号媒体类型 %q", kind)
+	}
+	p := "/api/v1/federation/accountmedia/" + strconv.FormatInt(accountID, 10) +
+		"/" + kind + "/" + url.PathEscape(objectKey)
+	u := strings.TrimRight(apiBase, "/") + p
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return AccountMedia{}, fmt.Errorf("s2s: 构造媒体回源请求: %w", err)
+	}
+	ts, nonce, sig, err := SignS2S(c.Priv, http.MethodGet, p, "", nil)
+	if err != nil {
+		return AccountMedia{}, err
+	}
+	req.Header.Set(hdrNode, NodeIDString(c.NodeID))
+	req.Header.Set(hdrTs, ts)
+	req.Header.Set(hdrNonce, nonce)
+	req.Header.Set(hdrSig, sig)
+
+	resp, err := c.HTTP.Do(req)
+	if err != nil {
+		return AccountMedia{}, fmt.Errorf("s2s: 媒体回源请求: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<10))
+		return AccountMedia{}, &S2SError{Path: p, Status: resp.StatusCode, Body: snippet(raw)}
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, blobMaxBytes+1))
+	if err != nil {
+		return AccountMedia{}, fmt.Errorf("s2s: 读媒体回源响应: %w", err)
+	}
+	if len(data) > blobMaxBytes {
+		return AccountMedia{}, fmt.Errorf("s2s: 媒体回源响应超过 %d 字节上限", blobMaxBytes)
+	}
+	out := AccountMedia{Bytes: data, Mime: resp.Header.Get("X-Media-Mime")}
+	out.Width, _ = strconv.Atoi(resp.Header.Get("X-Media-Width"))
+	out.Height, _ = strconv.Atoi(resp.Header.Get("X-Media-Height"))
+	return out, nil
+}

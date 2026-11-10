@@ -173,12 +173,15 @@ func (app *App) handleFederationMessage(w http.ResponseWriter, r *http.Request) 
 	// ⑤ 会话校验 + 本机投递名单。
 	//
 	// 两种会话的判据**不同**，而且都必须落在「本机自己的数据」上：
-	//   - 私聊：接收者必须属于本节点，会话键必须是这两人之间的那一个，
-	//     并且好友关系在接收端再判一次（关系解除后，对端队列里的旧消息不该继续流进来）；
+	//   - 私聊：会话键必须是这两人之间的那一个；接收者住在本节点时要再判一次
+	//     好友关系（关系解除后，对端队列里的旧消息不该继续流进来）；
 	//   - 群聊：群必须在本节点存在（v0.28.0 起房间整份复制）、发送者必须是本机成员表里的
 	//     成员、会话键必须是 r:<room_id>。**成员名单一律从本机查**，绝不采信发送方
 	//     附带的任何名单 —— 那等于让发送方决定「这条消息该给谁看」。
 	var recipients []int64
+	// replica 表示「这条私聊的两个参与者都不住在本节点」——
+	// 落一份副本供**别的节点上的人**以后来读，不做本地投递。
+	var replica bool
 	if in.ConversationType == "direct" {
 		peerNode, okPeer := homes[in.PeerID]
 		if !okPeer {
@@ -187,27 +190,42 @@ func (app *App) handleFederationMessage(w http.ResponseWriter, r *http.Request) 
 				"接收者尚未同步到本节点，请稍后重试")
 			return
 		}
-		if peerNode != app.Config.NodeID {
-			writeError(w, http.StatusConflict, federation.FedErrUnknownPeer,
-				"接收者不属于本节点")
-			return
-		}
 		// 会话键必须是这两个人之间的那一个。不校验的话，对端可以把消息写进
 		// 任意会话键（例如别人和第三人的私聊），越权出现在别人的聊天记录里。
 		if in.ConversationKey != store.DirectConversationKey(in.SenderID, in.PeerID) {
 			writeError(w, http.StatusBadRequest, federation.FedErrBadMessage, "会话标识不匹配")
 			return
 		}
-		friend, ferr := app.Store.AreFriends(r.Context(), in.SenderID, in.PeerID)
-		if ferr != nil {
-			writeError(w, http.StatusInternalServerError, "internal", "服务端错误")
-			return
+		if peerNode != app.Config.NodeID {
+			// 🔴 v0.34.0：**不再拒绝**，改为落一份副本。
+			//
+			// 这里原来是 `409 unknown_peer`（「接收者不属于本节点」）。那条判断
+			// 站得住脚（本节点不该替别人的私聊做主），但它带来一个用户不能接受的
+			// 后果：两个都在 n0 的用户之间的私聊，n1 上一行都没有 ——
+			// n0 的盘坏了，这段历史就永久消失。用户的原话是
+			// 「都不在那个服务器上也要备份」「一台服务器挂掉，资料一个字都不能丢」。
+			//
+			// 为什么这样不构成越权：发送者必须属于**签名节点**（④ 已验），
+			// 会话键必须是发送者与接收者之间的那一个（上面已验）。两条合起来，
+			// 一台节点只可能写入「它自己的用户参与的会话」—— 它写不出别人的私聊。
+			//
+			// 副本路径**跳过好友校验**：副本是归档，没有人会收到通知，
+			// 也不影响任何人的界面；而好友表在接收端可能还没收敛（好友关系
+			// 是按节点全量拉的、与目录分开），拿它当闸门会让备份时有时无。
+			// 真正的闸门是「谁签的名」，那一条已经验过了。
+			replica = true
+		} else {
+			friend, ferr := app.Store.AreFriends(r.Context(), in.SenderID, in.PeerID)
+			if ferr != nil {
+				writeError(w, http.StatusInternalServerError, "internal", "服务端错误")
+				return
+			}
+			if !friend {
+				writeError(w, http.StatusForbidden, federation.FedErrNotFriend, "双方不是好友")
+				return
+			}
+			recipients = []int64{in.PeerID}
 		}
-		if !friend {
-			writeError(w, http.StatusForbidden, federation.FedErrNotFriend, "双方不是好友")
-			return
-		}
-		recipients = []int64{in.PeerID}
 	} else {
 		if in.RoomID <= 0 {
 			writeError(w, http.StatusBadRequest, federation.FedErrBadMessage, "群消息缺少 room_id")
@@ -345,6 +363,12 @@ func (app *App) handleFederationMessage(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
+	if replica {
+		// 副本：本机一个收件人都没有。通知（WS 推送 / Web Push）走的是
+		// 「谁该收到」，空列表排一次只会白白过一遍过滤。
+		writeJSON(w, http.StatusOK, federation.PushAck{Created: true})
+		return
+	}
 	app.notifyInboundMessage(r, in, createdAt, recipients)
 	writeJSON(w, http.StatusOK, federation.PushAck{Created: true})
 }

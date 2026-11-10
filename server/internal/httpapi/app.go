@@ -338,6 +338,10 @@ func NewRouter(app *App) http.Handler {
 	// v0.27.0：图片字节回源（S2S，节点级鉴权；用户级鉴权在接收端）。
 	// 返回的是原始字节而不是 JSON —— 多套一层 base64 只是白白多 33% 流量。
 	mux.HandleFunc("GET /api/v1/federation/blobs/{blob_id}", app.handleFederationBlob)
+	// v0.34.0：头像 / 封面字节。与上面同一条取舍（传原始字节、节点级鉴权），
+	// 但对象不同：头像没有 image_blobs 行、没有 TTL，所以是独立通道。
+	mux.HandleFunc("GET /api/v1/federation/accountmedia/{account_id}/{kind}/{object_key}",
+		app.handleFederationAccountMedia)
 
 	return mux
 }

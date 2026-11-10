@@ -292,6 +292,12 @@ func main() {
 		slog.Info("联邦目录同步未启用", "database", db != nil, "enabled", cfg.FedSyncEnabled)
 	}
 
+	// v0.34.0：全网内容复制（头像 / 封面字节 + 图片字节）。
+	// 与目录同步用**不同的**判断条件：目录同步关掉的人，也可能还想让本机
+	// 备一份内容。真正的门槛在 RunReplicator 里：没有节点私钥就直接返回
+	// （单机部署没有「别的机器」要复制）。
+	go app.RunReplicator(ctx)
+
 	srv := &http.Server{
 		Addr:              cfg.Addr,
 		Handler:           httpapi.NewRouter(app),

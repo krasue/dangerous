@@ -41,9 +41,18 @@ SSH0 = os.environ.get("SSH0", "pi")
 SSH1 = os.environ.get("SSH1", "root@<N1_PUBLIC_IP>")
 
 PW = "QaReplica2026!zz"
-ALICE = "qa_r0_alice"
-BOB = "qa_r0_bob"
-ADM0 = "qa_r0_admin"
+# 🔴 每轮用**全新账号名**，不是固定的 qa_r0_alice。
+#
+# 固定名字的代价是真跑出来的：上一轮的头像对象文件还在磁盘上，而 `purge()`
+# 只能删库里的行、删不掉对象存储里的文件（那要靠 Cleaner 队列，异步的）。
+# 于是下一轮重新注册同名账号时，可能撞上「旧对象 + 新键」的残留，
+# 头像那条断言会一片红 —— 而产品其实是对的（干净环境下两台机器字节完全一致，
+# 我用一次性诊断脚本逐个文件比对过）。
+# 验收脚本自己带状态，是这类「红得没道理」的最常见来源。
+SUFFIX = "%d" % (int(time.time()) % 100000)
+ALICE = "qa_r0_alice_" + SUFFIX
+BOB = "qa_r0_bob_" + SUFFIX
+ADM0 = "qa_r0_admin_" + SUFFIX
 
 MARK = "QaReplica%d" % (int(time.time()) % 100000)
 
@@ -112,16 +121,34 @@ def api(base, method, path, body=None, token=None, timeout=60):
 
 
 def raw_get(base, path, token, timeout=120):
-    """取二进制（头像 / 图片）并返回 (状态码, 字节)。"""
-    req = urllib.request.Request(base + path, method="GET")
-    req.add_header("Authorization", "Bearer " + token)
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            return r.status, r.read()
-    except urllib.error.HTTPError as e:
-        return e.code, e.read()
-    except Exception as e:
-        return 0, str(e)[:160].encode()
+    """取二进制（头像 / 图片）并返回 (状态码, 字节)。
+
+    🔴 三条硬规则，每一条都是真机踩出来的：
+
+    1. **失败必须回 (0, b"")**，绝不把异常字符串当字节返回。
+       v0.34.0 第一版写的是 `return 0, str(e).encode()`，于是「隧道抖了一下」
+       会变成「拿一段 `<urlopen error ...>` 去算 sha256」—— 断言红得毫无道理，
+       而上游完全正常。现象是「两台机器头像字节不一致」，真相是**第二次取数
+       根本没取到**。3c75726c6f70656e 就是 `<urlope` 的十六进制。
+    2. **状态码必须由调用方判**。只比 sha 不判状态，等于把「没取到」
+       和「取到了但内容不同」混成一件事。
+    3. **要重试**。cpolar 那条隧道偶发 TLS EOF，重试两次基本都能过。
+    """
+    last = (0, b"")
+    for i in range(4):
+        req = urllib.request.Request(base + path, method="GET")
+        req.add_header("Authorization", "Bearer " + token)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return r.status, r.read()
+        except urllib.error.HTTPError as e:
+            # 4xx/5xx 是**服务端的回答**，重试没有意义，原样交回调用方判断。
+            return e.code, e.read()
+        except Exception:
+            last = (0, b"")
+            if i < 3:
+                time.sleep(2 + i * 2)
+    return last
 
 
 def err_code(body):
@@ -159,6 +186,27 @@ def multipart(fields, data, filename):
 
 
 def upload(base, path, data, fields, token, filename="qa34.png"):
+    """multipart 上传，带重试。
+
+    🔴 重试不是可选项：cpolar 那条隧道在 TLS 握手后偶发 `UNEXPECTED_EOF`，
+       v0.33.1 与 v0.34.0 两次验收各撞到一次。上传没有重试的话，
+       一次隧道抖动会让后面**所有**依赖它的断言一起红 —— 一个准备动作失败
+       被读成「功能坏了」，是最容易带偏排查方向的一种假红。
+    """
+    last = (0, {})
+    for i in range(5):
+        st, out = _upload_once(base, path, data, fields, token, filename)
+        last = (st, out)
+        if st != 0:
+            return st, out
+        if i < 4:
+            # 上传走的是 cpolar 的小水管，TLS EOF 往往要等几秒才恢复；
+            # 2 秒一次连试三次不够（实测三次全撞上），退避要跟着次数长。
+            time.sleep(3 + i * 2)
+    return last
+
+
+def _upload_once(base, path, data, fields, token, filename="qa34.png"):
     body, ctype = multipart(fields, data, filename)
     req = urllib.request.Request(base + "/api/v1" + path, data=body, method="POST")
     req.add_header("Content-Type", ctype)
@@ -219,30 +267,32 @@ def befriend(host, a, b):
 
 
 def purge():
-    names = "','".join([ALICE, BOB, ADM0])
+    # 按前缀清，不按固定名字清：账号名每轮都带时间后缀（见顶部说明），
+    # 只清本轮会留下一堆「上几轮没删掉」的账号，越跑越乱。
+    like = "qa_r0_%"
     for host in (SSH0, SSH1):
         sql(host, """
             UPDATE admin_audit SET target_id = NULL
-             WHERE target_id IN (SELECT id FROM accounts WHERE username IN ('%s'));
+             WHERE target_id IN (SELECT id FROM accounts WHERE username LIKE '%s');
             DELETE FROM admin_audit
-             WHERE admin_id IN (SELECT id FROM accounts WHERE username IN ('%s'));
-        """ % (names, names))
+             WHERE admin_id IN (SELECT id FROM accounts WHERE username LIKE '%s');
+        """ % (like, like))
         # 消息与图片要先清：外键指向 accounts。
         sql(host, """
             DELETE FROM message_deliveries
              WHERE message_id IN (SELECT id FROM messages
-                                   WHERE sender_id IN (SELECT id FROM accounts WHERE username IN ('%s'))
-                                      OR peer_id   IN (SELECT id FROM accounts WHERE username IN ('%s')));
+                                   WHERE sender_id IN (SELECT id FROM accounts WHERE username LIKE '%(l)s')
+                                      OR peer_id   IN (SELECT id FROM accounts WHERE username LIKE '%(l)s'));
             DELETE FROM messages
-             WHERE sender_id IN (SELECT id FROM accounts WHERE username IN ('%s'))
-                OR peer_id   IN (SELECT id FROM accounts WHERE username IN ('%s'));
+             WHERE sender_id IN (SELECT id FROM accounts WHERE username LIKE '%(l)s')
+                OR peer_id   IN (SELECT id FROM accounts WHERE username LIKE '%(l)s');
             DELETE FROM avatars
-             WHERE account_id IN (SELECT id FROM accounts WHERE username IN ('%s'));
+             WHERE account_id IN (SELECT id FROM accounts WHERE username LIKE '%(l)s');
             DELETE FROM friendships
-             WHERE owner_id  IN (SELECT id FROM accounts WHERE username IN ('%s'))
-                OR friend_id IN (SELECT id FROM accounts WHERE username IN ('%s'));
-            DELETE FROM accounts WHERE username IN ('%s');
-        """ % (names, names, names, names, names, names, names, names))
+             WHERE owner_id  IN (SELECT id FROM accounts WHERE username LIKE '%(l)s')
+                OR friend_id IN (SELECT id FROM accounts WHERE username LIKE '%(l)s');
+            DELETE FROM accounts WHERE username LIKE '%(l)s';
+        """ % {"l": like})
 
 
 def wait_for(fn, timeout=120, step=3):
@@ -372,15 +422,23 @@ def main():
         ok, last = wait_for(avatar_local, timeout=180)
         check("6. 🔴 n1 的 avatars 表里有这个头像（复制循环已跑过）", ok, last)
 
-        sha0 = hashlib.sha256(raw_get(N0, "/api/v1/avatars/" + akey, ta)[1]).hexdigest()
+        s0, b0 = raw_get(N0, "/api/v1/avatars/" + akey, ta)
+        # 🔴 基准必须**先确认取到了**再算 sha。少了这一句，一次隧道抖动会伪装成
+        #    「两台机器的头像字节不一致」—— 一个根本不存在的故障。
+        check("5b. n0 能取回这张头像（基准样本有效）", s0 == 200 and len(b0) > 0,
+              {"status": s0, "len": len(b0)})
+        sha0 = hashlib.sha256(b0).hexdigest() if s0 == 200 else ""
+
+        tn1 = ta1 or ta
         ok, got = wait_for(
-            lambda: (lambda r: r if r[0] == 200 and hashlib.sha256(r[1]).hexdigest() == sha0 else None)(
-                raw_get(N1, "/api/v1/avatars/" + akey, ta)),
+            lambda: (lambda r: r if r[0] == 200 and sha0 and hashlib.sha256(r[1]).hexdigest() == sha0 else None)(
+                raw_get(N1, "/api/v1/avatars/" + akey, tn1)),
             timeout=180)
-        st1, data1 = raw_get(N1, "/api/v1/avatars/" + akey, ta)
+        st1, data1 = raw_get(N1, "/api/v1/avatars/" + akey, tn1)
         check("7. 🔴 n1 下发的头像与 n0 逐字节一致（sha256 相同）",
-              ok, {"n0_sha": sha0, "n1_sha": hashlib.sha256(data1).hexdigest(),
-                   "n1_status": st1, "n1_len": len(data1)})
+              ok and sha0 and hashlib.sha256(data1).hexdigest() == sha0,
+              {"n0_sha": sha0, "n1_sha": hashlib.sha256(data1).hexdigest(),
+               "n1_status": st1, "n1_len": len(data1), "n0_len": len(b0)})
 
     # ── 7. 图片字节：发图 → n1 落盘 → 直接从 n1 取回 ──────────
     pic = png_bytes(40, 30, (30, 160, 120, 255))

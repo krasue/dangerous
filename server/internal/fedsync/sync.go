@@ -48,11 +48,15 @@ type PeerResult struct {
 	// Friends 是本轮写入的好友关系副本数（v0.24.0）。
 	// 与 Pulled 分开：目录是增量的，好友是每轮全量的，混在一起看不出进度。
 	Friends int `json:"friends"`
+	// Rooms 是本轮写入的房间副本数（v0.28.0）。同样单独计数。
+	Rooms int `json:"rooms"`
 	// FriendsError 单独放：好友同步失败不该把 OK 打成 false ——
 	// 目录（含登录凭据）之所以能在异地用，靠的就是目录那一步，
 	// 让它的成败被一件次要的事连坐，会让告警失去意义。
 	FriendsError string `json:"friends_error,omitempty"`
-	Error        string `json:"error,omitempty"`
+	// RoomsError 同理。群同步炸了不该让人以为"跨节点登录坏了"。
+	RoomsError string `json:"rooms_error,omitempty"`
+	Error      string `json:"error,omitempty"`
 }
 
 // Options 是构造同步器所需的依赖。
@@ -182,6 +186,7 @@ func (s *Syncer) runOnce(ctx context.Context) RunStatus {
 	for _, r := range results {
 		res.Pulled += r.Pulled
 		res.Friends += r.Friends
+		res.Rooms += r.Rooms
 	}
 	// 只有「被取消/超时」才算中断。单个对端失败已经在 PeerResult.Error 里，
 	// 把它算成整轮中断会让「一台挂了别人还在」这条前提失效。
@@ -457,6 +462,16 @@ func (s *Syncer) syncPeer(ctx context.Context, nodeID int16, n federation.NodeEn
 		res.FriendsError = ferr.Error()
 	} else {
 		res.Friends = fc
+	}
+
+	// 房间目录放在好友之后：两者都依赖账号先落库（room_members.account_id
+	// 与 friendships 的两个外键都指向 accounts），但房间带整份成员表、
+	// 体量大一个数量级，放在后面出问题时前面的成果还在。
+	if rc, rerr := s.syncRooms(ctx, nodeID, n); rerr != nil {
+		s.log.Warn("联邦：房间目录同步失败", "node", n.ID, "err", rerr)
+		res.RoomsError = rerr.Error()
+	} else {
+		res.Rooms = rc
 	}
 	return res
 }

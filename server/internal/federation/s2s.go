@@ -302,6 +302,7 @@ func (c *Client) doWith(ctx context.Context, method, apiBase, path string, query
 // 为什么需要状态码而不是一段字符串：出站队列必须在两种失败间做决定 ——
 //   - 429 / 5xx / 401（时钟漂移可能自愈）→ 重试；
 //   - 400 / 403 / 409（对方明确说这件事不合法）→ 立刻停手并留痕。
+//
 // 糊成一个 error 字符串，就只能靠匹配中文文案去猜，改一个字就判断错。
 type S2SError struct {
 	Path   string
@@ -402,6 +403,24 @@ func DecodeAccounts(raws []json.RawMessage, dst any) error {
 		return err
 	}
 	return json.Unmarshal(b, dst)
+}
+
+// FetchRooms 拉一段房间目录（v0.28.0）。
+//
+// since=0 表示全量第一页；调用方一直拉到 more=false 为止，**中途失败整轮放弃**。
+// 服务端会把 limit 压到 100（群带完整成员表，一页体积比账号大一个数量级），
+// 所以这里传大了也没用 —— 但也不该传小：游标是按房间推进的，页越小轮数越多。
+func (c *Client) FetchRooms(ctx context.Context, apiBase string, since int64, limit int) (RoomPage, error) {
+	var page RoomPage
+	q := url.Values{}
+	q.Set("since", fmt.Sprintf("%d", since))
+	if limit > 0 {
+		q.Set("limit", fmt.Sprintf("%d", limit))
+	}
+	if err := c.do(ctx, apiBase, "/api/v1/federation/rooms", q, &page); err != nil {
+		return RoomPage{}, err
+	}
+	return page, nil
 }
 
 // FetchFriendships 拉一页本节点用户的好友关系（v0.24.0）。

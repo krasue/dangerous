@@ -38,6 +38,9 @@ type RunStatus struct {
 	Rev     int64 `json:"manifest_rev"`
 	Pulled  int   `json:"pulled"`
 	Friends int   `json:"friends"`
+	// Rooms 是本轮写入的房间副本数（v0.28.0）。与 Friends 一样单独计数：
+	// 它和账号目录的 Pulled 是两种量纲，加在一起看不出任何东西。
+	Rooms int `json:"rooms"`
 	// Peers 故意不加 omitempty：**单节点时也要是 `[]` 而不是缺字段**。
 	// 少了这个字段，前端 `(r.peers || [])` 与「对端全失败」看起来一模一样；
 	// v0.26.2 的验收就是这么抓到它的（26 项里红了 1 项）。

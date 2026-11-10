@@ -38,8 +38,11 @@ type RoomRow struct {
 	Status                string
 	MaxMembers            int
 	MemberCount           int
-	CreatedAt             time.Time
-	DissolvedAt           *time.Time
+	// HomeNode 是这个群的归属节点（v0.28.0）。只有它可以改群资料 / 加人踢人 / 解散；
+	// 其余节点持有只读副本（见 store/room_directory.go）。
+	HomeNode    int16
+	CreatedAt   time.Time
+	DissolvedAt *time.Time
 }
 
 // RoomMemberRow 是房间成员一行（含公开账号）。
@@ -62,7 +65,12 @@ type RoomInvitationRow struct {
 }
 
 // CreateRoom 创建持久房间（无 60s 回收），房主自动成为 owner 成员。
-func (s *Store) CreateRoom(ctx context.Context, ownerID int64, name string, maxMembers int) (RoomRow, error) {
+//
+// 🔴 房间号是**全局 ID**：`(node_id << 43) | local_seq`（v0.28.0 起）。
+// v0.28.0 之前 rooms.id 是纯自增 —— n0 的第 5 个群和 n1 的第 5 个群都叫 5，
+// 而跨节点复制靠 id 认房间，撞号就是「两个不相干的群被当成同一个」。
+// n0 的节点号是 0，`0<<43 | seq == seq`，所以既有房间不用改、行为也不变。
+func (s *Store) CreateRoom(ctx context.Context, ownerID int64, name string, maxMembers int, homeNode int16) (RoomRow, error) {
 	var r RoomRow
 	if s == nil || s.pool == nil {
 		return r, ErrRoomNotFound
@@ -70,21 +78,29 @@ func (s *Store) CreateRoom(ctx context.Context, ownerID int64, name string, maxM
 	if maxMembers <= 0 {
 		maxMembers = defaultMaxMembers
 	}
+	if homeNode < 0 {
+		homeNode = 0
+	}
+	if homeNode > 1023 {
+		homeNode = 1023
+	}
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return r, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	// $1 既是「左移用的节点号」也是 home_node 列的值，$5 传的是同一个数：
+	// 少一个参数位就少一处可能写错的地方（曾经把 id 里的节点号和列里的写成两个值）。
 	err = tx.QueryRow(ctx, `
-		INSERT INTO rooms (name, owner_id, status, max_members)
-		VALUES ($1,$2,'active',$3)
+		INSERT INTO rooms (id, name, owner_id, status, max_members, home_node)
+		VALUES (($1::bigint << 43) | nextval('rooms_id_seq'), $2, $3, 'active', $4, $5)
 		RETURNING id, name, description, avatar_object, announcement, announcement_updated_at,
-		          owner_id, status, max_members, created_at, dissolved_at`,
-		name, ownerID, maxMembers,
+		          owner_id, status, max_members, home_node, created_at, dissolved_at`,
+		homeNode, name, ownerID, maxMembers, homeNode,
 	).Scan(&r.ID, &r.Name, &r.Description, &r.AvatarObject, &r.Announcement,
 		&r.AnnouncementUpdatedAt, &r.OwnerID, &r.Status,
-		&r.MaxMembers, &r.CreatedAt, &r.DissolvedAt)
+		&r.MaxMembers, &r.HomeNode, &r.CreatedAt, &r.DissolvedAt)
 	if err != nil {
 		return r, err
 	}
@@ -110,11 +126,11 @@ func (s *Store) GetRoom(ctx context.Context, roomID int64) (RoomRow, error) {
 		SELECT r.id, r.name, r.description, r.avatar_object, r.announcement,
 		       r.announcement_updated_at, r.owner_id, r.status, r.max_members,
 		       (SELECT count(*) FROM room_members rm WHERE rm.room_id = r.id AND rm.left_at IS NULL),
-		       r.created_at, r.dissolved_at
+		       r.home_node, r.created_at, r.dissolved_at
 		  FROM rooms r WHERE r.id = $1`, roomID,
 	).Scan(&r.ID, &r.Name, &r.Description, &r.AvatarObject, &r.Announcement,
 		&r.AnnouncementUpdatedAt, &r.OwnerID, &r.Status, &r.MaxMembers,
-		&r.MemberCount, &r.CreatedAt, &r.DissolvedAt)
+		&r.MemberCount, &r.HomeNode, &r.CreatedAt, &r.DissolvedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return r, ErrRoomNotFound
 	}
@@ -131,7 +147,7 @@ func (s *Store) ListRooms(ctx context.Context, accountID int64) ([]RoomRow, erro
 		SELECT r.id, r.name, r.description, r.avatar_object, r.announcement,
 		       r.announcement_updated_at, r.owner_id, r.status, r.max_members,
 		       (SELECT count(*) FROM room_members rm WHERE rm.room_id = r.id AND rm.left_at IS NULL),
-		       r.created_at, r.dissolved_at
+		       r.home_node, r.created_at, r.dissolved_at
 		  FROM rooms r
 		  JOIN room_members me ON me.room_id = r.id AND me.account_id = $1 AND me.left_at IS NULL
 		 WHERE r.status = 'active'
@@ -144,7 +160,7 @@ func (s *Store) ListRooms(ctx context.Context, accountID int64) ([]RoomRow, erro
 		var r RoomRow
 		if err := rows.Scan(&r.ID, &r.Name, &r.Description, &r.AvatarObject, &r.Announcement,
 			&r.AnnouncementUpdatedAt, &r.OwnerID, &r.Status,
-			&r.MaxMembers, &r.MemberCount, &r.CreatedAt, &r.DissolvedAt); err != nil {
+			&r.MaxMembers, &r.MemberCount, &r.HomeNode, &r.CreatedAt, &r.DissolvedAt); err != nil {
 			return nil, fmt.Errorf("scan room: %w", err)
 		}
 		out = append(out, r)

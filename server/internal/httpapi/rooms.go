@@ -88,7 +88,8 @@ func (app *App) handleCreateRoom(w http.ResponseWriter, r *http.Request, a store
 		return
 	}
 	// maxMembers 传 0 = 用 store 层默认值（v0.9.0 起是 2000），不再在接口层写死容量。
-	room, err := app.Store.CreateRoom(r.Context(), a.ID, name, 0)
+	// homeNode 传本节点号（v0.28.0）：群归属于创建它的节点，跨节点可见但只有归属节点能改。
+	room, err := app.Store.CreateRoom(r.Context(), a.ID, name, 0, app.Config.NodeID)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal", "服务端错误")
 		return

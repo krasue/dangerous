@@ -119,6 +119,10 @@ func NewRouter(app *App) http.Handler {
 	// 匿名化它等于把整站的离线爆破素材放到公网上。
 	mux.HandleFunc("GET /api/v1/federation/directory", app.handleFederationDirectory)
 
+	// v0.28.0：群目录同步。🔴 同样必须签名 —— 响应体是「谁和谁在同一个群」的
+	// 关系图加上完整成员名单，比消息内容更敏感（内容是密文，图谱不是）。
+	mux.HandleFunc("GET /api/v1/federation/rooms", app.handleFederationRooms)
+
 	// v0.24.0：跨节点消息投递。🔴 同样必须签名 —— 请求体里是**明文正文**。
 	// 这也是本方案里唯一一处「正文离开源节点」的地方：TLS 之内是明文，
 	// 落库前后两端都只存各自 KEK 加密的密文（详见 federation/wire.go 的说明）。

@@ -207,3 +207,56 @@ const (
 	// FedErrWrongTarget 表示这条事件推给了不该处理它的节点（路由/归属错）。
 	FedErrWrongTarget = "wrong_target"
 )
+
+// ────────────── 房间目录（v0.28.0 / P4-2）──────────────
+
+// WireRoomMember 是一条房间成员的线上格式。
+//
+// 与好友关系不同，成员表**整份下发**、不做增量：一个群最多 2000 人，
+// 整份几百 KB；换成增量就要记「谁在第几版被踢了」，而这类账一旦错位，
+// 表现就是「被踢的人还在收消息」—— 一个只有当事人能发现的故障。
+//
+// LeftAt 非空表示这个人已经退群/被踢。**不能只是「不下发」**：
+// 不下发等于让对端永远以为他还在群里。
+type WireRoomMember struct {
+	AccountID int64      `json:"account_id"`
+	Role      string     `json:"role"`
+	JoinedAt  time.Time  `json:"joined_at"`
+	LeftAt    *time.Time `json:"left_at,omitempty"`
+}
+
+// WireRoom 是一个房间 + 它的整份成员表的线上格式。
+//
+// 刻意逐字段写出来，不复用 store 的内部结构：线上格式与内部模型解耦，
+// 内部加字段不会悄悄改变协议。这里少一个字段（比如 home_node）= 对端
+// 无法判断谁能改这个群；多一个字段（比如把密文列带出去）= 泄密。
+type WireRoom struct {
+	ID                    int64            `json:"id"`
+	Name                  string           `json:"name"`
+	Description           string           `json:"description"`
+	AvatarObject          string           `json:"avatar_object,omitempty"`
+	Announcement          string           `json:"announcement,omitempty"`
+	AnnouncementUpdatedAt *time.Time       `json:"announcement_updated_at,omitempty"`
+	OwnerID               *int64           `json:"owner_id,omitempty"`
+	Status                string           `json:"status"`
+	MaxMembers            int              `json:"max_members"`
+	HomeNode              int16            `json:"home_node"`
+	FedSeq                int64            `json:"fed_seq"`
+	CreatedAt             time.Time        `json:"created_at"`
+	DissolvedAt           *time.Time       `json:"dissolved_at,omitempty"`
+	Members               []WireRoomMember `json:"members"`
+}
+
+// RoomPage 是 GET /api/v1/federation/rooms 的响应体。
+//
+// Rooms 用具体类型而不是 json.RawMessage（账号目录用的是后者）：房间带成员表，
+// 一层 RawMessage 套一层数组，解错时的报错会指向「第 3 页的第 7 个元素的
+// members」，而实际字段拼错在可见层。这里让类型直接对上。
+type RoomPage struct {
+	Node   string     `json:"node"`
+	Realm  string     `json:"realm"`
+	Digest string     `json:"digest"`
+	Cursor int64      `json:"cursor"`
+	More   bool       `json:"more"`
+	Rooms  []WireRoom `json:"rooms"`
+}

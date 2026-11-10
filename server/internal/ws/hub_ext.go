@@ -19,3 +19,25 @@ func (h *Hub) DisconnectDevice(deviceID string) int {
 	_ = c.Close("设备已吊销，连接已断开")
 	return 1
 }
+
+// PushToAll 把一帧推给当前所有在线账号，返回成功写入的设备数（v0.33.0）。
+//
+// 用于「全体可见」的广播（公众号新文章）。与逐账号 PushToAccount 的区别只有
+// 一点：先取一份账号快照，再解锁逐个推 —— 在持锁状态下推会阻塞注册/注销，
+// 而一次推送要跨若干个网络写。
+func (h *Hub) PushToAll(f Frame) int {
+	if h == nil {
+		return 0
+	}
+	h.mu.RLock()
+	ids := make([]int64, 0, len(h.byAccount))
+	for id := range h.byAccount {
+		ids = append(ids, id)
+	}
+	h.mu.RUnlock()
+	sent := 0
+	for _, id := range ids {
+		sent += h.PushToAccount(id, f)
+	}
+	return sent
+}

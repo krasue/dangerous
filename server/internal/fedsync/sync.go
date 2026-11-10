@@ -56,6 +56,9 @@ type PeerResult struct {
 	FriendsError string `json:"friends_error,omitempty"`
 	// RoomsError 同理。群同步炸了不该让人以为"跨节点登录坏了"。
 	RoomsError string `json:"rooms_error,omitempty"`
+	// Articles 是本轮写入的文章副本数（v0.33.0）。同样单独计数与单独报错。
+	Articles      int    `json:"articles"`
+	ArticlesError string `json:"articles_error,omitempty"`
 	Error      string `json:"error,omitempty"`
 }
 
@@ -69,6 +72,16 @@ type Options struct {
 	// 为 nil 时目录同步照常工作，只有出站派发不启动 —— 无库/无密钥的开发模式
 	// 不该因为缺消息密钥就完全起不来。
 	Cipher msgOpener
+	// Sealer 用于把**对端送来的明文**用本机 KEK 加密落库（v0.33.0 / 公众号）。
+	// 与 Cipher 一般是同一个对象；分成两个字段是为了让"只读不写"的测试替身
+	// 不必实现 Seal。为 nil 时文章同步跳过（绝不落明文）。
+	Sealer msgSealer
+}
+
+// msgSealer 是本包对"加密"的最小依赖：只需要 Seal 与 KeyVersion。
+type msgSealer interface {
+	Seal(plaintext, aad []byte) ([]byte, error)
+	KeyVersion() int
 }
 
 // Syncer 是同步循环。
@@ -79,6 +92,7 @@ type Syncer struct {
 	log      *slog.Logger
 	interval time.Duration
 	cipher   msgOpener
+	sealer   msgSealer
 	// runner 是「一轮只跑一次」的闸门与状态寄存器（v0.26.2）。
 	// 后台循环与手点强制同步共用它，见 status.go。
 	runner *runner
@@ -104,6 +118,7 @@ func New(o Options) *Syncer {
 		log:      log,
 		interval: interval,
 		cipher:   o.Cipher,
+		sealer:   o.Sealer,
 		runner:   newRunner(),
 	}
 }
@@ -510,6 +525,15 @@ func (s *Syncer) syncPeer(ctx context.Context, nodeID int16, n federation.NodeEn
 		res.RoomsError = rerr.Error()
 	} else {
 		res.Rooms = rc
+	}
+
+	// 公众号文章放在最后：它带的是完整正文，体量最大，也是最不影响
+	// 「能不能登录、能不能聊天」的一项。前面几步的成果不该被它拖住。
+	if ac, aerr := s.syncArticles(ctx, nodeID, n); aerr != nil {
+		s.log.Warn("联邦：文章同步失败", "node", n.ID, "err", aerr)
+		res.ArticlesError = aerr.Error()
+	} else {
+		res.Articles = ac
 	}
 	return res
 }

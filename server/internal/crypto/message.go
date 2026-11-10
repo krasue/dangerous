@@ -171,6 +171,17 @@ func MomentCommentAAD(commentID string) []byte {
 	return []byte("comment:" + commentID)
 }
 
+// ArticleAAD 生成公众号文章某个字段密文的上下文绑定串：article:<article_id>:<field>
+// （v0.33.0 / P5-3）。
+//
+// 🔴 必须带 field：标题、摘要、正文是三个独立密文，若只绑 article_id，
+// 三者之间可以互换（把正文塞进标题列、或把摘要当正文喂给渲染器都验得过）。
+// 这类"搬运"不会破坏保密性，但会让服务端读到错位的内容并原样发给用户 ——
+// 那是最难查的一类故障：数据在、能解开、就是不对。
+func ArticleAAD(articleID, field string) []byte {
+	return []byte("article:" + articleID + ":" + field)
+}
+
 // BotCredentialAAD 生成机器人凭据密文的上下文绑定串：
 // botcred:<bot_id>:<slot>:<field>（v0.19.0 / D9）。
 //

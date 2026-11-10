@@ -281,3 +281,29 @@ type MomentView struct {
 	CreatedAt  string              `json:"created_at"`
 	Mine       bool                `json:"mine"`
 }
+
+// ArticleView 是公众号文章的统一下发视图（v0.33.0 / P5-3）。
+//
+// Body 只在详情接口里下发，列表接口留空（omitempty）：一页 20 篇文章的正文
+// 加起来能有几 MB，而列表只需要标题、摘要、封面。
+// images / cover_blob 都是 blob_id，前端按 /images/{blob_id} 带 Bearer 取图。
+type ArticleView struct {
+	ArticleID  string      `json:"article_id"`
+	Author     *PublicUser `json:"author"`
+	Title      string      `json:"title"`
+	Summary    string      `json:"summary"`
+	Body       string      `json:"body,omitempty"`
+	CoverBlob  string      `json:"cover_blob"`
+	Images     []string    `json:"images"`
+	Status     string      `json:"status"`
+	WordCount  int         `json:"word_count"`
+	ViewCount  int64       `json:"view_count"`
+	PublishedAt string     `json:"published_at"`
+	CreatedAt  string      `json:"created_at"`
+	UpdatedAt  string      `json:"updated_at"`
+	Mine       bool        `json:"mine"`
+	// CanEdit 只有作者本人为真；CanTakedown 只有管理员为真。
+	// 前端靠这两个布尔决定显示哪些按钮，不再自己推角色 —— 角色判定只该有一处。
+	CanEdit     bool `json:"can_edit"`
+	CanTakedown bool `json:"can_takedown"`
+}

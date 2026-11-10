@@ -122,6 +122,12 @@ func NewRouter(app *App) http.Handler {
 	// 关系图加上完整成员名单，比消息内容更敏感（内容是密文，图谱不是）。
 	mux.HandleFunc("GET /api/v1/federation/rooms", app.handleFederationRooms)
 
+	// v0.33.0：公众号文章的增量声明。🔴 必须签名，而且这个端点返回的是
+	// **解密后的正文** —— 它是本项目里唯一一个「签名通过就能拿到明文内容」
+	// 的批量接口（消息走的是逐条推送）。所以它只在可信节点之间开放，
+	// 节点身份完全由已签名清单决定。
+	mux.HandleFunc("GET /api/v1/federation/articles", app.handleFederationArticles)
+
 	// v0.30.0：群邀请的三个跨节点动作。三条都必须签名。
 	//   room-invite        镜像节点把「邀请」转给归属节点执行（成员权威在那里）
 	//   room-invite-handle 镜像节点把「接受/拒绝」转给归属节点执行
@@ -246,6 +252,18 @@ func NewRouter(app *App) http.Handler {
 	mux.HandleFunc("POST /api/v1/me/moments-cover", app.withAccount(app.handleUploadCover))
 	mux.HandleFunc("DELETE /api/v1/me/moments-cover", app.withAccount(app.handleDeleteCover))
 	mux.HandleFunc("GET /api/v1/covers/{object_key}", app.withAccount(app.handleGetCover))
+
+	// ── v0.33.0：公众号（P5-3）──
+	// 列表与详情：全体会员可读（草稿只有作者、被下架只有作者与管理员）。
+	mux.HandleFunc("GET /api/v1/articles", app.withAccount(app.handleListArticles))
+	mux.HandleFunc("POST /api/v1/articles", app.withAccount(app.handleCreateArticle))
+	// 图片上传先于 /articles/{id} 注册，避免 {id} 通配吃掉 images 段。
+	mux.HandleFunc("POST /api/v1/articles/images", app.withAccount(app.handleUploadArticleImage))
+	mux.HandleFunc("GET /api/v1/articles/{id}", app.withAccount(app.handleGetArticle))
+	mux.HandleFunc("PATCH /api/v1/articles/{id}", app.withAccount(app.handleUpdateArticle))
+	mux.HandleFunc("DELETE /api/v1/articles/{id}", app.withAccount(app.handleDeleteArticle))
+	// 下架 / 恢复：只有 admin（handler 内判角色，approver 会收到明确的 403）。
+	mux.HandleFunc("POST /api/v1/articles/{id}/takedown", app.withAccount(app.handleTakedownArticle))
 
 	// ── T02/B8：头像 / 图片（multipart，绕开 decodeJSON 1 MiB）──
 	mux.HandleFunc("POST /api/v1/me/avatar", app.withAccount(app.handleUploadAvatar))

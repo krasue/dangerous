@@ -764,3 +764,18 @@ export async function uploadMomentCover(
   if (!res.ok) throw await toApiError(res);
   return (await res.json()) as MomentCover;
 }
+
+/**
+ * 公众号图片上传（v0.33.0）：与朋友圈图片同一条加密管线，归属键换成 a:<作者>。
+ * 同样接收「已归一化的 blob」，本地预览由调用方用同一个 blob 生成 objectURL。
+ */
+export async function uploadArticleImage(
+  image: Blob,
+  onProgress?: (p: UploadProgress) => void,
+): Promise<UploadResult> {
+  const form = new FormData();
+  form.append('file', fileForUpload(image, 'article'));
+  const res = await uploadXHR('/articles/images', form, onProgress);
+  if (!res.ok) throw await toApiError(res);
+  return (await res.json()) as UploadResult;
+}

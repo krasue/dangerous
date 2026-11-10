@@ -2595,3 +2595,382 @@ textarea.ui-input { height: auto; min-height: 84px; padding: 11px 12px; line-hei
   text-align: center;
 }
 .node-guard-text { display: inline-block; max-width: 100%; }
+
+/* ══════════════════════ 公众号（v0.33.0 / P5-3）══════════════════════
+   版面目标：像微信「订阅号消息」的列表 + 图文消息的阅读页。
+   全部走既有设计令牌（--panel / --text / --line / --link），深色主题自动跟随。
+   🔴 不使用 inset 单写、aspect-ratio、gap 简写以外的新特性；老内核（X5 / iOS 11）
+      上缺一条 CSS 只是排版略差，不能让组件错位。 */
+
+/* ── 列表 ── */
+.art-tabs {
+  display: flex;
+  align-items: center;
+  gap: 20px;
+  padding: 10px 16px 6px;
+}
+.art-tab {
+  border: 0;
+  background: none;
+  padding: 4px 0;
+  font-size: 15px;
+  color: var(--text-2);
+  cursor: pointer;
+  position: relative;
+}
+.art-tab.is-on {
+  color: var(--text);
+  font-weight: 600;
+}
+.art-tab.is-on::after {
+  content: '';
+  position: absolute;
+  left: 50%;
+  bottom: 0;
+  width: 20px;
+  height: 2px;
+  margin-left: -10px;
+  border-radius: 1px;
+  background: var(--green);
+}
+.art-list { background: var(--panel); border-radius: 10px; overflow: hidden; }
+.art-row {
+  display: flex;
+  align-items: flex-start;
+  padding: 14px 14px 13px;
+  border-bottom: 1px solid var(--line);
+  cursor: pointer;
+  text-align: left;
+  width: 100%;
+  background: none;
+  border-left: 0;
+  border-right: 0;
+  border-top: 0;
+  color: inherit;
+}
+.art-row:last-child { border-bottom: 0; }
+.art-row:active { background: var(--panel-2); }
+.art-row-main { flex: 1 1 auto; min-width: 0; }
+.art-row-title {
+  font-size: 16px;
+  line-height: 1.35;
+  color: var(--text);
+  font-weight: 600;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.art-row-summary {
+  margin-top: 4px;
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--text-2);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.art-row-meta {
+  margin-top: 6px;
+  font-size: 12px;
+  color: var(--text-3);
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.art-dot { margin: 0 5px; }
+.art-row-thumb {
+  flex: 0 0 auto;
+  width: 76px;
+  height: 76px;
+  margin-left: 12px;
+  border-radius: 4px;
+  overflow: hidden;
+  background: var(--panel-2);
+}
+.art-row-thumb .img-msg {
+  width: 76px;
+  height: 76px;
+  border-radius: 0;
+  border: 0;
+  padding: 0;
+}
+.art-row-thumb .img-msg img { width: 76px; height: 76px; object-fit: cover; display: block; }
+.art-chip {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 0 5px;
+  border-radius: 3px;
+  font-size: 11px;
+  font-weight: 400;
+  line-height: 16px;
+  vertical-align: middle;
+  color: #fff;
+}
+.art-chip[data-tone='grey'] { background: var(--text-3); }
+.art-chip[data-tone='orange'] { background: #f0a13c; }
+.art-empty {
+  padding: 36px 16px;
+  text-align: center;
+  color: var(--text-2);
+  font-size: 14px;
+  line-height: 1.7;
+}
+.art-more { padding: 14px 0 4px; text-align: center; }
+.btn-ghost {
+  display: inline-block;
+  padding: 8px 18px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--panel);
+  color: var(--text);
+  font-size: 14px;
+  cursor: pointer;
+}
+.btn-ghost:disabled { opacity: 0.5; cursor: default; }
+.form-error {
+  margin: 8px 0;
+  padding: 8px 12px;
+  border-radius: 6px;
+  background: rgba(250, 81, 81, 0.1);
+  color: var(--red);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+/* ── 阅读页 ── */
+.art-menu {
+  margin: 0 0 10px;
+  background: var(--panel);
+  border-radius: 10px;
+  overflow: hidden;
+}
+.art-menu .menu-row { border-bottom: 1px solid var(--line); }
+.art-menu .menu-row:last-child { border-bottom: 0; }
+.art-menu .menu-row--danger .label { color: var(--red); }
+.art-notice {
+  margin: 0 0 10px;
+  padding: 9px 12px;
+  border-radius: 8px;
+  background: rgba(240, 161, 60, 0.12);
+  color: #c07a1e;
+  font-size: 13px;
+  line-height: 1.55;
+}
+.art-read {
+  background: var(--panel);
+  border-radius: 10px;
+  padding: 20px 18px 16px;
+}
+.art-title {
+  margin: 0 0 10px;
+  font-size: 22px;
+  line-height: 1.4;
+  font-weight: 700;
+  color: var(--text);
+  word-break: break-word;
+}
+.art-byline {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  font-size: 13px;
+  color: var(--text-3);
+  margin-bottom: 18px;
+}
+.art-author { color: var(--link); margin-right: 10px; }
+.art-byline-sub { margin-right: 10px; }
+.art-foot {
+  margin-top: 26px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+  display: flex;
+  justify-content: space-between;
+  font-size: 12px;
+  color: var(--text-3);
+}
+
+/* ── Markdown 正文排版 ──
+   17px / 1.75 行高、段距 1.1em 是微信图文消息读起来最舒服的一档。 */
+.md-body {
+  font-size: 17px;
+  line-height: 1.75;
+  color: var(--text);
+  word-wrap: break-word;
+  word-break: break-word;
+}
+.md-body p { margin: 0 0 1.1em; }
+.md-body h1 { font-size: 1.35em; margin: 1.5em 0 0.6em; line-height: 1.4; }
+.md-body h2 { font-size: 1.22em; margin: 1.5em 0 0.6em; line-height: 1.4; }
+.md-body h3 { font-size: 1.1em; margin: 1.3em 0 0.5em; line-height: 1.4; }
+.md-body h4,
+.md-body h5,
+.md-body h6 { font-size: 1em; margin: 1.2em 0 0.4em; }
+.md-body h1:first-child,
+.md-body h2:first-child,
+.md-body p:first-child { margin-top: 0; }
+.md-body a { color: var(--link); text-decoration: none; border-bottom: 1px solid rgba(87, 107, 149, 0.35); }
+.md-body strong { font-weight: 600; }
+.md-body ul,
+.md-body ol { margin: 0 0 1.1em; padding-left: 1.4em; }
+.md-body li { margin: 0.25em 0; }
+.md-body ul.md-tasks { list-style: none; padding-left: 0.2em; }
+.md-body li.md-task { display: flex; align-items: flex-start; }
+.md-body li.md-task input { margin: 0.45em 8px 0 0; }
+.md-body blockquote {
+  margin: 0 0 1.1em;
+  padding: 2px 0 2px 14px;
+  border-left: 3px solid var(--line);
+  color: var(--text-2);
+}
+.md-body blockquote p { margin: 0 0 0.4em; }
+.md-body blockquote p:last-child { margin-bottom: 0; }
+.md-body code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.88em;
+  padding: 0.15em 0.35em;
+  border-radius: 4px;
+  background: var(--panel-2);
+}
+.md-body .md-pre {
+  margin: 0 0 1.1em;
+  padding: 12px 14px;
+  overflow-x: auto;
+  border-radius: 8px;
+  background: var(--panel-2);
+  font-size: 0.85em;
+  line-height: 1.6;
+}
+.md-body .md-pre code { background: none; padding: 0; }
+.md-body hr { border: 0; border-top: 1px solid var(--line); margin: 1.6em 0; }
+.md-table-wrap { margin: 0 0 1.1em; overflow-x: auto; }
+.md-body table { border-collapse: collapse; width: 100%; font-size: 0.9em; }
+.md-body th,
+.md-body td { border: 1px solid var(--line); padding: 7px 10px; text-align: left; }
+.md-body th { background: var(--panel-2); font-weight: 600; }
+.md-body .img-msg {
+  display: block;
+  width: 100%;
+  margin: 0 0 1.1em;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  overflow: hidden;
+  background: var(--panel-2);
+}
+.md-body .img-msg img { display: block; width: 100%; height: auto; }
+
+/* ── 编辑器 ── */
+.art-save-group { display: flex; align-items: center; gap: 4px; }
+.art-publish { color: var(--green); font-weight: 600; }
+.art-input {
+  display: block;
+  width: 100%;
+  box-sizing: border-box;
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  background: var(--panel);
+  color: var(--text);
+  padding: 12px 14px;
+  font-size: 16px;
+  outline: none;
+  border-radius: 0;
+}
+.art-input--title { font-size: 19px; font-weight: 600; border-radius: 10px 10px 0 0; }
+.art-input--summary { font-size: 14px; color: var(--text); border-radius: 0 0 10px 10px; margin-bottom: 10px; }
+.art-toolbar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 8px 10px;
+  background: var(--panel);
+  border-radius: 10px 10px 0 0;
+  border-bottom: 1px solid var(--line);
+}
+.art-tool {
+  min-width: 30px;
+  height: 28px;
+  padding: 0 7px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--panel-2);
+  color: var(--text);
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+}
+.art-tool:active { background: var(--line); }
+.art-tool:disabled { opacity: 0.5; cursor: default; }
+.art-tool-spacer { flex: 1 1 auto; }
+.art-file { display: none; }
+.art-seg {
+  display: inline-flex;
+  border-radius: 7px;
+  background: var(--panel-2);
+  padding: 2px;
+}
+.art-seg button {
+  border: 0;
+  background: none;
+  padding: 4px 10px;
+  border-radius: 6px;
+  font-size: 13px;
+  color: var(--text-2);
+  cursor: pointer;
+}
+.art-seg button.is-on { background: var(--panel); color: var(--text); box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08); }
+.art-editor {
+  display: flex;
+  align-items: stretch;
+  background: var(--panel);
+  border-radius: 0 0 10px 10px;
+  overflow: hidden;
+  min-height: 46vh;
+}
+.art-textarea {
+  flex: 1 1 50%;
+  width: 50%;
+  min-width: 0;
+  min-height: 46vh;
+  box-sizing: border-box;
+  border: 0;
+  border-right: 1px solid var(--line);
+  padding: 14px;
+  font-size: 16px;
+  line-height: 1.7;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  background: var(--panel);
+  color: var(--text);
+  resize: vertical;
+  outline: none;
+}
+.art-preview {
+  flex: 1 1 50%;
+  width: 50%;
+  min-width: 0;
+  padding: 14px;
+  box-sizing: border-box;
+  overflow-y: auto;
+  max-height: 70vh;
+}
+.art-count {
+  padding: 8px 4px 0;
+  text-align: right;
+  font-size: 12px;
+  color: var(--text-3);
+}
+
+/* 窄屏（手机 / 竖屏平板）：编辑与预览只显示一个，靠工具栏的「编辑 / 预览」切换。
+   分屏在 720px 以下会变成两条 160px 宽的竖条，两边都读不下去 —— 那不是分屏，是折磨。 */
+@media (max-width: 720px) {
+  .art-editor { display: block; min-height: 40vh; }
+  .art-textarea { width: 100%; min-height: 44vh; border-right: 0; border-bottom: 1px solid var(--line); }
+  .art-preview { width: 100%; max-height: none; }
+  .art-textarea.is-hidden-sm,
+  .art-preview.is-hidden-sm { display: none; }
+  .art-read { padding: 16px 14px 14px; border-radius: 0; }
+  .art-list { border-radius: 0; }
+  .md-body { font-size: 16px; }
+}

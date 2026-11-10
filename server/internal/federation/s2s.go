@@ -451,8 +451,27 @@ func (c *Client) FetchRooms(ctx context.Context, apiBase string, since int64, li
 	return page, nil
 }
 
-// FetchFriendships 拉一页本节点用户的好友关系（v0.24.0）。
+// FetchArticles 拉一页对端的公众号文章（v0.33.0 / P5-3）。
 //
+// 与 FetchRooms 同构：since=0 表示全量第一页，调用方一直拉到 more=false，
+// 中途失败整轮放弃。服务端把 limit 压到 50 —— 一页带的是**完整正文**，
+// 50 篇长文就是几十 MB，隧道会直接超时。
+func (c *Client) FetchArticles(ctx context.Context, apiBase string, since int64, limit int) (ArticlePage, error) {
+	var page ArticlePage
+	q := url.Values{}
+	q.Set("since", fmt.Sprintf("%d", since))
+	if limit > 0 {
+		q.Set("limit", fmt.Sprintf("%d", limit))
+	}
+	// 正文可能有几十万字，默认的超时（几秒）不够；这是拉取型请求，
+	// 慢一点没有交互代价。
+	if err := c.do(ctx, apiBase, "/api/v1/federation/articles", q, &page); err != nil {
+		return ArticlePage{}, err
+	}
+	return page, nil
+}
+
+// FetchFriendships 拉一页本节点用户的好友关系（v0.24.0）。
 // afterOwner/afterFriend 为键集游标，传 0,0 表示第一页。
 // 调用方一直拉到 more=false 为止；**中途失败就整轮放弃**，
 // 只有完整拉完了才允许 prune（半份数据 prune 等于删库）。

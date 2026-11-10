@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { lazy, Suspense, useEffect, useState } from 'react';
 import type { ReactNode } from 'react';
 import ChatsTab from './tabs/ChatsTab';
 import ContactsTab from './tabs/ContactsTab';
@@ -33,6 +33,12 @@ import { useWideLayout } from '../useViewport';
 import { PullToRefresh } from '../components/PullToRefresh';
 import type { SubPageKey, SubPageStackItem, SubNav } from './SubPage';
 import { SubNavContext } from './SubPage';
+
+// v0.33.0：公众号三页懒加载 —— 编辑器带渲染器与上传逻辑，没必要塞进首屏包。
+const ArticlesPage = lazy(() => import('./sub/ArticlesPage'));
+const ArticlePage = lazy(() => import('./sub/ArticlePage'));
+const ArticleEditPage = lazy(() => import('./sub/ArticleEditPage'));
+
 
 type TabKey = 'chats' | 'contacts' | 'discover' | 'me';
 
@@ -189,6 +195,24 @@ function renderSub(key: SubPageKey, onBack: () => void): ReactNode {
       return <PrivacyNoticePage />;
     case 'moments':
       return <MomentsPage />;
+    case 'articles':
+      return (
+        <Suspense fallback={<div className="art-empty">正在加载…</div>}>
+          <ArticlesPage />
+        </Suspense>
+      );
+    case 'article':
+      return (
+        <Suspense fallback={<div className="art-empty">正在加载…</div>}>
+          <ArticlePage />
+        </Suspense>
+      );
+    case 'article_edit':
+      return (
+        <Suspense fallback={<div className="art-empty">正在加载…</div>}>
+          <ArticleEditPage />
+        </Suspense>
+      );
     case 'admin_users':
       return <UserListPage />;
     case 'admin_user_delete':

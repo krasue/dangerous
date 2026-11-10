@@ -288,3 +288,47 @@ type RoomPage struct {
 	More   bool       `json:"more"`
 	Rooms  []WireRoom `json:"rooms"`
 }
+
+// ────────────────────── 公众号（v0.33.0 / P5-3）──────────────────────
+
+// WireArticle 是一篇文章的线上格式。
+//
+// 🔴 这里传的是**明文**（Title / Summary / Body），不是密文。
+// 各节点的 KEK 各机各配，把 n0 的密文搬到 n1 用 n1 的 KEK 解永远解不开 ——
+// 现象是「文章打开是一片乱码」。接收端拿到明文后用**自己的** KEK 重新加密落库。
+// 这条取舍与私聊正文的 S2S 投递、图片的懒拉回源完全一致：信任由四头签名
+// 与 HTTPS 承担，落盘永远是本机密文。
+//
+// 逐字段写而不是复用 store.ArticleRow：内部加一列不该悄悄变成协议变更。
+type WireArticle struct {
+	ID       string `json:"id"`
+	AuthorID int64  `json:"author_id"`
+	HomeNode int16  `json:"home_node"`
+	Title    string `json:"title"`
+	Summary  string `json:"summary"`
+	Body     string `json:"body"`
+	// Cover / Images 带的是**元数据**（PushBlob），不含字节。
+	// 字节留在源节点，接收端登记"元数据 + 出处"，真的有人点开时再回源
+	// （见 federation_blob.go 的懒拉）。与图片消息同一套取舍。
+	Cover *PushBlob `json:"cover,omitempty"`
+	// Images 按正文出现顺序排列。
+	Images      []PushBlob `json:"images"`
+	Status      string     `json:"status"`
+	WordCount   int        `json:"word_count"`
+	PublishedAt *time.Time `json:"published_at,omitempty"`
+	TakenDownAt *time.Time `json:"taken_down_at,omitempty"`
+	DeletedAt   *time.Time `json:"deleted_at,omitempty"`
+	FedSeq      int64      `json:"fed_seq"`
+	CreatedAt   time.Time  `json:"created_at"`
+	UpdatedAt   time.Time  `json:"updated_at"`
+}
+
+// ArticlePage 是 GET /api/v1/federation/articles 的响应体。
+type ArticlePage struct {
+	Node     string        `json:"node"`
+	Realm    string        `json:"realm"`
+	Digest   string        `json:"digest"`
+	Cursor   int64         `json:"cursor"`
+	More     bool          `json:"more"`
+	Articles []WireArticle `json:"articles"`
+}

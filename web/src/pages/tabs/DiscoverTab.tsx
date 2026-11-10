@@ -25,6 +25,22 @@ export default function DiscoverTab() {
       </div>
 
       <div className="wx-menu">
+        <button type="button" className="menu-row" onClick={() => nav.push('articles')}>
+          <span className="wx-icon" data-tone="red" aria-hidden="true">
+            {/* v0.33.0：公众号。图标用「一页带折角的纸 + 一行标题」，
+                与朋友圈的相机镜头、聊天群的两个人一眼能分开。 */}
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M5.5 3.5h9L18.5 7.5v13h-13z" />
+              <path d="M14.5 3.5v4h4" />
+              <path d="M8.5 11.5h7M8.5 15h7M8.5 18h4" />
+            </svg>
+          </span>
+          <span className="label">公众号</span>
+          <span className="chev">›</span>
+        </button>
+      </div>
+
+      <div className="wx-menu">
         <button type="button" className="menu-row" onClick={() => nav.push('rooms')}>
           <span className="wx-icon" data-tone="blue" aria-hidden="true">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">

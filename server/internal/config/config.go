@@ -273,6 +273,14 @@ func (c Config) MomentImageTTL() time.Duration {
 	return time.Duration(days) * 24 * time.Hour
 }
 
+// ArticleImageTTL 返回公众号图片对象存活期（v0.33.0）。
+//
+// 复用朋友圈的天数配置：两者都是「常驻内容」，而多一个环境变量就多一处
+// 部署时必须记得配的东西。真要分开时再加。
+func (c Config) ArticleImageTTL() time.Duration {
+	return c.MomentImageTTL()
+}
+
 // ValidateKeySeparation 落实 §1.2 硬约束 1：消息 KEK 与手机号 KEK 必须分离。
 //
 // 返回值的语义（main 依此决定启动行为）：

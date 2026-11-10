@@ -264,15 +264,22 @@ func main() {
 	// 也不能再往后：必须在 srv.ListenAndServe 之前跑起来，否则首个同步周期
 	// 会在「服务已经在接待请求」之后才开始，验收脚本容易抓到空目录。
 	if db != nil && cfg.FedSyncEnabled {
-		syncer := fedsync.New(fedsync.Options{
+		opts := fedsync.Options{
 			Store:  db,
 			Config: cfg,
 			Priv:   nodePriv,
 			Logger: slog.Default(),
+		}
+		// 🔴 只在真有密钥时才装进去。把一个 nil 的 *crypto.MessageCipher 塞进
+		// 接口，接口本身不为 nil（typed nil），下游的 `if cipher == nil` 判断
+		// 全部失效，第一次 Open/Seal 就是空指针 panic —— 而现场只看到进程退出。
+		if msgCipher != nil {
 			// v0.24.0：出站派发要把本机密文解开再发给对端。
-			// msgCipher 为 nil 时目录同步照常，只有出站不启动。
-			Cipher: msgCipher,
-		})
+			opts.Cipher = msgCipher
+			// v0.33.0：文章同步要把对端明文用本机 KEK 重新加密落库。
+			opts.Sealer = msgCipher
+		}
+		syncer := fedsync.New(opts)
 		if syncer == nil {
 			slog.Warn("联邦目录同步未启用（节点密钥未加载）")
 		} else {

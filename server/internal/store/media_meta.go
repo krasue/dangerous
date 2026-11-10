@@ -297,6 +297,19 @@ func (s *Store) CanAccessImageBlob(ctx context.Context, blobID string, accountID
 			              AND EXISTS (SELECT 1 FROM friendships f
 			                           WHERE f.owner_id = $2 AND f.friend_id = mo.author_id
 			                             AND f.status = 'active') ) )
+		-- v0.33.0：公众号图片。可见性跟**文章**走，而不是"上传者是谁"：
+		-- 已发布的文章对全体会员可见（这正是公众号的定义）；草稿与被下架
+		-- 只有作者本人和 admin 能看。"只能引用自己上传的图"这条归属校验
+		-- 在 normalizeArticleBlobs 里（写的那一侧），这里负责读的那一侧。
+		) OR EXISTS (
+			SELECT 1 FROM article_images ai
+			  JOIN articles ar ON ar.id = ai.article_id
+			 WHERE ai.blob_id = $1 AND ar.deleted_at IS NULL
+			   AND ( ar.status = 'published'
+			         OR ar.author_id = $2
+			         OR EXISTS (SELECT 1 FROM accounts ac
+			                     WHERE ac.id = $2 AND ac.role = 'admin'
+			                       AND ac.deleted_at IS NULL) )
 		)`, blobID, accountID).Scan(&ok)
 	if err != nil {
 		return false, fmt.Errorf("check image access: %w", err)

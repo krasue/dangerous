@@ -34,6 +34,17 @@ func MomentConversationKey(authorID int64) string {
 	return "m:" + strconv.FormatInt(authorID, 10)
 }
 
+// ArticleConversationKey 是公众号图片 blob 的归属键：a:<author_id>（v0.33.0）。
+//
+// 与朋友圈同一套思路：文章图片不属于任何会话，用作者维度的键占位，
+// 真正的访问控制由 article_images 反查 + 文章状态判定承担
+// （见 CanAccessImageBlob）。用不同的前缀而不是复用 m: —— 两类图片的
+// 可见范围完全不同（朋友圈给好友、公众号给全体会员），混用会让
+// 一次清理任务的两边 TTL 互相拖累。
+func ArticleConversationKey(authorID int64) string {
+	return "a:" + strconv.FormatInt(authorID, 10)
+}
+
 // MessageRow 是 messages 表一行 + JOIN 出的 sender 公开字段。
 // ContentCipher 始终是密文；Text 从不出现在此结构中（原文零落盘）。
 type MessageRow struct {

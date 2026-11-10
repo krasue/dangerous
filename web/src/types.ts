@@ -398,3 +398,36 @@ export interface MomentCover {
   width?: number;
   height?: number;
 }
+
+/**
+ * 公众号文章（v0.33.0）。
+ *
+ * body 只在详情接口出现（列表接口省略）——一页 20 篇的正文加起来能有几 MB。
+ * images / cover_blob 都是 blob_id，取图统一走带 Bearer 的 /images/{blob_id}。
+ * can_edit / can_takedown 由服务端算好，前端不再自己推角色。
+ */
+export interface ArticleView {
+  article_id: string;
+  author: PublicUser | null;
+  title: string;
+  summary: string;
+  body?: string;
+  cover_blob: string;
+  images: string[];
+  status: 'draft' | 'published' | 'taken_down';
+  word_count: number;
+  view_count: number;
+  published_at: string;
+  created_at: string;
+  updated_at: string;
+  mine: boolean;
+  can_edit: boolean;
+  can_takedown: boolean;
+}
+
+/** GET /articles 响应。next 为空表示没有下一页。 */
+export interface ArticleFeed {
+  articles: ArticleView[];
+  next: string;
+  mine: boolean;
+}

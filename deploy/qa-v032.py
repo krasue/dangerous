@@ -200,11 +200,11 @@ def wait_for(fn, timeout=90, step=3):
 # ────────────────────────── 主流程 ──────────────────────────
 
 def main():
-    print("== v0.32.0 内容全网同一份 / 加入即降级 验收 ==")
+    print("== v0.32.x 内容全网同一份 / 加入即降级 验收 ==")
     h0 = api(N0, "GET", "/healthz", timeout=20)[1]
     h1 = api(N1, "GET", "/healthz", timeout=20)[1]
     v0, v1 = h0.get("version"), h1.get("version")
-    check("0. 两边版本一致且为 v0.32.0", v0 == v1 == "v0.32.0", (v0, v1))
+    check("0. 两边版本一致且为 v0.32.x", v0 == v1 and str(v0).startswith("v0.32."), (v0, v1))
 
     purge()
 
@@ -235,7 +235,9 @@ def main():
     mid = (sent or {}).get("message_id")
 
     def seen_on_n1():
-        st, body = api(N1, "GET", "/api/v1/messages?peer_id=%d&limit=50" % a_id, token=tb)
+        st, body = api(N1, "GET",
+                       "/api/v1/messages/history?conversation_type=direct&peer_id=%d&limit=50" % a_id,
+                       token=tb)
         if st != 200:
             return False
         items = body.get("messages") if isinstance(body, dict) else None

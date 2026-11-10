@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""群消息跨节点验收（v0.29.0）：树莓派 n0 ↔ 阿里云 n1。
+"""群消息跨节点验收：树莓派 n0 ↔ 阿里云 n1。
+
+v0.29.0 引入「群消息跨节点扇出 + 镜像节点只读」，此后每个版本都该跑一遍。
 
 验的是「群里有一个成员在另一台机器上」这件事，端到端：
     alice(n0) 建群 → 把 bob(n1) 拉进来 → 房间复制到 n1 →
@@ -225,7 +227,7 @@ def purge(usernames, room_names):
 # ────────────────────────── 主流程 ──────────────────────────
 
 def main():
-    print("=== 群消息跨节点验收（v0.29.0）===")
+    print("=== 群消息跨节点验收（扇出 + 镜像只读）===")
     print("n0=%s\nn1=%s\n" % (N0, N1))
 
     # 0. 两台都在线且版本一致 —— 版本不一致时下面每条断言的结果都不可信。
@@ -236,8 +238,10 @@ def main():
     v0 = b0.get("version") if isinstance(b0, dict) else None
     v1 = b1.get("version") if isinstance(b1, dict) else None
     check("0. 两个节点都在线", ok0 and ok1, (s0, s1))
-    check("0b. 版本都是 v0.29.0（不一致则下面的结果不可信）",
-          v0 == "v0.29.0" and v1 == "v0.29.0", (v0, v1))
+    # 🔴 这里只比「两边是否一致」，不写死版本号：写死的话每次发版都得改脚本，
+    #    而忘了改就会在功能全好的时候报红 —— 一条永远红的断言等于没有断言。
+    check("0b. 两边版本一致（不一致则下面的结果不可信）",
+          bool(v0) and v0 == v1, (v0, v1))
 
     print("\n-- 准备：清掉上一轮的残留 --")
     purge([ALICE, BOB, ADM1], [ROOM])
@@ -367,7 +371,7 @@ def main():
                 {"description": "归属节点改的说明"}, token=ta)
     desc = sql(SSH0, "SELECT description FROM rooms WHERE id=%d;" % rid)
     check("9b. 同一操作在归属节点 n0 上成功（证明只读不是「谁都改不了」）",
-          st == 200 and desc == "归属节点改的说明", (st, desc))
+          st == 200 and desc == "归属节点改的说明", (st, b, desc))
 
     # 12. 出站队列没有卡住的活
     stuck = sql(SSH0, "SELECT count(*) FROM federation_outbox WHERE done_at IS NULL AND message_id LIKE 'msg_%';")

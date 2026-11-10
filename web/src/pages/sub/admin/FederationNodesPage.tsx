@@ -8,11 +8,12 @@
 // 取舍：
 //  · 指纹必须由人**看着**核对一次。不做「自动信任」，因为自动信任在第一次
 //    加入时无法区分「朋友的服务器」和「冒充朋友服务器的人」。这一页就是那个闸门。
-//  · 同步状态不做自动轮询：轮询会让「刚点完强制同步」的反馈被下一次刷新冲掉，
-//    而管理员此刻最想看的就是那一次的结果。给一个手动刷新。
+//  · 同步状态平时不自动轮询：轮询会让「刚点完强制同步」的反馈被下一次刷新冲掉，
+//    而管理员此刻最想看的就是那一次的结果。只在**自己刚触发的那一轮**运行期间
+//    轮询（v0.26.2：服务端改成 202 + 状态查询），跑完就停。
 //  · 删除用确认弹窗，且文案写明后果（对方会被写进 revoked，之后它的请求一律拒），
 //    因为这一步在本机看起来只是「列表少一行」，对全网却是永久性的。
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import SubPage, { useSubNav } from '../../SubPage';
 import { fmtDateTime } from '../../../format';
@@ -21,6 +22,7 @@ import { IconNodes } from '../../../components/UiIcons';
 import {
   addFedNode,
   forceFedSync,
+  getFedSyncStatus,
   listFedNodes,
   probeFedNode,
   publishFedManifest,
@@ -28,8 +30,42 @@ import {
   type FedAdminNode,
   type FedAdminView,
   type FedProbeResult,
-  type FedSyncResult,
+  type FedSyncStatus,
 } from './federationApi';
+
+/** 轮询间隔。800ms 在「看着像实时」和「别把 cpolar 打满」之间取了个中间值。 */
+const SYNC_POLL_MS = 800;
+/** 轮询上限。超过就放手，告诉用户去刷新 —— 服务端那一轮有自己的 5 分钟上限。 */
+const SYNC_POLL_MAX_MS = 120000;
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/** 把一轮结果拼成一句人话。顺序＝管理员真正关心的顺序。 */
+function syncDoneText(st: FedSyncStatus): string {
+  const bits: string[] = [];
+  if (st.aborted) {
+    bits.push('这一轮被中断，结果可能不完整');
+  }
+  bits.push(st.pulled > 0 ? `拉到 ${st.pulled} 条账号记录` : '没有新变更');
+  if (st.friends > 0) {
+    bits.push(`好友关系 ${st.friends} 条`);
+  }
+  if (st.manifest_adopted) {
+    bits.push(`采纳了清单 rev=${st.manifest_rev}`);
+  }
+  // 采纳失败不等于同步失败：它只说明「这次没能和别人对清单」，
+  // 目录照样按现有清单拉。混进失败里会让人以为整轮白跑。
+  if (st.adopt_error) {
+    bits.push(`清单采纳失败：${st.adopt_error}`);
+  }
+  if (st.error) {
+    bits.push(`同步失败：${st.error}`);
+  }
+  const secs = st.elapsed_ms > 0 ? `（${(st.elapsed_ms / 1000).toFixed(1)}s）` : '';
+  return `同步完成${secs}：${bits.join('，')}。`;
+}
 
 export default function FederationNodesPage() {
   const nav = useSubNav();
@@ -39,7 +75,16 @@ export default function FederationNodesPage() {
   const [busy, setBusy] = useState('');
   const [expanded, setExpanded] = useState('');
   const [removing, setRemoving] = useState<FedAdminNode | null>(null);
-  const [syncResult, setSyncResult] = useState<FedSyncResult | null>(null);
+  const [syncResult, setSyncResult] = useState<FedSyncStatus | null>(null);
+  const [syncNote, setSyncNote] = useState('');
+  // 组件卸载后不要再 setState：这一轮可能还在轮询（管理员点了按钮就切页）。
+  const alive = useRef(true);
+  useEffect(() => {
+    alive.current = true;
+    return () => {
+      alive.current = false;
+    };
+  }, []);
 
   async function load() {
     try {
@@ -70,23 +115,49 @@ export default function FederationNodesPage() {
     }
   }
 
+  /**
+   * 立刻同步一次：先入队，再轮询到这一轮结束。
+   *
+   * v0.26.2 之前这里是「一个请求等到底」。目录一大就超过服务端 15s 的
+   * WriteTimeout，浏览器只看到 network error，而后台其实干完了 —— 于是
+   * 管理员会重复点，每点一次真的又跑一轮。
+   *
+   * 现在的顺序：POST 拿到 generation → 轮询 current.running / last.generation。
+   * 用 generation 而不是「running 变 false」单条件，是因为上一轮的 false
+   * 会让人误判成本轮已经结束（点得快就能撞上）。
+   */
   async function doSync() {
     if (busy) return;
     setBusy('sync');
     setMsg('');
     setError('');
+    setSyncResult(null);
     try {
       const r = await forceFedSync();
-      setSyncResult(r);
-      setMsg(
-        r.pulled > 0
-          ? `同步完成：拉到 ${r.pulled} 条账号记录${r.manifest_adopted ? `，并采纳了清单 rev=${r.manifest_rev}` : ''}。`
-          : `同步完成：没有新变更${r.manifest_adopted ? `（采纳了清单 rev=${r.manifest_rev}）` : ''}。`,
-      );
+      const gen = r.status.generation;
+      setSyncNote(r.started ? '已开始同步…' : '已有一轮在进行，等它跑完…');
+      const t0 = Date.now();
+      let last: FedSyncStatus | null = null;
+      for (;;) {
+        const st = await getFedSyncStatus();
+        if (!st.current.running && st.last.generation >= gen) {
+          last = st.last;
+          break;
+        }
+        if (Date.now() - t0 > SYNC_POLL_MAX_MS) {
+          throw new Error('同步还在后台进行，稍后刷新本页可看结果。');
+        }
+        setSyncNote(`同步中… ${Math.round((Date.now() - t0) / 1000)} 秒`);
+        await sleep(SYNC_POLL_MS);
+      }
+      if (!alive.current) return;
+      setSyncResult(last);
+      setMsg(syncDoneText(last));
       await load();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
+      setSyncNote('');
       setBusy('');
     }
   }
@@ -162,24 +233,45 @@ export default function FederationNodesPage() {
               disabled={!!busy || !view.sync_enabled}
               onClick={() => void doSync()}
             >
-              {busy === 'sync' ? '同步中…' : '立即同步一次'}
+              {busy === 'sync' ? syncNote || '同步中…' : '立即同步一次'}
             </button>
             <div className="ui-hint">
+              同步在服务端后台跑，这里只显示进度；节点多、账号多也不会中途断掉。
               改了对外地址或权重后才需要重新发布；加入/移除节点会自动发布，不用再点一次。
             </div>
           </div>
 
-          {syncResult && syncResult.peers && syncResult.peers.length > 0 && (
+          {syncResult && (
             <>
               <div className="ui-sec">
                 <span className="ui-sec-title">本轮结果</span>
               </div>
               <div className="ui-card">
-                {syncResult.peers.map((p) => (
+                <div className="ui-row">
+                  <span className="ui-main">
+                    <span className="ui-title">合计</span>
+                    <span className="ui-sub">
+                      {syncResult.manifest_adopted
+                        ? `已采纳清单 rev=${syncResult.manifest_rev}`
+                        : `清单仍为 rev=${syncResult.manifest_rev}`}
+                    </span>
+                  </span>
+                  <span className="ui-val">{`+${syncResult.pulled}`}</span>
+                  <span className="ui-chip" data-tone={syncResult.aborted ? 'red' : 'green'}>
+                    {syncResult.aborted ? '中断' : `${(syncResult.elapsed_ms / 1000).toFixed(1)}s`}
+                  </span>
+                </div>
+                {(syncResult.peers || []).map((p) => (
                   <div className="ui-row" key={p.node}>
                     <span className="ui-main">
                       <span className="ui-title">{p.node}</span>
-                      <span className="ui-sub">{p.ok ? '成功' : p.error || '失败'}</span>
+                      <span className="ui-sub">
+                        {p.ok
+                          ? p.friends
+                            ? `成功 · 好友 ${p.friends} 条`
+                            : '成功'
+                          : p.error || '失败'}
+                      </span>
                     </span>
                     <span className="ui-val">{p.ok ? `+${p.pulled}` : ''}</span>
                     <span className="ui-chip" data-tone={p.ok ? 'green' : 'red'}>

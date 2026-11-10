@@ -79,14 +79,50 @@ export interface FedSyncPeerResult {
   node: string;
   ok: boolean;
   pulled: number;
+  friends?: number;
+  friends_error?: string;
   error?: string;
 }
 
-export interface FedSyncResult {
+/**
+ * 一轮同步的状态快照（v0.26.2，对应 Go 的 fedsync.RunStatus）。
+ *
+ * 字段全是「这一轮干了什么」，没有「现在几点、还差多少」这类推算值 ——
+ * 进度靠 generation 判断，不靠时间估算：估算在慢网络里只会骗人。
+ */
+export interface FedSyncStatus {
+  running: boolean;
+  /** manual（管理端点按钮）/ auto（服务端后台循环）。 */
+  reason: string;
+  /** 单调递增。轮询时拿它比对，就知道自己等的那一轮结束没有。 */
+  generation: number;
+  started_at: string;
+  finished_at?: string | null;
+  elapsed_ms: number;
   manifest_adopted: boolean;
   manifest_rev: number;
   pulled: number;
-  peers: FedSyncPeerResult[] | null;
+  friends: number;
+  peers?: FedSyncPeerResult[] | null;
+  /** 清单采纳失败的原因；它**不阻断**同步，所以不能当整轮失败显示。 */
+  adopt_error?: string;
+  error?: string;
+  aborted?: boolean;
+}
+
+/** POST /admin/federation/sync 的返回（202）。 */
+export interface FedSyncAccepted {
+  accepted: boolean;
+  /** false = 已有一轮在跑，此时 status 是**那一轮**，照它的 generation 等即可。 */
+  started: boolean;
+  status: FedSyncStatus;
+}
+
+export interface FedSyncStatusView {
+  /** 在跑的那一轮；空闲时是最后启动那轮的启动信息（running=false）。 */
+  current: FedSyncStatus;
+  /** 最近一次跑完的结果。 */
+  last: FedSyncStatus;
 }
 
 export interface FedAddResult {
@@ -146,7 +182,17 @@ export function publishFedManifest(): Promise<FedPublishResult> {
   return api<FedPublishResult>('/admin/federation/publish', { method: 'POST', body: '{}' });
 }
 
-/** 立刻跑一轮：先采纳更新的清单，再拉目录。 */
-export function forceFedSync(): Promise<FedSyncResult> {
-  return api<FedSyncResult>('/admin/federation/sync', { method: 'POST', body: '{}' });
+/**
+ * 排队跑一轮：先采纳更新的清单，再拉目录。
+ *
+ * v0.26.2 起这是**异步**的：服务端立刻回 202，由前端轮询 getFedSyncStatus 等结果。
+ * 调用方不要再指望返回值里有 pulled —— 那是「一轮跑完」才有的东西。
+ */
+export function forceFedSync(): Promise<FedSyncAccepted> {
+  return api<FedSyncAccepted>('/admin/federation/sync', { method: 'POST', body: '{}' });
+}
+
+/** 查同步进度（在跑的那一轮 + 最近一次的结果）。 */
+export function getFedSyncStatus(): Promise<FedSyncStatusView> {
+  return api<FedSyncStatusView>('/admin/federation/sync/status');
 }

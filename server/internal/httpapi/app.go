@@ -298,6 +298,8 @@ func NewRouter(app *App) http.Handler {
 	mux.HandleFunc("DELETE /api/v1/admin/federation/nodes/{node}", app.withAdmin(app.handleAdminRemoveNode))
 	mux.HandleFunc("POST /api/v1/admin/federation/publish", app.withAdmin(app.handleAdminPublishManifest))
 	mux.HandleFunc("POST /api/v1/admin/federation/sync", app.withAdmin(app.handleAdminForceSync))
+	// v0.26.2：强制同步改异步（202 + 轮询）。这条只读，供前端看进度。
+	mux.HandleFunc("GET /api/v1/admin/federation/sync/status", app.withAdmin(app.handleAdminSyncStatus))
 
 	return mux
 }

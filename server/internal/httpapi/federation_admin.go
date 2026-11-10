@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/qclaw/dangerous/internal/federation"
+	"github.com/qclaw/dangerous/internal/fedsync"
 	"github.com/qclaw/dangerous/internal/store"
 )
 
@@ -547,35 +548,60 @@ func (app *App) handleAdminPublishManifest(w http.ResponseWriter, r *http.Reques
 	})
 }
 
-// handleAdminForceSync 立刻跑一轮：先采纳更新的清单，再同步目录。
+// handleAdminForceSync 排队跑一轮同步，**立刻**返回 202，进度由前端轮询（v0.26.2）。
 //
-// 顺序不能反：清单决定「要和谁同步」。先同步会按旧清单干活，
-// 刚加进来的节点要等下一轮才被看见。
+// 为什么不再同步等待：服务端 http.Server.WriteTimeout 是 15s，而一轮同步的
+// 时长取决于账号数量 —— 600 个账号跨页拉完就超过 15s。客户端看到的是
+// 「连接被关闭」（Python requests 报 Connection aborted，浏览器报 network error），
+// 后台却已经把活干完了；用户以为失败、再点一次，于是真的又跑一轮。
+//
+// 现形态：POST 只负责「下命令」，GET /admin/federation/sync/status 负责「看进度」。
+// 已有一轮在跑时不排队、不报错，返回那一轮的状态并 started=false ——
+// 前端照返回的 generation 等就行，双击按钮不会变成两轮并发。
 func (app *App) handleAdminForceSync(w http.ResponseWriter, r *http.Request, admin store.Account) {
 	if app.FedSync == nil {
 		writeError(w, http.StatusServiceUnavailable, "sync_disabled", "联邦同步未启用")
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 120*time.Second)
-	defer cancel()
+	adminID := admin.ID
+	st, started := app.FedSync.StartAsync("manual", func(res fedsync.RunStatus) {
+		// 审计在**这一轮结束时**写：请求早已返回，结果只能在这里落地。
+		// 用独立 ctx —— r.Context() 此刻已经是取消态。
+		actx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		note := "强制同步"
+		if res.AdoptError != "" {
+			note = "强制同步（清单采纳失败）"
+		}
+		detail := fmt.Sprintf("adopted=%v rev=%d pulled=%d peers=%d",
+			res.Adopted, res.Rev, res.Pulled, len(res.Peers))
+		if res.AdoptError != "" {
+			detail += " adopt_err=" + res.AdoptError
+		}
+		if res.Aborted {
+			detail += fmt.Sprintf(" aborted=true elapsed_ms=%d", res.ElapsedMS)
+		}
+		_ = app.Store.InsertAudit(actx, adminID, nil, "federation_force_sync", note, detail)
+	})
+	writeJSON(w, http.StatusAccepted, map[string]any{
+		"accepted": true,
+		"started":  started,
+		"status":   st,
+	})
+}
 
-	adopted, rev, err := app.FedSync.AdoptManifest(ctx)
-	if err != nil {
-		// 采纳失败不阻断同步：可能只是某个对端连不上，其余节点照样能同步。
-		_ = app.Store.InsertAudit(ctx, admin.ID, nil, "federation_force_sync",
-			"强制同步（清单采纳失败）", err.Error())
+// handleAdminSyncStatus 返回（正在跑的那一轮，最近一次的结果）（v0.26.2）。
+//
+// current 在空闲时是「最后启动的那一轮」的启动信息（Running=false），
+// 前端拿它的 generation 与 last.generation 比对，就知道自己等的那轮结束了没有。
+func (app *App) handleAdminSyncStatus(w http.ResponseWriter, r *http.Request, admin store.Account) {
+	if app.FedSync == nil {
+		writeError(w, http.StatusServiceUnavailable, "sync_disabled", "联邦同步未启用")
+		return
 	}
-	results := app.FedSync.SyncNow(ctx)
-	total := 0
-	for _, res := range results {
-		total += res.Pulled
-	}
-	_ = app.Store.InsertAudit(ctx, admin.ID, nil, "federation_force_sync",
-		"强制同步", fmt.Sprintf("adopted=%v rev=%d pulled=%d peers=%d", adopted, rev, total, len(results)))
+	cur, last := app.FedSync.SyncStatus()
 	writeJSON(w, http.StatusOK, map[string]any{
-		"manifest_adopted": adopted,
-		"manifest_rev":     rev,
-		"pulled":           total,
-		"peers":            results,
+		"current": cur,
+		"last":    last,
 	})
 }

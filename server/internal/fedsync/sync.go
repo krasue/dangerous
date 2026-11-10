@@ -75,6 +75,9 @@ type Syncer struct {
 	log      *slog.Logger
 	interval time.Duration
 	cipher   msgOpener
+	// runner 是「一轮只跑一次」的闸门与状态寄存器（v0.26.2）。
+	// 后台循环与手点强制同步共用它，见 status.go。
+	runner *runner
 }
 
 // New 构造同步器。priv 长度不对时返回 nil，调用方按「未启用」处理。
@@ -97,6 +100,7 @@ func New(o Options) *Syncer {
 		log:      log,
 		interval: interval,
 		cipher:   o.Cipher,
+		runner:   newRunner(),
 	}
 }
 
@@ -124,23 +128,101 @@ func (s *Syncer) Run(ctx context.Context) {
 	}
 }
 
+// 两个上限分开写：后台循环必须比间隔（默认 60s）大得多，又不能拖到下一轮；
+// 手点的强制同步允许更久，因为管理员此刻就在等结果。
+const (
+	cycleTimeout  = 3 * time.Minute
+	manualTimeout = 5 * time.Minute
+)
+
 // cycle 是一轮完整的工作：先采纳清单，再逐个拉目录。
 func (s *Syncer) cycle(ctx context.Context) {
+	// 与手点的强制同步互斥：两边都在写 federation_peers 游标、都在采纳清单，
+	// 撞上时游标可能被后到的旧值盖回去（下一轮重复拉取），清单也可能同 rev 签两版。
+	// 撞上了就跳过本轮 —— 后台循环 60s 后还会再来，不值得为此排队。
+	if _, ok := s.runner.begin("auto"); !ok {
+		s.log.Info("联邦：上一轮同步仍在进行，跳过本轮")
+		return
+	}
 	// 给整轮一个上限：cpolar 抖动时不能让一个卡住的请求拖到下一轮。
-	cctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
+	cctx, cancel := context.WithTimeout(ctx, cycleTimeout)
 	defer cancel()
 
-	if adopted, rev, err := s.AdoptManifest(cctx); err != nil {
-		s.log.Warn("联邦：清单采纳失败", "err", err)
-	} else if adopted {
-		s.log.Info("联邦：已采纳更新的清单", "rev", rev)
+	res := s.runOnce(cctx)
+	s.runner.finish(res)
+
+	if res.Aborted {
+		s.log.Warn("联邦：本轮同步被中断", "reason", cctx.Err())
+		return
 	}
-	results := s.SyncNow(cctx)
-	for _, r := range results {
+	for _, r := range res.Peers {
 		if !r.OK {
 			s.log.Warn("联邦：对端同步失败", "node", r.Node, "err", r.Error)
 		}
 	}
+}
+
+// runOnce 跑一轮并把结果整理成 RunStatus。**不加锁、不管闸门**，
+// 由调用方（cycle / StartAsync）负责 begin/finish —— 这样单测可以直接
+// 验「一轮做了什么」，不必关心并发。
+func (s *Syncer) runOnce(ctx context.Context) RunStatus {
+	var res RunStatus
+	adopted, rev, err := s.AdoptManifest(ctx)
+	res.Adopted, res.Rev = adopted, rev
+	if err != nil {
+		// 采纳失败不阻断同步：可能只是某个对端连不上，其余节点照样能同步。
+		res.AdoptError = err.Error()
+		s.log.Warn("联邦：清单采纳失败", "err", err)
+	} else if adopted {
+		s.log.Info("联邦：已采纳更新的清单", "rev", rev)
+	}
+
+	results := s.SyncNow(ctx)
+	res.Peers = results
+	for _, r := range results {
+		res.Pulled += r.Pulled
+		res.Friends += r.Friends
+	}
+	// 只有「被取消/超时」才算中断。单个对端失败已经在 PeerResult.Error 里，
+	// 把它算成整轮中断会让「一台挂了别人还在」这条前提失效。
+	if ctx.Err() != nil {
+		res.Aborted = true
+	}
+	return res
+}
+
+// StartAsync 排队跑一轮，立刻返回「你会等到的那一轮」的状态。
+// started 为假表示已有一轮在跑（此时返回的正是那一轮的启动信息，前端照它等即可）。
+//
+// done 在这一轮结束后被调用（可为 nil）。用它写审计：请求早已返回，
+// 结果只能在这里落地 —— 也是为什么审计要在**结束**时写，而不是开始时。
+func (s *Syncer) StartAsync(reason string, done func(RunStatus)) (RunStatus, bool) {
+	if s == nil || s.runner == nil {
+		return RunStatus{}, false
+	}
+	st, ok := s.runner.begin(reason)
+	if !ok {
+		return st, false
+	}
+	go func() {
+		// 不能用请求的 ctx：handler 一返回它就取消了，这一轮会立刻自杀。
+		ctx, cancel := context.WithTimeout(context.Background(), manualTimeout)
+		defer cancel()
+		res := s.runOnce(ctx)
+		res = s.runner.finish(res)
+		if done != nil {
+			done(res)
+		}
+	}()
+	return st, true
+}
+
+// SyncStatus 返回（在跑的那一轮 / 空闲时最后启动的那一轮，最近一次结束的结果）。
+func (s *Syncer) SyncStatus() (RunStatus, RunStatus) {
+	if s == nil || s.runner == nil {
+		return RunStatus{}, RunStatus{}
+	}
+	return s.runner.snapshot()
 }
 
 // SyncNow 立刻同步一轮所有对端（管理接口的「强制同步」也走这里）。

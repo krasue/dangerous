@@ -2,6 +2,83 @@
 
 > 格式：每个发布版本一节，倒序。版本号真源在 `VERSION`；打 tag 前必须先更新本文件。
 
+## v0.26.2 — 2026-11-10
+
+**性质：P4-2 第 1 项。强制同步接口改异步（202 + 轮询），并给「后台循环 vs 手动
+同步」补上单飞闸门。服务端 + 前端都改，需部署 Pi。无新迁移。**
+
+### 现象
+
+`POST /api/v1/admin/federation/sync` 是**同步执行**的：请求进来，跑完一整轮
+（先采纳清单、再逐个对端拉目录），再返回结果。而 `http.Server.WriteTimeout = 15s`。
+
+生产只有 8 个账号，一轮几十毫秒，看不出问题。到了测试节点（600 个账号、跨页拉取）
+就是：客户端 `Connection aborted`，浏览器 `network error`，**后台却已经把活干完了**。
+管理员以为失败、再点一次，于是真的又跑一轮。
+
+v0.26.1 的验收因此只能绕开这个响应：点一下就轮询数据库判断状态。等于这条接口的
+返回值从来没被验过 —— 这也是它一直没被发现的原因。
+
+### 改法
+
+**POST 只负责下命令，GET 负责看进度。**
+
+```
+POST /api/v1/admin/federation/sync          → 202 {accepted, started, status}
+GET  /api/v1/admin/federation/sync/status   → 200 {current, last}
+```
+
+`status` 里那次不是「现在」，而是**你应该等的那一轮**：已经有一轮在跑时 `started=false`，
+返回的正是正在跑的那一轮，前端照它的 `generation` 等即可 —— 双击按钮不会变成两轮并发。
+
+`generation` 单调递增，是轮询的唯一判据。不用 `started_at` 比较：同一毫秒内可能启动
+两轮，时间戳分不开；也不能只看 `running` 变 false，那会被**上一轮**的 false 误判成本轮
+已经结束（点得快就能撞上）。
+
+### 单飞闸门（顺手修的既有隐患）
+
+后台循环（默认 60s 一轮）与手点强制同步原本会同时跑：两边都在写 `federation_peers`
+的游标、都在采纳清单。游标被后到的旧值盖回去就会重复拉取；清单可能同 rev 签两版。
+
+现在两者共用 `fedsync.runner` 一把闸门：占不到就跳过（后台循环 60s 后还会再来，
+不值得排队）。闸门抽成独立类型，与数据库无关 —— 并发两轮、generation 对不上、
+状态不落地这三种错，单测里一秒复现，真跑起来却只是「进度条一直转」，没有报错。
+
+### 审计
+
+`federation_force_sync` 的写入时机从「响应前」挪到「这一轮结束时」：请求早已返回，
+结果只能在后台落地。用独立 ctx（`r.Context()` 此刻已是取消态），5 秒上限。
+`action` 名字没变，`admin_audit_action_check` 的 36 值白名单不需要改。
+
+**这意味着：运行中被进程杀掉的那一轮不会留下审计行。** 结果本身也不可信
+（`aborted=true` 会如实标出来）。
+
+### 前端
+
+`FederationNodesPage` 的「立即同步一次」改成：入队 → 每 800ms 轮询 → 最多等 120s。
+按钮上显示「同步中… N 秒」。结果卡片多一行「合计」（耗时 + 是否采纳清单），
+每个对端多显示好友关系条数。组件卸载后停止 setState（管理员点完就切页是常态）。
+
+### 兼容性（故意不兼容）
+
+POST 的响应**不再有** `pulled` / `peers` / `manifest_adopted`。旧前端会读成
+undefined → 显示「没有新变更」，不报错但会骗人。前后端必须同批部署。
+
+### 守卫
+
+- `fedsync/status_test.go` 6 条：单飞、被挡时返回正在跑的 generation、finish 补齐
+  Generation/StartedAt/ElapsedMS（调用方忘了填也照样对）、快照是副本、
+  后台真的跑完并回调、nil 接收者不崩。
+- `httpapi/fedsync_async_test.go`：扫源码断言 handler 里不许出现 `SyncNow(` /
+  `AdoptManifest(`，必须 `StartAsync` + `StatusAccepted`，状态接口必须挂 admin 门。
+  **反向验证过**：把 202 改成 200，这条立刻红。
+- `deploy/qa-v0262.py` 26 项：202 而非 200、POST < 2s、响应里没有 pulled、
+  generation 递增、6 次并发 POST 不重号、权限三档、**异步审计真的落库**。
+
+### 已知仍未做
+
+图片跨节点（blob 没有回源）、群消息跨节点（房间成员未联邦）、墓碑物理清理。
+
 ## v0.26.1 — 2026-11-10
 
 **性质：v0.26.0 的补丁。修「非零节点上，查询参数里的实体 id 全部解析失败」。

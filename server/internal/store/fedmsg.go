@@ -82,12 +82,23 @@ func (s *Store) InsertRemoteMessage(ctx context.Context, m IncomingMessage) (boo
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	var localID int64
+	// 🔴 `NULLIF($6::bigint,0)` 里的 `::bigint` 不能省（v0.29.0 真跑撞出来的）。
+	//
+	// 少了它，pgx 会拿 `NULLIF($6, 0)` 里那个字面量 0 去推断参数类型 → int4，
+	// 而全局 ID 是 `node_id<<43|seq`，n1 的账号号动辄 8.8e12，远超 int4 上限，
+	// 于是**每一条跨节点私聊消息**都落库失败：
+	//   unable to encode 8796093022233 into binary format for int4 (OID 23)
+	// 而且失败长得像"网络的锅"——发送方一直重试、接收方一直 503，群里那条却没事
+	// （群消息的 peer_id 传的就是 0，0 装得进 int4），于是一个"只坏了私聊"的 bug
+	// 会伪装成"隧道不稳"。
+	//
+	// 这类错误单测抓不到（fake DB 不校验 OID），只有真库真跑才暴露。
 	err = tx.QueryRow(ctx, `
 		INSERT INTO messages
 			(message_id, client_msg_id, conversation_type, conversation_key,
 			 sender_id, peer_id, room_id, kind, content_cipher, blob_id,
 			 key_version, hit_count, created_at, quoted_message_id, origin_node)
-		VALUES ($1,$2,$3,$4,$5,NULLIF($6,0),NULLIF($15,0),$7,$8,$9,$10,$11,$12,$13,$14)
+		VALUES ($1,$2,$3,$4,$5,NULLIF($6::bigint,0),NULLIF($15::bigint,0),$7,$8,$9,$10,$11,$12,$13,$14)
 		ON CONFLICT (message_id) DO NOTHING
 		RETURNING id`,
 		m.MessageID, m.ClientMsgID, m.ConversationType, m.ConversationKey,

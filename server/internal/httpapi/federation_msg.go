@@ -146,8 +146,27 @@ func (app *App) handleFederationMessage(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	// ④ 发送者归属：必须是**签名节点**的账号。这一条对私聊群聊都一样 ——
-	//    它挡住的是「n1 代替 n0 的用户发消息」。
+	// ④ 发送者归属：发送者必须在本机目录里（否则是「目录还没同步到」，可重试）。
+	//
+	// 🔴 v0.36.1：**不再要求「发送者必须属于签名节点」**。
+	//
+	// 那条限制（`senderNode != peer.ID → 403 sender_origin_mismatch`）的隐含前提是
+	// 「用户只在自己家节点上发消息」。而本产品的核心承诺恰恰相反：换一台服务器
+	// 登录，一切照旧 —— 人在 n1 登录、家在 n0，她发消息时由 n1 替她广播，于是
+	// 接收端看到 senderHome(n0) ≠ signer(n1)，被 403 直接判死，而且 outbox 把
+	// 403 当成永久失败（正确的设计）、**永不重试**。
+	//
+	// 现象极难归因：能登录、能打字、本地落库成功、界面一切正常，对端永远收不到；
+	// 唯一的痕迹是对端一条 ERROR「出站任务被判死」。
+	//
+	// 放宽后的边界（写清楚，别让下一个人以为是漏审）：
+	//   - 签名节点仍必须是清单内的可信节点 —— authenticateS2S 已保证，陌生机器写不进来；
+	//   - 会话键必须自洽（下面校验），所以代发只能落在「发送者参与的会话」里，
+	//     伪造不出别人的私聊；
+	//   - 接收者住在本机时仍要过好友校验（下面校验）。
+	// 代价：任一节点被攻破即可冒充任意用户发言。这在联邦里等价于「节点被拿下 =
+	// 全网身份可被冒充」，而它本来就能读到全部密文与目录。要彻底消除只能改成
+	// 「消息一律由家节点签发」（多一跳转发 + 一套重签协议），不是这一版的范围。
 	homes, err := app.Store.AccountsHomeNodes(r.Context(), []int64{in.SenderID, in.PeerID})
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal", "服务端错误")
@@ -165,9 +184,10 @@ func (app *App) handleFederationMessage(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	if senderNode != mustParseNodeID(peer.ID) {
-		writeError(w, http.StatusForbidden, federation.FedErrSenderOrigin,
-			"发送者不属于签名节点")
-		return
+		// 代发：允许，但留痕。这不再是异常路径 —— 它是「异地登录」的正常形态。
+		slog.Info("联邦：接受代发消息（发送者的家节点不是签名节点）",
+			"sender", in.SenderID, "home_node", senderNode, "signer", peer.ID,
+			"message", in.MessageID)
 	}
 
 	// ⑤ 会话校验 + 本机投递名单。
@@ -460,7 +480,10 @@ func (app *App) handleFederationRecall(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 撤回人必须属于签名节点：否则 n1 可以撤回 n0 用户发的消息。
+	// 撤回人必须在本机目录里（否则是可重试的「目录没同步到」）。
+	// v0.36.1：与消息路径同一个放宽 —— 异地登录的人撤回自己两分钟内的消息，
+	// 签名节点是登录的那台，不是家节点。留着这条硬校验的后果是
+	// 「在别的服务器上撤回，界面显示已撤回，对端一直还是原文」。
 	homes, err := app.Store.AccountsHomeNodes(r.Context(), []int64{in.SenderID})
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal", "服务端错误")
@@ -474,9 +497,9 @@ func (app *App) handleFederationRecall(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if node != mustParseNodeID(peer.ID) {
-		writeError(w, http.StatusForbidden, federation.FedErrSenderOrigin,
-			"撤回人不属于签名节点")
-		return
+		slog.Info("联邦：接受代发撤回（撤回人的家节点不是签名节点）",
+			"sender", in.SenderID, "home_node", node, "signer", peer.ID,
+			"message", in.MessageID)
 	}
 
 	// 本地那条消息的会话键必须与对端声明的一致。用途不是「信任它」，

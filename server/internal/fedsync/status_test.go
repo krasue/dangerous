@@ -1,6 +1,7 @@
 package fedsync
 
 import (
+	"encoding/json"
 	"sync"
 	"testing"
 	"time"
@@ -152,4 +153,47 @@ func TestStartAsyncNilSyncer(t *testing.T) {
 	if cur.Running || last.Running {
 		t.Fatalf("未启用的同步器不该有运行状态")
 	}
+}
+
+// TestRunStatusAlwaysHasPeersKey 序列化后必须**永远**有 peers 这个键，且是数组。
+//
+// v0.26.2 带着 omitempty 发出去，单节点（没有对端）时这个键整个消失，
+// 前端 `(r.peers || [])` 拿到 []，与「对端全失败」在界面上长得一模一样；
+// 是 deploy/qa-v0262.py 第 13 项把它揪出来的（26 项红了 1 项，当天补 v0.26.3）。
+// 这条断言钉住 JSON 形状，而不是钉住 Go 字段 —— 出问题的正是 tag。
+func TestRunStatusAlwaysHasPeersKey(t *testing.T) {
+	assertPeersArray := func(label string, st RunStatus) {
+		raw, err := json.Marshal(st)
+		if err != nil {
+			t.Fatalf("%s 序列化失败：%v", label, err)
+		}
+		var m map[string]any
+		if err := json.Unmarshal(raw, &m); err != nil {
+			t.Fatalf("%s 反序列化失败：%v", label, err)
+		}
+		v, ok := m["peers"]
+		if !ok {
+			t.Fatalf("🔴 %s 的 JSON 里没有 peers 键：%s", label, raw)
+		}
+		if _, isArr := v.([]any); !isArr {
+			t.Fatalf("🔴 %s 的 peers 不是数组（%T）：%s", label, v, raw)
+		}
+	}
+
+	r := newRunner()
+	cur, _ := r.begin("manual")
+	assertPeersArray("启动中", cur)
+
+	r.finish(RunStatus{})
+	cur2, last := r.snapshot()
+	assertPeersArray("空闲 current", cur2)
+	assertPeersArray("最近一次 last", last)
+
+	// 真有对端时不能把内容吞掉。
+	r.begin("auto")
+	done := r.finish(RunStatus{Peers: []PeerResult{{Node: "n1", OK: true, Pulled: 3}}})
+	if len(done.Peers) != 1 {
+		t.Fatalf("对端结果被抹掉了：%+v", done.Peers)
+	}
+	assertPeersArray("有对端", done)
 }

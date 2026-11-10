@@ -34,11 +34,14 @@ type RunStatus struct {
 	FinishedAt *time.Time `json:"finished_at,omitempty"`
 	ElapsedMS  int64      `json:"elapsed_ms"`
 
-	Adopted bool         `json:"manifest_adopted"`
-	Rev     int64        `json:"manifest_rev"`
-	Pulled  int          `json:"pulled"`
-	Friends int          `json:"friends"`
-	Peers   []PeerResult `json:"peers,omitempty"`
+	Adopted bool  `json:"manifest_adopted"`
+	Rev     int64 `json:"manifest_rev"`
+	Pulled  int   `json:"pulled"`
+	Friends int   `json:"friends"`
+	// Peers 故意不加 omitempty：**单节点时也要是 `[]` 而不是缺字段**。
+	// 少了这个字段，前端 `(r.peers || [])` 与「对端全失败」看起来一模一样；
+	// v0.26.2 的验收就是这么抓到它的（26 项里红了 1 项）。
+	Peers []PeerResult `json:"peers"`
 
 	// AdoptError 是清单采纳的失败原因。它**不阻断**同步（可能只是某个对端
 	// 连不上，其余节点照样能同步），所以不能塞进 Error 让整轮判定为失败。
@@ -77,6 +80,7 @@ func (r *runner) begin(reason string) (RunStatus, bool) {
 		Reason:     reason,
 		Generation: r.gen,
 		StartedAt:  r.now(),
+		Peers:      []PeerResult{},
 	}
 	return r.cur, true
 }
@@ -108,6 +112,7 @@ func (r *runner) finish(res RunStatus) RunStatus {
 		Reason:     res.Reason,
 		Generation: res.Generation,
 		StartedAt:  res.StartedAt,
+		Peers:      []PeerResult{},
 	}
 	r.last = res
 	return res
@@ -121,7 +126,9 @@ func (r *runner) snapshot() (RunStatus, RunStatus) {
 	defer r.mu.Unlock()
 	cur := r.cur
 	last := r.last
-	cur.Peers = nil
-	last.Peers = append([]PeerResult(nil), last.Peers...)
+	// cur 只带启动信息，peers 与它无关；给空数组而不是 null，
+	// 让「这一轮还没开始拉」和「对端列表为空」在 JSON 上同形，前端不用分两种判断。
+	cur.Peers = []PeerResult{}
+	last.Peers = append([]PeerResult{}, last.Peers...)
 	return cur, last
 }

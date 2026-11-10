@@ -257,32 +257,34 @@ func (s *Store) fedMomentLikesByKeys(ctx context.Context, moments []string, acco
 	return out, rows.Err()
 }
 
-// MomentDirectoryDigest 是本机朋友圈目录的摘要（三类事件条数 + 最大事件号）。
+// MomentDirectoryDigest 是本机朋友圈目录的摘要：三张表各自的**条数**。
 //
-// 与文章目录摘要同款：增量游标看不到「被硬删掉的行」，靠摘要漂移触发
-// 一次全量重拉。对朋友圈来说，硬删只可能来自人工改库或清理任务 ——
-// 正常业务路径（含取消赞）都留行。
-func (s *Store) MomentDirectoryDigest(ctx context.Context) (string, int64, error) {
+// 摘要用来发现「增量游标永远看不到的事」—— 也就是硬删除（行没了，
+// 任何一页里都不会再出现它）。所以它只该由**条数**构成。
+//
+// 🔴 千万别把 `max(fed_seq)` 也算进来（v0.35.2 犯过）。理由是它能被
+// 每一次正常写入改变：发一条动态、点赞、评论，最大值就 +1。于是
+// 「摘要漂移」在活跃站点上每分钟都会成立，每成立一次就触发一整轮全量重拉 ——
+// 实测日志：`摘要漂移 want=10-1-1-30 have=10-1-1-29`，紧接着 `pulled=13`。
+// 9 条数据时看不出代价；一万条动态时就是每发一条、所有节点重放一万条事件。
+// 增量游标本来就会拉到新行，摘要不必再管「变多了」这件事。
+//
+// 与公众号那边（`ArticleDirectoryDigest` 仍是 `条数-最大号`）不一致，
+// 是**有意**的：那边是既有实现，改动要单独走一次回归，先把新的做对。
+func (s *Store) MomentDirectoryDigest(ctx context.Context) (string, error) {
 	if s == nil || s.pool == nil {
-		return "", 0, ErrDisabled
+		return "", ErrDisabled
 	}
 	var nm, nc, nl int64
-	var maxSeq int64
 	err := s.pool.QueryRow(ctx, `
 		SELECT (SELECT count(*) FROM moments         WHERE origin_node IS NULL),
 		       (SELECT count(*) FROM moment_comments WHERE origin_node IS NULL),
-		       (SELECT count(*) FROM moment_likes    WHERE origin_node IS NULL),
-		       (SELECT COALESCE(max(fed_seq), 0) FROM (
-		          SELECT fed_seq FROM moments         WHERE origin_node IS NULL
-		          UNION ALL
-		          SELECT fed_seq FROM moment_comments WHERE origin_node IS NULL
-		          UNION ALL
-		          SELECT fed_seq FROM moment_likes    WHERE origin_node IS NULL
-		        ) t)`).Scan(&nm, &nc, &nl, &maxSeq)
+		       (SELECT count(*) FROM moment_likes    WHERE origin_node IS NULL)`).
+		Scan(&nm, &nc, &nl)
 	if err != nil {
-		return "", 0, fmt.Errorf("moment digest: %w", err)
+		return "", fmt.Errorf("moment digest: %w", err)
 	}
-	return fmt.Sprintf("%d-%d-%d-%d", nm, nc, nl, maxSeq), maxSeq, nil
+	return fmt.Sprintf("%d-%d-%d", nm, nc, nl), nil
 }
 
 // UpsertRemoteMoment 落地一条对端送来的动态。

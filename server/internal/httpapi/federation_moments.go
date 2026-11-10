@@ -60,7 +60,7 @@ func (app *App) handleFederationMoments(w http.ResponseWriter, r *http.Request) 
 		limit = v
 	}
 
-	digest, _, err := app.Store.MomentDirectoryDigest(ctx)
+	digest, err := app.Store.MomentDirectoryDigest(ctx)
 	if err != nil {
 		slog.Error("federation: moment digest failed", "err", err)
 		writeError(w, http.StatusInternalServerError, "internal", "朋友圈目录摘要计算失败")

@@ -479,6 +479,10 @@ if __name__ == "__main__":
         main()
     except Exception:
         traceback.print_exc()
+        # 🔴 中断也要记一条失败。只打 traceback 就退，最后的汇总会印
+        #    「全部通过」——因为 results 里只有中断前那几条成功的。
+        #    （v0.35.2 真跑踩到：隧道 EOF 让登录抛异常，汇总却说全过。）
+        check("中断：main() 抛异常，本轮未跑完", False)
         code = 1
     print()
     bad = [n for n, ok, _ in results if not ok]

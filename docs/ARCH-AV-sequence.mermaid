@@ -115,8 +115,8 @@ sequenceDiagram
   N0->>N1: POST /federation/call/signal mode=ring action=invite 预算 2.5s
   N1->>N1: authenticateS2S 校验签名 后 忙检查
   N1->>B: WS call.invite
-  N1-->>N0: 200 result=delivered devices=[d1] 若本地忙则同时置 busy=true
-  N0->>N0: 定案优先级 任一 delivered 则 ringing 大于 任一 busy 则 busy 大于 全 false 则 peer_offline
+  N1-->>N0: 200 result=delivered devices=[d1]
+  N0->>N0: 定案优先级 任一 result=delivered 则 ringing 大于 任一 result=busy 则 busy 大于 全 not_here 则 peer_offline
   N0->>N0: 定案 ringing 记 PeerNode=n1 RingAt 取本机时钟 启动 45s 定时器
   N0-->>A: 201 state=ringing
   B->>N1: POST signal accept

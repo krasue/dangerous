@@ -44,7 +44,8 @@
 | **J15** | **安全上下文只用 `window.isSecureContext` 判**，三态细分（`secure` / `cert_untrusted` / `insecure_http`），且**排在任何 `mediaDevices` 存在性判断之前** | 点「继续访问」绕过证书警告时 `location.protocol` 仍是 `'https:'` 而 `isSecureContext` 是 `false`。判错会把「证书问题」误报成「浏览器不支持 WebRTC」，进而砍掉整个微信分支。详见 §2.8.3 |
 | **J16** | **跨节点 RPC 的具体形态 = `federation.Client.doWith` 签名同步 POST**，逐节点 2.0s / 总预算 2.5s / 并行扇出 / 失败不重试不入队。**不是长连接，也不是"复用节点间 WS"** | 仓库里**没有 node↔node 的 WS**（`grep -rli websocket server/internal/` 只命中 5 个客户端接入文件），"复用"实为从零建第三套机制；且 WS 断开分不清「没收到」与「回包丢了」，而一次性 POST 的超时语义**天然等于没送到**。详见 §2.2 末 |
 | **J17** | **能力流水线必须可重跑**（`Facts` 是可订阅 store，不是常量快照），三个触发点各自 patch 后**整条重跑 ②→③→④** | PRD §9.3.2 要求「结果回来后立刻重跑并刷新入口，不允许先显示可用之后静默不更新」。写成"一次跑完"在 WebKit 上**必然**复现该缺陷，而且看起来像偶发（只在首次点视频后出现）。详见 §2.8.4 |
-| **J18** | **跨节点定案优先级**：任一 `delivered` → `ringing` **＞** 任一 `busy` → `busy` **＞** 全 false → `peer_offline`；且**被叫设备本地忙必须上行 `reject{reason:'busy'}`** | 先判 busy 会把「手机在通话、平板空闲」判成 `busy`，**丢掉一通本可接通的电话**；静默忽略 busy 则让主叫白等 45s 拿到 `missed` 而不是 `busy`（PRD T8）——**状态机语义错误，不是体验问题**。详见 §2.3 |
+| **J18** | **跨节点定案优先级**：任一 `result='delivered'` → `ringing` **＞** 任一 `result='busy'` → `busy` **＞** 全部 `not_here` → `peer_offline`；被叫节点**先查设备再判忙**，被叫设备本地忙**必须上行 `reject{reason:'busy'}`** | 先判 busy 会把「手机在通话、平板空闲」判成 `busy`，**丢掉一通本可接通的电话**；静默忽略 busy 则让主叫白等 45s 拿到 `missed` 而不是 `busy`（PRD T8）——**状态机语义错误，不是体验问题**。详见 §2.3 / §5.3 ⑦ |
+| **J21** | **服务端 `state` 是闭集三值** `ringing`/`connected`/`ended`；`canceled` **只属于 `result`**。双设备竞态那条是 `state:'ended', result:'canceled', reason:'answered_elsewhere'` | 给 `state` 加第四值，客户端解析就多一个分支，而它**只在双设备竞态下走到**——最不容易被测到的一支，最不该给它独立语义。本文 v1 草稿在 §2.3 写错过一次，已加显式禁令 |
 | **J19** | **45s 的 `RingAt` 用控制器本机时钟**（收到 delivered 回执那一刻），**不采信对端回传时间戳**；落库 `started_at` 用同一个值 | n0 是树莓派、**无 RTC**，跨节点时钟偏差可到秒级。用对端时间会让超时变成「45s ± 未知偏差」，提前触发即**误判无人接听**。项目已在此坑踩过一次。详见 §2.4 |
 | **J20** | **ICE 候选必须批量上行**（满 3 条或 200ms 先到者 flush，`icegatheringstate==='complete'` 强制 flush），帧里 `candidates` **永远是数组**，服务端原样透传 | PRD P0-05④ 的验收是「跨节点建连 **+1.5s** 以内」。逐条上行是 10–20 次 S2S 请求，**单这一项就能撞穿指标**；批量后每端 2–4 次。这不是优化，是达标的最小改造。详见 §2.6.1 |
 
@@ -189,10 +190,10 @@
                         ├─ 本地 Hub 里有被叫的在线设备？ → 本地振铃，直接定案
                         └─ 否则并行 POST 所有可达邻居 /federation/call/signal
                               （mode=ring, timeout=2.5s）
-                              每台回 {result, busy:bool, devices:[]}（契约见 §5.3 ⑦）
-                        ├─ 任一 delivered=true → 定案：ringing，记下 peer_node
-                        ├─ 否则任一 busy=true  → 定案：busy（不要再等 45s）
-                        └─ 全部 false/false     → 定案：peer_offline（**一个字节的 invite 都没发出去**）
+                              每台回 {result, devices:[]}（契约见 §5.3 ⑦）
+                        ├─ 任一 result=delivered → 定案：ringing，记下 peer_node
+                        ├─ 否则任一 result=busy  → 定案：busy（不要再等 45s）
+                        └─ 全部 not_here         → 定案：peer_offline（**一个字节的 invite 都没发出去**）
 ```
 
 #### 定案优先级（**顺序不可调换**）与 `busy` 的上行义务
@@ -201,37 +202,37 @@
 
 | 顺序 | 条件 | 定案 | 为什么必须排在这个位置 |
 |---|---|---|---|
-| 1 | **任一节点** `delivered=true` | `ringing`，并记下 `peer_node` | 多设备下必然出现「手机在通话、平板空闲」：只要**一台**设备真的响起来了，就必须让主叫进入 `ringing`。**先判 busy 会把一通本可以接通的电话判成 `busy`** |
-| 2 | 否则**任一节点** `busy=true` | `busy`（`call.busy`，PRD T8） | 主叫应立即看到「对方正在通话中」，而不是白等 45 秒后收到 `missed` |
-| 3 | 全部 `delivered=false` 且 `busy=false` | `peer_offline` | 没有任何设备在线 |
+| 1 | **任一节点** `result='delivered'` | `ringing`，并记下 `peer_node` | 多设备下必然出现「手机在通话、平板空闲」：只要**一台**设备真的响起来了，就必须让主叫进入 `ringing`。**先判 busy 会把一通本可以接通的电话判成 `busy`** |
+| 2 | 否则**任一节点** `result='busy'` | `busy`（`call.busy`，PRD T8） | 主叫应立即看到「对方正在通话中」，而不是白等 45 秒后收到 `missed` |
+| 3 | 全部 `result='not_here'` | `peer_offline` | 没有任何设备在线 |
 
-**被叫节点有两个必须做的动作，缺一个就出错：**
+**被叫节点有一个必须做的动作（顺序也定死）**：**先查在线设备，再判忙**（详见 §5.3 ⑦ 的三步）。
+反过来（先判忙）会让「账号在别的设备通话中、本机还有空闲设备」这种情况回 `busy`，
+于是**同一件事实经不同节点回答得到相反结论**，也直接违反上表第 1 行。
 
-1. **本地已有通话时，必须在 S2S 回执里置 `busy:true`**（而不是只回 `delivered:false`）。
-   只回 `false` 的后果是控制器分不清「在通话」和「不在线」，把 `busy` 降级成
-   `peer_offline`/`missed` —— **这是产品语义错误，不是体验瑕疵**（PRD T8 明确要求
-   「对方正在通话中」）。
-2. **被叫设备本地已在通话时，收到 `call.invite` 必须上行 `reject{reason:'busy'}`**，
-   不许静默忽略。静默忽略走的是「45s 无人接听 → `missed`」这条路，主叫会
-   **白等 45 秒并拿到错误的终态**（`missed` 而不是 `busy`）。
-   `reject{reason:'busy'}` 由控制器映射为 `call.busy`，**不落 `call_sessions` 的
+**被叫设备侧还有一个必须做的动作**：本地已在通话时收到 `call.invite`，**必须上行
+`reject{reason:'busy'}`**，不许静默忽略。静默忽略走的是「45s 无人接听 → `missed`」
+这条路，主叫会**白等 45 秒并拿到错误的终态**（`missed` 而不是 `busy`）。
+`reject{reason:'busy'}` 由控制器映射为 `call.busy`，**不落 `call_sessions` 的
    `rejected`**（拒接与忙在统计上是两件事）。
 
 > **为什么"查通话会话表"不可行**：PRD D8 的措辞是「查会话表判忙」，但本设计
 > **只在终结时落库一行**（§2.4），通话进行中表里没有行；跨节点更没有全局视图。
-> 忙状态只能靠**在线的那个节点自己回答**，这正是 `busy:bool` 放在 S2S 回执里的原因。
+> 忙状态只能靠**在线的那个节点自己回答**，这正是 `result='busy'` 必须出现在
+> S2S 裁决里的原因（而不是控制器去查表）。
 
-`peer_node` 是**投递时观测到的、不是查出来的**：谁回了 `delivered:true`，谁就是
+`peer_node` 是**投递时观测到的、不是查出来的**：谁回了 `result='delivered'`，谁就是
 这通话的对端节点，通话期间所有下行帧都钉到它。这与 `home_node` 的区别正是
 铁律 7 要求的：异地登录时 `home_node` 是错的，而观测到的连接节点永远是对的。
 
-**被叫节点在 S2S 侧只做两件事**：① 校验签名（`authenticateS2S`，机器可信）；
-② 把自己 Hub 里该账号的在线设备全推一遍。**不做好友/群成员二次授权**（J9）。
-真正的授权在主叫节点完成，那里有人际关系的完整本地副本。
+**被叫节点在 S2S 侧只做三件事**：① 校验签名（`authenticateS2S`，机器可信）；
+② 查本地在线设备；③ 有设备就推 `invite`，一台都没有才回 `not_here`。
+**不做好友/群成员二次授权**（J9）。真正的授权在主叫节点完成，
+那里有人际关系的完整本地副本。
 
 **多设备**：扇出会把被叫在所有节点的所有在线设备一起振铃（这是对的：否则
 「手机响了、笔记本的来电界面永远接不通」）。首个 `accept` 通过 CAS 抢占，
-控制器随后向**其余设备**逐个推 `call.state{state:'canceled', reason:'answered_elsewhere'}`。
+控制器随后向**其余设备**逐个推 `call.state{state:'ended', result:'canceled', reason:'answered_elsewhere'}`。
 
 ### 2.4 ★ 关键判断三：状态只在内存，终结才落库
 
@@ -273,7 +274,7 @@ PRD §11.3 定的是「45s 从 `invite` **送达对端节点**起算，不是从
 落地时的唯一实现方式：
 
 ```
-t0 := time.Now()            // 控制器本机 monotonic 时钟，在 S2S 回执判定 delivered=true 的那一刻
+t0 := time.Now()            // 控制器本机 monotonic 时钟，在回执判定 result='delivered' 的那一刻
 entry.RingAt = t0
 entry.timer  = time.AfterFunc(AV_RING_TIMEOUT_MS*time.Millisecond, onRingTimeout)
 ```
@@ -1156,6 +1157,15 @@ ROLLBACK;   -- 在事务里试插，不留数据
   "duration_ms":0, "started_at":"...", "ended_at":"..." }
 ```
 
+> **🔴 显式禁令：`state` 是闭集三值 `ringing | connected | ended`，永远只有这三个。**
+> `canceled` 是 **`result`** 的词，**不是 `state` 的词**。任何把 `canceled` 写进
+> `state` 的帧都是 bug——包括「双设备竞态，其余设备收到 answered_elsewhere」
+> 这个场景，它的正确形状是 `state:'ended', result:'canceled', reason:'answered_elsewhere'`。
+>
+> 为什么必须钉死：给 `state` 加第四个值，客户端 `call.state` 解析就要多一个分支，
+> 而那个分支**只在双设备竞态下才会走到**——是最不容易被测到的一支，最不该给它独立语义。
+> 本文 v1 草稿在 §2.3 写过一次 `state:'canceled'`，**已作废**，以本禁令为准。
+
 **`call.invite.media_type` 的三条语义（PRD §11.3 定稿，实现不得违反）**：
 
 1. **取值只有 `audio` / `video`**，禁止 `video-or-audio` 这类暧昧值——被叫侧只凭
@@ -1329,32 +1339,59 @@ req  { "peer_id":9, "media_type":"audio"|"video", "client_call_id":"<newId()>" }
 
 ```jsonc
 req  { "mode":"ring"|"relay", "call_id":"...", "seq":3,
-       "action":"invite"|"accept"|"reject"|"cancel"|"answer"|"ice"|"hangup",
+       "action":"invite"|"accept"|"reject"|"cancel"|"answer"|"offer"|"ice"|"ice_failed"|"hangup",
        "from_account":7, "to_account":9, "media_type":"audio",
        "frame":{ /* 要原样下发的 call.* data，不含 type */ },
+       "frame_type":"call.state",       // 可选，见下方「唯一情况」
+       "session":{                      // 可选，只在终态帧上有，见下方
+         "result":"canceled", "reason":"answered_elsewhere",
+         "started_at":"...", "ended_at":"...", "duration_ms":0,
+         "relay_used":false, "relay_bytes_in":0, "relay_bytes_out":0 },
        "exclude_devices":["<device_key>"] }
 200  { "result":"delivered"|"not_here"|"busy"|"unknown_call",
-       "busy":false,                    // 账号级忙状态，与 result 正交，见下表
        "devices":["<device_key>", "..."] }
 ```
 
-**`result` 与 `busy` 的关系是「两个正交事实 + 一条派生规则」**，不是两个并列的结论：
+**`frame_type`：只在「帧 `type` 无法由 `action` 推出」时填，目前唯一情况是 `answered_elsewhere`。**
 
-| `delivered`(=result=='delivered') | `busy` | `result` 取值 | 含义 |
-|---|---|---|---|
-| `true` | `false` | `delivered` | 正常振铃 |
-| `true` | **`true`** | `delivered` | **合法组合**：账号在别的设备上通话中，但**这台机器上还有空闲设备**，已经响了 → 控制器判 `ringing`（不能判 busy，否则丢掉一通能接的电话） |
-| `false` | `true` | `busy` | 所有在线设备都在通话中 |
-| `false` | `false` | `not_here` / `unknown_call` | 本机没有该账号的在线设备 / 没有这个会话 |
+那条帧在协议上不是普通的 `accept` / `reject` / `cancel` 之一（`action` 仍是 `hangup`，
+但要下发的 `type` 是 `call.state`）。**这个「唯一情况」是硬约束**：不得因为
+「反正有个字段」就随手填——一填就等于给 `action → frame type` 的映射开了个后门，
+两条推导路径并存时，将来必然出现「一半帧走映射、一半帧靠字段，而对不上」的局面。
+**新增第二个使用场景必须先改本节**，不许在代码里直接填。
 
-- **派生规则（唯一真相）**：`result='busy'` **当且仅当** `delivered=false && busy=true`。
-  其余情况下 `result` 描述投递结果，`busy` 描述账号状态。**这条不变式要被单测断言**，
-  否则两个字段迟早互相矛盾。
+**`session`：只在终态帧上出现，是控制器算好的终态快照，供对端节点照抄落自己那一行。**
+
+配一条**为什么**（这条防的是将来有人觉得「对端自己算一下更省一次序列化」）：
+**时间与时长的唯一计算方是控制器**。跨节点时两节点各写自己的一行 `call_sessions`，
+若两边各自算 `duration_ms`，同一通电话在两台机器上就会有两个值，
+而管理侧的 relay 用量聚合（`/admin/calls/relay-usage`）会因此对不上账。
+**对端只抄不算** —— 这不是为了少一次序列化，是为了「同一件事只有一个数」。
+
+**被叫节点的判定顺序（`mode=ring`，顺序不可调换）：**
+
+```
+① 先看在线设备  → 一台都没有        → not_here
+② 再看忙        → 有设备但都在通话中 → busy
+③ 否则逐个推送 invite，命中 ≥1 台   → delivered + devices
+```
+
+**必须先查设备再判忙。** 反过来会出一个跨节点/节点内行为不一致的 bug：
+账号在别的设备上通话中、但这台机器上还有空闲设备时，按「先判忙」会回 `busy`，
+而跨节点的定案优先级是 **`任一 delivered` ＞ `任一 busy`**（§2.3），
+同样的事实经不同节点回答会得到相反的公司结论。**以「有设备能响就响」为准。**
+
+> **⚠️ 撤回一处过度设计（v4 补丁）**：本文**曾**要求裁决体再加一个与 `result`
+> 正交的 `busy:bool`。**已撤回，不要加。** 理由：那个字段对任何决策都不产生
+> 影响——`delivered` 已经压过 `busy`，控制器不会因为「知道对方在别处通话中」而
+> 改变行为；加了只会得到一个**没有消费者的字段 + 两个可能互相矛盾的真相源**。
+> 真正需要钉死的是「先设备后忙」这个**顺序**，顺序写在上面，字段不要。
+
 - `mode=ring`：目标账号可能不在这台机器上 → `not_here` 是正常答案。
 - `mode=relay`：通话已建立、目标被钉在这台机器上 → 找不到会话答 `unknown_call`。
 - `devices` 回执让控制器知道「振铃打到了哪几个设备」，用于 accept 之后向
   **其余设备**推 `answered_elsewhere`。
-- `exclude_devices` 支持「接听的那台不必再收到终态帧」。
+- `exclude_devices` 支持「接听的那台不必再收到终态帧」。**只有 `mode=relay` 需要。**
 
 ### 5.4 服务端状态机（权威迁移表）
 
@@ -1366,12 +1403,16 @@ req  { "mode":"ring"|"relay", "call_id":"...", "seq":3,
 | `ringing` | `reject`（其它 / 无 reason） | `ended(rejected)` | 落库；清忙标记；下行 `call.state` |
 | `ringing` | `cancel`（主叫） | `ended(canceled)` | 同上；被叫侧归 `missed` 的**展示**由客户端决定（T6/T13） |
 | `ringing` | 45s 定时器 | `ended(missed, no_answer)` | 落库（**服务端自己终结，不依赖客户端醒着**）；下行 `call.state` 给双方 |
-| `ringing` | 扇出回执 `busy` | `ended(busy)` | 落库 |
+| `ringing` | 扇出回执 `busy` | `ended(busy)` | 落库；下行 `call.busy` |
 | `connected` | `hangup`（任一方） | `ended(ended)` | `duration_ms = min(client_active_ms, ended_at-connected_at)`；落库 |
 | `connected` | 客户端报 `ice_failed`（15s 未 connected） | `ended(failed, ice_failed)` | 落库 |
 | `ended` | 任何动作 | — | 幂等 200（不重复落库、不重复推送） |
 
 **落库语句**：`INSERT ... ON CONFLICT (call_id) DO NOTHING`。
+
+> **表里 `ended(...)` 是简写**，展开后是 `state='ended'` + `result=<括号里那个>`。
+> **`state` 只有 `ringing|connected|ended` 三值**，`result` 才有
+> `ended|missed|rejected|failed|busy|canceled`。两者不是同一层，别互相借词。
 
 ### 5.5 原因码 / 错误码总表（跨文件约定）
 
@@ -1384,7 +1425,7 @@ req  { "mode":"ring"|"relay", "call_id":"...", "seq":3,
 | 服务端功能开关（**不是原因码**） | `av_enabled` `av_video_enabled` `av_relay_enabled` `av_cross_node_enabled` | `httpapi/av_config.go` |
 | REST 错误码 | `invalid_call` `not_callable` `self_busy` `peer_busy` `peer_offline` `call_not_found` `call_state_invalid` `not_call_party` `av_disabled` `av_video_disabled` `av_cross_node_disabled` `relay_unavailable` `rate_limited` | `httpapi/calls.go` |
 | 额度/配额 | **本版不存在**（Q8 不设硬上限）—— 因此 `quota` **不是**合法 `reason` 值，见 §9.3 X13 | — |
-| S2S 裁决 | `delivered` `not_here` `busy` `unknown_call` + 独立布尔 `busy`（正交事实，派生规则见 §5.3 ⑦） | `federation_call.go` |
+| S2S 裁决 | `delivered` `not_here` `busy` `unknown_call`（**只有这四个，不要再加正交布尔字段**，理由见 §5.3 ⑦） | `federation_call.go` |
 
 `quota` **不作为 reason 出现**（Q8 / §13.3 N1：不设硬上限、本版不实现强制结束）。
 **因此 PRD §7.2 的 T19（中继配额耗尽 → `ended` + `quota`）在本版永不触发**，
@@ -1681,9 +1722,13 @@ sequenceDiagram
   `duration_ms=0`。
 - 幂等：同一个 `hangup` 连发 5 次 → 只有 1 行、只推 1 次终态帧、5 次都返 200。
 - 忙：A↔B 通话中，C 呼 B → 409 `peer_busy`；A 挂断后 C 立刻能呼通（忙标记自愈）。
-- **忙（跨节点）**：B 在 n1 通话中，C 在 n0 呼 B → **n1 的 S2S 回执 `busy:true`**，
-  n0 立即回 409 `peer_busy`（**不许等 45s**）。反例断言：回执里只置
-  `delivered:false` 而不置 `busy` 时，测试必须失败。
+- **忙（跨节点）**：B 在 n1 通话中（B 的**全部**在线设备都在通话）→ n1 回
+  `result='busy'` → n0 立即回 409 `peer_busy`（**不许等 45s**）。
+  反例断言：n1 回 `not_here` 时用例必须失败（那会把 `busy` 降级成 `peer_offline`）。
+- **忙（一忙一闲，跨节点与节点内必须一致）**：B 的 d1 在 n1 通话中、d2 空闲在 n2。
+  C 呼 B → **必须 `ringing`**（d2 真的响了），不许因「账号忙」判 `busy`。
+  同一场景把 d1、d2 都放在 n1（同节点）→ **结论必须相同**（这就是 §5.3 ⑦
+  「先查设备再判忙」要防的不一致）。
 - **忙（被叫设备侧）**：B 已在通话中，其设备收到 `call.invite` → 上行
   `reject{reason:'busy'}` → 控制器下发 `call.busy`，`call_sessions.result='busy'`
   （**不是 `rejected`**）。反例断言：静默忽略 → 主叫 45s 后收到 `missed` → 用例失败。
@@ -1935,14 +1980,15 @@ relay_bytes_in/out 采信客户端 getStats() 汇总（拿不到就 0），**只
 不是说自己的计时器也不能用 `time.Now()`。这两件事不要混。
 
 ── 跨节点三条纪律（写错得到的不是慢，是错误的终态/错误的时钟）──
-1. **定案优先级不可调换**：任一 `delivered` → `ringing` ＞ 任一 `busy` → `busy`
-   ＞ 全 false → `peer_offline`。先判 busy 会把「一台在忙、一台空闲」判成 busy，
-   直接丢掉一通本可接通的电话。
-2. **被叫设备本地忙必须上行 `reject{reason:'busy'}`**，不许静默忽略。
-   静默忽略 = 主叫白等 45s 并拿到 `missed` 而不是 `busy`（PRD T8）。
-   被叫节点在 S2S 回执里同理必须置 `busy:true`，只回 `delivered:false` 是错的
-   （控制器分不清「在通话」与「不在线」）。
-3. **帧字段只有一种类型**：`candidates` 永远是数组，单条也包成数组。
+1. **定案优先级不可调换**：任一 `result='delivered'` → `ringing` ＞ 任一 `result='busy'`
+   → `busy` ＞ 全部 `not_here` → `peer_offline`。先判 busy 会把「一台在忙、一台空闲」
+   判成 busy，直接丢掉一通本可接通的电话。
+2. **被叫节点先查设备、再判忙**（§5.3 ⑦ 三步）；**被叫设备本地忙必须上行
+   `reject{reason:'busy'}`**，不许静默忽略。静默忽略 = 主叫白等 45s 并拿到 `missed`
+   而不是 `busy`（PRD T8）。**不要给裁决体加正交的 `busy:bool`** —— 没有消费者，
+   且会造出两个可能互相矛盾的真相源（§5.3 ⑦ 已撤回该设计要求）。
+3. **帧字段只有一种类型**：`candidates` 永远是数组，单条也包成数组；
+   `state` 永远只有 `ringing|connected|ended` 三值，`canceled` 只属于 `result`。
    协议里不允许一个字段两种形状 —— 跨版本兼容时必爆，而且爆在建连关键路径。
 
 ── 鉴权（三条，缺一不可）──────────────────────────────
@@ -1968,7 +2014,7 @@ relay_bytes_in/out 采信客户端 getStats() 汇总（拿不到就 0），**只
 · 前端输入框字号 ≥16px
 · 版本流程：先 bump VERSION 再 npm run build；部署后跑 deploy/check-live.sh
 
-── 引用纪律（本需求踩过 4 次的坑，写在这里防第 5 次）──────
+── 引用纪律（本需求踩过 4 次的坑 + 1 条流程红线）────────────
 **凡是引用别的文档 / 别人的代码 / 别人说"已改完"的结论，落笔前重新读一次源文件，
 并用可枚举的方式确认。** 不要引用记忆里的版本，也不要引用对方的口头确认。
 
@@ -1982,6 +2028,12 @@ relay_bytes_in/out 采信客户端 getStats() 汇总（拿不到就 0），**只
   本需求 PRD 在定稿过程中真实改过 759→777→783→788 四轮，**用行数做锚点必然对不上**）。
 · 引用"工程师已按新契约实现" → 去看 struct 字段与注释，不看渠道消息。
   （本需求真实案例：架构稿漏了 `offer` 这个上行 action，照文档实现会没有 offer 上行。）
+· **不许重整历史（`reset --soft` / `rebase` / 压 commit / 改已提交的 message）。**
+  一律用新提交推进，哪怕形状不漂亮。两层理由：① **锚点值钱的前提是它不被重写**
+  —— 本文档里所有「见 commit x」的引用会同时失效，锚点就成了假的；
+  ② **回滚能力依赖历史不可变** —— 版本铁律「每次迭代必须能回滚」若历史可改写，
+  回滚就只是纸面能力，出事时无法定位「当时那个结论对应哪一版」。
+  **形状可以丑，历史不能飘。**
 
 > **为什么写成纪律而不是口号**：复核**同时能证伪和证实**——它既抓到了"读了旧副本"，
 > 也确认了"产品经理真的改到位了"。省下这一步的代价，是把错的口径当成事实写进契约。
@@ -2013,6 +2065,9 @@ relay_bytes_in/out 采信客户端 getStats() 汇总（拿不到就 0），**只
 · 不得在 /av/config 里下发明文 turn 共享密钥（只下发派生出的 username/credential）
 · 不得给 call_sessions 加 home_node / fed_seq / origin_node（不参与复制）
 · **不得对上行 `candidates[]` 拆包/去重/排序/限长**（原样透传，见 §2.6.1）
+· **不得把 `canceled` 写进 `state`**：`state` 永远只有 `ringing|connected|ended`，
+  `canceled` 只属于 `result`（含 answered_elsewhere 那条终态帧，见 §5.2 禁令）
+· **不得给 S2S 裁决体加正交的 `busy:bool`**（没有消费者，且会造两个真相源，§5.3 ⑦）
 · 不得按用量拦截通话（Q8 不设硬上限）—— 只记录 + 软阈值告警
 ```
 
@@ -2054,6 +2109,7 @@ relay_bytes_in/out 采信客户端 getStats() 汇总（拿不到就 0），**只
 | **X8** | 「`duration_ms` 落 `media_meta` 更内聚」 | **无 `media_meta` 表**；`image_blobs` 有宽高但无会话语义 | ✅ 落 `messages.duration_ms`（带条件 CHECK），避免视图构建多一次 JOIN |
 | **X9** | §10.3：n0 一次视频中继约占 3 Mbps 上行 | 成立；但 **n0↔n0 的通话若走中继，媒体会绕道 n1（阿里云）**，用云流量承载家庭内网对话 | ⚠️ 不改方案（n0 在双重 NAT 后无法自建 TURN）。`deploy/` 文档必须写清：n0↔n0 的 `relay_used` 占比单独看，异常高先查家宽 NAT 形态 |
 | **X10** | 「中继是硬约束，必须做配额」 | 与 Q8「不设硬上限、不阻断通话」冲突 | ✅ 只记录 + 只读聚合 + 软阈值告警（语音 120 min/日、视频 45 min/日），**不拦截** |
+| **X23** | 「改了 `CREATE TABLE` 里的 CHECK，迁移跑成功 = 约束生效了」 | **`CREATE TABLE IF NOT EXISTS` 在表已存在时整段跳过**：内联约束不会补、不会改，而迁移日志照样显示成功。0037 实际就这么踩过（改正 CHECK 取值后重跑，旧约束纹丝不动），最后靠 CREATE 之外再 `DROP CONSTRAINT` + `ADD CONSTRAINT` 重写、并在末尾用 DO 块逐条断言兜住 | ✅ **改已有表的约束必须 `DROP + ADD` 显式重写，不能只改 CREATE 里的内联写法**；写完要有断言（`pg_constraint` 里读回来比）。**「迁移跑成功」与「表结构对了」在 `IF NOT EXISTS` 面前不等价** |
 
 ### 9.3 上一轮报上去的 **12 条 PRD 内部矛盾**（已全部回写，防回退）
 

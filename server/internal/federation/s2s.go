@@ -509,6 +509,15 @@ func (c *Client) PostCallSignal(ctx context.Context, apiBase string,
 	if !KnownCallResult(ack.Result) {
 		return CallSignalAck{}, fmt.Errorf("s2s: 对端返回未知的通话裁决 %q", ack.Result)
 	}
+	// 自洽性校验：result=busy 与 busy=true 必须同时成立或同时不成立。
+	// 不自洽的回执**不能**被当成任何一种裁决用下去 —— 当 busy 处理会把
+	// 「对方不在线」说成「对方在通话中」，当 not_here 处理则相反，
+	// 两个方向都是给用户一句错话。宁可报错（调用方会记日志并当作这台
+	// 节点没回执），也不要把它掺进定案。
+	if !ack.BusyMatchesResult() {
+		return CallSignalAck{}, fmt.Errorf("s2s: 对端返回自相矛盾的通话裁决 result=%q busy=%v",
+			ack.Result, ack.Busy)
+	}
 	return ack, nil
 }
 

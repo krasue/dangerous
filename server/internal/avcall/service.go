@@ -2,7 +2,11 @@ package avcall
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
 	"log/slog"
+	"strings"
 	"sync"
 	"time"
 
@@ -132,14 +136,23 @@ type InviteResponse struct {
 // ActiveMS / RelayUsed / RelayBytes* 只在 hangup 时有意义：它们由客户端
 // getStats() 与本地计时得出，服务端**只采信为上限**（duration 取 min），
 // 因为它拿不到更准的值，但也绝不允许客户端凭空把时长报大。
+//
+// Candidates 只在 action=ice 时有意义，并且**一定是数组**（哪怕只有一个）：
+// 它直接用 ws.CallICECandidate 这个类型而不是在这里再定义一份 —— 同一个
+// wire 形状有两种 Go 定义，就是给「上行字段名拼错、下行字段名对」留了口子，
+// 而那种错的表现是 ICE 静默不成立（接通了但没声音）。
 type SignalRequest struct {
-	Action        string `json:"action"`
-	Seq           uint64 `json:"seq"`
-	SDP           string `json:"sdp,omitempty"`
-	Candidate     string `json:"candidate,omitempty"`
-	SDPMid        string `json:"sdp_mid,omitempty"`
-	SDPMlineIndex int    `json:"sdp_mline_index,omitempty"`
-	DeviceKey     string `json:"device_key,omitempty"`
+	Action string `json:"action"`
+	Seq    uint64 `json:"seq"`
+	SDP    string `json:"sdp,omitempty"`
+	// Candidates 是**批量**候选（PRD §7：满 3 个或 200ms 先到者触发）。
+	Candidates []ws.CallICECandidate `json:"candidates,omitempty"`
+	DeviceKey  string                `json:"device_key,omitempty"`
+	// Reason 只在 action=reject 时被服务端读取，目前唯一有意义的值是 "busy"：
+	// 被叫设备本地**已经在另一通电话里**，它必须显式上行 reject{reason:"busy"}，
+	// 而不是静默忽略 —— 静默忽略的后果是主叫一直响到 45s 超时，
+	// 用户看到的是「对方没接」，而事实是「对方在通话中」。
+	Reason        string `json:"reason,omitempty"`
 	ActiveMS      int    `json:"active_ms,omitempty"`
 	RelayUsed     bool   `json:"relay_used,omitempty"`
 	RelayBytesIn  int64  `json:"relay_bytes_in,omitempty"`
@@ -149,6 +162,14 @@ type SignalRequest struct {
 	// 收下它只是为了让前端可以带上，服务端不用它做任何决定。
 	MediaState map[string]any `json:"media_state,omitempty"`
 }
+
+// maxICEBatch 是一帧里允许携带的候选上限。
+//
+// 存在的理由不是「怕大包」，而是上行信令是**唯一**会把客户端数据原样
+// 扇出给另一端的路径：没有上限时，一个改坏的前端（或一条手工请求）
+// 可以一次塞进上万个候选，服务端照单转发，对端逐条 addIceCandidate
+// 直到主线程卡死。正常浏览器一轮协商 6–12 个，64 是余量充足的天花板。
+const maxICEBatch = 64
 
 // SignalResponse 是上行信令的 200 响应体。
 type SignalResponse struct {
@@ -235,7 +256,9 @@ func (s *Service) Invite(ctx context.Context, caller store.Account, req InviteRe
 	if !s.reg.Reserve(sess) {
 		return InviteResponse{}, apiErr(ErrCodeInvalidCall, "通话标识冲突，请重试")
 	}
-	ringAt := s.now()
+	// pushAt 只用于 invite 帧里的 started_at（给被叫界面显示「来电于 xx:xx」），
+	// **不是** 45s 的起算点 —— 起算点在下面 Delivered 之前取（D3）。
+	pushAt := s.now()
 	seq := s.reg.NextSeq(callID)
 	invite := ws.NewFrame(ws.FrameCallInvite, ws.CallInviteData{
 		CallID: callID, Seq: seq, MediaType: req.MediaType,
@@ -243,7 +266,7 @@ func (s *Service) Invite(ctx context.Context, caller store.Account, req InviteRe
 			ID: caller.ID, Username: caller.Username,
 			Nickname: caller.Nickname, AvatarObject: caller.AvatarObject,
 		},
-		StartedAt:     ringAt.UTC().Format(time.RFC3339),
+		StartedAt:     pushAt.UTC().Format(time.RFC3339),
 		RingTimeoutMS: int(s.cfg.AvRingTimeout() / time.Millisecond),
 	})
 
@@ -265,21 +288,32 @@ func (s *Service) Invite(ctx context.Context, caller store.Account, req InviteRe
 			s.reg.Abort(callID)
 			return InviteResponse{}, apiErr(ErrCodePeerOffline, "对方当前不在线")
 		}
-		deliveredNode, devices, busy := s.fanoutRing(ctx, sess, invite)
+		out := s.fanoutRing(ctx, sess, invite)
+		// ringOutcome 已经把 D2 的优先级算完了（delivered > busy > 离线），
+		// 这里只负责把结论翻译成 HTTP 结局。
 		switch {
-		case busy:
+		case out.delivered:
+			peerNode = out.node
+			calleeDevices = out.devices
+		case out.busy:
 			s.reg.Abort(callID)
 			return InviteResponse{}, apiErr(ErrCodePeerBusy, "对方正在通话中")
-		case deliveredNode == 0 || len(devices) == 0:
-			// 全部节点都答 not_here → 一个字节的 invite 都没发出去。
+		default:
+			// 全部节点都答 not_here（或超时）→ 一个字节的 invite 都没发出去。
 			s.reg.Abort(callID)
 			return InviteResponse{}, apiErr(ErrCodePeerOffline, "对方当前不在线")
-		default:
-			peerNode = deliveredNode
-			calleeDevices = devices
 		}
 	}
 
+	// 🔴 D3：45s 的起算点是**此刻**，用**控制器本机时钟**。
+	//
+	// 三件事不能混：
+	//   1. 不用 pushAt —— 扇出最长 2.5s，用 pushAt 会让 45s 缩水成 42.5s；
+	//   2. 不用被叫回传的时间戳 —— 树莓派没有 RTC，它的时钟可能差几分钟，
+	//      一回传就把「45 秒窗口」变成「45±N 分钟」，定时器形同虚设；
+	//   3. 不能等 Delivered 之后再取 —— 那样投递耗时反而算进振铃里（45s→47.5s）。
+	// 取的是「invite 已经被对端设备接收」这个观测事实之后的第一个本机时刻。
+	ringAt := s.now()
 	if !s.reg.Delivered(callID, peerNode, s.local.Online(caller.ID), calleeDevices, ringAt) {
 		// 投递过程中被并发终结（对方秒接秒挂 / 客户端 cancel）。
 		// 不是错误：回到读一次状态，让客户端按实际状态收敛。
@@ -314,16 +348,40 @@ func (s *Service) canCall(ctx context.Context, a, b int64) (bool, error) {
 	return s.store.ShareActiveRoom(ctx, a, b)
 }
 
+// ringOutcome 是一次扇出的定案结果。
+//
+// 🔴 为什么不用「node==0 表示没送到」这种哨兵：**n0 是合法节点**（树莓派就是
+// n0，ParseNodeID 接受 n0–n1023）。用 0 当哨兵会把「被叫其实在 n0 上，
+// 而且真的响了」判成「一个节点都没送到」，于是回 peer_offline ——
+// 一台机器永远呼不通另一台，而两边日志都只有一行「未送达」。
+// 是否送达必须由**独立的布尔**表达，不能靠节点号的特殊值。
+type ringOutcome struct {
+	node      int16
+	devices   []string
+	delivered bool
+	busy      bool
+}
+
 // fanoutRing 并行扇出 invite，收集裁决。
 //
-// 三条结果：某个节点 delivered（→ 定案）、某个节点 busy（→ peer_busy）、
-// 全部 not_here（→ peer_offline）。**"拿不到回执" 一律算 not_here**：
-// 2.5s 内没有回执的节点，其设备已经不可能在 45s 内走完振铃→接听，
-// 继续等只是让主叫盯着一个死界面。
-func (s *Service) fanoutRing(ctx context.Context, sess *Session, invite ws.Frame) (int16, []string, bool) {
+// 🔴 定案优先级（D2，**不是「谁先回谁赢」**）：
+//
+//	任一 delivered  →  ringing（哪怕同时有节点说 busy）
+//	否则任一 busy   →  peer_busy
+//	否则            →  peer_offline
+//
+// delivered 优先于 busy 的理由：同一个人可能同时挂在两台节点上 ——
+// 手机上有一通进行中的电话（节点 B 回 busy），办公桌上那台电脑空闲
+// （节点 C 回 delivered）。此时「打得通」是**事实**（C 真的把 invite
+// 送到了设备），把它降级成 peer_busy 等于对一个真的响了的电话说「对方在忙」。
+// 而反过来（先看 busy 就返回）正是最容易写出来的那种「早退」实现。
+//
+// **"拿不到回执" 一律算 not_here**：2.5s 内没有回执的节点，其设备已经不可能
+// 在 45s 内走完振铃→接听，继续等只是让主叫盯着一个死界面。
+func (s *Service) fanoutRing(ctx context.Context, sess *Session, invite ws.Frame) ringOutcome {
 	peers := s.remote.Peers(ctx)
 	if len(peers) == 0 {
-		return 0, nil, false
+		return ringOutcome{}
 	}
 	budget, cancel := context.WithTimeout(ctx, fanoutBudget)
 	defer cancel()
@@ -331,6 +389,7 @@ func (s *Service) fanoutRing(ctx context.Context, sess *Session, invite ws.Frame
 	type result struct {
 		node    int16
 		devices []string
+		ok      bool
 		busy    bool
 	}
 	ch := make(chan result, len(peers))
@@ -355,9 +414,12 @@ func (s *Service) fanoutRing(ctx context.Context, sess *Session, invite ws.Frame
 			}
 			switch ack.Result {
 			case federation.CallResultDelivered:
-				ch <- result{node: node, devices: ack.Devices}
+				ch <- result{node: node, devices: ack.Devices, ok: len(ack.Devices) > 0}
 			case federation.CallResultBusy:
-				ch <- result{node: node, busy: true}
+				// Busy 与 Result 是正交的，这里两者都看：只有 busy=true 的回执
+				// 才算「这个人在这台机器上确实在通话」。BusyMatchesResult 已经在
+				// PostCallSignal 里挡掉了不自洽的回执，这里是防御性二次判断。
+				ch <- result{node: node, busy: ack.Busy}
 			default:
 				ch <- result{node: node}
 			}
@@ -366,23 +428,28 @@ func (s *Service) fanoutRing(ctx context.Context, sess *Session, invite ws.Frame
 	wg.Wait()
 	close(ch)
 
-	var deliveredNode int16
-	var devices []string
+	var out ringOutcome
 	for r := range ch {
-		if r.busy {
-			return 0, nil, true
+		// 先读完所有回执再定案：任何提前 return 都会让「delivered 优先」失效
+		// （先到的 busy 会让一个真的响了的电话被报成「对方在忙」）。
+		if r.ok && !out.delivered {
+			out.node, out.devices, out.delivered = r.node, r.devices, true
 		}
-		if deliveredNode == 0 && len(r.devices) > 0 {
-			deliveredNode = r.node
-			devices = r.devices
+		if r.busy {
+			out.busy = true
 		}
 	}
-	// 只钉一个对端节点：同一账号可能在多台节点都有设备，但控制器只认
-	// 「第一个回执 delivered 的那台」作为通话期间的下行锚点（PeerNode）。
-	// 其余节点上的设备会收到 answered_elsewhere —— 但本版不主动清理它们，
-	// 它们靠 45s 定时器下发的终态帧收敛（成本是多推一帧，收益是不引入
-	// 「多点登记」这套需要一致性保证的状态）。
-	return deliveredNode, devices, false
+	if out.delivered {
+		// 只钉一个对端节点：同一账号可能在多台节点都有设备，但控制器只认
+		// 「第一个回执 delivered 的那台」作为通话期间的下行锚点（PeerNode）。
+		// 其余节点上的设备会收到 answered_elsewhere —— 但本版不主动清理它们，
+		// 它们靠 45s 定时器下发的终态帧收敛（成本是多推一帧，收益是不引入
+		// 「多点登记」这套需要一致性保证的状态）。
+		out.busy = false
+		return out
+	}
+	out.node, out.devices = 0, nil
+	return out
 }
 
 // ── 上行信令 ──────────────────────────────────────────────────
@@ -411,6 +478,36 @@ func (s *Service) Signal(ctx context.Context, account store.Account, callID stri
 	if req.Action == ActionAccept && req.DeviceKey == "" {
 		return SignalResponse{}, apiErr(ErrCodeInvalidCall, "接听必须带 device_key")
 	}
+	// ice 必须带**非空数组**。空数组与「没带字段」在这里是同一件事：
+	// 放过去的话会转发出一个 candidates:[] 的帧，对端 addIceCandidate 无从下手，
+	// 而整轮协商看起来完全正常 —— 直到 ICE 超时。
+	if req.Action == ActionICE {
+		if len(req.Candidates) == 0 {
+			return SignalResponse{}, apiErr(ErrCodeInvalidCall, "ice 必须带 candidates 数组")
+		}
+		if len(req.Candidates) > maxICEBatch {
+			return SignalResponse{}, apiErr(ErrCodeInvalidCall,
+				fmt.Sprintf("单帧候选不能超过 %d 条", maxICEBatch))
+		}
+		// 逐条校验非空：一条 candidate 行是 "candidate:... typ host ..."，
+		// 空串进 addIceCandidate 会抛 TypeError，而那个异常在 Promise 链里
+		// 很容易被吞掉 —— 又回到「接通了但没声音」这个形状。
+		for i, c := range req.Candidates {
+			if strings.TrimSpace(c.Candidate) == "" {
+				return SignalResponse{}, apiErr(ErrCodeInvalidCall,
+					fmt.Sprintf("第 %d 条候选为空", i))
+			}
+		}
+	}
+	// reject 的 reason 只放行 "busy"。其余取值（"declined" / "later" 之类）
+	// 先不说服务端要不要懂，光是「客户端以为传了、服务端当没看见」就够糟：
+	// 主叫看到的是「已拒绝」，而被叫点的是「我在通话中」。
+	if req.Reason != "" && req.Action != ActionReject {
+		return SignalResponse{}, apiErr(ErrCodeInvalidCall, "只有 reject 可以带 reason")
+	}
+	if req.Action == ActionReject && req.Reason != "" && req.Reason != ReasonBusy {
+		return SignalResponse{}, apiErr(ErrCodeInvalidCall, "reject 的 reason 只能是 busy")
+	}
 	sess, ok := s.reg.Get(callID)
 	if !ok {
 		return SignalResponse{}, apiErr(ErrCodeCallNotFound, "通话已结束")
@@ -423,17 +520,25 @@ func (s *Service) Signal(ctx context.Context, account store.Account, callID stri
 		return SignalResponse{Seq: sess.Seq, State: sess.State}, nil
 	}
 	if sess.Driver {
-		return s.drive(ctx, account, sess, req)
+		return s.drive(ctx, account.ID, sess, req, nil)
 	}
 	return s.forward(ctx, account, sess, req)
 }
 
 // drive 是控制器侧的迁移执行。
-func (s *Service) drive(ctx context.Context, account store.Account, sess Session,
-	req SignalRequest) (SignalResponse, error) {
+//
+// actorID 是**发起这次动作的账号**。用 ID 而不是 store.Account：跨节点时
+// 控制器手上只有 S2S 带来的账号号（没有对方的完整账号对象），而这里需要的
+// 也只是「你是主叫还是被叫」这一个判断。
+//
+// exclude 是「不要把结果推回这些设备」。本节点内的上行不需要它（pushTo 与
+// relayToPeer 各自找的是对端账号）；被叫节点转发上来的上行需要它 ——
+// 否则被叫会收到**自己刚发的**候选，ICE 一直在重协商。
+func (s *Service) drive(ctx context.Context, actorID int64, sess Session,
+	req SignalRequest, exclude []string) (SignalResponse, error) {
 	switch req.Action {
 	case ActionAccept:
-		if account.ID != sess.CalleeID {
+		if actorID != sess.CalleeID {
 			return SignalResponse{}, apiErr(ErrCodeCallStateInvalid, "只有被叫可以接听")
 		}
 		snap, won := s.reg.Accept(sess.CallID, req.DeviceKey)
@@ -466,7 +571,7 @@ func (s *Service) drive(ctx context.Context, account store.Account, sess Session
 		if sess.State != StateConnected {
 			return SignalResponse{}, apiErr(ErrCodeCallStateInvalid, "通话尚未接通")
 		}
-		peerID := sess.peerOf(account.ID)
+		peerID := sess.peerOf(actorID)
 		seq := s.reg.NextSeq(sess.CallID)
 		var frame ws.Frame
 		switch req.Action {
@@ -477,12 +582,17 @@ func (s *Service) drive(ctx context.Context, account store.Account, sess Session
 			frame = ws.NewFrame(ws.FrameCallAnswer, ws.CallSDPData{
 				CallID: sess.CallID, Seq: seq, SDP: req.SDP})
 		default:
+			// 只透传：原样搬运这批候选，不拆不并、不去重、不排序。
+			// 一次上行 ↔ 一次下行，1:1。所以「每端 ceil(候选数/3) 次」这个
+			// 验收口径在服务端是可核算的 —— 上行几批，下行就是几帧。
 			frame = ws.NewFrame(ws.FrameCallICE, ws.CallICEData{
-				CallID: sess.CallID, Seq: seq, Candidate: req.Candidate,
-				SDPMid: req.SDPMid, SDPMlineIndex: req.SDPMlineIndex})
+				CallID: sess.CallID, Seq: seq, Candidates: req.Candidates})
 		}
 		s.pushTo(peerID, frame.Type, frame.Data, nil)
-		s.relayToPeer(ctx, sess, seq, req.Action, frame.Type, frame.Data, nil, nil)
+		// 🟢 seq 由控制器统一发号（§5.2 单点递增），跨节点也是：被叫节点
+		// 转上来的上行带着它自己的**上行** seq，那不能直接当**下行** seq 用 ——
+		// 两个计数器互相独立，混用会让客户端的去重逻辑随机丢帧。
+		s.relayToPeer(ctx, sess, seq, req.Action, frame.Type, frame.Data, exclude, nil)
 		return SignalResponse{Seq: seq, State: sess.State}, nil
 
 	case ActionReject, ActionCancel, ActionHangup, ActionICEFailed:
@@ -491,7 +601,14 @@ func (s *Service) drive(ctx context.Context, account store.Account, sess Session
 			// 接听前挂断 = 取消（两边都不该出现「通话 0 秒」的记录）。
 			action = ActionCancel
 		}
-		snap, out := s.reg.Finish(sess.CallID, action, ReasonNone)
+		// reason 只对 reject 有意义（busy），其余动作一律 None：
+		// hangup 的 reason（network / background）是端侧事实，服务端不采信
+		// ——它拿不到证据，而写进库里就会变成一条查不实的记录。
+		reason := ReasonNone
+		if action == ActionReject && req.Reason == ReasonBusy {
+			reason = ReasonBusy
+		}
+		snap, out := s.reg.Finish(sess.CallID, action, reason)
 		if !out.Won {
 			return SignalResponse{Seq: snap.Seq, State: snap.State}, nil
 		}
@@ -503,7 +620,7 @@ func (s *Service) drive(ctx context.Context, account store.Account, sess Session
 
 // forward 是对端节点侧：把上行转给控制器，并在本机做最小镜像。
 //
-// 🔴 它**不写库、不产生终态**。终态由控制器下发（带快照），本机收到时才落
+// 🔴 它**不写库、不产生终态**。终结由控制器下发（带快照），本机收到时才落
 // 自己那一行 —— 否则同一通电话会在两台机器上各产生一个终态、两套时长，
 // 而 admin 聚合会把一次通话算成两次。
 func (s *Service) forward(ctx context.Context, account store.Account, sess Session,
@@ -514,11 +631,18 @@ func (s *Service) forward(ctx context.Context, account store.Account, sess Sessi
 		// 控制器不可达：不能把用户永远挂在「正在接听」里。
 		return s.failLocal(sess, req)
 	}
+	// 🔴 上行也**必须带 data**。这里曾经传的是 Frame:nil，后果是跨节点接通后
+	// call.offer / call.answer / call.ice 的 data 全是 null：状态机一路走到
+	// connected，界面显示「通话中」，但两端交换不到一条 SDP 或候选 ——
+	// 也就是「同节点一切正常、跨节点永远没声音」。这种故障会被归因成
+	// 「TURN 没配好」或「运营商 NAT 太狠」，而真实原因是这里少了一个字段。
+	frameType, frameData := signalFrame(sess, req)
 	ack, err := s.remote.Signal(ctx, api, federation.CallSignal{
 		Mode: "relay", CallID: sess.CallID, Seq: req.Seq, Action: req.Action,
 		FromAccount: account.ID, ToAccount: sess.peerOf(account.ID),
-		MediaType: sess.MediaType, Frame: nil,
-		ExcludeDevices: []string{req.DeviceKey},
+		MediaType: sess.MediaType,
+		Frame:     frameData, FrameType: frameType,
+		DeviceKey: req.DeviceKey,
 	})
 	if err != nil || ack.Result != federation.CallResultDelivered {
 		return s.failLocal(sess, req)
@@ -540,6 +664,59 @@ func (s *Service) forward(ctx context.Context, account store.Account, sess Sessi
 	}
 	return SignalResponse{Seq: req.Seq, State: state}, nil
 }
+
+// signalFrame 把一次上行信令翻译成「要跨节点搬运的那一帧」（type + data）。
+//
+// 上行的 data 不是「原样转发」的产物，而是**重建**的：Seq 用发送端的**上行**
+// 序号（控制器的下行序号由它自己发号），字段按动作取。这样跨节点与同节点
+// 两条路径产出的帧形状完全一致 —— 客户端不需要知道自己在哪种拓扑里。
+func signalFrame(sess Session, req SignalRequest) (frameType string, data any) {
+	switch req.Action {
+	case ActionOffer, ActionAnswer:
+		return frameTypeForAction(req.Action, ""), ws.CallSDPData{
+			CallID: sess.CallID, Seq: req.Seq, SDP: req.SDP}
+	case ActionICE:
+		return ws.FrameCallICE, ws.CallICEData{
+			CallID: sess.CallID, Seq: req.Seq, Candidates: req.Candidates}
+	default:
+		// reason 只透传 reject 的 busy：hangup 的 network/background 是端侧
+		// 事实，服务端不采信（见 drive 里的同一段注释），透传出去会让
+		// 对端界面显示一个本地节点并不认可的故障原因。
+		reason := ""
+		if req.Action == ActionReject {
+			reason = req.Reason
+		}
+		return frameTypeForAction(req.Action, ""), ws.CallControlData{
+			CallID: sess.CallID, Seq: req.Seq, Reason: reason}
+	}
+}
+
+// decodeFrame 把 S2S 带来的 `Frame any` 还原成具体类型。
+//
+// 🔴 为什么不能直接类型断言：同一个字段有两条到达路径 ——
+//   - 本包内（单测）直接传 ws.CallSDPData 这类结构体；
+//   - 跨进程（生产）是 json.Unmarshal 出来的 map[string]any。
+//
+// 只写 `d, ok := req.Frame.(ws.CallSDPData)` 会在生产上**永远拿到零值**，
+// 而且不报错：候选数组变成 nil，ICE 静默不成立。
+// 统一走一次 marshal→unmarshal，两条路径的行为完全一致。
+func decodeFrame[T any](raw any) (T, error) {
+	var out T
+	if raw == nil {
+		return out, errNilFrame
+	}
+	b, err := json.Marshal(raw)
+	if err != nil {
+		return out, err
+	}
+	if err := json.Unmarshal(b, &out); err != nil {
+		return out, err
+	}
+	return out, nil
+}
+
+// errNilFrame 表示 S2S 请求里没带 data（对端实现有 bug，或版本不匹配）。
+var errNilFrame = errors.New("avcall: 跨节点信令缺少 frame")
 
 // failLocal 是「控制器不可达」时的本地兜底：把这通电话在本机终结掉。
 func (s *Service) failLocal(sess Session, req SignalRequest) (SignalResponse, error) {
@@ -674,7 +851,10 @@ func (s *Service) Inbound(ctx context.Context, node int16, req federation.CallSi
 			return notHere
 		}
 		if _, busy := s.reg.Busy(req.ToAccount); busy {
-			return federation.CallSignalAck{Result: federation.CallResultBusy}
+			// 🔴 busy 是**正交**字段，必须与 result 同时给（见 CallSignalAck）。
+			return federation.CallSignalAck{
+				Result: federation.CallResultBusy, Busy: true,
+			}
 		}
 		devices := s.local.Online(req.ToAccount)
 		if len(devices) == 0 {
@@ -709,6 +889,14 @@ func (s *Service) Inbound(ctx context.Context, node int16, req federation.CallSi
 			}
 			return federation.CallSignalAck{Result: federation.CallResultUnknownCall}
 		}
+		// 🔴 同一个 mode 承载**两个方向**，靠「我是不是控制器」区分 ——
+		// 不能用「有没有带 Session」区分：answered_elsewhere 那条状态帧
+		// 也不带 Session，但它是**下行**（控制器 → 对端节点），
+		// 若按 Session 判就会在对端节点上跑一遍状态机，产生第二个终态。
+		if sess.Driver {
+			// 我是控制器：这是被叫节点转上来的**上行**，要跑状态机。
+			return s.inboundUplink(ctx, sess, req)
+		}
 		typ := frameTypeForAction(req.Action, req.FrameType)
 		sent := s.local.Push(req.ToAccount,
 			ws.NewFrame(typ, req.Frame), req.ExcludeDevices)
@@ -739,14 +927,86 @@ func (s *Service) Inbound(ctx context.Context, node int16, req federation.CallSi
 	return notHere
 }
 
+// inboundUplink 在控制器上执行「被叫节点转上来的上行」。
+//
+// 🔴 为什么要在这里跑状态机，而不是像下行那样原样推给主叫：
+// 控制器是这通电话**唯一**的状态机。若跨节点时只把 call.accept 透传给主叫，
+// 主叫那侧看起来接通了，而控制器内存里这个会话还停在 ringing —— 之后主叫
+// 发的第一条 offer / ICE 会被 drive() 判成「通话尚未接通」并回 409，
+// 表现是「跨节点接通后立刻断」。所以上行必须回到状态机，不是搬运。
+//
+// ack 的语义要收紧一点说清：relay 的 ack 只回答「控制器收到了并处理过」，
+// **不回答「这个动作生效了」**。动作是否生效由控制器随后下发的 call.accept /
+// call.state 帧告知（客户端收敛以帧为准，不以 HTTP 200 为准）。原因很实际：
+// 让「状态机拒绝了一个动作」升级成 ack 失败，被叫节点会走 failLocal，
+// 给用户弹一个假的「连接失败」。
+func (s *Service) inboundUplink(ctx context.Context, sess Session,
+	req federation.CallSignal) federation.CallSignalAck {
+	delivered := federation.CallSignalAck{Result: federation.CallResultDelivered}
+	sr := SignalRequest{Action: req.Action, Seq: req.Seq, DeviceKey: req.DeviceKey}
+	switch req.Action {
+	case ActionOffer, ActionAnswer:
+		d, err := decodeFrame[ws.CallSDPData](req.Frame)
+		if err != nil {
+			s.log.Warn("跨节点上行缺少 SDP", "call", req.CallID, "action", req.Action, "err", err)
+			return delivered
+		}
+		sr.SDP = d.SDP
+	case ActionICE:
+		d, err := decodeFrame[ws.CallICEData](req.Frame)
+		if err != nil {
+			s.log.Warn("跨节点上行缺少候选", "call", req.CallID, "err", err)
+			return delivered
+		}
+		// 与本地路径同一套校验，不因为「它是跨节点来的」就放松：
+		// 空数组转出去只会让对端拿到一个无从下手的帧。
+		if len(d.Candidates) == 0 || len(d.Candidates) > maxICEBatch {
+			s.log.Warn("跨节点上行候选数量非法", "call", req.CallID, "n", len(d.Candidates))
+			return delivered
+		}
+		sr.Candidates = d.Candidates
+	case ActionReject:
+		d, err := decodeFrame[ws.CallControlData](req.Frame)
+		if err != nil {
+			s.log.Warn("跨节点上行缺少 reason", "call", req.CallID, "err", err)
+			return delivered
+		}
+		sr.Reason = d.Reason
+	}
+	var exclude []string
+	if req.DeviceKey != "" {
+		// 别把帧推回发起设备：它会收到**自己刚发的**候选（ICE 一直重协商），
+		// 或者一条「你已经在别处接听」的终态帧（刚接起来就被判出局）。
+		exclude = []string{req.DeviceKey}
+	}
+	if _, err := s.drive(ctx, req.FromAccount, sess, sr, exclude); err != nil {
+		var ae *APIError
+		if errors.As(err, &ae) {
+			s.log.Warn("跨节点上行被状态机拒绝（不升级为失败）", "call", req.CallID,
+				"action", req.Action, "code", ae.Code)
+			return delivered
+		}
+		s.log.Error("跨节点上行处理失败", "call", req.CallID, "action", req.Action, "err", err)
+		return federation.CallSignalAck{Result: federation.CallResultNotHere}
+	}
+	return delivered
+}
+
 // relayToPeer 把一帧转发给对端节点（仅当对端不在本机时）。
 //
 // 失败只记日志、不重试、不排队：一个 45 秒就过期的事件，重试只会让它
 // 在过期之后到达，然后被对端当成一通新的来电（见架构 §2.2 的红线）。
+//
+// 🔴 这里**不能**用 `PeerNode == 0` 当「没有对端」的哨兵：n0 是合法节点
+// （树莓派就是 n0）。用 0 当哨兵的结果是「控制器在 n0 时，它发往 n1 的
+// 所有信令都在这里被静默 return」—— 一通电话跨节点永远走不通，而日志里
+// 连一条「转发失败」都没有（因为在尝试之前就返回了）。
+// 「本机」的唯一判据是 `PeerNode == cfg.NodeID`。
+// PeerNode 一定是真实节点号：两条创建路径（Invite / Inbound ring）都显式赋值。
 func (s *Service) relayToPeer(ctx context.Context, sess Session, seq uint64,
 	action, frameType string, data any, exclude []string,
 	snapshot *federation.CallSessionSnapshot) {
-	if s.remote == nil || sess.PeerNode == s.cfg.NodeID || sess.PeerNode == 0 {
+	if s.remote == nil || sess.PeerNode == s.cfg.NodeID {
 		return
 	}
 	api, ok := s.remote.Peers(ctx)[sess.PeerNode]

@@ -96,6 +96,13 @@ func transition(from, action string, reason string) (to, result, resReason strin
 		case ActionAccept:
 			return StateConnected, "", "", true
 		case ActionReject:
+			// reason=busy 是**被叫侧本地已经在另一通电话里**（D2）。
+			// 它必须落成 result=busy 而不是 rejected：主叫该看到的文案是
+			// 「对方正在通话中」而不是「对方拒绝了」。两者的用户动作不同
+			// （等一会儿再打 vs 别再打了），合并成一个码就等于不给动作。
+			if reason == ReasonBusy {
+				return StateEnded, ResultBusy, ReasonNone, true
+			}
 			return StateEnded, ResultRejected, ReasonNone, true
 		case ActionCancel:
 			// 同一件事在两端的两个结果：主叫是主动取消，被叫是没接成。

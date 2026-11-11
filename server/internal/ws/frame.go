@@ -289,17 +289,41 @@ type CallSDPData struct {
 	SDP    string `json:"sdp"`
 }
 
-// CallICEData 是 call.ice 的 data（逐候选，一条一帧）。
+// CallICECandidate 是**单个** ICE 候选。
 //
 // 三个字段名与浏览器 RTCIceCandidateInit 的三个键**故意一致**
 // （candidate / sdpMid / sdpMlineIndex），前端可以直接 spread 进
 // addIceCandidate，少一层映射就少一处拼错字段名的机会。
-type CallICEData struct {
-	CallID        string `json:"call_id"`
-	Seq           uint64 `json:"seq"`
+//
+// 浏览器把它叫 candidateInit，这里叫 Candidate，是同一个东西；差别只在
+// 命名上绕开了「candidates 里的 candidate」这种读起来要停顿一下的写法。
+type CallICECandidate struct {
 	Candidate     string `json:"candidate"`
 	SDPMid        string `json:"sdp_mid"`
 	SDPMlineIndex int    `json:"sdp_mline_index"`
+}
+
+// CallICEData 是 call.ice 的 data：**一批**候选。
+//
+// 🔴 永远走数组，即使只有一个候选。同字段两种形状（有时是对象、有时是数组）
+// 是这类信令最典型的静默故障源：前端按数组发、服务端按对象解，
+// ICE 就**静默不成立** —— 表现为「接通了但没声音」，而两端日志、状态机、
+// 界面全都正常。所以 candidates 是**必填**字段，没有 omitempty、
+// 没有单条捷径。
+//
+// 为什么批量而不是逐条：一次协商的候选通常 6–12 个（host / srflx / relay ×
+// 音视频 m-line），逐条一帧意味着每通电话 12–24 次上行 REST + 12–24 次
+// 跨节点 S2S。批量（满 3 个或 200ms 先到者触发，见 PRD §7）把上行次数压到
+// `ceil(候选数/3)`，验收口径是每端 2–4 次、两端合计 4–8 次（个位数）。
+//
+// 服务端对它的职责只有「透传」：不拆包、不去重、不排序。去重是错的 ——
+// 重复候选浏览器自己容忍（Safari 只是多一次无效探测），而服务端去重
+// 需要维护「已经转发过哪些候选」的状态，那是每通电话一个集合，
+// 且与 seq 幂等语义重叠。
+type CallICEData struct {
+	CallID     string             `json:"call_id"`
+	Seq        uint64             `json:"seq"`
+	Candidates []CallICECandidate `json:"candidates"`
 }
 
 // CallStateData 是 call.state 的 data：终态快照 / 状态纠偏。

@@ -216,12 +216,22 @@ type fakeRemote struct {
 	mu    sync.Mutex
 	peers map[int16]string
 	ack   federation.CallSignalAck
+	// ackFor 让**同一轮扇出**里不同节点给不同裁决 —— D2 的
+	// 「B 说 busy、C 说 delivered」只能这样造出来。
+	// 键是 api 基址（Signal 拿到的就是这个，不是节点号）。
+	ackFor map[string]federation.CallSignalAck
+	// delay 模拟跨节点往返耗时（D3 断言「RingAt 在回执之后」要靠它）。
+	delay time.Duration
 	err   error
 	sent  []federation.CallSignal
 }
 
 func newFakeRemote() *fakeRemote {
-	return &fakeRemote{peers: map[int16]string{}, ack: federation.CallSignalAck{Result: federation.CallResultNotHere}}
+	return &fakeRemote{
+		peers:  map[int16]string{},
+		ack:    federation.CallSignalAck{Result: federation.CallResultNotHere},
+		ackFor: map[string]federation.CallSignalAck{},
+	}
 }
 
 func (f *fakeRemote) Peers(context.Context) map[int16]string {
@@ -234,15 +244,55 @@ func (f *fakeRemote) Peers(context.Context) map[int16]string {
 	return out
 }
 
-func (f *fakeRemote) Signal(_ context.Context, _ string,
+func (f *fakeRemote) Signal(_ context.Context, api string,
 	req federation.CallSignal) (federation.CallSignalAck, error) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
+	delay := f.delay
+	ack, perNode := f.ackFor[api]
+	err := f.err
+	// 记录必须发生在 sleep 之前：否则并发扇出的完成顺序会被 delay 打乱，
+	// 断言「发了几次」要靠计数，不能靠在追加顺序上。
 	f.sent = append(f.sent, req)
-	if f.err != nil {
-		return federation.CallSignalAck{}, f.err
+	f.mu.Unlock()
+
+	if delay > 0 {
+		time.Sleep(delay)
 	}
+	if err != nil {
+		return federation.CallSignalAck{}, err
+	}
+	if perNode {
+		return ack, nil
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	return f.ack, nil
+}
+
+// countAction 统计某类动作被发了几次（D4 的「个位数」验收就靠它）。
+func (f *fakeRemote) countAction(action string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	n := 0
+	for _, s := range f.sent {
+		if s.Action == action {
+			n++
+		}
+	}
+	return n
+}
+
+// sentOf 返回某类动作的请求副本，便于断言 data 里带了什么。
+func (f *fakeRemote) sentOf(action string) []federation.CallSignal {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []federation.CallSignal
+	for _, s := range f.sent {
+		if s.Action == action {
+			out = append(out, s)
+		}
+	}
+	return out
 }
 
 // ── 装配 ──────────────────────────────────────────────────────

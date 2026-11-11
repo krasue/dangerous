@@ -93,6 +93,16 @@ const (
 	ReasonBackground        = "background"
 	ReasonAnsweredElsewhere = "answered_elsewhere"
 	ReasonRestart           = "restart"
+	// ReasonBusy 只出现在**上行** reject 里（客户端 → 服务端）。
+	//
+	// 🔴 它与终态 ResultBusy 是两件事，别合并：
+	//   - 上行 reason=busy 是**动作的修饰**：「我拒绝，因为我正在通话中」；
+	//   - 终态 result=busy 是**结论**：这通电话的结局是「对方忙」。
+	// 服务端读到上行 reason=busy 之后，落库的 result 是 busy、reason 是空串
+	// —— 因为 reason 列记的是「这个终态还有什么额外说明」，而 busy 本身
+	// 已经说完了。把 busy 同时写进 result 和 reason，会让文案表要在两处
+	// 各建一条一模一样的条目，然后某天只改一处。
+	ReasonBusy = "busy"
 )
 
 // 媒体类型。只有两个值 —— 禁止 "video-or-audio" 这类复合值。

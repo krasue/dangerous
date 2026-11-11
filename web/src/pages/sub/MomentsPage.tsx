@@ -306,7 +306,13 @@ export default function MomentsPage() {
   const [hasMore, setHasMore] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
-  const [busyMoment, setBusyMoment] = useState('');
+  /**
+   * 点赞请求在飞时的锁。用 ref 而不是 state 判重（v0.38.5）：
+   * 连点时两下点击可能落在**同一批渲染**里，此时 state 还是旧值（空串），
+   * 于是两次请求一起飞出去 —— 服务端把赞翻转两次，界面最终与真实状态相反。
+   * 写法与 ArticlePage 的 likeLock.current 保持一致。
+   */
+  const likeLock = useRef(false);
   /**
    * 「…」浮层。位置按点击时「…」的屏幕坐标现算，并且浮层挂在页面根节点上、
    * 不挂在列表里 —— 列表是 overflow:auto 的，浮层放里面会被列表上边缘裁掉
@@ -355,7 +361,11 @@ export default function MomentsPage() {
    */
   const load = useCallback(
     async (reset: boolean, silent = false) => {
-      setError('');
+      // v0.38.5：静默刷新不许清错误横幅。silent 是「收到 moments_changed 帧
+      // 后顺手合并最新一页」，它每秒都可能触发一次；无条件 setError('') 会让
+      // 用户刚看到的「有 2 张图片上传失败」在下一帧就凭空消失，症状是
+      // 「报错闪一下就没了，我还以为没事了」。
+      if (!silent) setError('');
       if (reset && !silent) setLoading(true);
       const snap = silent ? captureScroll(scrollRef.current) : null;
       try {
@@ -623,8 +633,9 @@ export default function MomentsPage() {
 
   async function toggleLike(m: MomentView) {
     setPop(null);
-    if (busyMoment === m.moment_id) return;
-    setBusyMoment(m.moment_id);
+    // 锁用 ref 判重（v0.38.5）：state 版在连点时锁不住（见 likeLock 的注释）。
+    if (likeLock.current) return;
+    likeLock.current = true;
     try {
       const res = await api<{ liked: boolean }>(`/moments/${m.moment_id}/like`, { method: 'POST' });
       setMoments((prev) =>
@@ -647,7 +658,7 @@ export default function MomentsPage() {
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
-      setBusyMoment('');
+      likeLock.current = false;
     }
   }
 

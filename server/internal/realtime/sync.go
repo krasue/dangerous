@@ -176,7 +176,9 @@ func (s *Sync) handleAck(ctx context.Context, c ws.Conn, f ws.Frame) error {
 		return nil
 	}
 	// ACK 幂等：只把该 device_id 下 delivered_at IS NULL 的行置 now()。
-	_, err := s.store.MarkDeliveredByPublicIDs(ctx, binding.deviceID, data.MessageIDs)
+	// v0.38.5：设备归属同样要校验（绑定时的账号 vs 连接上的账号），
+	// 与 REST 兜底走同一个判据。
+	_, err := s.store.MarkDeliveredByPublicIDs(ctx, binding.deviceID, c.AccountID(), data.MessageIDs)
 	return err
 }
 

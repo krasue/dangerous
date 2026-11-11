@@ -827,7 +827,9 @@ func (app *App) handleMessageAck(w http.ResponseWriter, r *http.Request, a store
 	deviceID := req.DeviceID
 	acked := 0
 	if app.Store != nil && deviceID > 0 {
-		n, err := app.Store.MarkDeliveredByPublicIDs(r.Context(), deviceID, req.MessageIDs)
+		// v0.38.5：带上 a.ID —— 设备必须属于当前登录账号才允许 ACK，
+		// 否则任何登录用户都能用别人的 device_id 清掉别人的未读数与补推。
+		n, err := app.Store.MarkDeliveredByPublicIDs(r.Context(), deviceID, a.ID, req.MessageIDs)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, "internal", "服务端错误")
 			return

@@ -659,16 +659,32 @@ func (s *Store) MarkDelivered(ctx context.Context, deviceID int64, messageIDs []
 }
 
 // MarkDeliveredByPublicIDs 把客户端上送的对外 message_id(TEXT) 解析为数值 id 后标记（ACK 帧 / REST 兜底）。
-func (s *Store) MarkDeliveredByPublicIDs(ctx context.Context, deviceID int64, publicIDs []string) (int, error) {
+//
+// 🔴 v0.38.5：多一个 accountID 参数，并且在 SQL 里要求**这台设备属于这个账号**。
+//
+// 改动前 device_id 直接照抄请求体，于是任何登录用户都可以拿别人的 device_id
+// 把自己收到的消息标成「已送达」—— 更糟的是反过来：拿 A 的 device_id 去 ACK
+// 一条发给 A 的消息，A 的未读数与补推队列就被清掉了，而 A 根本没见过这条消息。
+// REST 兜底（POST /messages/ack）与 WS ACK 帧都走这里，两处都必须是同一个判据。
+//
+// 设备归属以 devices.account_id 为准（不是 message_deliveries.account_id：
+// 后者是「这条消息该投给谁」，归属要问设备自己）。查不到行不算错误：
+// 传错 id、设备已解绑、消息已删都表现为 acked=0，调用方照旧回 200（幂等）。
+func (s *Store) MarkDeliveredByPublicIDs(ctx context.Context, deviceID, accountID int64,
+	publicIDs []string) (int, error) {
 	if s == nil || s.pool == nil || len(publicIDs) == 0 {
 		return 0, nil
 	}
 	tag, err := s.pool.Exec(ctx, `
 		UPDATE message_deliveries d SET delivered_at = now()
-		  FROM messages m
-		 WHERE d.message_id = m.id AND m.message_id = ANY($2)
-		   AND d.device_id = $1 AND d.delivered_at IS NULL`,
-		deviceID, publicIDs)
+		  FROM messages m, devices dev
+		 WHERE d.message_id = m.id
+		   AND dev.id = d.device_id
+		   AND m.message_id = ANY($2)
+		   AND d.device_id = $1
+		   AND d.delivered_at IS NULL
+		   AND dev.account_id = $3`,
+		deviceID, publicIDs, accountID)
 	if err != nil {
 		return 0, fmt.Errorf("mark delivered by public ids: %w", err)
 	}

@@ -120,10 +120,16 @@ else
   bad "本机 8081 无响应"
 fi
 
-if curl -s --max-time 5 -o /dev/null http://127.0.0.1:8080/api/healthz 2>/dev/null; then
-  ok "nginx 8080 反代可达"
+# v0.38.5：加 -f 并断言状态码 200。
+# 改动前只判「curl 退出码为 0」—— 而 curl 对 4xx/5xx 也返回 0，于是
+# nginx 反代到 502（后端没起来）时这一项照样打勾，正是最该报警的那种情况。
+nginx_code=$(curl -s -f -o /dev/null -w '%{http_code}' --max-time 5 \
+               http://127.0.0.1:8080/api/healthz 2>/dev/null || true)
+[ -z "$nginx_code" ] && nginx_code=000
+if [ "$nginx_code" = "200" ]; then
+  ok "nginx 8080 反代可达（HTTP 200）"
 else
-  bad "nginx 8080 不可达"
+  bad "nginx 8080 反代异常（HTTP ${nginx_code}，期望 200）"
 fi
 
 # 公网探活：本机访问自己的公网域名走 hairpin NAT，实测单次失败率 33%

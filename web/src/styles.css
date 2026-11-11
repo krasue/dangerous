@@ -186,7 +186,9 @@ a.site-filing-item:hover { color: var(--green); text-decoration: underline; }
 
 .field { display: grid; gap: 6px; font-size: 14px; color: var(--text-2); }
 .form { display: grid; gap: 16px; }
-input, select {
+/* v0.38.5：textarea 也纳入这条兜底。此前有 10 处裸 <textarea> 没有自己的
+   字号规则，落到浏览器默认的 13.3px —— 在 iOS 上聚焦即放大整页。 */
+input, select, textarea {
   width: 100%; min-height: 46px; padding: 0 14px;
   font-size: 16px; color: var(--text);
   background: var(--panel-2); border: 1px solid var(--line); border-radius: 6px;
@@ -720,7 +722,10 @@ button, a, .cell, .menu-row, .nav-item { touch-action: manipulation; }
 .profile-input {
   flex: 1; min-width: 0;
   min-height: 36px; height: 36px; padding: 0 10px;
-  font-size: 15px; text-align: right;
+  /* v0.38.5：输入框字号 >=16px。iOS Safari 在聚焦 <16px 的输入框时会自动放大
+     整个页面，而且在 Android 上输入时视觉键盘也会跟着跳。字号是本项目唯一
+     能修这件事的手段（user-scalable=no 会连正常缩放一起禁掉，不能用）。 */
+  font-size: 16px; text-align: right;
   background: transparent; border: 1px solid transparent; border-radius: 6px;
 }
 .profile-input:focus { background: var(--panel-2); border-color: var(--green); outline: none; }
@@ -774,7 +779,7 @@ select.profile-input { text-align-last: right; }
 .search-input {
   flex: 1; min-height: auto; height: auto; padding: 0;
   background: transparent; border: none; border-radius: 0;
-  font-size: 15px; color: var(--text);
+  font-size: 16px; color: var(--text); /* v0.38.5：>=16px，防 iOS 聚焦缩放 */
 }
 .search-input:focus-visible { outline: none; border: none; }
 
@@ -949,7 +954,7 @@ select.profile-input { text-align-last: right; }
 /* ── 文本域（验证消息 / 预览） ──────────────────────── */
 .note-area {
   width: 100%; min-height: 80px; padding: 10px 12px;
-  font-size: 15px; font-family: inherit; color: var(--text);
+  font-size: 16px; font-family: inherit; color: var(--text); /* v0.38.5：>=16px */
   background: var(--panel-2); border: 1px solid var(--line);
   border-radius: 8px; resize: vertical;
 }
@@ -1399,7 +1404,7 @@ select.profile-input { text-align-last: right; }
 }
 .mm-comment-input {
   flex: 1; min-width: 0; height: 36px; padding: 0 10px;
-  font-size: 15px; color: var(--text);
+  font-size: 16px; color: var(--text); /* v0.38.5：>=16px */
   background: var(--panel);
   border: 1px solid var(--mm-line); border-radius: 5px;
 }
@@ -1740,7 +1745,7 @@ textarea.ui-input { height: auto; min-height: 84px; padding: 11px 12px; line-hei
 .ui-select {
   display: block; width: 100%; height: 46px;
   padding: 0 10px;
-  font-size: 15px; color: var(--text);
+  font-size: 16px; color: var(--text); /* v0.38.5：>=16px */
   background: var(--panel-2);
   border: 1px solid transparent; border-radius: 9px;
   text-overflow: ellipsis;
@@ -1769,7 +1774,7 @@ textarea.ui-input { height: auto; min-height: 84px; padding: 11px 12px; line-hei
 .ui-filter { padding: 10px 12px 2px; display: flex; flex-direction: column; gap: 8px; }
 .ui-filter-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 8px; }
 .ui-filter-row--three { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-.ui-filter .ui-select, .ui-filter .ui-input { height: 42px; font-size: 14px; }
+.ui-filter .ui-select, .ui-filter .ui-input { height: 42px; font-size: 16px; } /* v0.38.5：>=16px */
 
 /* ── 空态 / 页脚 ──────────────────────────────────────── */
 .ui-empty { padding: 30px 20px; text-align: center; font-size: 13px; color: var(--text-3); }
@@ -3057,7 +3062,7 @@ textarea.ui-input { height: auto; min-height: 84px; padding: 11px 12px; line-hei
   border-radius: 0;
 }
 .art-input--title { font-size: 19px; font-weight: 600; border-radius: 10px 10px 0 0; }
-.art-input--summary { font-size: 14px; color: var(--text); border-radius: 0 0 10px 10px; margin-bottom: 10px; }
+.art-input--summary { font-size: 16px; color: var(--text); border-radius: 0 0 10px 10px; margin-bottom: 10px; } /* v0.38.5：>=16px */
 .art-toolbar {
   display: flex;
   align-items: center;

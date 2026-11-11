@@ -141,11 +141,15 @@ func (app *App) handleCreateArticle(w http.ResponseWriter, r *http.Request, a st
 		return
 	}
 	id = "art_" + strings.TrimPrefix(id, "blob_")
+	titleCipher, summaryCipher, bodyCipher, ok := app.sealArticleFields(w, id, prep)
+	if !ok {
+		return
+	}
 	row := store.ArticleRow{
 		ID: id, AuthorID: a.ID, HomeNode: app.Config.NodeID,
-		TitleCipher:   app.sealArticleField(id, "title", prep.title),
-		SummaryCipher: app.sealArticleField(id, "summary", prep.summary),
-		BodyCipher:    app.sealArticleField(id, "body", prep.body),
+		TitleCipher:   titleCipher,
+		SummaryCipher: summaryCipher,
+		BodyCipher:    bodyCipher,
 		CoverBlob:     prep.cover, WordCount: prep.wordCount,
 		Status: store.ArticleDraft,
 	}
@@ -154,12 +158,11 @@ func (app *App) handleCreateArticle(w http.ResponseWriter, r *http.Request, a st
 		now := time.Now().UTC()
 		row.PublishedAt = &now
 	}
-	if err := app.Store.CreateArticle(r.Context(), row); err != nil {
+	// v0.38.5：文章与图片引用在**同一个事务**里写。原来是两个独立事务，
+	// 第二个失败会留下「正文在、图片全没」的半篇文章（接口还回 500，
+	// 用户重试又撞上那半篇占着的 id）。
+	if err := app.Store.CreateArticleWithImages(r.Context(), row, prep.blobs); err != nil {
 		writeError(w, http.StatusInternalServerError, "internal", "文章保存失败")
-		return
-	}
-	if err := app.Store.ReplaceArticleImages(r.Context(), id, prep.blobs); err != nil {
-		writeError(w, http.StatusInternalServerError, "internal", "文章图片保存失败")
 		return
 	}
 	app.notifyArticlePublished(r.Context(), id, a.ID, row.Status == store.ArticlePublished)
@@ -205,10 +208,14 @@ func (app *App) handleUpdateArticle(w http.ResponseWriter, r *http.Request, a st
 	if !ok {
 		return
 	}
+	titleCipher, summaryCipher, bodyCipher, ok := app.sealArticleFields(w, id, prep)
+	if !ok {
+		return
+	}
 	row := store.ArticleRow{
-		TitleCipher:   app.sealArticleField(id, "title", prep.title),
-		SummaryCipher: app.sealArticleField(id, "summary", prep.summary),
-		BodyCipher:    app.sealArticleField(id, "body", prep.body),
+		TitleCipher:   titleCipher,
+		SummaryCipher: summaryCipher,
+		BodyCipher:    bodyCipher,
 		CoverBlob:     prep.cover, WordCount: prep.wordCount,
 	}
 	ok2, err := app.Store.UpdateArticleContent(r.Context(), id, a.ID, row, prep.publish)
@@ -288,7 +295,16 @@ func (app *App) handleTakedownArticle(w http.ResponseWriter, r *http.Request, a 
 	var in struct {
 		Action string `json:"action"` // takedown / restore
 	}
-	_ = decodeJSON(w, r, &in)
+	// 🔴 v0.38.5：这里原来是 `_ = decodeJSON(w, r, &in)`。
+	//
+	// decodeJSON 失败时会把 in 留成零值，而下面 `if in.Action == "restore"`
+	// 不成立 → **默认执行下架**。于是「请求体畸形」这个客户端 bug，
+	// 在服务端的表现是「这篇文章被下架了」—— 一个解析失败变成一次不可逆的
+	// 内容操作（下架会通知所有节点、作者要重新申请恢复）。
+	// 解析失败必须直接返回（decodeJSON 已写好 400 响应），什么都不做。
+	if !decodeJSON(w, r, &in) {
+		return
+	}
 	status := store.ArticleTakenDown
 	action := "article_takedown"
 	if in.Action == "restore" {
@@ -594,16 +610,62 @@ func (app *App) buildArticleViews(ctx context.Context, rows []store.ArticleRow, 
 	return out, nil
 }
 
-func (app *App) sealArticleField(id, field, plain string) []byte {
+// sealArticleFields 把标题 / 摘要 / 正文三段一起加密（v0.38.5）。
+//
+// 三段都用同一个 id 作为 AAD 的一部分，所以必须先有 id 才能加密 ——
+// 调用方在生成 id 之后、落库之前调这里。
+//
+// 失败时直接写好 503（msg_cipher_unavailable）并返回 ok=false：调用方只要
+// `if !ok { return }`。**绝不能**带着空密文继续落库，理由见 sealArticleField。
+func (app *App) sealArticleFields(w http.ResponseWriter, id string,
+	prep articlePrep) (title, summary, body []byte, ok bool) {
+	title, err := app.sealArticleField(id, "title", prep.title)
+	if err != nil {
+		writeMsgCipherUnavailable(w)
+		return nil, nil, nil, false
+	}
+	summary, err = app.sealArticleField(id, "summary", prep.summary)
+	if err != nil {
+		writeMsgCipherUnavailable(w)
+		return nil, nil, nil, false
+	}
+	body, err = app.sealArticleField(id, "body", prep.body)
+	if err != nil {
+		writeMsgCipherUnavailable(w)
+		return nil, nil, nil, false
+	}
+	return title, summary, body, true
+}
+
+// writeMsgCipherUnavailable 是「消息密钥用不了」的统一回应。
+//
+// 用 503 而不是 500：这是本机的瞬时状态（KEK 没加载上、密钥文件权限不对），
+// 不该让客户端以为请求本身有问题；503 也告诉运维「先看密钥，别去查正文」。
+func writeMsgCipherUnavailable(w http.ResponseWriter) {
+	writeError(w, http.StatusServiceUnavailable, "msg_cipher_unavailable",
+		"消息密钥暂不可用，请稍后重试")
+}
+
+// sealArticleField 加密一个字段。
+//
+// 🔴 v0.38.5：现在返回 error。改动前它把 Seal 的错误**吞掉**并返回 `[]byte{}`，
+// 于是一次密钥故障会产出一篇「标题、摘要、正文全是空」的文章 —— 落库成功、
+// 接口返回 201、作者以为发出去了，读者点进去是一片空白，而且这个空正文会被
+// 同步到所有节点。空密文在那之后没有任何办法还原（原文再也没被保存过）。
+//
+// 空字符串正常返回空字节切片：那是「这个字段本来就没内容」（例如没有摘要），
+// 与「加密失败」必须区分开 —— 前者合法，后者必须 503。
+func (app *App) sealArticleField(id, field, plain string) ([]byte, error) {
 	if plain == "" {
-		return []byte{}
+		return []byte{}, nil
 	}
 	ct, err := app.MsgCipher.Seal([]byte(plain), crypto.ArticleAAD(id, field))
 	if err != nil {
-		// Seal 只在 KEK 缺失/内部错误时失败，此时整个请求都会 503，不该走到这里。
-		return []byte{}
+		// 不要在这里打日志：调用方会回 503，运维看的是请求级日志。
+		// 但错误必须原样带上去，别包成一句「服务端错误」丢掉原因。
+		return nil, fmt.Errorf("seal article %s %s: %w", id, field, err)
 	}
-	return ct
+	return ct, nil
 }
 
 func (app *App) openArticleField(id, field string, ct []byte) (string, error) {

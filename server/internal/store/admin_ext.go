@@ -307,12 +307,22 @@ func (s *Store) HardDelete(ctx context.Context, targetID, operatorID int64,
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	// ① 收集对象路径并写删除重试队列（失败可重试，不留孤儿密文）。
-	// 头像对象键是单段键，磁盘路径按 DDL 约定 avatars/<account_id>/<object_key>.jpg 派生。
+	// 头像对象键是单段键，磁盘路径按 DDL 约定 avatars/<account_id>/<object_key>.jpg 派生；
+	// 朋友圈封面同款规则，但在 covers/ 下（见 httpapi 的 coverObjectPath）。
+	//
+	// 🔴 v0.38.5 补的是封面这一段：改动前只 UNION 了 image_blobs 与 avatars，
+	// 于是硬删一个账号之后，ta 的封面文件永远留在磁盘上 —— 而且**没有任何线索**：
+	// accounts 行没了、file_delete_queue 里也没有它，只有 df 上多出来的几 MB。
+	// 判据用 accounts.cover_object（单段对象键），空值/未设置时不生成路径。
 	pathRows, err := tx.Query(ctx, `
 		SELECT storage_path FROM image_blobs WHERE owner_id = $1
 		UNION ALL
 		SELECT 'avatars/' || account_id::text || '/' || object_key || '.jpg'
-		  FROM avatars WHERE account_id = $1`, targetID)
+		  FROM avatars WHERE account_id = $1
+		UNION ALL
+		SELECT 'covers/' || id::text || '/' || cover_object || '.jpg'
+		  FROM accounts
+		 WHERE id = $1 AND cover_object IS NOT NULL AND cover_object <> ''`, targetID)
 	if err != nil {
 		return result, err
 	}

@@ -109,6 +109,14 @@ func main() {
 			// 不退出：修不了只影响朋友圈跨节点，不该让整个服务起不来。
 			slog.Warn("repair moment home_node failed", "err", err)
 		}
+		// v0.38.5：公众号互动（评论 / 点赞）与朋友圈是同一种病 —— 0036 之前
+		// 这两张表还不存在，但真跑里出现过「本机写的行 home_node=0 而本机是 n1」，
+		// 于是它们既不被本机声明、又会被对端按越权拒收，一条都同步不出去。
+		// 判据同样是 origin_node IS NULL（本机权威），副本永不参与。
+		// 失败只 warn：修不了只影响公众号互动的跨节点复制。
+		if err := db.RepairArticleEventHomeNode(repairCtx, cfg.NodeID); err != nil {
+			slog.Warn("repair article event home_node failed", "err", err)
+		}
 		cancelRepair()
 	} else {
 		slog.Warn("DANGEROUS_DB_DSN not set, running without database")

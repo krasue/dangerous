@@ -87,21 +87,60 @@ func scanArticle(row pgx.Row) (ArticleRow, error) {
 //
 // publishedAt 为空 = 存草稿。发布时刻由调用方给，不用 now()：联邦复制时要
 // 保住源节点的发布时间，否则「换台机器打开」看到的排序会变。
+//
+// ⚠️ 用户从接口新建文章请走 **CreateArticleWithImages**：本函数只写文章本身，
+// 调用方若再单独调 ReplaceArticleImages，两次写分成两个事务，第二次失败就留下
+// 半篇文章（正文在、图片全没）。这里保留本函数，是因为「只建一条没有图片引用的
+// 文章行」在某些维护路径上是合法且更轻的操作。
 func (s *Store) CreateArticle(ctx context.Context, r ArticleRow) error {
 	if s == nil || s.pool == nil {
 		return ErrDisabled
 	}
-	_, err := s.pool.Exec(ctx, `
-		INSERT INTO articles (id, author_id, home_node, title_cipher, summary_cipher,
-			body_cipher, cover_blob, status, word_count, published_at, created_at, updated_at)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,
-		        COALESCE($11, now()), COALESCE($11, now()))`,
+	_, err := s.pool.Exec(ctx, insertArticleSQL,
 		r.ID, r.AuthorID, r.HomeNode, r.TitleCipher, r.SummaryCipher,
 		r.BodyCipher, r.CoverBlob, r.Status, r.WordCount, r.PublishedAt, r.PublishedAt)
 	if err != nil {
 		return fmt.Errorf("create article: %w", err)
 	}
 	return nil
+}
+
+// insertArticleSQL 是「插入一篇文章」那一条语句，两个入口共用。
+// 抽出来是因为 CreateArticle 与 CreateArticleWithImages 必须写同一批列 ——
+// 两处各抄一份，改列的时候漏一处就是「新建带图的文章少一个字段」。
+const insertArticleSQL = `
+	INSERT INTO articles (id, author_id, home_node, title_cipher, summary_cipher,
+		body_cipher, cover_blob, status, word_count, published_at, created_at, updated_at)
+	VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,
+	        COALESCE($11, now()), COALESCE($11, now()))`
+
+// CreateArticleWithImages 在**一个事务里**写文章与它的图片引用（v0.38.5）。
+//
+// 为什么必须是一个事务：handler 以前是先 CreateArticle 再 ReplaceArticleImages，
+// 两个独立事务。第二个失败时（图片 blob 已被清掉、外键冲突、连接抖了一下）
+// 库里就留下**半篇文章** —— 正文在、图片一张没有，而接口返回的是 500。
+// 用户看到「保存失败」，重新提交一次又是同样的 500，因为那半篇已经占了 id；
+// 这就是最难查的一类「保存失败但列表里多了一篇」。
+//
+// 事务里失败就整体回滚：要么这篇完整的文章进去了，要么什么都没发生。
+func (s *Store) CreateArticleWithImages(ctx context.Context, r ArticleRow, blobIDs []string) error {
+	if s == nil || s.pool == nil {
+		return ErrDisabled
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, insertArticleSQL,
+		r.ID, r.AuthorID, r.HomeNode, r.TitleCipher, r.SummaryCipher,
+		r.BodyCipher, r.CoverBlob, r.Status, r.WordCount, r.PublishedAt, r.PublishedAt); err != nil {
+		return fmt.Errorf("create article: %w", err)
+	}
+	if err := replaceArticleImagesTx(ctx, tx, r.ID, blobIDs); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
 // UpdateArticleContent 改标题/摘要/正文/封面，并按 need 决定是否发布。
@@ -319,6 +358,15 @@ func (s *Store) ReplaceArticleImages(ctx context.Context, articleID string, blob
 		return fmt.Errorf("begin: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	if err := replaceArticleImagesTx(ctx, tx, articleID, blobIDs); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+// replaceArticleImagesTx 是覆盖图片引用的本体，跑在调用方给的事务里。
+// 抽出来给 CreateArticleWithImages 复用（单事务写文章 + 图片）。
+func replaceArticleImagesTx(ctx context.Context, tx pgx.Tx, articleID string, blobIDs []string) error {
 	if _, err := tx.Exec(ctx, `DELETE FROM article_images WHERE article_id = $1`, articleID); err != nil {
 		return fmt.Errorf("clear article images: %w", err)
 	}
@@ -330,7 +378,7 @@ func (s *Store) ReplaceArticleImages(ctx context.Context, articleID string, blob
 			return fmt.Errorf("insert article image: %w", err)
 		}
 	}
-	return tx.Commit(ctx)
+	return nil
 }
 
 // ListArticleImages 批量取多篇文章的图片引用（一次查询，避免 N+1）。
@@ -434,6 +482,13 @@ func (s *Store) ArticleDirectoryDigest(ctx context.Context, homeNode int16) (str
 //
 // 幂等：重复投递只覆盖内容，不新增行。cover_blob / 图片引用由调用方另行处理，
 // 因为图片要按本地 KEK 重新登记（InsertRemoteImageBlob）。
+//
+// 🔴 v0.38.5：`ON CONFLICT ... WHERE articles.origin_node IS NOT NULL`。
+//
+// 少了这一句，一台机器上的旧副本可以把**本机作者刚写的正文**盖回去，而且
+// 两边都不会报错（与 moments_fed.go 的 UpsertRemoteMoment 同一条教训）。
+// 判据安全的前提是：正常的同步写入一定是副本行 —— 接收端会填 OriginNode，
+// 本机自己创建的文章走 CreateArticle，origin_node 保持 NULL。
 func (s *Store) UpsertRemoteArticle(ctx context.Context, r ArticleRow) error {
 	if s == nil || s.pool == nil {
 		return ErrDisabled
@@ -456,7 +511,8 @@ func (s *Store) UpsertRemoteArticle(ctx context.Context, r ArticleRow) error {
 		       taken_down_by  = EXCLUDED.taken_down_by,
 		       deleted_at     = EXCLUDED.deleted_at,
 		       fed_seq        = EXCLUDED.fed_seq,
-		       updated_at     = EXCLUDED.updated_at`,
+		       updated_at     = EXCLUDED.updated_at
+		 WHERE articles.origin_node IS NOT NULL`,
 		r.ID, r.AuthorID, r.HomeNode, r.TitleCipher, r.SummaryCipher,
 		r.BodyCipher, r.CoverBlob, r.Status, r.WordCount, r.PublishedAt,
 		r.TakenDownAt, r.TakenDownBy, r.DeletedAt, r.FedSeq, r.OriginNode,

@@ -246,6 +246,18 @@ def req_status(host, a, b):
     """ % (a, b))
 
 
+def latest_req_status(host, a, b):
+    """最新那条申请的状态。
+
+    不能拿「全部行拼起来等于 rejected」当判据：同一对人会反复申请 / 拒绝 / 再申请，
+    历史行的 accepted 会一直在（申请状态机只进不退是故意的）。判「这一次」要看最新一行。
+    """
+    return sql(host, """
+        SELECT status FROM friend_requests
+         WHERE from_id=%s AND to_id=%s ORDER BY id DESC LIMIT 1;
+    """ % (a, b))
+
+
 def pending_count(host, a, b):
     return sql(host, "SELECT count(*) FROM friend_requests "
                      "WHERE from_id=%s AND to_id=%s AND status='pending';" % (a, b))
@@ -422,10 +434,13 @@ def main():
     if rid2:
         st, body = api(N0, "POST", "/api/v1/friend-requests/%s/reject" % rid2, token=tok_b0)
         check("7.2 B 在 n0 拒绝", st == 200, (st, body))
-        r0 = wait_until(lambda: (lambda v: v if v == "rejected" else None)(req_status(SSH0, ia, ib)), 20)
-        r1 = wait_until(lambda: (lambda v: v if v == "rejected" else None)(req_status(SSH1, ia, ib)), 20)
-        check("7.3 两台这条申请都是 rejected", r0 == "rejected" and r1 == "rejected",
-              (req_status(SSH0, ia, ib), req_status(SSH1, ia, ib)))
+        r0 = wait_until(lambda: (lambda v: v if v == "rejected" else None)(
+            latest_req_status(SSH0, ia, ib)), 20)
+        r1 = wait_until(lambda: (lambda v: v if v == "rejected" else None)(
+            latest_req_status(SSH1, ia, ib)), 20)
+        check("7.3 两台的最新那条申请都是 rejected",
+              r0 == "rejected" and r1 == "rejected",
+              (latest_req_status(SSH0, ia, ib), latest_req_status(SSH1, ia, ib)))
     else:
         check("7.2 B 在 n0 拒绝", False, ("收件箱里没找到第二轮申请", items))
 

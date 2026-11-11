@@ -273,7 +273,8 @@ def main():
     check("1. 两个号在**两台**都能登录（4 次）",
           all(x == 200 for x in (st_a0, st_b1, st_a1, st_b0)),
           (st_a0, st_b1, st_a1, st_b0))
-    if not all(x == 200 for x in (st_a0, tok_a0, tok_b1, tok_a1, tok_b0)):
+    if not (tok_a0 and tok_b1 and tok_a1 and tok_b0):
+        check("1.1 四个 token 都拿到了", False, (st_a0, st_b1, st_a1, st_b0))
         return summary()
 
     print("\n-- 2. 常态：B 连 n1（他的家节点），A 在 n0 发 --")

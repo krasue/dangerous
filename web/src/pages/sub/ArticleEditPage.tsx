@@ -652,7 +652,7 @@ const BlockCard = memo(function BlockCard(props: BlockCardProps) {
             key={k}
             onClick={editing ? undefined : () => props.onActivate(b.id)}
           >
-            <span className="blk-li-no">{b.ordered === false ? '·' : pad2(k + 1)}</span>
+            <span className="blk-li-no">{b.ordered === false ? '·' : pad2(k + 1) + '.'}</span>
             {editing ? (
               <AutoTextarea
                 className="blk-input blk-li-input"
@@ -1155,16 +1155,19 @@ export default function ArticleEditPage() {
       )}
 
       <div className="blk-title-row">
-        <input
-          className="art-input art-input--title"
-          placeholder="新建无标题文章"
-          maxLength={MAX_TITLE}
-          value={title}
-          onChange={(e) => setTitle(e.target.value)}
-        />
-        <span className="blk-title-count">
-          {charCount(title)}/{MAX_TITLE}
-        </span>
+        <span className="blk-title-label">标题</span>
+        <div className="blk-title-box">
+          <input
+            className="art-input art-input--title"
+            placeholder="新建无标题文章"
+            maxLength={MAX_TITLE}
+            value={title}
+            onChange={(e) => setTitle(e.target.value)}
+          />
+          <span className="blk-title-count">
+            {charCount(title)}/{MAX_TITLE}
+          </span>
+        </div>
       </div>
 
       {mode === 'block' ? (
@@ -1177,6 +1180,7 @@ export default function ArticleEditPage() {
                 key={t.kind}
                 type="button"
                 className="blk-tool"
+                data-kind={t.kind}
                 title={'插入' + t.label}
                 disabled={uploading && t.kind === 'image'}
                 onClick={() => handleTool(t.kind)}
@@ -1185,7 +1189,7 @@ export default function ArticleEditPage() {
                 <span className="blk-tool-label">{t.label}</span>
               </button>
             ))}
-            <button type="button" className="blk-tool" title="在开头插入导语" onClick={insertIntro}>
+            <button type="button" className="blk-tool" data-kind="intro" title="在开头插入导语" onClick={insertIntro}>
               <span className="blk-tool-icon">💬</span>
               <span className="blk-tool-label">导语</span>
             </button>

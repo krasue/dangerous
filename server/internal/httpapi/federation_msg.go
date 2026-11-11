@@ -241,7 +241,20 @@ func (app *App) handleFederationMessage(w http.ResponseWriter, r *http.Request) 
 				return
 			}
 			if !friend {
-				writeError(w, http.StatusForbidden, federation.FedErrNotFriend, "双方不是好友")
+				// 🔴 v0.38.5：这里原来是 403 not_friend，**判错了性质**。
+				//
+				// 好友关系是按节点整份复制的（与账号目录分开拉），刚加的好友、
+				// 刚重启的节点、刚同步完账号还没同步完关系的那一刻，本机看到的
+				// 就是「还不是好友」。用 403 的后果不是「晚一条」，而是
+				// outbox 把它判成永久失败（403 = 对端不收，重发一万次也一样），
+				// **永不重试** —— 用户话术是「加了好友发消息，对面永远收不到」，
+				// 而两边日志里只有一行 ERROR「出站任务被判死」。
+				//
+				// 语义必须写明「暂时」：只改状态码不改文案，运维照样会当成永久错误。
+				// 真正的「不是好友」在关系收敛之后仍然会走到这里，只是那时它会
+				// 在重试上限（见 fedsync.outboxOutcome）之后被回收，不会撑爆队列。
+				writeError(w, http.StatusServiceUnavailable, federation.FedErrDirPending,
+					"好友关系尚未同步完成，请稍后重试")
 				return
 			}
 			recipients = []int64{in.PeerID}
@@ -273,9 +286,14 @@ func (app *App) handleFederationMessage(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 		if !member {
-			// 退群、被移出、或伪造的 sender_id —— 三种情况在这里长得一样，
-			// 处置也一样：这条消息不该进本节点。
-			writeError(w, http.StatusForbidden, federation.FedErrNotFriend, "发送者不是该群成员")
+			// 退群、被移出、或伪造的 sender_id —— 三种情况在这里长得一样。
+			//
+			// 🔴 v0.38.5：与私聊的 not_friend 同一个错。群**成员表**比房间本身
+			// 晚一轮到是常态（房间目录先声明，成员随下一页来），于是「刚拉进群
+			// 就说第一句话」会被这里判成 403 → 对端 outbox 判死 → 这条消息永久
+			// 丢失。它同样是暂时性的，必须 503 + directory_pending。
+			writeError(w, http.StatusServiceUnavailable, federation.FedErrDirPending,
+				"群成员关系尚未同步完成，请稍后重试")
 			return
 		}
 		recipients, merr = app.Store.ListRoomMemberIDs(r.Context(), in.RoomID)

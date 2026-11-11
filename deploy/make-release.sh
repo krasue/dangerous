@@ -48,6 +48,38 @@ mkdir -p "$SNAP"
 # 从 tag 导出纯净源码：不含 .git、node_modules、本地配置、releases/
 git archive --format=tar "$VERSION" | tar -x -f - -C "$SNAP"
 
+# ── 自包含产物（v0.38.5）────────────────────────────────────────────
+# git archive 只导源码，于是旧快照**不自包含**：目标机得先 npm ci + npm run build
+# 才跑得起来，而目标机经常既没有外网也没有 node（或者版本不对）。
+# 这里把已经构建好/交叉编译好的产物一起装进快照：
+#   · web/dist/                        —— 前端静态产物（含 index.html）
+#   · bin/dangerous-server-<arch>      —— 服务端二进制（两份架构都带）
+#
+# 🔴 缺产物时**不许静默跳过**。静默跳过的结果是「快照看起来发布成功，
+#    切上去白屏 / 起不来」，而 verify-release.sh 也没得可查。所以打一行显式
+#    警告：这份快照不自包含，目标机仍需自行构建。
+mkdir -p "$SNAP/bin"
+ARTIFACTS=""
+# add_artifact <源路径> <快照内相对路径>
+add_artifact() {
+  local src="$1" rel="$2"
+  if [[ -e "$src" ]]; then
+    mkdir -p "$SNAP/$(dirname "$rel")"
+    cp -R "$src" "$SNAP/$rel"
+    if [[ -n "$ARTIFACTS" ]]; then ARTIFACTS="${ARTIFACTS}, "; fi
+    ARTIFACTS="${ARTIFACTS}\"${rel}\""
+  else
+    echo "⚠ 缺少 ${src}，快照不自包含（目标机需自行构建 ${rel}）" >&2
+  fi
+}
+add_artifact "web/dist" "web/dist"
+add_artifact "build/${VERSION}/dangerous-server-arm64" "bin/dangerous-server-arm64"
+add_artifact "build/${VERSION}/dangerous-server-amd64" "bin/dangerous-server-amd64"
+# bin/ 里一个二进制都没装进去时，别留一个空目录误导人。
+if [[ -z "$(ls -A "$SNAP/bin" 2>/dev/null)" ]]; then
+  rmdir "$SNAP/bin" 2>/dev/null || true
+fi
+
 CREATED="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 # 最新迁移文件名写入 MANIFEST，供目标机核对数据库版本。
 LATEST_MIGRATION="$(find server/internal/store/migrations -maxdepth 1 -type f -name '*.sql' -print 2>/dev/null | sed 's|.*/||' | LC_ALL=C sort | tail -1)"
@@ -65,8 +97,9 @@ cat > "$SNAP/MANIFEST.json" <<EOF
   "created_at": "${CREATED}",
   "source": "git archive ${VERSION}",
   "latest_migration": "${LATEST_MIGRATION}",
+  "artifacts": [${ARTIFACTS}],
   "dependency_locks": ["server/go.sum", "server/vendor/modules.txt", "web/package-lock.json"],
-  "contents": "source + vendored Go deps + dependency locks + migrations + config templates + deploy scripts",
+  "contents": "source + vendored Go deps + dependency locks + migrations + config templates + deploy scripts + prebuilt artifacts (web/dist, bin/dangerous-server-<arch>) when present",
   "credentials": "none; inject via environment variables on the target host"
 }
 EOF
@@ -85,6 +118,11 @@ cat > "$SNAP/DEPLOY.md" <<EOF
    凭据由环境变量注入，不随快照分发。
 4. 构建（vendor 已随快照，无需外网）：后端 mkdir -p bin && (cd server && go build -mod=vendor -o ../bin/dangerous-server ./cmd/dangerous-server)；
    前端 (cd web && npm ci && npm run build)。服务启动时自动执行数据库迁移。
+   ⚠ v0.38.5 起快照里若已带 bin/dangerous-server-<arch> 与 web/dist/（见 MANIFEST 的 artifacts），
+   这一步可以整段跳过 —— 那两份就是发布时构建好的产物，直接切软链即可；
+   跳过后请补一条软链让服务名回到不带架构的名字：ln -sfn dangerous-server-<arch> bin/dangerous-server
+   （<arch> 取本机架构：arm64 或 amd64）。
+   用 ./deploy/check-version.sh <本快照目录> 核对三处版本号是否一致。缺产物时本脚本会打警告。
 5. 切换：ln -sfn /opt/dangerous/releases/${SNAP_NAME} /opt/dangerous/current && sudo systemctl restart dangerous
 6. 验收：curl -fsS http://127.0.0.1:8081/healthz 返回的 version 应为 ${VERSION}。
 

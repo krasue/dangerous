@@ -2,10 +2,24 @@
 # 回滚到上一个已发布版本。
 # 默认 dry-run：只展示状态与建议命令，不改 Git 工作区、不碰服务器。
 # 加 --switch 才交换本机 CURRENT/PREVIOUS 指针。
+# 加 --allow-legacy 放行 v0.38.5 之前不带 bin/ 与 web/dist/ 的旧快照（不推荐）。
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
+
+SWITCH=0
+ALLOW_LEGACY=0
+for arg in "$@"; do
+  case "$arg" in
+    --switch) SWITCH=1 ;;
+    --allow-legacy) ALLOW_LEGACY=1 ;;
+    *)
+      echo "未知参数：${arg}（可用：--switch / --allow-legacy）" >&2
+      exit 2
+      ;;
+  esac
+done
 
 CUR="$(cat releases/CURRENT 2>/dev/null || true)"
 PREV="$(cat releases/PREVIOUS 2>/dev/null || true)"
@@ -20,13 +34,50 @@ if [[ -z "$PREV" ]]; then
 fi
 
 # 回滚前必须确认上一快照完好
-bash "$ROOT/deploy/verify-release.sh" "$PREV" >/dev/null
+if [[ "$ALLOW_LEGACY" == "1" ]]; then
+  bash "$ROOT/deploy/verify-release.sh" "$PREV" --allow-legacy >/dev/null
+else
+  bash "$ROOT/deploy/verify-release.sh" "$PREV" >/dev/null
+fi
 echo "✓ 上一版快照完整性校验通过"
+
+# ── 切软链之前必须确认「上一份快照真的跑得起来」────────────────────
+#
+# 回滚是**故障时刻**的动作：人在那时候最急、最容易盲切。而旧快照只要缺
+# bin/dangerous-server-<arch> 或 web/dist/index.html，切过去的结果就是
+# 「服务起不来 + 页面白屏」—— 故障从「新版本有问题」升级成「彻底不可用」。
+# 所以这里先判文件，不满足就打印原因并退出，绝不盲切。
+#
+# 与 verify-release.sh 用的是同一组三项检查（那里还查 SHA256SUMS），
+# 这里再查一遍是刻意的：本脚本可能被单独调用，也可能 PREV 指向的是
+# 一份手工搬过来的目录。
+ARCH="$(uname -m)"
+case "$ARCH" in
+  arm64 | aarch64) ARCH="arm64" ;;
+  x86_64 | amd64) ARCH="amd64" ;;
+esac
+PREV_BIN="$PREV/bin/dangerous-server-${ARCH}"
+PREV_DIST="$PREV/web/dist/index.html"
+if [[ -f "$PREV_BIN" && -f "$PREV_DIST" ]]; then
+  echo "✓ 上一版快照可运行产物齐全（bin/dangerous-server-${ARCH} + web/dist/index.html）"
+elif [[ "$ALLOW_LEGACY" == "1" ]]; then
+  echo "⚠ 上一版快照缺少可运行产物（--allow-legacy 已放行）" >&2
+  [[ -f "$PREV_BIN" ]] || echo "  缺：$PREV_BIN" >&2
+  [[ -f "$PREV_DIST" ]] || echo "  缺：$PREV_DIST" >&2
+  echo "  切过去之前必须在目标机自行构建（见 DEPLOY.md 第 4 步）" >&2
+else
+  echo "✗ 不能回滚到 $PREV —— 这份快照不自包含，切过去服务起不来 / 页面白屏：" >&2
+  [[ -f "$PREV_BIN" ]] || echo "  缺：$PREV_BIN（本机架构 ${ARCH}）" >&2
+  [[ -f "$PREV_DIST" ]] || echo "  缺：$PREV_DIST" >&2
+  echo "  处理办法：先在上一份快照里构建出这两份产物（cd server && go build；cd web && npm run build），" >&2
+  echo "  或换一个确实含产物的快照；确实要用旧快照可加 --allow-legacy（不推荐）。" >&2
+  exit 1
+fi
 echo
 
 PREV_TAG="$(basename "$PREV" | sed -E 's/_[0-9]{8}_[0-9]{6}$//')"
 
-if [[ "${1:-}" == "--switch" ]]; then
+if [[ "$SWITCH" == "1" ]]; then
   printf '%s\n' "$PREV" > releases/CURRENT
   printf '%s\n' "$CUR" > releases/PREVIOUS
   echo "✓ 已交换 CURRENT/PREVIOUS（仅本机指针）"
@@ -42,7 +93,9 @@ echo "git checkout $PREV_TAG"
 echo
 echo "# 路径 B · 服务器切回上一份快照（最常用）"
 echo "./deploy/sync-to-server.sh user@host /opt/dangerous/releases/$(basename "$PREV") \"$PREV\""
-echo "ssh user@host 'ln -sfn /opt/dangerous/releases/$(basename "$PREV") /opt/dangerous/current && sudo systemctl restart dangerous'"
+REMOTE="/opt/dangerous/releases/$(basename "$PREV")"
+echo "ssh user@host 'test -f ${REMOTE}/bin/dangerous-server-${ARCH} && test -f ${REMOTE}/web/dist/index.html && ln -sfn ${REMOTE} /opt/dangerous/current && sudo systemctl restart dangerous'"
+echo "  ^ 软链前面那两个 test 不是装饰：服务器上没产物时它不会切，也就不会把「新版本有问题」变成「彻底起不来」。"
 echo
 echo "# 路径 C · 只切本机指针"
 echo "./deploy/rollback.sh --switch"

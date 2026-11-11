@@ -15,6 +15,7 @@
 // 🔴 不认识的行一律当普通段落输出，绝不丢弃 —— 丢内容比排版难看严重得多。
 import type { ReactNode } from 'react';
 import { ImageMessage } from './components/ImageMessage';
+import { safeHref } from './safe-href';
 
 // ── 行内 ──────────────────────────────────────────────
 
@@ -77,10 +78,20 @@ function renderInline(text: string, keyBase: string): ReactNode[] {
             out.push(<ImageMessage key={`i${keyBase}${n++}`} blobId={blob} />);
           } else {
             // 站外图片不自动加载：加载就等于把读者的 IP 与阅读行为送给第三方。
+            //
+            // 🔴 href 必须过白名单（v0.38.5）：![alt](javascript:...) 在改动前
+            // 是一条可执行的链接。协议不合法时退化成纯文本 —— **不丢内容**，
+            // 读者至少还能看到 alt 文字。
+            const href = safeHref(url);
+            const label = alt || '（外部图片）';
             out.push(
-              <a key={`i${keyBase}${n++}`} href={url} target="_blank" rel="noreferrer noopener">
-                {alt || '（外部图片）'}
-              </a>,
+              href === null ? (
+                <span key={`i${keyBase}${n++}`}>{label}</span>
+              ) : (
+                <a key={`i${keyBase}${n++}`} href={href} target="_blank" rel="noreferrer noopener">
+                  {label}
+                </a>
+              ),
             );
           }
           i = paren + 1;
@@ -98,10 +109,17 @@ function renderInline(text: string, keyBase: string): ReactNode[] {
           const label = text.slice(i + 1, close);
           const url = text.slice(close + 2, paren);
           flush();
+          // 同图片分支：href 过白名单，非法协议退化成纯文本（内容不丢）。
+          const href = safeHref(url);
+          const body = renderInline(label, `${keyBase}a${n}`);
           out.push(
-            <a key={`a${keyBase}${n++}`} href={url} target="_blank" rel="noreferrer noopener">
-              {renderInline(label, `${keyBase}a${n}`)}
-            </a>,
+            href === null ? (
+              <span key={`a${keyBase}${n++}`}>{body}</span>
+            ) : (
+              <a key={`a${keyBase}${n++}`} href={href} target="_blank" rel="noreferrer noopener">
+                {body}
+              </a>
+            ),
           );
           i = paren + 1;
           continue;

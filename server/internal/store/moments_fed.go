@@ -113,16 +113,26 @@ func (s *Store) ListDirectoryMoments(ctx context.Context, since int64, limit int
 	//    `NULL::bigint`（它们没有第二个键），扫进 int64 会直接报
 	//    `cannot scan NULL into *int64` —— 接口 500，现象是「朋友圈一条都
 	//    同步不过去」，而单测（不连库）永远是绿的。v0.35.0 首发即踩。
+	// 🔴 v0.38.5：归属条件从 `origin_node IS NULL` 放宽成「本机权威 **或** 是墓碑」。
+	//
+	// 副本行（origin_node 非空）在本机被「取消赞 / 删评论 / 删动态」时，
+	// 那一行仍然是副本 —— 只认 origin_node IS NULL 的话，这次删除永远出不了
+	// 本机，对端会一直显示那个赞那几条评论，而且两头都不报错。
+	// 删除列各不相同，写错一个就整段失效：动态与评论是 deleted_at，
+	// 点赞是 removed_at。
 	rows, qerr := s.pool.Query(ctx, `
 		SELECT kind, ref_a, COALESCE(ref_b, 0), fed_seq FROM (
 			SELECT 'm'::text AS kind, moment_id AS ref_a, NULL::bigint AS ref_b, fed_seq
-			  FROM moments WHERE origin_node IS NULL AND fed_seq > $1
+			  FROM moments
+			 WHERE fed_seq > $1 AND (origin_node IS NULL OR deleted_at IS NOT NULL)
 			UNION ALL
 			SELECT 'c'::text, comment_id, NULL::bigint, fed_seq
-			  FROM moment_comments WHERE origin_node IS NULL AND fed_seq > $1
+			  FROM moment_comments
+			 WHERE fed_seq > $1 AND (origin_node IS NULL OR deleted_at IS NOT NULL)
 			UNION ALL
 			SELECT 'l'::text, moment_id, account_id, fed_seq
-			  FROM moment_likes WHERE origin_node IS NULL AND fed_seq > $1
+			  FROM moment_likes
+			 WHERE fed_seq > $1 AND (origin_node IS NULL OR removed_at IS NOT NULL)
 		) t ORDER BY fed_seq LIMIT $2`, since, limit+1)
 	if qerr != nil {
 		return nil, nil, nil, since, false, fmt.Errorf("list directory moments: %w", qerr)
@@ -293,6 +303,12 @@ func (s *Store) MomentDirectoryDigest(ctx context.Context) (string, error) {
 // 代码的要害：本机自己发的那条动态 origin_node 是 NULL，任何远端副本都
 // 改不动它。少了这个 WHERE，一台机器上的旧副本会把用户刚发的正文盖回去，
 // 而且两边都不会报错。
+//
+// 🔴 v0.38.5 追加 `OR EXCLUDED.deleted_at IS NOT NULL`：墓碑必须能落进来。
+// 本机权威的行仍然受保护（除非这一条就是墓碑，而墓碑只单向置位、
+// 一旦删了不会再变回未删），所以放宽这一条不会让副本把正文盖回去 ——
+// 它只让「对方删了这条动态」这件事能到达本机。少了它，导出端放行的墓碑
+// 会被这里静默拒掉，两头都不报错。
 func (s *Store) UpsertRemoteMoment(ctx context.Context, r FedMomentRow) error {
 	if s == nil || s.pool == nil {
 		return ErrDisabled
@@ -308,7 +324,7 @@ func (s *Store) UpsertRemoteMoment(ctx context.Context, r FedMomentRow) error {
 		       visibility     = EXCLUDED.visibility,
 		       deleted_at     = EXCLUDED.deleted_at,
 		       fed_seq        = EXCLUDED.fed_seq
-		 WHERE moments.origin_node IS NOT NULL`,
+		 WHERE moments.origin_node IS NOT NULL OR EXCLUDED.deleted_at IS NOT NULL`,
 		r.MomentID, r.AuthorID, r.ContentCipher, r.KeyVersion, r.HitCount,
 		r.Visibility, r.HomeNode, r.FedSeq, r.OriginNode, r.CreatedAt, r.DeletedAt)
 	if err != nil {
@@ -336,7 +352,7 @@ func (s *Store) UpsertRemoteMomentComment(ctx context.Context, r FedMomentCommen
 		       author_id      = EXCLUDED.author_id,
 		       deleted_at     = EXCLUDED.deleted_at,
 		       fed_seq        = EXCLUDED.fed_seq
-		 WHERE moment_comments.origin_node IS NOT NULL`,
+		 WHERE moment_comments.origin_node IS NOT NULL OR EXCLUDED.deleted_at IS NOT NULL`,
 		r.CommentID, r.MomentID, r.AuthorID, r.ContentCipher, r.KeyVersion,
 		r.HitCount, r.HomeNode, r.FedSeq, r.OriginNode, r.CreatedAt, r.DeletedAt)
 	if err != nil {
@@ -346,6 +362,11 @@ func (s *Store) UpsertRemoteMomentComment(ctx context.Context, r FedMomentCommen
 }
 
 // UpsertRemoteMomentLike 落地对端的一个赞（或一条取消赞的墓碑）。
+//
+// v0.38.5：`OR EXCLUDED.removed_at IS NOT NULL` —— 取消赞的墓碑必须能落到
+// 「本机权威」的那一行上。点赞是**人的动作**，不是内容：同一颗心在两台机器上
+// 各有一份副本，谁取消都得能收回。removed_at 只单向置位（NULL → 时间），
+// 所以放开这一条不会让任何一个方向反复覆盖。
 func (s *Store) UpsertRemoteMomentLike(ctx context.Context, r FedMomentLikeRow) error {
 	if s == nil || s.pool == nil {
 		return ErrDisabled
@@ -357,7 +378,7 @@ func (s *Store) UpsertRemoteMomentLike(ctx context.Context, r FedMomentLikeRow) 
 		   SET removed_at = EXCLUDED.removed_at,
 		       home_node  = EXCLUDED.home_node,
 		       fed_seq    = EXCLUDED.fed_seq
-		 WHERE moment_likes.origin_node IS NOT NULL`,
+		 WHERE moment_likes.origin_node IS NOT NULL OR EXCLUDED.removed_at IS NOT NULL`,
 		r.MomentID, r.AccountID, r.RemovedAt, r.HomeNode, r.FedSeq,
 		r.OriginNode, r.CreatedAt)
 	if err != nil {

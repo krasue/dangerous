@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/qclaw/dangerous/internal/crypto"
@@ -31,6 +32,13 @@ import (
 // maxArticleCommentRunes 是单条公众号评论的字数上限。
 // 与朋友圈评论同档（300）：评论是「接一句话」，不是第二篇文章。
 const maxArticleCommentRunes = 300
+
+// commentPageLimit 是评论一页的条数。
+//
+// 保持 200 是刻意的：本版（v0.38.5）只把「分页」这条腿接上，
+// **不改既有观感** —— 评论数 ≤ 200 的文章，返回的每一条与改动前完全一致
+// （同一个集合、同样正序）。前端早就在发 `?before=`，只是后端从不读它。
+const commentPageLimit = 200
 
 type addArticleCommentRequest struct {
 	Text string `json:"text"`
@@ -61,6 +69,13 @@ func (app *App) handleToggleArticleLike(w http.ResponseWriter, r *http.Request, 
 }
 
 // handleListArticleComments 返回一篇文章的评论（按时间正序）。
+//
+// 分页（v0.38.5）：`?before=<RFC3339>` 取「早于该时刻」的一页，缺省取最新一页。
+// 响应里带 `comment_count`（未删评论总数），前端靠它算「更早的 N 条」还剩多少。
+//
+// 🔴 before 解析失败**不返回 4xx**：老客户端、手改过 URL 的客户端都可能送来
+// 一个不认识的值。当成「没传」处理，行为退回改动前（最新一页），
+// 这样升级期间不可能出现「评论区整块 400」。
 func (app *App) handleListArticleComments(w http.ResponseWriter, r *http.Request, a store.Account) {
 	if !app.requireMsgCipher(w) {
 		return
@@ -71,7 +86,14 @@ func (app *App) handleListArticleComments(w http.ResponseWriter, r *http.Request
 		writeError(w, http.StatusNotFound, "not_found", "文章不存在")
 		return
 	}
-	rows, err := app.Store.ListArticleComments(r.Context(), articleID, 200)
+	var before *time.Time
+	if raw := strings.TrimSpace(r.URL.Query().Get("before")); raw != "" {
+		if ts, perr := time.Parse(time.RFC3339Nano, raw); perr == nil {
+			utc := ts.UTC()
+			before = &utc
+		}
+	}
+	rows, err := app.Store.ListArticleComments(r.Context(), articleID, commentPageLimit, before)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal", "服务端错误")
 		return
@@ -81,7 +103,16 @@ func (app *App) handleListArticleComments(w http.ResponseWriter, r *http.Request
 		writeError(w, http.StatusInternalServerError, "internal", "评论内容解密失败")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"comments": views})
+	// 计数失败不该让评论列表整块 500：列表是本体的，计数只是「还有多少条」。
+	// 拿已加载条数顶替（比 0 更接近真实），前端据此最多少显示一个按钮。
+	count, cerr := app.Store.CountCommentsOfArticle(r.Context(), articleID)
+	if cerr != nil {
+		count = len(views)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"comments":      views,
+		"comment_count": count,
+	})
 }
 
 // handleAddArticleComment 发表评论。

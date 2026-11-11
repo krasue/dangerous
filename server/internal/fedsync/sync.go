@@ -518,7 +518,12 @@ func (s *Syncer) syncPeer(ctx context.Context, nodeID int16, n federation.NodeEn
 		// 只在「增量轮」触发、且只触发一次：已经全量了还重来就是死循环。
 		// 代价是多拉一遍全部账号（幂等 upsert），换来的是删除能在一轮内传播完，
 		// 而不是等到「某轮恰好没有增量数据」才发现 —— 活跃网络里那一天可能很久。
-		if !full && !restarted && st.Digest != "" && p.Digest != st.Digest {
+		//
+		// 🔴 v0.38.5：判据从「摘要字符串不等」换成 digestNeedsFullResync。
+		// 旧判据在活跃网络里几乎是恒真（摘要含 max(fed_seq)，每写一行就变），
+		// 于是每一轮都在全量重拉。现在的判据只认「条数变少」与
+		// 「条数不变但序号变大」，摘要格式一个字都没改。
+		if !full && !restarted && digestNeedsFullResync(st.Digest, p.Digest) {
 			s.log.Warn("联邦：目录摘要漂移，转为全量重拉以对账",
 				"node", n.ID, "cursor", cursor, "want_digest", p.Digest, "have_digest", st.Digest)
 			full = true

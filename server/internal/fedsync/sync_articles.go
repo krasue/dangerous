@@ -97,7 +97,8 @@ func (s *Syncer) syncArticles(ctx context.Context, nodeID int16, n federation.No
 		cursor = p.Cursor
 
 		// 摘要漂移 → 退回全量重拉一次。只触发一次：已经全量了还重来就是死循环。
-		if !full && !restarted && st.Digest != "" && p.Digest != st.Digest {
+		// v0.38.5：判据换成 digestNeedsFullResync（摘要格式不变，见该函数的注释）。
+		if !full && !restarted && digestNeedsFullResync(st.Digest, p.Digest) {
 			s.log.Warn("联邦：文章目录摘要漂移，转为全量重拉以对账",
 				"node", n.ID, "cursor", cursor, "want_digest", p.Digest, "have_digest", st.Digest)
 			full = true

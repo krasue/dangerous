@@ -196,7 +196,8 @@ func validateRemoteArticleComment(w federation.WireArticleComment, peerNode int1
 	if !strings.HasPrefix(w.ID, "acmt_") {
 		return fmt.Errorf("对端送来的公众号评论 id 非法：%q", w.ID)
 	}
-	if w.HomeNode != peerNode {
+	// 墓碑可由非归属节点代发（见 tombstone.go）。非墓碑仍然必须归属 = 签名者。
+	if !tombstoneClaimsAllowed(w.HomeNode, peerNode, w.DeletedAt != nil) {
 		return fmt.Errorf("公众号评论 %s 的归属 %d 与对端 %d 不符（越权）", w.ID, w.HomeNode, peerNode)
 	}
 	if !strings.HasPrefix(w.ArticleID, "art_") {
@@ -218,7 +219,7 @@ func validateRemoteArticleLike(w federation.WireArticleLike, peerNode int16) err
 	if w.AccountID <= 0 {
 		return fmt.Errorf("文章 %s 的点赞账号 %d 非法", w.ArticleID, w.AccountID)
 	}
-	if w.HomeNode != peerNode {
+	if !tombstoneClaimsAllowed(w.HomeNode, peerNode, w.Removed) {
 		return fmt.Errorf("文章 %s 的点赞归属 %d 与对端 %d 不符（越权）",
 			w.ArticleID, w.HomeNode, peerNode)
 	}

@@ -125,7 +125,19 @@ func (s *Store) GetArticleComment(ctx context.Context, commentID string) (FedArt
 //
 // 正序而不是倒序：公众号的评论是「读完文章顺下来看」的对话，
 // 与朋友圈一条动态下几十条并列的形态不同。
-func (s *Store) ListArticleComments(ctx context.Context, articleID string, limit int) ([]FedArticleCommentRow, error) {
+//
+// ── 分页（v0.38.5）──
+//
+// `before` 为空 = 取**最新**的一页；非空 = 取「早于该时刻」的一页。
+// 这是前端 ArticlePage 的既定假设（它首屏不带参数、点「查看更早」时带
+// 最早一条的 created_at，然后 `older.concat(prev)`）。
+//
+// 为什么是「先 DESC 取 N 条再翻转」而不是直接 `created_at > before ORDER BY ASC`
+// 再加 LIMIT：那条写法在评论数超过 limit 时会返回**最老**的一页，
+// 首屏就变成「最新的 N 条全看不到」。所以排序方向必须是「先取最新的」，
+// 翻转只发生在 Go 侧，返回值仍是正序 —— 前端依赖这个顺序。
+func (s *Store) ListArticleComments(ctx context.Context, articleID string, limit int,
+	before *time.Time) ([]FedArticleCommentRow, error) {
 	if s == nil || s.pool == nil {
 		return nil, ErrDisabled
 	}
@@ -135,8 +147,9 @@ func (s *Store) ListArticleComments(ctx context.Context, articleID string, limit
 	rows, err := s.pool.Query(ctx, `SELECT `+fedArticleCommentColumns+`
 		  FROM article_comments
 		 WHERE article_id = $1 AND deleted_at IS NULL
-		 ORDER BY created_at ASC, comment_id ASC
-		 LIMIT $2`, articleID, limit)
+		   AND ($3::timestamptz IS NULL OR created_at < $3)
+		 ORDER BY created_at DESC, comment_id DESC
+		 LIMIT $2`, articleID, limit, before)
 	if err != nil {
 		return nil, fmt.Errorf("list article comments: %w", err)
 	}
@@ -151,7 +164,33 @@ func (s *Store) ListArticleComments(ctx context.Context, articleID string, limit
 		}
 		out = append(out, r)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	// 翻转成升序（见上面注释：DESC 只用于「取最新的一页」）。
+	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
+		out[i], out[j] = out[j], out[i]
+	}
+	return out, nil
+}
+
+// CountCommentsOfArticle 数一篇文章下**未删除**的评论条数。
+//
+// 与批量版 CountArticleComments 分开两个函数，而不是给它加可变参数：
+// 详情页（本函数）与列表页（批量版）是两条不同的读路径，
+// 合并成一个带 `[]string` 参数的函数只会让详情页也要包一个单元素切片。
+// 前端靠这个数算「更早的 N 条」还剩多少，不能拿已加载条数顶替。
+func (s *Store) CountCommentsOfArticle(ctx context.Context, articleID string) (int, error) {
+	if s == nil || s.pool == nil {
+		return 0, ErrDisabled
+	}
+	var n int
+	if err := s.pool.QueryRow(ctx, `
+		SELECT count(*) FROM article_comments
+		 WHERE article_id = $1 AND deleted_at IS NULL`, articleID).Scan(&n); err != nil {
+		return 0, fmt.Errorf("count comments of article %s: %w", articleID, err)
+	}
+	return n, nil
 }
 
 // SoftDeleteArticleComment 软删一条评论。
@@ -192,11 +231,19 @@ func (s *Store) ToggleArticleLike(ctx context.Context, articleID string, account
 		                         THEN now() ELSE NULL END,
 		       -- 重新点赞时把归属改回本机：原先可能是从别的节点复制过来的。
 		       home_node  = EXCLUDED.home_node,
-		       -- 🔴 副本的 origin_node 必须清掉。这一行现在由**本机**的用户点击产生，
-		       -- 本机是它的权威；留着旧的 origin_node 会让远端 upsert 的
-		       -- 「origin_node IS NOT NULL」条件仍然成立，来源节点就能把本机用户的
-		       -- 取消赞改回去，而两边都不报错。
-		       origin_node = NULL
+		       -- 🔴 v0.38.5：这里原先还有一句「origin_node = NULL」，**已删除**。
+		       --
+		       -- 那一句的意图是「这一行现在由本机的用户点击产生，本机是它的权威」。
+		       -- 它带来一个更糟的后果：本机一取消赞，这一行就不再是「副本」，
+		       -- 于是本机的导出条件（origin_node IS NULL）成立、而来源节点那份
+		       -- 权威行仍然存在 —— 两条互不相让的「权威」互相覆盖，最后一次写入
+		       -- 决定界面，用户看到的是「取消了又自己变回已赞」。
+		       --
+		       -- 现在的分工是明确的：**这一行的权威永远是它的 origin_node**，
+		       -- 本机的点击只改 removed_at（本地立刻生效），并且因为 removed_at
+		       -- 非空而进入导出流（见 ListDirectoryArticleEvents 的放宽），
+		       -- 由来源节点决定最终形态。删除只单向置位，收敛安全。
+		       -- 本机立刻生效的体验不变：读路径查的是本机这张表。
 		 RETURNING removed_at`, articleID, accountID, homeNode).Scan(&removedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		// 文章不存在 / 未发布 / 已删 → 一次点击都没改。
@@ -310,13 +357,23 @@ func (s *Store) ListDirectoryArticleEvents(ctx context.Context, since int64, lim
 	// 🔴 `COALESCE(ref_b, 0)` 不能省：评论那一段的 ref_b 是 NULL::bigint，
 	//    扫进 int64 直接报 `cannot scan NULL into *int64`，接口 500，
 	//    现象是「公众号评论一条都同步不过去」—— v0.35.0 在朋友圈上踩过一次。
+	//
+	// 🔴 v0.38.5：归属条件从 `origin_node IS NULL` 放宽成
+	// 「本机权威 **或** 是墓碑」。理由：副本行（origin_node 非空）在本机被
+	// 用户取消赞 / 被作者删评论时，那一行**仍然是副本**（见 ToggleArticleLike
+	// 里删掉 origin_node = NULL 的说明），只靠 origin_node IS NULL 的话这次
+	// 删除永远不会离开本机 —— 对端会一直显示那个赞、那条评论，两边都不报错。
+	// 删除列各不相同，写错一个就整段失效：like 是 removed_at，
+	// comment/moment 是 deleted_at。
 	rows, qerr := s.pool.Query(ctx, `
 		SELECT kind, ref_a, COALESCE(ref_b, 0), fed_seq FROM (
 			SELECT 'c'::text AS kind, comment_id AS ref_a, NULL::bigint AS ref_b, fed_seq
-			  FROM article_comments WHERE origin_node IS NULL AND fed_seq > $1
+			  FROM article_comments
+			 WHERE fed_seq > $1 AND (origin_node IS NULL OR deleted_at IS NOT NULL)
 			UNION ALL
 			SELECT 'l'::text, article_id, account_id, fed_seq
-			  FROM article_likes WHERE origin_node IS NULL AND fed_seq > $1
+			  FROM article_likes
+			 WHERE fed_seq > $1 AND (origin_node IS NULL OR removed_at IS NOT NULL)
 		) t ORDER BY fed_seq LIMIT $2`, since, limit+1)
 	if qerr != nil {
 		return nil, nil, since, false, fmt.Errorf("list directory article events: %w", qerr)
@@ -445,6 +502,9 @@ func (s *Store) ArticleEventDigest(ctx context.Context) (string, error) {
 // origin_node 是 NULL，任何远端副本都改不动它。少了这一句，一台机器上的旧副本
 // 会把用户刚发的评论正文盖回去，而且两边都不会报错。
 //
+// 🔴 v0.38.5 追加 `OR EXCLUDED.deleted_at IS NOT NULL`：墓碑必须能落进来。
+// 放宽只对「这一条是删除」生效，删除单向置位，所以本机权威的行不会被正文覆盖。
+//
 // 父文章不存在时返回 ErrArticleParentMissing（可重试），不当成数据损坏。
 func (s *Store) UpsertRemoteArticleComment(ctx context.Context, r FedArticleCommentRow) error {
 	if s == nil || s.pool == nil {
@@ -469,7 +529,7 @@ func (s *Store) UpsertRemoteArticleComment(ctx context.Context, r FedArticleComm
 		       author_id      = EXCLUDED.author_id,
 		       deleted_at     = EXCLUDED.deleted_at,
 		       fed_seq        = EXCLUDED.fed_seq
-		 WHERE article_comments.origin_node IS NOT NULL`,
+		 WHERE article_comments.origin_node IS NOT NULL OR EXCLUDED.deleted_at IS NOT NULL`,
 		r.CommentID, r.ArticleID, r.AuthorID, r.ContentCipher, r.KeyVersion,
 		r.HitCount, r.HomeNode, r.FedSeq, r.OriginNode, r.CreatedAt, r.DeletedAt)
 	if err != nil {
@@ -479,6 +539,11 @@ func (s *Store) UpsertRemoteArticleComment(ctx context.Context, r FedArticleComm
 }
 
 // UpsertRemoteArticleLike 落地对端的一个赞（或一条取消赞的墓碑）。
+//
+// v0.38.5：`OR EXCLUDED.removed_at IS NOT NULL` —— 取消赞的墓碑必须能落到
+// 「本机权威」的那一行上。点赞是人的动作而不是内容：同一颗心在两台机器上
+// 各有一份副本，谁取消都得能收回。removed_at 只单向置位，放开这一条
+// 不会让两个方向反复互相覆盖。
 func (s *Store) UpsertRemoteArticleLike(ctx context.Context, r FedArticleLikeRow) error {
 	if s == nil || s.pool == nil {
 		return ErrDisabled
@@ -498,7 +563,7 @@ func (s *Store) UpsertRemoteArticleLike(ctx context.Context, r FedArticleLikeRow
 		   SET removed_at = EXCLUDED.removed_at,
 		       home_node  = EXCLUDED.home_node,
 		       fed_seq    = EXCLUDED.fed_seq
-		 WHERE article_likes.origin_node IS NOT NULL`,
+		 WHERE article_likes.origin_node IS NOT NULL OR EXCLUDED.removed_at IS NOT NULL`,
 		r.ArticleID, r.AccountID, r.RemovedAt, r.HomeNode, r.FedSeq,
 		r.OriginNode, r.CreatedAt)
 	if err != nil {

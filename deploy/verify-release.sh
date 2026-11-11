@@ -1,17 +1,37 @@
 #!/usr/bin/env bash
 # 校验一份 release 快照：文件完整性 + 元信息 + 无凭据泄露。
-# 用法: ./deploy/verify-release.sh [快照目录]   （缺省取 releases/CURRENT）
+# 用法: ./deploy/verify-release.sh [快照目录] [--allow-legacy]
+#   （缺省取 releases/CURRENT；--allow-legacy 放行 v0.38.5 之前不带产物的旧快照）
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
-SNAP="${1:-}"
+SNAP=""
+ALLOW_LEGACY=0
+for arg in "$@"; do
+  case "$arg" in
+    --allow-legacy)
+      ALLOW_LEGACY=1
+      ;;
+    -*)
+      echo "未知参数：${arg}（可用：--allow-legacy）" >&2
+      exit 2
+      ;;
+    *)
+      if [[ -n "$SNAP" ]]; then
+        echo "只能指定一个快照目录（已指定 ${SNAP}，又来了 ${arg}）" >&2
+        exit 2
+      fi
+      SNAP="$arg"
+      ;;
+  esac
+done
 if [[ -z "$SNAP" && -f releases/CURRENT ]]; then
   SNAP="$(cat releases/CURRENT)"
 fi
 if [[ -z "$SNAP" || ! -d "$SNAP" ]]; then
-  echo "用法: verify-release.sh <快照目录>（默认取 releases/CURRENT）" >&2
+  echo "用法: verify-release.sh <快照目录> [--allow-legacy]（默认取 releases/CURRENT）" >&2
   exit 1
 fi
 if [[ ! -f "$SNAP/MANIFEST.json" || ! -f "$SNAP/SHA256SUMS" || ! -f "$SNAP/DEPLOY.md" ]]; then
@@ -31,6 +51,31 @@ if grep -q '"dependency_locks"' "$SNAP/MANIFEST.json"; then
   if [[ -z "$MIG_SQL" ]]; then
     echo "快照缺少数据库迁移 SQL" >&2
     exit 1
+  fi
+
+  # ── 可运行产物（v0.38.5）─────────────────────────────────────────
+  # 「自包含」不只是源码齐：目标机上经常没有 node、也没有 Go，光有源码等于
+  # 跑不起来。切软链之前必须能回答「这台机器有没有东西可跑」。
+  #
+  # 🔴 用 -f 判文件而不是判目录：`web/dist/` 存在但里面是空的（构建失败留下的
+  #    空目录）同样跑不起来，而目录检查会放行。index.html 是那份产物的锚点。
+  MISSING_ARTIFACTS=""
+  for f in bin/dangerous-server-arm64 bin/dangerous-server-amd64 web/dist/index.html; do
+    if [[ ! -f "$SNAP/$f" ]]; then
+      MISSING_ARTIFACTS="${MISSING_ARTIFACTS} ${f}"
+    fi
+  done
+  if [[ -n "$MISSING_ARTIFACTS" ]]; then
+    if [[ "$ALLOW_LEGACY" == "1" ]]; then
+      echo "⚠ 快照缺少可运行产物（--allow-legacy 已放行）：${MISSING_ARTIFACTS}" >&2
+      echo "  这份快照切上去之前必须在目标机自行构建（见 DEPLOY.md 第 4 步）" >&2
+    else
+      echo "快照缺少可运行产物：${MISSING_ARTIFACTS}" >&2
+      echo "  这类快照不能直接切换（会白屏 / 起不来）。" >&2
+      echo "  v0.38.5 之前的旧快照可加 --allow-legacy 放行：" >&2
+      echo "    ./deploy/verify-release.sh \"$SNAP\" --allow-legacy" >&2
+      exit 1
+    fi
   fi
 fi
 

@@ -436,8 +436,23 @@ func (app *App) withAccount(next accountHandler) http.HandlerFunc {
 			writeError(w, http.StatusUnauthorized, "unauthorized", "认证无效或已过期")
 			return
 		}
-		if a.Status == "disabled" {
-			writeError(w, http.StatusForbidden, "disabled", "账号已被封禁")
+		// 🔴 v0.38.5：这里原来是 `if a.Status == "disabled"`。
+		//
+		// 会话状态只有四种（0001 的 CHECK）：pending / active / rejected / disabled。
+		// 写成黑名单，只拦 disabled 的话，**pending 与 rejected 的账号一样能拿到
+		// 令牌、能用全部接口** —— 审批还没通过的人、被驳回的人，只要手上有一枚
+		// 会话令牌（注册即发，或历史遗留）就能正常使用。这是一条「白名单才对」
+		// 的判断，写成黑名单就必然漏。
+		//
+		// 但错误码不能统一：前端与运维脚本按 `"disabled"` 这个码判「已被封禁」，
+		// 改了会让封禁提示变成一句陌生的「账号当前不可用」。所以 disabled 分支
+		// 原样保留，其余非 active 状态走新的 "inactive"。
+		if a.Status != "active" {
+			if a.Status == "disabled" {
+				writeError(w, http.StatusForbidden, "disabled", "账号已被封禁")
+				return
+			}
+			writeError(w, http.StatusForbidden, "inactive", "账号当前不可用，请联系管理员")
 			return
 		}
 		// B1：软删账号一律视为认证无效（GetAccountBySession 已在 SQL 层过滤，

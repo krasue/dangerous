@@ -20,6 +20,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -215,6 +217,11 @@ func (s *Syncer) dispatchOne(ctx context.Context, it store.OutboxItem, apiByNode
 	}
 
 	dead, next := outboxOutcome(err, it.Attempts)
+	if !dead && outboxRetriesExhausted(err, it.Attempts) {
+		// 暂时性失败也会被回收：见 maxDirectoryPendingAttempts 的注释。
+		// 这里不换 next，判死分支用不到它。
+		dead = true
+	}
 	if dead {
 		// 🔴 「不重试」必须是**真的不重试**，不能只是「晚 5 分钟再重试」。
 		//
@@ -256,12 +263,64 @@ func (s *Syncer) dispatchOne(ctx context.Context, it store.OutboxItem, apiByNode
 //   - 401 反而**要重试**：那多半是时钟漂移或对端换了密钥后重新入网，
 //     两分钟后自己就好了 —— 判死等于把「对端重启了一次」变成「消息永久丢失」；
 //   - 429 同理，是「你太快了」，不是「内容不对」。
+//
+// 🔴 v0.38.5 追加的例外：**403 + directory_pending** 视为可重试。
+//
+// 背景：接收端把「好友关系/群成员还没同步到」从 403 not_friend 改成了
+// 503 directory_pending（见 httpapi/federation_msg.go）。但新老节点会混跑
+// 一段时间，老节点仍然会回 403。403 落在下面的 `!Retryable()` 里 = 判死，
+// 于是「升级期间发给老节点的那批消息」会全丢，而且只有一行 ERROR。
+//
+// 这里按 body 里的错误码判断，不动 Retryable() 的既有语义（它对所有调用方
+// 都是公开契约，只该表达「这个状态码值不值得重试」这一件事）。
 func outboxOutcome(err error, attempts int) (dead bool, retryAfter time.Duration) {
 	var s2sErr *federation.S2SError
-	if errors.As(err, &s2sErr) && !s2sErr.Retryable() {
+	if errors.As(err, &s2sErr) && !s2sErr.Retryable() && !directoryPendingErr(s2sErr) {
 		return true, 0
 	}
 	return false, backoffFor(attempts)
+}
+
+// directoryPendingErr 判断这次失败是不是「关系还没同步完，等一会儿再来」。
+//
+// 判据只看两样：状态码 403（老节点）与响应体里的 directory_pending。
+// 老节点回的是 `{"error":{"code":"directory_pending",...}}`，所以按子串判；
+// S2SError 上没有单独的 code 字段，也不该在这一版加 —— 加字段意味着所有
+// 构造 S2SError 的地方都要跟着填，改错一处就静默失效。
+func directoryPendingErr(err error) bool {
+	var s2sErr *federation.S2SError
+	if !errors.As(err, &s2sErr) {
+		return false
+	}
+	if s2sErr.Status != http.StatusForbidden {
+		return false
+	}
+	return strings.Contains(s2sErr.Body, federation.FedErrDirPending)
+}
+
+// maxDirectoryPendingAttempts 是「暂时性失败」的重试上限。
+//
+// 为什么必须有上限：把 403 not_friend 改成可重试之后，「真的不是好友」
+// （对方删了你、你被踢出群）也会落进重试分支，于是那条消息每 5 分钟
+// 重来一次、**永不离开队列**。这正是本文件头第 2 条规则要禁止的形状：
+// 运维面板上的积压变成一串永远不归零的数字，人一旦习惯忽略它，
+// 真正的积压就再也看不见了。
+//
+// 20 次 × 最长 5 分钟退避 ≈ 一个多小时。关系同步是分钟级的，
+// 一个多小时还收敛不了，那就不是「暂时」了。
+const maxDirectoryPendingAttempts = 20
+
+// outboxRetriesExhausted 判断「可重试的暂时性失败」是不是已经重试够了。
+//
+// 单独一个函数而不是塞进 outboxOutcome：outboxOutcome 保持「这一次该不该
+// 重试」的纯语义，重试次数上限是另一件事（它是「已经试了太多次」），
+// 混在一起会让那个函数同时回答两个问题，单测也没法只钉其中一条。
+func outboxRetriesExhausted(err error, attempts int) bool {
+	if !directoryPendingErr(err) {
+		return false
+	}
+	// attempts 是**已经失败的次数**（本次尚未计入），所以本次是第 attempts+1 次。
+	return attempts+1 >= maxDirectoryPendingAttempts
 }
 
 // backoffFor 是指数退避：1s, 2s, 4s … 直到上限。

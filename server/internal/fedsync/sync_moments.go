@@ -276,7 +276,10 @@ func validateRemoteMoment(w federation.WireMoment, peerNode int16) error {
 	if w.ID == "" || !strings.HasPrefix(w.ID, "mom_") {
 		return fmt.Errorf("对端送来的动态 id 非法：%q", w.ID)
 	}
-	if w.HomeNode != peerNode {
+	// 墓碑可以由**非归属节点**代发（见 tombstone.go）：副本行在本机被对方
+	// 删掉/取消时，本机才是那个知道「这条没了」的节点，而它的 HomeNode 仍是
+	// 原始家节点。非墓碑一律不放宽。
+	if !tombstoneClaimsAllowed(w.HomeNode, peerNode, w.DeletedAt != nil) {
 		return fmt.Errorf("动态 %s 的归属 %d 与对端 %d 不符（越权）", w.ID, w.HomeNode, peerNode)
 	}
 	if w.AuthorID <= 0 {
@@ -298,7 +301,7 @@ func validateRemoteMomentComment(w federation.WireMomentComment, peerNode int16)
 	if w.ID == "" || !strings.HasPrefix(w.ID, "cmt_") {
 		return fmt.Errorf("对端送来的评论 id 非法：%q", w.ID)
 	}
-	if w.HomeNode != peerNode {
+	if !tombstoneClaimsAllowed(w.HomeNode, peerNode, w.DeletedAt != nil) {
 		return fmt.Errorf("评论 %s 的归属 %d 与对端 %d 不符（越权）", w.ID, w.HomeNode, peerNode)
 	}
 	if w.MomentID == "" {
@@ -320,7 +323,7 @@ func validateRemoteMomentLike(w federation.WireMomentLike, peerNode int16) error
 	if w.AccountID <= 0 {
 		return fmt.Errorf("动态 %s 的点赞账号 %d 非法", w.MomentID, w.AccountID)
 	}
-	if w.HomeNode != peerNode {
+	if !tombstoneClaimsAllowed(w.HomeNode, peerNode, w.Removed) {
 		return fmt.Errorf("动态 %s 的点赞归属 %d 与对端 %d 不符（越权）",
 			w.MomentID, w.HomeNode, peerNode)
 	}

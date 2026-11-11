@@ -120,7 +120,8 @@ func (s *Syncer) syncRooms(ctx context.Context, nodeID int16, n federation.NodeE
 
 		// 摘要漂移：对端删过群（行数变少），增量游标看不见删除。
 		// 只在增量轮触发、且只触发一次；已经全量了还重来就是死循环。
-		if !full && !restarted && st.Digest != "" && p.Digest != st.Digest {
+		// v0.38.5：判据换成 digestNeedsFullResync（摘要格式不变，见该函数的注释）。
+		if !full && !restarted && digestNeedsFullResync(st.Digest, p.Digest) {
 			s.log.Warn("联邦：房间目录摘要漂移，转为全量重拉以对账",
 				"node", n.ID, "cursor", cursor, "want_digest", p.Digest, "have_digest", st.Digest)
 			full = true

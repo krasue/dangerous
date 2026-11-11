@@ -133,6 +133,17 @@ func (f *fakeLocal) Online(accountID int64) []string {
 // 分开写会在测试里制造出「Registry 以为在线、Deliverer 以为离线」的假象。
 func (f *fakeLocal) OnlineDevices(accountID int64) []string { return f.Online(accountID) }
 
+// pushed 返回「设备 × 帧」的累计推送条数。
+//
+// 与 framesOf 的区别：framesOf 按账号去看「收到了什么」，pushed 看的是
+// 「一共往外写了多少笔」。断言「某条路径一帧都不许推」必须用后者 ——
+// 前者在零推送时也是空切片，分不出「没推」和「推给了别的账号」。
+func (f *fakeLocal) pushed() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.total
+}
+
 // framesOf 返回该账号收到的全部帧（副本）。
 func (f *fakeLocal) framesOf(accountID int64) []ws.Frame {
 	f.mu.Lock()

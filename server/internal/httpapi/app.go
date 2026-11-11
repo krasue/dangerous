@@ -86,8 +86,8 @@ type App struct {
 	// 而它对**任何**用户名都会触发。不设闸，攻击者拿随机用户名刷 /login
 	// 就能让我们按请求量放大成对每个节点各一次出站请求 —— 低延迟优化直接
 	// 变成放大器。这里只允许每 loginPullMinGap 触发一次，其余请求走原来的 401。
-	loginPullMu  sync.Mutex
-	loginPullAt  time.Time
+	loginPullMu   sync.Mutex
+	loginPullAt   time.Time
 	loginPullBusy bool
 
 	// v0.39.0：通话编排。为 nil（AvEnabled=false / 无 DB）时 7 条通话接口

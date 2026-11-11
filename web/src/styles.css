@@ -3560,3 +3560,100 @@ textarea.ui-input { height: auto; min-height: 84px; padding: 11px 12px; line-hei
   .blk-li-no { min-width: 20px; font-size: 12px; }
   .blk-tool { padding: 0 10px; }
 }
+
+/* ── 音视频（v0.39.0 / ARCH-AV §4.2：末尾追加，不开新文件）────────────
+ *
+ * 三条跨端铁律，写在这里提醒后来的人（`server/internal/httpapi/browser_compat_test.go`
+ * 会检查第二条）：
+ *   1. **禁 `inset` 简写**：iOS 14.5 / Chrome 87 之前不认，遮罩会失效。
+ *      全屏一律写 `top:0;right:0;bottom:0;left:0`。
+ *   2. **禁 `100vh` / `100dvh`**：移动端地址栏伸缩会让「全屏」抖动，
+ *      用 `top:0;bottom:0` 表达全屏。
+ *   3. **输入框字号 ≥16px**：小于 16px 时 iOS Safari 聚焦会自动放大页面，
+ *      弹一次键盘整页错位（这条是历史故障，不是洁癖）。
+ */
+
+/* ── 语音消息气泡 ─────────────────────────────────────────── */
+.av-voice {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 40px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 6px;
+  background: var(--bubble-other);
+  color: var(--text);
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+.av-voice-mine { background: var(--bubble-mine); }
+.av-voice.is-playing { box-shadow: 0 0 0 1px rgba(7, 193, 96, 0.35) inset; }
+.av-voice-icon { flex: 0 0 14px; font-size: 11px; line-height: 1; color: var(--text-2); text-align: center; }
+.av-voice-mine .av-voice-icon { color: #3d6b2a; }
+.av-voice-wave { display: flex; align-items: center; gap: 2px; flex: 1 1 auto; height: 20px; overflow: hidden; }
+.av-voice-wave i { display: block; width: 2px; border-radius: 1px; background: rgba(0, 0, 0, 0.18); }
+.av-voice-wave i.on { background: var(--green); }
+.av-voice-mine .av-voice-wave i { background: rgba(0, 0, 0, 0.2); }
+.av-voice-mine .av-voice-wave i.on { background: #2f6b1e; }
+.av-voice-dur { flex: 0 0 auto; font-size: 12px; color: var(--text-2); }
+.av-voice-dot {
+  position: absolute; top: -3px; right: -3px;
+  width: 8px; height: 8px; border-radius: 50%;
+  background: var(--red);
+}
+/* 过期：复用图片的「灰块 + 一句话」视觉语言，不再画成可点的气泡 */
+.av-voice-expired {
+  display: inline-flex; align-items: center; justify-content: center;
+  min-height: 40px; padding: 0 12px; border-radius: 6px;
+  background: var(--panel-2); color: var(--text-3); cursor: default;
+}
+.av-voice-expired-text { font-size: 12px; }
+
+/* ── 录制浮层（portal 到 body）──────────────────────────────── */
+.av-rec-mask {
+  position: fixed;
+  top: 0; right: 0; bottom: 0; left: 0;
+  z-index: 60;
+  background: rgba(0, 0, 0, 0.28);
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  padding: 0 16px calc(16px + var(--safe-bottom, 0px));
+}
+.av-rec-bar {
+  width: 100%;
+  max-width: 420px;
+  border-radius: 14px;
+  background: var(--panel);
+  padding: 14px 16px 16px;
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.18);
+  text-align: center;
+}
+.av-rec-bar.will-cancel { background: #fff2f2; }
+.av-rec-time { font-size: 20px; font-weight: 600; color: var(--text); font-variant-numeric: tabular-nums; }
+.av-rec-warn { color: var(--red); font-size: 14px; font-weight: 500; }
+.av-rec-wave {
+  display: flex; align-items: center; justify-content: center; gap: 3px;
+  height: 36px; margin: 10px 0 6px;
+}
+.av-rec-wave i { display: block; width: 3px; border-radius: 2px; background: var(--green); transition: height 0.08s linear; }
+.av-rec-bar.will-cancel .av-rec-wave i { background: var(--red); }
+.av-rec-hint { font-size: 12px; color: var(--text-2); min-height: 16px; }
+.av-rec-bar.will-cancel .av-rec-hint { color: var(--red); }
+.av-rec-hold {
+  margin-top: 12px;
+  width: 100%;
+  min-height: 44px; /* 触屏最小点击区 */
+  border: 0;
+  border-radius: 10px;
+  background: var(--green);
+  color: #fff;
+  /* ≥16px：见本节开头的第三条铁律 */
+  font-size: 16px;
+  font-weight: 500;
+  cursor: pointer;
+  touch-action: none; /* 允许上滑手势，不触发页面滚动 */
+}
+.av-rec-bar.will-cancel .av-rec-hold { background: var(--red); }

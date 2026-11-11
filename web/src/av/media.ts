@@ -234,3 +234,29 @@ function stopStream(stream: MediaStream | null, why: string): void {
   // 留痕但不打全量 stream（隐私：日志里不出现 deviceId / label）。
   void why;
 }
+
+// ── 录音容器探测（纯函数，可单测）───────────────────────────
+//
+// 优先级：webm/opus 体积最小，mp4 是 iOS Safari 的唯一选择。**写死任一种**
+// 都会让另一半平台「上传成功但播放不了」，所以必须运行时探测。
+
+/** 候选容器，顺序即优先级。 */
+const AUDIO_MIME_CANDIDATES = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4'];
+
+/**
+ * 选一个当前内核支持的音频容器；返回 `null` = 一个都不支持 → `codec_unsupported`。
+ *
+ * 🔴 它只影响**语音消息**，不影响通话（两套 API：`MediaRecorder` vs
+ * `getUserMedia` + `RTCPeerConnection`）。合并这两个结论会让「能打电话的人
+ * 发不了语音」，或反过来。
+ *
+ * `isSupported` 注入而不是直接读 `MediaRecorder`：这函数要能在没有 DOM 的
+ * 环境（Node 自测）里跑，才能把优先级顺序钉死 —— 顺序错了只有特定机型的
+ * 用户发不出语音，那种 bug 最难查。
+ */
+export function pickAudioMime(isSupported: (mime: string) => boolean): string | null {
+  for (const m of AUDIO_MIME_CANDIDATES) {
+    if (isSupported(m)) return m;
+  }
+  return null;
+}

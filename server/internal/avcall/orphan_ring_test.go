@@ -156,17 +156,27 @@ func TestReapOrphanRingingSkipsNonOrphans(t *testing.T) {
 	clock.t = clock.t.Add(2 * ringTimeout)
 	triggerReap(t, h, "b")
 
-	if n := h.reg.ReapedOrphans(); n != 0 {
-		t.Fatalf("窗口边界（now-RingAt == 2×ringTimeout）不该回收，实际回收 %d 条", n)
-	}
+	// 🔴 顺序要求：**具体对象断言在前，聚合计数断言在后**（X38）。
+	//
+	// 计数断言只会告诉你「多收了 1 条」，说不出是哪一条；它排在前面时，
+	// 会把下面那句「占位被误收」的诊断价值完全遮蔽 —— 在变异测试里看到的是
+	// 「窗口边界不该回收」，而真正的原因在零值守卫，方向正好指反。
+	// 聚合是结论，不是证据。
+	//
+	// 这不是假设：M2（删掉 `if s.RingAt.IsZero() { continue }`）原本红在
+	// 那句计数断言上，报的是「边界不该回收」，而现场是「占位被误收」。
 	if snap, ok := h.reg.Get("call-placeholder"); !ok || snap.State != StateRinging {
 		t.Fatalf("🔴 占位（RingAt 为零值）被误收 —— 投递进行中的会话会被并发清理掉：%+v", snap)
 	}
 	if snap, ok := h.reg.Get("call-fresh"); !ok || snap.State != StateRinging {
-		t.Fatalf("窗口内的会话被误收：%+v", snap)
+		t.Fatalf("窗口内的会话被误收 —— 边界是严格大于，now-RingAt == 2×ringTimeout 时一条都不许收：%+v", snap)
 	}
 	if snap, ok := h.reg.Get("call-driver"); !ok || snap.State != StateRinging {
 		t.Fatalf("🔴 控制器的 ringing 被误收 —— 它会与 45s 定时器产出两个终态：%+v", snap)
+	}
+	// 聚合兜底：上面三格都干净却仍然收了东西 → 收的是本用例没列举的对象。
+	if n := h.reg.ReapedOrphans(); n != 0 {
+		t.Fatalf("窗口边界不该回收任何会话，实际回收 %d 条（上面三条都还在，说明被收掉的是本用例没列举的对象）", n)
 	}
 
 	// 再往前拨 1 纳秒：只有「真孤儿」（fresh 那条非 Driver 的）该被收，
@@ -174,16 +184,17 @@ func TestReapOrphanRingingSkipsNonOrphans(t *testing.T) {
 	clock.t = clock.t.Add(time.Nanosecond)
 	triggerReap(t, h, "c")
 
-	if n := h.reg.ReapedOrphans(); n != 1 {
-		t.Fatalf("过界后应恰好回收 1 条（只有 call-fresh 是孤儿），实际 %d", n)
-	}
+	// 同样先逐条看对象，再用计数收口（X38）。
 	if snap, ok := h.reg.Get("call-fresh"); !ok || snap.State != StateEnded {
-		t.Fatalf("过界后 fresh 应被立碑：%+v", snap)
+		t.Fatalf("过界后 fresh（唯一真孤儿）应被立碑：%+v", snap)
 	}
 	if snap, ok := h.reg.Get("call-placeholder"); !ok || snap.State != StateRinging {
 		t.Fatalf("占位仍不许被收（已知残留，见 reapOrphanRingingLocked 限制 1）：%+v", snap)
 	}
 	if snap, ok := h.reg.Get("call-driver"); !ok || snap.State != StateRinging {
-		t.Fatalf("控制器的 ringing 仍不许被收：%+v", snap)
+		t.Fatalf("控制器的 ringing 仍不许被收 —— 它有自己的 45s 表，这里再收一次就是第二个终态：%+v", snap)
+	}
+	if n := h.reg.ReapedOrphans(); n != 1 {
+		t.Fatalf("过界后应恰好回收 1 条，实际 %d（上面三条状态都对，说明多收/漏收的是别的对象）", n)
 	}
 }

@@ -106,6 +106,15 @@ func (app *App) fedAPIToNode(ctx context.Context, node int16) (string, error) {
 			return "", fmt.Errorf("节点 %s 已被吊销", id)
 		}
 	}
+	// v0.38.3：本机覆盖优先。吊销判据仍在它前面 —— 覆盖表只能改「怎么走」，
+	// 不能把一个已被除名的节点重新拉回网里。
+	//
+	// 典型部署：n1 用 DANGEROUS_PEER_API="n0=http://127.0.0.1:18080" 指向一条
+	// 由 n0 主动建立的 SSH 反向隧道，S2S 完全不经过公网隧道 —— 少一跳、
+	// 少一次 TLS 握手、也不会因为 cpolar 抖动把整轮验收染红。
+	if api, ok := app.Config.PeerAPI[node]; ok && api != "" {
+		return api, nil
+	}
 	for _, n := range m.Nodes {
 		if mustParseNodeID(n.ID) == node {
 			if n.API == "" {

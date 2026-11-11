@@ -173,6 +173,7 @@ func (s *Syncer) broadcastNotice(ctx context.Context, kind string) {
 		revoked[id] = true
 	}
 	targets, _ := planPeers(m, federation.NodeIDString(s.cfg.NodeID), revoked)
+	targets = s.applyPeerAPI(targets)
 	for _, t := range targets {
 		t := t
 		go func() {
@@ -210,6 +211,7 @@ func (s *Syncer) PullDirectoryOnly(ctx context.Context) (int, error) {
 		revoked[id] = true
 	}
 	targets, _ := planPeers(m, federation.NodeIDString(s.cfg.NodeID), revoked)
+	targets = s.applyPeerAPI(targets)
 
 	written := 0
 	var lastErr error

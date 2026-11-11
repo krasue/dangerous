@@ -119,6 +119,21 @@ type Config struct {
 	// ed25519 节点私钥路径（0600）。首次启动自动生成；绝不入库、绝不出快照。
 	// 它等同于「可代表本节点签署清单与票据」，泄漏后果与 DB 口令同级。
 	NodeKeyPath string
+	// ── v0.38.3 节点互联直连 ──────────────────────────────
+	// PeerAPI 是「从**本机**怎么走到某个节点」的覆盖表，格式 "n0=http://127.0.0.1:18080"。
+	//
+	// 🔴 为什么必须放在本机配置里、而不是写进清单：
+	// 清单是**全网共识**，同一个文件发到每台机器上。而「到某个节点怎么走」是
+	// 每台机器各自的事实 —— 典型场景是 n0 在家庭宽带后面，n1 通过一条 SSH 反向
+	// 隧道用 127.0.0.1:18080 访问它。这个地址只对 n1 成立，写进清单就等于
+	// 告诉全网「n0 只能从阿里云的本机回环访问」，第三台节点会直接连不上。
+	//
+	// 它与 /etc/hosts 是同一层意思：清单说「谁在网里」，这里说「本机怎么走到它」。
+	PeerAPI map[int16]string
+	// PeerAPIRaw 保留原始串，交由 ValidateFederation 严格校验。
+	// 不在 Load 里直接报错：Load 没有错误返回值，而配置错误必须**阻止启动**，
+	// 不能「打条日志然后用默认值继续跑」——联邦的地址配错是静默掉线的源头。
+	PeerAPIRaw string
 
 	// ── v0.23.0 目录同步 ──────────────────────────────────
 	// 是否启动后台同步循环。关掉它等于「只对外提供目录，不主动拉别人的」，
@@ -138,6 +153,7 @@ func Load() Config {
 	}
 	objectDir := env("DANGEROUS_OBJECT_DIR", defaultObjectDir())
 	objectDirDefaulted := strings.TrimSpace(os.Getenv("DANGEROUS_OBJECT_DIR")) == ""
+	peerAPIRaw := strings.TrimSpace(env("DANGEROUS_PEER_API", ""))
 	return Config{
 		Addr:       env("DANGEROUS_ADDR", "127.0.0.1:8081"),
 		Version:    env("DANGEROUS_VERSION", "dev"),
@@ -192,7 +208,69 @@ func Load() Config {
 
 		FedSyncEnabled:  envBool("DANGEROUS_FED_SYNC", true),
 		FedSyncInterval: time.Duration(envInt("DANGEROUS_FED_SYNC_INTERVAL_SEC", 60, 5, 3600)) * time.Second,
+
+		// v0.38.3 节点互联直连。解析失败的条目在这里被跳过（Load 不返回错误），
+		// 真正拦在 ValidateFederation —— 启动时必被调用。
+		PeerAPI:    mustParsePeerAPILenient(peerAPIRaw),
+		PeerAPIRaw: peerAPIRaw,
 	}
+}
+
+// parsePeerAPI 解析 "n0=http://127.0.0.1:18080,n2=https://x.example" 形式的覆盖表。
+//
+// 键同时接受 `n0` 与 `0` 两种写法：清单里节点号一律带 n 前缀，而运维写
+// systemd Environment 时常常漏掉那个 n。两种都认，比让一台上线时静默
+// 退回公网隧道要好。
+func parsePeerAPI(raw string) (map[int16]string, error) {
+	out := map[int16]string{}
+	for _, item := range strings.Split(raw, ",") {
+		item = strings.TrimSpace(item)
+		if item == "" {
+			continue
+		}
+		key, val, ok := strings.Cut(item, "=")
+		if !ok {
+			return nil, fmt.Errorf("DANGEROUS_PEER_API 的条目 %q 缺少 '='，应为 n0=http://地址", item)
+		}
+		key = strings.ToLower(strings.TrimSpace(key))
+		key = strings.TrimPrefix(key, "n")
+		num, err := strconv.Atoi(key)
+		if err != nil || num < 0 || num > 1023 {
+			return nil, fmt.Errorf("DANGEROUS_PEER_API 的节点号 %q 不是 0–1023", key)
+		}
+		val = strings.TrimRight(strings.TrimSpace(val), "/")
+		if !strings.HasPrefix(val, "http://") && !strings.HasPrefix(val, "https://") {
+			return nil, fmt.Errorf("DANGEROUS_PEER_API 里 n%d 的地址 %q 必须以 http:// 或 https:// 开头", num, val)
+		}
+		out[int16(num)] = val
+	}
+	return out, nil
+}
+
+// mustParsePeerAPILenient 只给 Load 用：非法条目跳过，把报错留给 ValidateFederation。
+func mustParsePeerAPILenient(raw string) map[int16]string {
+	m, err := parsePeerAPI(raw)
+	if err != nil {
+		// 返回半成品也无妨：ValidateFederation 会用原始串重新解析并让进程起不来。
+		partial := map[int16]string{}
+		for _, item := range strings.Split(raw, ",") {
+			key, val, ok := strings.Cut(strings.TrimSpace(item), "=")
+			if !ok {
+				continue
+			}
+			key = strings.TrimPrefix(strings.ToLower(strings.TrimSpace(key)), "n")
+			num, aerr := strconv.Atoi(key)
+			if aerr != nil || num < 0 || num > 1023 {
+				continue
+			}
+			partial[int16(num)] = strings.TrimRight(strings.TrimSpace(val), "/")
+		}
+		return partial
+	}
+	if len(m) == 0 {
+		return nil
+	}
+	return m
 }
 
 // envBool 读取布尔环境变量；非法/空值一律回退 fallback，绝不把 "是"/"on" 之类猜成 true。
@@ -232,6 +310,19 @@ func (c Config) ValidateFederation() error {
 	}
 	if c.APIBase != "" && !strings.HasPrefix(c.APIBase, "https://") && !strings.HasPrefix(c.APIBase, "http://") {
 		return fmt.Errorf("DANGEROUS_API_BASE 须以 http:// 或 https:// 开头，当前为 %q", c.APIBase)
+	}
+	// v0.38.3：节点互联覆盖表。这里必须真报错 —— 覆盖表写错而进程照常启动，
+	// 现象是「这台机器永远同步不到某个节点」，日志里只有连接失败，没人会想到
+	// 是环境变量里少了个 n 或者多了个斜杠。
+	if c.PeerAPIRaw != "" {
+		m, err := parsePeerAPI(c.PeerAPIRaw)
+		if err != nil {
+			return err
+		}
+		if _, ok := m[c.NodeID]; ok {
+			return fmt.Errorf("DANGEROUS_PEER_API 不能包含本节点 n%d：这是「到别的节点怎么走」的覆盖表，"+
+				"把本机写进去只会掩盖地址配错", c.NodeID)
+		}
 	}
 	return nil
 }

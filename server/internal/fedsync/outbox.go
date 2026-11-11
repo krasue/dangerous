@@ -129,6 +129,13 @@ func (s *Syncer) dispatchBatch(ctx context.Context, items []store.OutboxItem) {
 		if perr != nil || n.Unreachable() {
 			continue
 		}
+		// v0.38.3：出站派发与拉取必须共用同一张「本机怎么走到它」的覆盖表。
+		// 只改拉取不改派发，会变成「数据拉得回来、消息推不出去」的半吊子状态，
+		// 而且两边都不报错 —— 一个看延迟、一个看出站队列，谁都想不到是地址不一致。
+		if api, ok := s.cfg.PeerAPI[id]; ok && api != "" {
+			apiByNode[id] = api
+			continue
+		}
 		apiByNode[id] = n.API
 	}
 

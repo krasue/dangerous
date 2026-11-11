@@ -146,7 +146,29 @@ def poller_start(host, sq, node):
         except Exception:
             pass
         raise RuntimeError("对端轮询器没起来：%r" % (line,))
-    return p
+    return Poller(p)
+
+
+class Poller:
+    """一个「等对端出现某行」的计时器。
+
+    🔴 为什么不能直接用远端 S 到现在的时间：写请求本身走 cpolar 隧道，
+    偶发要几秒。若把那几秒算进「跨节点同步延迟」，同一份代码会时而 350ms
+    时而 9.8s（真跑撞过），整份验收就没意义了。
+    做法：远端从 READY 起表（同一台机器的时钟，无偏移），本地记下
+    写请求花了多久，最后从远端差值里减掉 —— 只留「数据从落库到抵达对端」的时间。
+    """
+
+    def __init__(self, proc):
+        self.p = proc
+        self.t = time.time()
+
+    def done(self, timeout=45):
+        post_ms = int((time.time() - self.t) * 1000)
+        dt = poller_wait(self.p, timeout)
+        if dt is None:
+            return None
+        return max(0, dt - post_ms)
 
 
 def _readline(p, secs):
@@ -344,7 +366,7 @@ def main():
     }, token=ta)
     check("A 在 n0 发朋友圈", st in (200, 201), mv)
     moment_id = (mv or {}).get("moment_id") or ""
-    dt = poller_wait(p0, 45)
+    dt = p0.done(45)
     check("n1 在 5s 内拿到这条动态", dt is not None and dt <= 5000, {"ms": dt})
     if dt is not None:
         print("      n0→n1 动态到达：%dms" % dt)
@@ -363,7 +385,7 @@ def main():
         st, cv = api(N1, "POST", "/api/v1/moments/%s/comments" % moment_id,
                      {"text": mark}, token=tb)
         check("B 在 n1 评论朋友圈 #%d" % i, st in (200, 201), cv)
-        dt = poller_wait(p0, 45)
+        dt = p0.done(45)
         if dt is not None:
             lat.append(dt)
     check("朋友圈评论 3 条都到达 n0", len(lat) == 3, lat)
@@ -375,7 +397,7 @@ def main():
                             "AND origin_node IS NOT NULL AND removed_at IS NULL LIMIT 1;" % moment_id, "n0")
     st, lv = api(N1, "POST", "/api/v1/moments/%s/like" % moment_id, None, token=tb)
     check("B 在 n1 点赞", st == 200 and lv.get("liked") is True, lv)
-    dt = poller_wait(p0, 45)
+    dt = p0.done(45)
     check("赞到达 n0（有效行）", dt is not None, dt)
     if dt is not None:
         print("      赞到达：%dms" % dt)
@@ -384,7 +406,7 @@ def main():
                             "AND origin_node IS NOT NULL AND removed_at IS NOT NULL LIMIT 1;" % moment_id, "n0")
     st, lv = api(N1, "POST", "/api/v1/moments/%s/like" % moment_id, None, token=tb)
     check("B 取消点赞", st == 200 and lv.get("liked") is False, lv)
-    dt = poller_wait(p0, 45)
+    dt = p0.done(45)
     check("取消赞以墓碑形式到达 n0", dt is not None, dt)
 
     # ── 4. 公众号：文章跨节点 ──
@@ -399,7 +421,7 @@ def main():
     }, token=ta)
     check("A 在 n0 发公众号文章", st in (200, 201), av)
     art_id = (av or {}).get("article_id") or ""
-    dt = poller_wait(p1, 45)
+    dt = p1.done(45)
     check("n1 在 5s 内拿到这篇文章", dt is not None and dt <= 5000, {"ms": dt})
     if dt is not None:
         print("      n0→n1 文章到达：%dms" % dt)
@@ -419,7 +441,7 @@ def main():
         st, cv = api(N1, "POST", "/api/v1/articles/%s/comments" % art_id,
                      {"text": "%s_%d" % (COMMENT_ART, i)}, token=tb)
         check("B 在 n1 评论公众号 #%d" % i, st in (200, 201), cv)
-        dt = poller_wait(p0, 45)
+        dt = p0.done(45)
         if dt is not None:
             lat.append(dt)
     check("公众号评论 3 条都到达 n0", len(lat) == 3, lat)
@@ -431,7 +453,7 @@ def main():
                             "AND origin_node IS NOT NULL AND removed_at IS NULL LIMIT 1;" % art_id, "n0")
     st, lv = api(N1, "POST", "/api/v1/articles/%s/like" % art_id, None, token=tb)
     check("B 在 n1 点赞公众号", st == 200 and lv.get("liked") is True, lv)
-    dt = poller_wait(p0, 45)
+    dt = p0.done(45)
     check("公众号赞到达 n0", dt is not None, dt)
 
     # 计数一致：两台接口必须给出同一个数（「像一台机器」的最直接证据）
@@ -470,7 +492,7 @@ def main():
                             "AND origin_node IS NOT NULL AND removed_at IS NOT NULL LIMIT 1;" % art_id, "n0")
     st, lv = api(N1, "POST", "/api/v1/articles/%s/like" % art_id, None, token=tb)
     check("B 取消点赞", st == 200 and lv.get("liked") is False, lv)
-    dt = poller_wait(p0, 45)
+    dt = p0.done(45)
     check("取消赞以墓碑形式到达 n0", dt is not None, dt)
     time.sleep(2)
     _, v0 = api(N0, "GET", "/api/v1/articles/%s" % art_id, None, token=ta)
@@ -487,7 +509,7 @@ def main():
                                 "AND deleted_at IS NOT NULL LIMIT 1;" % cid, "n0")
         st, de = api(N1, "DELETE", "/api/v1/articles/%s/comments/%s" % (art_id, cid), None, token=tb)
         check("B 删自己的评论", st == 200, de)
-        dt = poller_wait(p0, 45)
+        dt = p0.done(45)
         check("删除以软删形式到达 n0", dt is not None, dt)
         time.sleep(2)
         _, cl0 = api(N0, "GET", "/api/v1/articles/%s/comments" % art_id, None, token=ta)

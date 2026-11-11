@@ -1,6 +1,8 @@
 # ── 构建产物 / 依赖 ───────────────────────────────────────────
 server/bin/
 server/dangerous-server
+# 交叉编译产物（v0.38.3 起本地交叉编译两台机器的二进制，放这里不随快照分发）
+build/
 web/node_modules/
 web/dist/
 web/.vite/

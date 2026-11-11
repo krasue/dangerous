@@ -314,11 +314,33 @@ func (s *Syncer) SyncNow(ctx context.Context) []PeerResult {
 	for _, id := range bad {
 		s.log.Warn("联邦：清单里的节点号无法解析", "node", id)
 	}
+	targets = s.applyPeerAPI(targets)
 	out := make([]PeerResult, 0, len(targets))
 	for _, t := range targets {
 		out = append(out, s.syncPeer(ctx, t.nodeID, t.entry))
 	}
 	return out
+}
+
+// applyPeerAPI 把「本机视角的实际入口」盖到清单地址上（v0.38.3）。
+//
+// 为什么不改清单：清单是全网共识，写进去的是「这个节点对外宣称在哪」。
+// 而「从本机怎么走到它」是每台机器各自的事实 —— n0 在家庭宽带后面，
+// n1 通过 SSH 反向隧道用 127.0.0.1:18080 访问它，这个地址只对 n1 成立。
+//
+// 放在 planPeers 之后统一盖一层，是因为清单地址在本包里被读了七八处
+// （目录 / 房间 / 朋友圈 / 文章 / 互动 / 好友 / 出站派发 / 拉清单自己）。
+// 每处各判一次必然漏掉一处，而漏掉的那处症状是「某个功能一直慢」而不是报错。
+func (s *Syncer) applyPeerAPI(targets []peerTarget) []peerTarget {
+	if len(s.cfg.PeerAPI) == 0 {
+		return targets
+	}
+	for i := range targets {
+		if api, ok := s.cfg.PeerAPI[targets[i].nodeID]; ok && api != "" {
+			targets[i].entry.API = api
+		}
+	}
+	return targets
 }
 
 // peerTarget 是「该向谁拉数据」的一个目标。

@@ -147,13 +147,25 @@ func TestFailLocalRingingEndsExactlyOnce(t *testing.T) {
 			t.Errorf("终态帧 call_id 应为 %q，实际 %q", callID, f.CallID)
 		}
 
-		// ④ 序号必须来自**唯一**发号器，而不是 `sess.Seq + 1`。
-		//    两个发号器会让客户端的 lastSeq 去重逻辑随机丢帧，
-		//    而且这里给出的会话快照是旧的，`sess.Seq+1` 一定会倒退。
+		// ④ 序号必须来自**唯一**发号器（NextSeq），不是任何「自己算一个」：
+		//    两个发号器会让客户端的 lastSeq 去重逻辑随机丢帧。
+		//
+		//    🔴 这里必须比对**登记表里的计数器当前值**，不能只比 `lastIssued+1`：
+		//    现在的实现是 `Finish` 之后拿到的**新鲜** snap 再 `NextSeq`，
+		//    于是 `snap.Seq+1` 与 `NextSeq()` 恰好同值 —— 只比 `lastIssued+1`
+		//    的话，把实现改成 `snap.Seq+1` 也不会红（我做过这个变异，确实绿）。
+		//    比计数器当前值才分得开：改了实现计数器就不会前进，两者当场不一致。
 		if want := lastIssued + 1; f.Seq != want {
-			t.Errorf("终态帧 seq 应为发号器给出的 %d，实际 %d"+
-				"（传入快照的 sess.Seq=%d，用 sess.Seq+1 会得到 %d）",
-				want, f.Seq, stale.Seq, stale.Seq+1)
+			t.Errorf("终态帧 seq 应为发号器给出的 %d，实际 %d", want, f.Seq)
+		}
+		counter, ok := h.reg.Get(callID)
+		if !ok {
+			t.Fatalf("failLocal 之后 reg.Get 拿不到 %s", callID)
+		}
+		if f.Seq != counter.Seq {
+			t.Errorf("终态帧 seq（%d）必须等于该 call_id 计数器的当前值（%d）——"+
+				"不相等说明帧的号是另算的，计数器没前进，下一帧就会撞号",
+				f.Seq, counter.Seq)
 		}
 	}
 

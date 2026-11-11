@@ -1,8 +1,13 @@
 package avcall
 
 import (
+	"context"
 	"testing"
 	"time"
+
+	"github.com/qclaw/dangerous/internal/config"
+	"github.com/qclaw/dangerous/internal/federation"
+	"github.com/qclaw/dangerous/internal/ws"
 )
 
 // 本文件钉的是 X30 的「Abort 状态闸」。
@@ -281,4 +286,86 @@ func TestAbortClearsClientCallIndex(t *testing.T) {
 	if got, ok := h.reg.ByClientCallID(a.ID, clientCallID); !ok || got.CallID != callID2 {
 		t.Errorf("新占位的幂等索引应指向 %s，实际 ok=%v call=%q", callID2, ok, got.CallID)
 	}
+}
+
+// TestAbortGateInRealInterleave —— 闸在**真实调用序列**里会被触发吗？
+//
+// 前面几条都是直接构造状态（ReserveFor → Delivered → Abort），
+// 能证明闸的逻辑，证明不了「生产路径上真能走到那一步」。
+// 这里走 Inbound 的 ring 分支，并用 fakeLocal.setDropPushes 注入
+// 「在线表说这台设备在、但一帧都写不出去」那个窗口 ——
+// 它必须在**读在线表之后**才发生，所以只能注入，不能靠改在线表。
+func TestAbortGateInRealInterleave(t *testing.T) {
+	crossNode := func(c *config.Config) { c.AvCrossNodeEnabled = true }
+
+	// 子用例 1：重复投递撞上推送失败。**不许**把正在响的电话撤掉。
+	t.Run("重复投递撞上推送失败_不许撤", func(t *testing.T) {
+		h := newHarness(t, time.Hour, crossNode)
+		a, b := h.readyPair(t)
+		const callID = "call-x30-dup"
+		ring := func() federation.CallSignalAck {
+			return h.svc.Inbound(context.Background(), 1, federation.CallSignal{
+				Mode: "ring", CallID: callID, Action: ActionInvite,
+				FromAccount: a.ID, ToAccount: b.ID, MediaType: MediaAudio,
+				Frame: map[string]any{"call_id": callID},
+			})
+		}
+
+		if ack := ring(); ack.Result != federation.CallResultDelivered {
+			t.Fatalf("第一次投递应 delivered，实际 %+v", ack)
+		}
+		if n := h.local.countOf(b.ID, ws.FrameCallInvite); n != 1 {
+			t.Fatalf("第一次投递应推 1 帧，实际 %d 帧", n)
+		}
+
+		// 设备断在「读到在线表之后、写帧之前」：这次 Push 会返回空。
+		h.local.setDropPushes(true)
+		ack := ring()
+		if ack.Result != federation.CallResultDelivered {
+			t.Errorf("重复投递且已投递过，应回 delivered（幂等），实际 %+v —— "+
+				"回 not_here 会让控制器误判对端离线 → 走 failLocal 把一通**正在响**的电话终结掉", ack)
+		}
+
+		snap, ok := h.reg.Get(callID)
+		if !ok {
+			t.Fatalf("会话被撤掉了：正在响的电话从内存里消失，控制器之后每条上行都会 410，" +
+				"而对端设备还在响")
+		}
+		if snap.State != StateRinging {
+			t.Errorf("会话应仍在 ringing，实际 %q", snap.State)
+		}
+		if n := h.local.countOf(b.ID, ws.FrameCallInvite); n != 1 {
+			t.Errorf("重复投递不应重推 invite（幂等），累计 %d 帧", n)
+		}
+		if _, busy := h.reg.Busy(b.ID); !busy {
+			t.Errorf("被叫仍应被判忙 —— 电话真的还在响，忙标记不该被这次失败投递顺手释放")
+		}
+	})
+
+	// 子用例 2：第一次投递就失败。占位是我这一次建的，**必须**撤掉，
+	// 否则失败路径上的占位会泄漏成「这个人永远忙」。
+	t.Run("首次投递失败_允许撤", func(t *testing.T) {
+		h := newHarness(t, time.Hour, crossNode)
+		a, b := h.readyPair(t)
+		const callID = "call-x30-first-fail"
+
+		h.local.setDropPushes(true)
+		ack := h.svc.Inbound(context.Background(), 1, federation.CallSignal{
+			Mode: "ring", CallID: callID, Action: ActionInvite,
+			FromAccount: a.ID, ToAccount: b.ID, MediaType: MediaAudio,
+			Frame: map[string]any{"call_id": callID},
+		})
+		if ack.Result != federation.CallResultNotHere {
+			t.Errorf("一帧都没投出去时应回 not_here，实际 %+v", ack)
+		}
+		if _, ok := h.reg.Get(callID); ok {
+			t.Errorf("占位是本次建的且一帧未投，必须撤掉；否则这个设备永远判忙")
+		}
+		if _, busy := h.reg.Busy(b.ID); busy {
+			t.Errorf("撤销之后被叫不应再被判忙")
+		}
+		if n := h.local.countOf(b.ID, ws.FrameCallInvite); n != 0 {
+			t.Errorf("不应有任何 invite 帧，实际 %d 帧", n)
+		}
+	})
 }

@@ -48,6 +48,9 @@ type Registry struct {
 	// tombstone 是终态会话在内存里滞留多久。默认 tombstoneTTL，
 	// 单测把它调到毫秒级来断言「过期之后同一 call_id 的 hangup 返回 410」。
 	tombstone time.Duration
+	// reaped 是累计回收的孤儿 ringing 会话数（只增，见 reapOrphanRingingLocked）。
+	// 回收在锁内跑、不能回调 Service 打日志，计数器是唯一的可见性。
+	reaped int
 }
 
 // NewRegistry 构造登记表。ringTimeout 是服务端振铃超时（45s，与客户端 30s 无关）。
@@ -466,9 +469,88 @@ func (r *Registry) retireLocked(s *Session) {
 // 免得半年后有人看到一次 410 就去改墓碑逻辑。
 const tombstoneTTL = 5 * time.Minute
 
-// purgeLocked 清掉过期的碑；调用方必须已持有写锁。
+// orphanRingWindow 是「对端节点上的 ringing 会话多久之后**一定**是孤儿」。
+//
+// 🔴 判据只有时间，一条例外都不加：
+//   - 控制器**必然**有一个 ringTimeout 定时器（`Delivered` 里 AfterFunc），到点它会
+//     把终态推给对端节点。所以对端节点上过了这么久还 ringing 的会话，它的控制器
+//     已经不在了（重启 / 崩溃 / 分区）；
+//   - 乘 2 是给跨节点抖动与调度延迟留的余量：45s 的表在 90s 时一定早已触发。
+//
+// 🔴 **不要**加「本机已无该账号在线设备」这类条件，它两头都错：
+//   - 漏：最典型的一格恰好是「人还在线、手机还在响（响铃卡在后台），控制器没了」
+//     —— 加了这个条件就永远收不到它，那台设备从此接不到第二通电话；
+//   - 误伤：`OnlineDevices` 是 Hub 的瞬时视图，重连窗口里会短暂为空，
+//     拿它当判据会在**活着**的会话上动手。
+func (r *Registry) orphanRingWindow() time.Duration {
+	if r.ringTimeout <= 0 {
+		// 不可达：NewRegistry 已把 0 兜成 45s。留着是为了让「乘 2 之后仍为正」成立。
+		return 90 * time.Second
+	}
+	return 2 * r.ringTimeout
+}
+
+// reapOrphanRingingLocked 把对端节点上「控制器已经不在了」的 ringing 会话**立碑**；
+// 返回本次收掉的 call_id（调用方已在临界区里，返回值只用于计数与排查日志）。
+//
+// 为什么这是**泄漏修复**而不是功能变更：`Driver=false` 的会话没有定时器，
+// 唯一的终结出口是控制器下发的终态快照（`Inbound` 的 relay 分支）。控制器在
+// 「投递成功→发终态」之间消失时，这个会话会永远停在 ringing，于是：
+//   - 忙标记永远指着它（`busyDevices` 只在终结时解绑）→ 「这个人永远忙」，
+//     直到进程重启；
+//   - `Count()` 把它算成活会话；
+//   - 内存里的 Session 永远不会被 `purgeLocked` 清（它只清 `StateEnded` 的碑）。
+//
+// 🔴 三处必须写清的限制（都是**已知残留、判定无害**，不要为它们加字段）：
+//  1. `RingAt` 为零值的一律跳过 —— 那是「占位刚建好、投递还在进行中」的微秒窗口，
+//     并发跑一次 `purgeLocked` 就会把它误收。代价是「占位建了、一帧没投出、
+//     `Abort` 又没走成」的那种会话仍然漏（它没有时间起点，无从判老）。
+//  2. 这里只改内存，**不落库**：落库是 I/O，不能在这把锁里做。对端节点在
+//     控制器缺席时本来就拿不到终态快照（那一行由 relay 分支写），所以
+//     「库里有行」这件事不会因为回收而错，只是仍旧没有。
+//  3. 收的是**立碑**（`retireLocked`），不是删除：重复的跨节点信令仍能拿到
+//     幂等结果，直到碑过期。回收里**不能**调 `Retire` —— 它会再取一次锁。
+func (r *Registry) reapOrphanRingingLocked(now time.Time) []string {
+	window := r.orphanRingWindow()
+	var reaped []string
+	for callID, s := range r.byCall {
+		// 只看对端节点：控制器自己的 ringing 会话由 45s 定时器收尾，轮不到这里。
+		if s.Driver || s.State != StateRinging {
+			continue
+		}
+		// 零值 = 占位刚建、投递还在进行中（见上面限制 1）。
+		if s.RingAt.IsZero() {
+			continue
+		}
+		// 时钟回拨时 `now.Sub` 为负，同样落进这一格 → 不回收（保守方向）。
+		if now.Sub(s.RingAt) <= window {
+			continue
+		}
+		r.retireLocked(s)
+		reaped = append(reaped, callID)
+	}
+	return reaped
+}
+
+// ReapedOrphans 返回累计回收的孤儿 ringing 会话数（只增）。
+//
+// 为什么是计数器而不是当场打日志：回收跑在 `purgeLocked` 的临界区里，
+// 回调 Service（拿 `s.log`）就会在持锁时调外部代码，而 Service 的终结路径
+// 又要取同一把锁 —— 重入即死锁。计数器是唯一不需要跨层的可见性。
+func (r *Registry) ReapedOrphans() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.reaped
+}
+
+// purgeLocked 清掉过期的碑、并回收孤儿 ringing；调用方必须已持有写锁。
+//
+// 🔴 两件事共用同一个懒触发点（下一次 `ReserveFor`），但**不共用循环**：
+// 回收是**状态变更**（会话可能才 90s 老，离 5 分钟的碑期还远），清碑是**删除**。
+// 混进同一个 for 里，半年后没人分得清「这一段到底改了状态还是删了对象」。
 func (r *Registry) purgeLocked() {
 	now := r.now()
+	r.reaped += len(r.reapOrphanRingingLocked(now))
 	for callID, s := range r.byCall {
 		if s.State != StateEnded || s.retiredAt.IsZero() {
 			continue

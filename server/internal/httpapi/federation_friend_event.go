@@ -68,29 +68,30 @@ func (app *App) handleFederationFriendEvent(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	// 归属校验：FromID 必须属于签名节点（它只能替自己的用户做事），
-	// 而「该知道这件事」的那一方必须属于本节点。
+	// 归属校验只到「两个人都得在本机目录里」这一层。
+	// 家节点号本身不再参与路由判断（全网广播），但它必须查得到 ——
+	// 查不到说明目录还没同步过来，那是可重试的瞬时状态，不能判死。
 	homes, err := app.Store.AccountsHomeNodes(r.Context(), []int64{ev.FromID, ev.ToID})
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal", "服务端错误")
 		return
 	}
-	fromNode, okFrom := homes[ev.FromID]
-	toNode, okTo := homes[ev.ToID]
-	if !okFrom || !okTo {
-		// 与消息路径一致：目录没同步到是可重试的瞬时状态，不能判死。
+	if _, okFrom := homes[ev.FromID]; !okFrom {
+		writeError(w, http.StatusServiceUnavailable, federation.FedErrDirPending,
+			"事件参与方尚未同步到本节点，请稍后重试")
+		return
+	}
+	if _, okTo := homes[ev.ToID]; !okTo {
 		writeError(w, http.StatusServiceUnavailable, federation.FedErrDirPending,
 			"事件参与方尚未同步到本节点，请稍后重试")
 		return
 	}
 	self := app.Config.NodeID
 	peerNode := mustParseNodeID(peer.ID)
-	// 方向矩阵：accept/reject 该由申请人的家节点处理，其余由对方的家节点处理。
-	// 判断写在一个纯函数里（federation.PushFriendEvent.PlacementOK），
-	// 这样五个动作的方向不会被五处 if 写得互不一致。
-	if !ev.PlacementOK(fromNode, toNode, self, peerNode) {
-		writeError(w, http.StatusConflict, federation.FedErrWrongTarget,
-			"该事件不属于本节点处理")
+	// v0.37.0：好友事件改成**全网广播 + 每台都应用**，这里不再判「该不该归我」，
+	// 只剩「签名者不能是自己」。方向矩阵为什么必须废掉，见 federation.AppliesHere。
+	if !ev.AppliesHere(self, peerNode) {
+		writeError(w, http.StatusForbidden, federation.FedErrWrongTarget, "好友事件的签名者非法")
 		return
 	}
 
@@ -156,6 +157,11 @@ func (app *App) handleFriendRequestEvent(w http.ResponseWriter, r *http.Request,
 	if status == "accepted" {
 		// 反向申请早就存在（B 也申请过 A）→ 本地直接互加。此时对端那条
 		// pending 还在，必须回推一个 accept，否则 A 那边永远停在「等待验证」。
+		//
+		// 这里是**唯一**保留「只回给签名者」的地方，而不是广播：其余节点收到
+		// 同一条 request 时，本地也有同样的反向 pending，会各自独立得出同一个
+		// 结论，不需要谁来通知。留着这一条是为了让「发送方还没升级」的混跑期
+		// （它只把 request 投给了一台）也能收敛。
 		app.pushNotice(ev.ToID, ws.NoticeFriendRequest,
 			map[string]any{"request_id": id, "from": ev.FromID})
 		app.pushNotice(ev.FromID, ws.NoticeFriendAccepted,
@@ -201,6 +207,30 @@ func (app *App) finishFriendEvent(w http.ResponseWriter, r *http.Request,
 
 // ────────────────────────── 出站入队（本地动作侧）──────────────────────────
 
+// federateFriendEvent 把一条好友事件**广播给所有对端节点**（v0.37.0）。
+//
+// 为什么是广播，而不是「推给需要知道的那一台」：
+// 用户的要求是「无论有几台服务器，都像用一台」。旧实现按「谁需要知道」精确投递，
+// 前提是「用户只在自己家节点登录」—— 一旦异地登录（这正是联邦存在的意义），
+// 待处理申请就落在一台他根本不登录的机器上：界面上没有那条申请，也就无从点同意；
+// 而真正受理 action 的那台机器上，friend_requests 里连那一行都没有，`accept` 直接失败。
+//
+// 代价是每次动作 N-1 条出站任务，而不是 1 条。好友事件一天也没几条，这个量级
+// 不值得为它引入「按在线位置路由」——那需要一张会过期的在线位置表，错一次就是
+// 「申请永远看不到」，而这类故障不报错、只表现为「没反应」。
+//
+// 重复投递安全：所有消费路径都是幂等的（申请状态机只进不退、关系是 upsert、
+// 拒绝/撤回/解除对已处理过的行 RowsAffected=0 直接回 200）。
+func (app *App) federateFriendEvent(ctx context.Context, ev federation.PushFriendEvent) {
+	if app.Store == nil || app.FedSync == nil {
+		// 单机部署（没组网）：本地已经生效，没有对端要通知。
+		return
+	}
+	for _, node := range app.FedSync.PeerNodeIDs(ctx) {
+		app.enqueueFriendEvent(ctx, node, ev)
+	}
+}
+
 // newFriendEventKey 生成事件去重键。
 //
 // 不用「action+from+to」当键：同一对人可以反复申请、拒绝、再申请，
@@ -221,7 +251,8 @@ func newFriendEventKey() string {
 // （申请已在本地落库、好友已在本地解除），跨节点那一半交给重试。
 // 这是「本地成功」与「对端同步」解耦的一贯做法。
 func (app *App) enqueueFriendEvent(ctx context.Context, target int16, ev federation.PushFriendEvent) {
-	if app.Store == nil || target < 0 {
+	if app.Store == nil || target < 0 || target == app.Config.NodeID {
+		// 目标是自己等于什么都没发生：本地那份在上面已经落库了。
 		return
 	}
 	ev.OccurredAt = time.Now().UTC()

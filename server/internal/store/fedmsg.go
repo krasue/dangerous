@@ -324,7 +324,16 @@ func (s *Store) EnqueueFriendEvent(ctx context.Context, target int16, dedupeKey,
 	if err != nil {
 		return 0, fmt.Errorf("enqueue friend event: %w", err)
 	}
-	return tag.RowsAffected(), nil
+	n := tag.RowsAffected()
+	// v0.37.0：好友事件也要立刻叫醒派发器。
+	// 少了这一下，一条「好友申请」要等 2 秒的兜底心跳才动身 —— 而申请是
+	// 用户盯着界面等的东西：点完「加好友」，对方那边两秒没动静就会被再点一次，
+	// 于是本该是一次申请的动作变成三四条重复事件（幂等所以不炸，但全是噪音）。
+	// 与 EnqueueOutbox 同一口径：只有真的排进去了才叫醒。
+	if n > 0 && s.onOutboxEnqueue != nil {
+		s.onOutboxEnqueue()
+	}
+	return n, nil
 }
 
 // MarkOutboxDone 标记完成。不删行：留痕比省空间重要 —— 出事时要能回答

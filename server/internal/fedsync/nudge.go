@@ -103,6 +103,36 @@ func (s *Syncer) NotifyDirectoryChanged() {
 	}
 }
 
+// PeerNodeIDs 返回「本机可以主动联系的其它节点号」（v0.37.0）。
+//
+// 用途：好友事件要**广播到全网**，调用方（httpapi）需要一份节点清单。
+//
+// 从**清单**算，而不是读 `federation_peers` 表：后者是同步进度，一个刚入网、
+// 还没跑过一轮的节点在表里没有行 —— 而「刚入网那台」恰恰最需要收到好友事件。
+// 清单是唯一权威，planPeers 又已经处理了「跳过自己 / 跳过已吊销 / 跳过没配地址」
+// 这三种情况，包括 `n0` 这个合法节点号。
+//
+// 返回 nil 表示还没组网（没有清单），调用方按「单机」处理。
+func (s *Syncer) PeerNodeIDs(ctx context.Context) []int16 {
+	if s == nil {
+		return nil
+	}
+	m, err := s.store.LoadLatestManifest(ctx)
+	if err != nil {
+		return nil
+	}
+	revoked := make(map[string]bool, len(m.Revoked))
+	for _, id := range m.Revoked {
+		revoked[id] = true
+	}
+	targets, _ := planPeers(m, federation.NodeIDString(s.cfg.NodeID), revoked)
+	out := make([]int16, 0, len(targets))
+	for _, t := range targets {
+		out = append(out, t.nodeID)
+	}
+	return out
+}
+
 // broadcastDirectoryNotice 并行给所有对端发一次轻推。
 //
 // 并行而不是串行：一台对端挂了不该让另一台也等 3 秒 —— 否则「两台都低延迟」

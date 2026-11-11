@@ -127,15 +127,16 @@ type FriendshipPage struct {
 //
 // 五个动作，方向和接收方都不同，这里一次说清（最容易搞反的地方）：
 //
-//	action    Who acts        推给谁的节点     接收方要做什么
-//	request   FromID 申请 ToID   ToID 的节点    建一条待处理的申请
-//	accept    ToID 接受 FromID   FromID 的节点  把自己的申请标为已同意 + 建立双向好友
-//	reject    ToID 拒绝 FromID   FromID 的节点  把自己的申请标为被拒
-//	cancel    FromID 撤回 ToID   ToID 的节点    把收到的申请标为已撤回
-//	dissolve  FromID 删掉 ToID   ToID 的节点    解除自己这一侧的好友关系
+//	action    Who acts        各节点要做的事
+//	request   FromID 申请 ToID  建一条待处理的申请
+//	accept    ToID 接受 FromID  把自己的申请标为已同意 + 建立双向好友
+//	reject    ToID 拒绝 FromID  把自己的申请标为被拒
+//	cancel    FromID 撤回 ToID  把收到的申请标为已撤回
+//	dissolve  FromID 删掉 ToID  解除两人之间的好友关系
 //
-// 判断依据只有一条：**谁需要知道这件事，就推给谁的节点。**
-// ReceiverIsRequester() 把这个判断集中在一处，避免在五个地方各写一遍 if。
+// 🔴 v0.37.0 起：**事件发往全网所有节点，每台都应用**，不再按「谁需要知道」精确投递。
+// 理由见 AppliesHere 的注释 —— 精确投递的前提「用户只在自己家节点登录」在联邦里
+// 根本不成立，一旦异地登录，申请就投给了一台他永远不登录的机器。
 type PushFriendEvent struct {
 	Action string `json:"action"`
 	FromID int64  `json:"from_id"`
@@ -155,33 +156,31 @@ const (
 	FriendEventDissolve = "dissolve"
 )
 
-// ReceiverIsRequester 报告「接收这条事件的节点是不是 FromID 的家节点」。
+// AppliesHere 报告「本节点是否应当应用这条好友事件」。
 //
-// accept / reject 是 ToID 做的事，需要知道的是 FromID（申请人）；
-// 其余三种是 FromID 做的事，需要知道的是 ToID。搞反的后果是事件被推到
-// 一个根本没有相关账号的节点上，那台机器会以 409 拒掉，而申请人那边
-// 永远停在「等待验证」—— 一个不会报错、只会「没反应」的故障。
-func (e PushFriendEvent) ReceiverIsRequester() bool {
-	return e.Action == FriendEventAccept || e.Action == FriendEventReject
-}
-
-// PlacementOK 判断「这条事件是不是该由本节点处理」。
+// v0.37.0 之前这里是 5×2 的方向矩阵：request 只推给 ToID 的家节点、accept 只推给
+// FromID 的家节点……它隐含一个前提——**用户只在自己家节点登录**。联邦存在的意义
+// 恰恰是打掉这个前提，于是矩阵变成了故障：
 //
-// 单独抽成纯函数，是因为它是一个 5×2 的方向矩阵，而搞反的后果完全无声：
-// 事件被推到一台没有相关账号的节点，那台机器 409 拒掉，用户那边只看到
-// 「一直等待验证」。单测能把这个矩阵一次钉死，代码里就不必分散写 if。
+//   - A 在 n1 登录（家在 n0）向 n1 上的 B 发申请 → 若按矩阵推给 B 的家节点，
+//     而 B 正好在 n0 登录，那条待处理申请就在一台 B 不看的机器上；
+//   - B 在 n0 点「同意」→ n0 上根本没有那条申请（申请落在别处），受理直接失败。
 //
-// 参数：fromNode / toNode 是两个当事人的家节点，self 是本节点，peer 是签名者。
-func (e PushFriendEvent) PlacementOK(fromNode, toNode, self, peer int16) bool {
-	if self == peer {
-		// 签名者是本节点自己：要么是配置事故，要么是冒充。
-		// 无论哪种，都不该再往下走 —— 自签自取的好友事件没有任何合法用途。
-		return false
-	}
-	if e.ReceiverIsRequester() {
-		return fromNode == self && toNode == peer
-	}
-	return fromNode == peer && toNode == self
+// 现象是「加了没反应 / 一直等待验证」，两边日志都干净 —— 与方向矩阵写反时的
+// 症状一模一样，所以这层要是再留着，迟早还会以别的样子回来。
+//
+// 现在的模型：**全网广播 + 每台都应用**。每台节点都留一份完整的好友事件状态，
+// 谁在哪台登录都能看到、都能受理 —— 这才是「像一台服务器」。
+// 于是这里只剩一个否决项：**签名者不能是本节点自己**（自签自取没有合法用途，
+// 只可能是配置事故或冒充）。
+//
+// 信任模型与消息一致（v0.36.1 已认下这个代价）：签名只证明「是清单里那台机器发的」，
+// 不证明「它说的事件真的发生过」。好友域仍保留两道结构性约束，缺一不可：
+//  1. 消费者必须真有一条**待处理的申请**才建关系（store.ConfirmRemoteFriendAccept），
+//     否则任何一台同域机器推一条 accept 就能把两个陌生人变成好友；
+//  2. 参与方必须先同步到本机目录，否则 503 让对方重试，而不是凭空造行。
+func (e PushFriendEvent) AppliesHere(self, peer int16) bool {
+	return self != peer
 }
 
 // KnownFriendAction 报告 action 是不是闭集里的值。

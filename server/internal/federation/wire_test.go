@@ -4,53 +4,33 @@ import (
 	"testing"
 )
 
-// TestFriendEventPlacement 好友事件的方向矩阵。
+// TestFriendEventAppliesEverywhere 好友事件的落点：全网广播，每台都应用。
 //
-// 这是 P2 下半场唯一一处「写反了也不报错」的地方：事件推到没有相关账号的
-// 节点，那台机器以 409 拒掉，而用户那边只看到「一直等待验证」。
-// 所以把 5 个动作 × 该节点是否是接收方 全部枚举钉死。
-func TestFriendEventPlacement(t *testing.T) {
+// v0.37.0 之前这里是 5×2 的方向矩阵（哪个动作该由哪台处理）。它依赖「用户只在
+// 自己家节点登录」，而联邦的核心用途就是异地登录 —— 矩阵一旦成立，异地加好友
+// 必然失败，且不报错（申请落在一台他不登录的机器上）。
+//
+// 所以现在钉的是**反面**：五个动作，只要签名者不是自己，本节点就应当应用。
+// 这条断言看着平淡，它的价值在于「谁把方向矩阵加回来，这里就红」。
+func TestFriendEventAppliesEverywhere(t *testing.T) {
 	const (
-		self = int16(0) // 本节点
+		self = int16(0) // 本节点（n0 是合法节点号，不是哨兵）
 		peer = int16(1) // 签名者
+		third = int16(2) // 第三台节点：三方联邦时，事件也会到这里
 	)
-	// 五个动作里，「接收方是申请人（FromID）的家节点」的只有 accept / reject。
-	cases := []struct {
-		action    string
-		recvIsReq bool
-	}{
-		{FriendEventRequest, false},
-		{FriendEventAccept, true},
-		{FriendEventReject, true},
-		{FriendEventCancel, false},
-		{FriendEventDissolve, false},
-	}
-	for _, c := range cases {
-		ev := PushFriendEvent{Action: c.action, FromID: 11, ToID: 22}
-		if got := ev.ReceiverIsRequester(); got != c.recvIsReq {
-			t.Fatalf("%s：ReceiverIsRequester = %v，期望 %v", c.action, got, c.recvIsReq)
+	for _, action := range []string{FriendEventRequest, FriendEventAccept,
+		FriendEventReject, FriendEventCancel, FriendEventDissolve} {
+		ev := PushFriendEvent{Action: action, FromID: 11, ToID: 22}
+		if !ev.AppliesHere(self, peer) {
+			t.Fatalf("%s：对端发来的事件必须在本节点应用（全网广播）", action)
 		}
-		if c.recvIsReq {
-			// 申请人（FromID）在本地，对方（ToID）在远端 → 该我处理。
-			if !ev.PlacementOK(self, peer, self, peer) {
-				t.Fatalf("%s：申请人属于本节点时应当由本节点处理", c.action)
-			}
-			// 方向反了（申请人在远端）→ 不该我处理。
-			if ev.PlacementOK(peer, self, self, peer) {
-				t.Fatalf("%s：🔴 申请人在远端时不该由本节点处理（会被 409 拒而用户只看到「等待验证」）", c.action)
-			}
-		} else {
-			// 对方（FromID）在远端，我的人（ToID）在本地 → 该我处理。
-			if !ev.PlacementOK(peer, self, self, peer) {
-				t.Fatalf("%s：当事人之一在本节点时应当由本节点处理", c.action)
-			}
-			if ev.PlacementOK(self, peer, self, peer) {
-				t.Fatalf("%s：🔴 两个当事人都不在本节点时不该处理", c.action)
-			}
+		// 签名者是谁都不影响：异地登录时签名节点可能是第三台。
+		if !ev.AppliesHere(self, third) {
+			t.Fatalf("%s：第三台节点代签的事件同样要应用", action)
 		}
-		// 签名者自称是本节点：一律不处理。
-		if ev.PlacementOK(self, self, self, self) || ev.PlacementOK(peer, self, self, self) {
-			t.Fatalf("%s：🔴 签名者等于本节点时必须拒绝", c.action)
+		// 自签自取：一定是配置事故或冒充。
+		if ev.AppliesHere(self, self) {
+			t.Fatalf("%s：🔴 签名者等于本节点时必须拒绝", action)
 		}
 	}
 }

@@ -337,6 +337,14 @@ func (s *Store) CancelFriendRequest(ctx context.Context, reqID, operatorID int64
 // 任何一台同域节点推一条 accept 就能把两个毫无关系的人变成好友
 // （而好友关系是所有私聊权限的根）—— 签名只证明「是清单里那台机器发的」，
 // 不证明「它说的这件事发生过」。没有待处理申请时只回 false，不建关系。
+//
+// v0.37.0：判据从「A→B 那条 pending」放宽到「**两人之间**任意一条 pending」。
+// 成因是「双方几乎同时互加」这个真实时序：B 的申请是从 n1 广播出来的，
+// A 在自己那台点同意时，本地走的是 CreateFriendRequest 的反向分支（B→A pending
+// 直接互加），广播出去的事件却是 accept(A,B)。若这里只认 A→B，n1 上那条 B→A
+// 会永远停在 pending，而 `friendships` 的 b→a 行也不会建 —— 结果就是
+// **B 在 n1 的好友列表里看不到 A**（`AreFriends` 是单向判定，消息能发，
+// 列表却是空的）。放宽后两边都能各自收敛到「已接受 + 双向两行」。
 func (s *Store) ConfirmRemoteFriendAccept(ctx context.Context, requesterID, targetID int64) (bool, error) {
 	if s == nil || s.pool == nil {
 		return false, ErrDisabled
@@ -352,7 +360,9 @@ func (s *Store) ConfirmRemoteFriendAccept(ctx context.Context, requesterID, targ
 
 	tag, err := tx.Exec(ctx, `
 		UPDATE friend_requests SET status = 'accepted', handled_at = now()
-		 WHERE from_id = $1 AND to_id = $2 AND status = 'pending'`, requesterID, targetID)
+		 WHERE status = 'pending'
+		   AND ((from_id = $1 AND to_id = $2) OR (from_id = $2 AND to_id = $1))`,
+		requesterID, targetID)
 	if err != nil {
 		return false, fmt.Errorf("confirm remote accept: %w", err)
 	}

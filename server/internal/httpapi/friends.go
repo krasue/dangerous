@@ -1,7 +1,6 @@
 package httpapi
 
 import (
-	"context"
 	"errors"
 	"net/http"
 	"strings"
@@ -260,47 +259,24 @@ func (app *App) handleCreateFriendRequest(w http.ResponseWriter, r *http.Request
 	writeJSON(w, http.StatusCreated, map[string]any{"request_id": id, "status": status})
 }
 
-// federateFriendRequest 把一次申请（或「反向申请自动互加」）同步到对方的节点（v0.24.0）。
+// federateFriendRequest 把一次申请（或「反向申请自动互加」）广播到全网（v0.24.0 / v0.37.0 改广播）。
 //
 // 为什么必须在本地成功后立刻做：好友申请是**对方要处理的事**。只在本节点
-// 落一行的话，对方永远看不到 —— 而现象是「加了没反应」，没有任何报错。
+// 落一行的话，对方登录别的机器就永远看不到 —— 而现象是「加了没反应」，没有任何报错。
 //
-// status == "accepted" 说明对方早就申请过我（那条申请是从他的节点推过来的），
-// 本地已经互加；此时要回推的是 accept 而不是 request，否则他那边永远停在
+// status == "accepted" 说明对方早就申请过我（那条申请是从他的节点同步过来的），
+// 本地已经互加；此时要广播的是 accept 而不是 request，否则他那边永远停在
 // 「等待验证」，而我们已经认为双方是好友了。
 func (app *App) federateFriendRequest(r *http.Request, fromID, toID int64, status, note string) {
-	target, remote := app.remoteHomeNode(r.Context(), toID)
-	if !remote {
-		return
-	}
 	if status == "accepted" {
-		app.enqueueFriendEvent(r.Context(), target, federation.PushFriendEvent{
+		app.federateFriendEvent(r.Context(), federation.PushFriendEvent{
 			Action: federation.FriendEventAccept, FromID: toID, ToID: fromID,
 		})
 		return
 	}
-	app.enqueueFriendEvent(r.Context(), target, federation.PushFriendEvent{
+	app.federateFriendEvent(r.Context(), federation.PushFriendEvent{
 		Action: federation.FriendEventRequest, FromID: fromID, ToID: toID, Note: note,
 	})
-}
-
-// remoteHomeNode 返回「这个账号的家节点」，若它属于本节点或查不到则 remote=false。
-//
-// 查不到时按「本地」处理：宁可让这次操作只在本节点生效（下次同步会补齐），
-// 也不能猜一个节点号把事件塞过去 —— 猜错的那台机器会 409，而用户看到的是「没反应」。
-func (app *App) remoteHomeNode(ctx context.Context, id int64) (int16, bool) {
-	if app.Store == nil || id <= 0 {
-		return -1, false
-	}
-	homes, err := app.Store.AccountsHomeNodes(ctx, []int64{id})
-	if err != nil {
-		return -1, false
-	}
-	n, ok := homes[id]
-	if !ok || n == app.Config.NodeID {
-		return -1, false
-	}
-	return n, true
 }
 
 // handleFriendRequestAction 是 accept / reject / cancel 的公共入口。
@@ -330,13 +306,11 @@ func (app *App) handleFriendRequestAction(w http.ResponseWriter, r *http.Request
 		return
 	}
 	if action == "cancelled" {
-		// 我撤回了申请 → 对方的节点要把那条 pending 关掉，否则他界面上
-		// 永远挂着一个点不动的「待处理」。
-		if target, remote := app.remoteHomeNode(r.Context(), toID); remote {
-			app.enqueueFriendEvent(r.Context(), target, federation.PushFriendEvent{
-				Action: federation.FriendEventCancel, FromID: fromID, ToID: toID,
-			})
-		}
+		// 我撤回了申请 → 全网把那条 pending 关掉，否则任何一台机器上
+		// 都会永远挂着一个点不动的「待处理」。
+		app.federateFriendEvent(r.Context(), federation.PushFriendEvent{
+			Action: federation.FriendEventCancel, FromID: fromID, ToID: toID,
+		})
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
@@ -348,16 +322,15 @@ func (app *App) handleFriendRequestAction(w http.ResponseWriter, r *http.Request
 			"request_id": id, "status": "rejected",
 		}))
 	}
-	// accept / reject 都是「申请人要立刻知道的事」，推给他的节点。
-	if target, remote := app.remoteHomeNode(r.Context(), fromID); remote {
-		act := federation.FriendEventReject
-		if action == "accepted" {
-			act = federation.FriendEventAccept
-		}
-		app.enqueueFriendEvent(r.Context(), target, federation.PushFriendEvent{
-			Action: act, FromID: fromID, ToID: toID,
-		})
+	// accept / reject 都是「申请人要立刻知道的事」，广播到全网 —— 申请人可能
+	// 在任意一台机器上登录，只推给他的家节点等于赌他不会异地登录。
+	act := federation.FriendEventReject
+	if action == "accepted" {
+		act = federation.FriendEventAccept
 	}
+	app.federateFriendEvent(r.Context(), federation.PushFriendEvent{
+		Action: act, FromID: fromID, ToID: toID,
+	})
 	writeJSON(w, http.StatusOK, map[string]string{"status": action})
 }
 
@@ -381,14 +354,12 @@ func (app *App) handleDeleteFriend(w http.ResponseWriter, r *http.Request, a sto
 		writeError(w, http.StatusNotFound, "not_found", "好友不存在")
 		return
 	}
-	// 对方在别的节点上时，他那一侧也要解除。不推的话：我这边好友没了，
-	// 但他还能给我发消息（他的节点认为我们是好友），而我的节点会在接收
-	// 校验里拒掉 —— 现象是「他那边显示已发送，我什么也没收到」。
-	if target, remote := app.remoteHomeNode(r.Context(), friendID); remote {
-		app.enqueueFriendEvent(r.Context(), target, federation.PushFriendEvent{
-			Action: federation.FriendEventDissolve, FromID: a.ID, ToID: friendID,
-		})
-	}
+	// 全网广播解除：他那边的好友列表、以及任何一台机器上的副本都要跟着变，
+	// 否则「我这边好友没了，但他还能给我发消息」——他的节点认为我们是好友，
+	// 而我的节点在接收校验里拒掉，现象是「他那边显示已发送，我什么也没收到」。
+	app.federateFriendEvent(r.Context(), federation.PushFriendEvent{
+		Action: federation.FriendEventDissolve, FromID: a.ID, ToID: friendID,
+	})
 	w.WriteHeader(http.StatusNoContent)
 }
 

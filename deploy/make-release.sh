@@ -119,10 +119,11 @@ cat > "$SNAP/DEPLOY.md" <<EOF
 4. 构建（vendor 已随快照，无需外网）：后端 mkdir -p bin && (cd server && go build -mod=vendor -o ../bin/dangerous-server ./cmd/dangerous-server)；
    前端 (cd web && npm ci && npm run build)。服务启动时自动执行数据库迁移。
    ⚠ v0.38.5 起快照里若已带 bin/dangerous-server-<arch> 与 web/dist/（见 MANIFEST 的 artifacts），
-   这一步可以整段跳过 —— 那两份就是发布时构建好的产物，直接切软链即可；
-   跳过后请补一条软链让服务名回到不带架构的名字：ln -sfn dangerous-server-<arch> bin/dangerous-server
-   （<arch> 取本机架构：arm64 或 amd64）。
+   这一步可以整段跳过 —— 那两份就是发布时构建好的产物，直接切软链即可。
    用 ./deploy/check-version.sh <本快照目录> 核对三处版本号是否一致。缺产物时本脚本会打警告。
+   服务名不带架构后缀（ExecStart 是 bin/dangerous-server），这条软链由第 2 步的
+   sync-to-server.sh 在同步完成后自动建好（bin/dangerous-server -> dangerous-server-<arch>）；
+   只有手工搬快照时才需要自己补：ln -sfn dangerous-server-<arch> bin/dangerous-server
 5. 切换：ln -sfn /opt/dangerous/releases/${SNAP_NAME} /opt/dangerous/current && sudo systemctl restart dangerous
 6. 验收：curl -fsS http://127.0.0.1:8081/healthz 返回的 version 应为 ${VERSION}。
 

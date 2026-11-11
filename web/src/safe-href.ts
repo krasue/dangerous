@@ -49,8 +49,9 @@ function trimAscii(raw: string): string {
  *   - 无 scheme → 放行（相对路径 `/api/v1/x`、锚点 `#a`、`../x`、`?q=1`）；
  *   - scheme 是 http / https / mailto（大小写不敏感）→ 放行；
  *   - 其余一律拒绝：`javascript:`、`data:`、`vbscript:`、`file:` 等等；
- *   - 协议相对地址（`//evil.com`、`\\evil.com`）也拒绝 —— 它继承当前 scheme，
- *     等于一条不受白名单约束的外链，而它与站内绝对路径只差一个字符。
+ *   - 协议相对地址（`//evil.com`、`\\evil.com`、`/\evil.com`、`\/evil.com`）
+ *     也拒绝 —— 它继承当前 scheme，等于一条不受白名单约束的外链，而它与站内
+ *     绝对路径只差一个字符。
  */
 export function safeHref(raw: string): string | null {
   const s = trimAscii(raw || '');
@@ -62,10 +63,15 @@ export function safeHref(raw: string): string | null {
 
   // 协议相对：浏览器会拼上当前 scheme。`//evil.com` 与站内路径 `/api/x`
   // 只差一个字符，误判的代价是把读者送去任意站点，所以直接拒。
+  //
+  // 四种组合都要判：WHATWG 的 special scheme（http/https/ws/wss/ftp/file）里
+  // 反斜杠与正斜杠**等价**，所以 `/\evil.com` 与 `\/evil.com` 在真浏览器里
+  // 都会被解析成 `https://evil.com/` —— 只看「同字符组合」等于留了两个缺口。
   const first = s.charAt(0);
   const second = s.charAt(1);
-  if (first === '/' && second === '/') return null;
-  if (first === '\\' && second === '\\') return null;
+  const firstSlash = first === '/' || first === '\\';
+  const secondSlash = second === '/' || second === '\\';
+  if (firstSlash && secondSlash) return null;
 
   const colon = s.indexOf(':');
   if (colon < 0) {

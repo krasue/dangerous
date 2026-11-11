@@ -51,23 +51,36 @@ echo "✓ 上一版快照完整性校验通过"
 # 与 verify-release.sh 用的是同一组三项检查（那里还查 SHA256SUMS），
 # 这里再查一遍是刻意的：本脚本可能被单独调用，也可能 PREV 指向的是
 # 一份手工搬过来的目录。
+#
+# 🔴 二进制名要认**两种**：带架构后缀（v0.38.5 起新快照是
+#    bin/dangerous-server-<arch>）与不带后缀（历史快照、以及 systemd 的
+#    ExecStart 实际指向的 bin/dangerous-server）。只认带后缀的那种，会让
+#    「v0.38.5 上线后第一次回滚」被脚本自己拦住 —— 而那时人正在故障现场。
 ARCH="$(uname -m)"
 case "$ARCH" in
   arm64 | aarch64) ARCH="arm64" ;;
   x86_64 | amd64) ARCH="amd64" ;;
 esac
-PREV_BIN="$PREV/bin/dangerous-server-${ARCH}"
 PREV_DIST="$PREV/web/dist/index.html"
-if [[ -f "$PREV_BIN" && -f "$PREV_DIST" ]]; then
-  echo "✓ 上一版快照可运行产物齐全（bin/dangerous-server-${ARCH} + web/dist/index.html）"
+PREV_BIN=""
+PREV_BIN_NAME=""
+if [[ -f "$PREV/bin/dangerous-server-${ARCH}" ]]; then
+  PREV_BIN="$PREV/bin/dangerous-server-${ARCH}"
+  PREV_BIN_NAME="bin/dangerous-server-${ARCH}"
+elif [[ -f "$PREV/bin/dangerous-server" ]]; then
+  PREV_BIN="$PREV/bin/dangerous-server"
+  PREV_BIN_NAME="bin/dangerous-server（无架构后缀）"
+fi
+if [[ -n "$PREV_BIN" && -f "$PREV_DIST" ]]; then
+  echo "✓ 上一版快照可运行产物齐全（${PREV_BIN_NAME} + web/dist/index.html）"
 elif [[ "$ALLOW_LEGACY" == "1" ]]; then
   echo "⚠ 上一版快照缺少可运行产物（--allow-legacy 已放行）" >&2
-  [[ -f "$PREV_BIN" ]] || echo "  缺：$PREV_BIN" >&2
+  [[ -n "$PREV_BIN" ]] || echo "  缺：$PREV/bin/dangerous-server-${ARCH} 或 $PREV/bin/dangerous-server" >&2
   [[ -f "$PREV_DIST" ]] || echo "  缺：$PREV_DIST" >&2
   echo "  切过去之前必须在目标机自行构建（见 DEPLOY.md 第 4 步）" >&2
 else
   echo "✗ 不能回滚到 $PREV —— 这份快照不自包含，切过去服务起不来 / 页面白屏：" >&2
-  [[ -f "$PREV_BIN" ]] || echo "  缺：$PREV_BIN（本机架构 ${ARCH}）" >&2
+  [[ -n "$PREV_BIN" ]] || echo "  缺：$PREV/bin/dangerous-server-${ARCH}（本机架构 ${ARCH}）或无后缀的 dangerous-server" >&2
   [[ -f "$PREV_DIST" ]] || echo "  缺：$PREV_DIST" >&2
   echo "  处理办法：先在上一份快照里构建出这两份产物（cd server && go build；cd web && npm run build），" >&2
   echo "  或换一个确实含产物的快照；确实要用旧快照可加 --allow-legacy（不推荐）。" >&2
@@ -94,7 +107,7 @@ echo
 echo "# 路径 B · 服务器切回上一份快照（最常用）"
 echo "./deploy/sync-to-server.sh user@host /opt/dangerous/releases/$(basename "$PREV") \"$PREV\""
 REMOTE="/opt/dangerous/releases/$(basename "$PREV")"
-echo "ssh user@host 'test -f ${REMOTE}/bin/dangerous-server-${ARCH} && test -f ${REMOTE}/web/dist/index.html && ln -sfn ${REMOTE} /opt/dangerous/current && sudo systemctl restart dangerous'"
+echo "ssh user@host '{ test -f ${REMOTE}/bin/dangerous-server-${ARCH} || test -f ${REMOTE}/bin/dangerous-server; } && test -f ${REMOTE}/web/dist/index.html && ln -sfn ${REMOTE} /opt/dangerous/current && sudo systemctl restart dangerous'"
 echo "  ^ 软链前面那两个 test 不是装饰：服务器上没产物时它不会切，也就不会把「新版本有问题」变成「彻底起不来」。"
 echo
 echo "# 路径 C · 只切本机指针"

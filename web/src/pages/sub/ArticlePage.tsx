@@ -252,12 +252,15 @@ export default function ArticlePage() {
   /** 「查看更早的 N 条」：把更早的一页插到列表**前面**，不替换现有列表。 */
   async function loadEarlier() {
     if (!a || earlierBusy || comments.length === 0) return;
-    const oldest = comments[0].created_at;
+    const oldest = comments[0];
     setEarlierBusy(true);
     setCommentsError('');
     try {
+      // 游标带 comment_id：后端 ORDER BY 是 (created_at, comment_id)，
+      // 联邦批量写入的评论共享同一个时间戳，只传时间会把同一时刻的那一组
+      // 切在页边界上、永久漏掉半组。两个都传才是严格续读。
       const data = await api<{ comments: ArticleCommentView[]; comment_count?: number }>(
-        `/articles/${encodeURIComponent(id)}/comments?before=${encodeURIComponent(oldest)}`,
+        `/articles/${encodeURIComponent(id)}/comments?before=${encodeURIComponent(oldest.created_at)}&before_id=${encodeURIComponent(oldest.comment_id)}`,
       );
       const page = data.comments ?? [];
       if (typeof data.comment_count === 'number') setCommentTotal(data.comment_count);

@@ -59,18 +59,27 @@ if grep -q '"dependency_locks"' "$SNAP/MANIFEST.json"; then
   #
   # 🔴 用 -f 判文件而不是判目录：`web/dist/` 存在但里面是空的（构建失败留下的
   #    空目录）同样跑不起来，而目录检查会放行。index.html 是那份产物的锚点。
+  #
+  # 🔴 二进制认两种名字：`bin/dangerous-server-<arch>`（v0.38.5 起的发布产物）
+  #    和 `bin/dangerous-server`（历史快照里的名字，也正是 systemd 的
+  #    ExecStart 实际指向的那个）。只认带后缀的会把「上一次回滚到 v0.38.4」
+  #    判成不可用 —— 而回滚发生在故障现场，最不能要求人临时想起 --allow-legacy。
   MISSING_ARTIFACTS=""
-  for f in bin/dangerous-server-arm64 bin/dangerous-server-amd64 web/dist/index.html; do
-    if [[ ! -f "$SNAP/$f" ]]; then
-      MISSING_ARTIFACTS="${MISSING_ARTIFACTS} ${f}"
+  for arch in arm64 amd64; do
+    if [[ ! -f "$SNAP/bin/dangerous-server-${arch}" && ! -f "$SNAP/bin/dangerous-server" ]]; then
+      MISSING_ARTIFACTS="${MISSING_ARTIFACTS} bin/dangerous-server-${arch}"
     fi
   done
+  if [[ ! -f "$SNAP/web/dist/index.html" ]]; then
+    MISSING_ARTIFACTS="${MISSING_ARTIFACTS} web/dist/index.html"
+  fi
   if [[ -n "$MISSING_ARTIFACTS" ]]; then
     if [[ "$ALLOW_LEGACY" == "1" ]]; then
       echo "⚠ 快照缺少可运行产物（--allow-legacy 已放行）：${MISSING_ARTIFACTS}" >&2
       echo "  这份快照切上去之前必须在目标机自行构建（见 DEPLOY.md 第 4 步）" >&2
     else
       echo "快照缺少可运行产物：${MISSING_ARTIFACTS}" >&2
+      echo "  （接受 bin/dangerous-server-<arch>，也接受不带架构后缀的 bin/dangerous-server）" >&2
       echo "  这类快照不能直接切换（会白屏 / 起不来）。" >&2
       echo "  v0.38.5 之前的旧快照可加 --allow-legacy 放行：" >&2
       echo "    ./deploy/verify-release.sh \"$SNAP\" --allow-legacy" >&2

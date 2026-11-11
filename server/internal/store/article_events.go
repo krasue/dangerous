@@ -121,6 +121,53 @@ func (s *Store) GetArticleComment(ctx context.Context, commentID string) (FedArt
 	return r, nil
 }
 
+// CommentCursor 是公众号评论分页的游标：时间 + comment_id 组成的复合键。
+//
+// 为什么必须是复合键：查询的 ORDER BY 是 (created_at DESC, comment_id DESC)，
+// 而 created_at 来自 now()（事务开始时间）—— 联邦同步批量写入的评论会共享
+// 同一个时间戳。只比 created_at 时，一组同时间戳的评论正好被切在页边界上，
+// 这一组里没展示的评论会被永久跳过。
+//
+// CommentID 为空表示调用方只给了时间（老客户端），此时退回「只比 created_at」
+// 的老判据：不比今天更差，也不会因为缺 id 就返回空页。
+type CommentCursor struct {
+	CreatedAt time.Time
+	CommentID string
+}
+
+// listArticleCommentsSQL 是评论分页的查询。
+//
+// 抽成常量是为了让它能被 article_events_cursor_test.go 静态钉住 —— 没有真库
+// 也能保证「复合游标判据」不会被后来的重构悄悄改回只比时间。
+//
+// 判据展开成 OR 而不是行构造器 `(created_at, comment_id) < ($3, $4)`：
+// 行构造器里的参数类型推断在 pgx 的 simple/extended 两种模式下都要靠上下文，
+// 这里用显式比较，`$4::text IS NOT NULL` 顺便就是「老客户端只给时间」的退化路径。
+const listArticleCommentsSQL = `SELECT ` + fedArticleCommentColumns + `
+	  FROM article_comments
+	 WHERE article_id = $1 AND deleted_at IS NULL
+	   AND ($3::timestamptz IS NULL
+	        OR created_at < $3
+	        OR (created_at = $3 AND $4::text IS NOT NULL AND comment_id < $4))
+	 ORDER BY created_at DESC, comment_id DESC
+	 LIMIT $2`
+
+// commentCursorArgs 把游标拆成两个可空参数。
+//
+// 空 CommentID → 第二个参数传 NULL，SQL 里那条等式分支整支失效，
+// 行为退回「只比 created_at」（v0.38.5 之前老客户端看到的就是这个）。
+func commentCursorArgs(before *CommentCursor) (*time.Time, *string) {
+	if before == nil {
+		return nil, nil
+	}
+	at := before.CreatedAt
+	if before.CommentID == "" {
+		return &at, nil
+	}
+	id := before.CommentID
+	return &at, &id
+}
+
 // ListArticleComments 返回一篇文章下**未删除**的评论，按时间正序。
 //
 // 正序而不是倒序：公众号的评论是「读完文章顺下来看」的对话，
@@ -128,28 +175,31 @@ func (s *Store) GetArticleComment(ctx context.Context, commentID string) (FedArt
 //
 // ── 分页（v0.38.5）──
 //
-// `before` 为空 = 取**最新**的一页；非空 = 取「早于该时刻」的一页。
+// `before` 为空 = 取**最新**的一页；非空 = 取「早于该游标」的一页。
 // 这是前端 ArticlePage 的既定假设（它首屏不带参数、点「查看更早」时带
-// 最早一条的 created_at，然后 `older.concat(prev)`）。
+// 最早一条的 created_at + comment_id，然后 `older.concat(prev)`）。
 //
 // 为什么是「先 DESC 取 N 条再翻转」而不是直接 `created_at > before ORDER BY ASC`
 // 再加 LIMIT：那条写法在评论数超过 limit 时会返回**最老**的一页，
 // 首屏就变成「最新的 N 条全看不到」。所以排序方向必须是「先取最新的」，
 // 翻转只发生在 Go 侧，返回值仍是正序 —— 前端依赖这个顺序。
+//
+// 游标必须带 comment_id（v0.38.5 收口）：ORDER BY 的 tie-break 是 comment_id，
+// 而 created_at 由 now() 给出（事务开始时间），联邦同步批量写入的评论会共享
+// 同一个时间戳。只比 created_at 的话，一组同时间戳的评论被切在页边界上时，
+// 这一组里还没展示的评论会被永久跳过 —— 既翻不到，也不报错。
+//
+// 兼容：CommentID 为空时退回「只比 created_at」的老判据，老客户端行为不变。
 func (s *Store) ListArticleComments(ctx context.Context, articleID string, limit int,
-	before *time.Time) ([]FedArticleCommentRow, error) {
+	before *CommentCursor) ([]FedArticleCommentRow, error) {
 	if s == nil || s.pool == nil {
 		return nil, ErrDisabled
 	}
 	if limit <= 0 || limit > 200 {
 		limit = 100
 	}
-	rows, err := s.pool.Query(ctx, `SELECT `+fedArticleCommentColumns+`
-		  FROM article_comments
-		 WHERE article_id = $1 AND deleted_at IS NULL
-		   AND ($3::timestamptz IS NULL OR created_at < $3)
-		 ORDER BY created_at DESC, comment_id DESC
-		 LIMIT $2`, articleID, limit, before)
+	cursorAt, cursorID := commentCursorArgs(before)
+	rows, err := s.pool.Query(ctx, listArticleCommentsSQL, articleID, limit, cursorAt, cursorID)
 	if err != nil {
 		return nil, fmt.Errorf("list article comments: %w", err)
 	}

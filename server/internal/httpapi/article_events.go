@@ -70,11 +70,17 @@ func (app *App) handleToggleArticleLike(w http.ResponseWriter, r *http.Request, 
 
 // handleListArticleComments 返回一篇文章的评论（按时间正序）。
 //
-// 分页（v0.38.5）：`?before=<RFC3339>` 取「早于该时刻」的一页，缺省取最新一页。
-// 响应里带 `comment_count`（未删评论总数），前端靠它算「更早的 N 条」还剩多少。
+// 分页（v0.38.5）：`?before=<RFC3339>&before_id=<comment_id>` 取「早于该游标」
+// 的一页，缺省取最新一页。响应里带 `comment_count`（未删评论总数），前端靠它
+// 算「更早的 N 条」还剩多少。
 //
-// 🔴 before 解析失败**不返回 4xx**：老客户端、手改过 URL 的客户端都可能送来
-// 一个不认识的值。当成「没传」处理，行为退回改动前（最新一页），
+// before_id 是可选的：评论的 ORDER BY 是 (created_at DESC, comment_id DESC)，
+// 同时间戳（联邦批量写入）的行被切在页边界上时，只比时间会永久漏掉半组。
+// 新客户端两个都传，服务端因此能按复合键严格续读；老客户端只传 before，行为
+// 与改动前完全一致。
+//
+// 🔴 before / before_id 解析失败**不返回 4xx**：老客户端、手改过 URL 的客户端
+// 都可能送来一个不认识的值。当成「没传」处理，行为退回改动前（最新一页），
 // 这样升级期间不可能出现「评论区整块 400」。
 func (app *App) handleListArticleComments(w http.ResponseWriter, r *http.Request, a store.Account) {
 	if !app.requireMsgCipher(w) {
@@ -86,14 +92,18 @@ func (app *App) handleListArticleComments(w http.ResponseWriter, r *http.Request
 		writeError(w, http.StatusNotFound, "not_found", "文章不存在")
 		return
 	}
-	var before *time.Time
+	var cursor *store.CommentCursor
 	if raw := strings.TrimSpace(r.URL.Query().Get("before")); raw != "" {
 		if ts, perr := time.Parse(time.RFC3339Nano, raw); perr == nil {
-			utc := ts.UTC()
-			before = &utc
+			cursor = &store.CommentCursor{CreatedAt: ts.UTC()}
+			// before_id 只在 before 有效时才有意义：没有时间锚点就没法判「更早」，
+			// 光凭 id 的字典序排出来的不是一个连续窗口。
+			if idRaw := strings.TrimSpace(r.URL.Query().Get("before_id")); idRaw != "" {
+				cursor.CommentID = idRaw
+			}
 		}
 	}
-	rows, err := app.Store.ListArticleComments(r.Context(), articleID, commentPageLimit, before)
+	rows, err := app.Store.ListArticleComments(r.Context(), articleID, commentPageLimit, cursor)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal", "服务端错误")
 		return

@@ -653,7 +653,7 @@ func (s *Service) forward(ctx context.Context, account store.Account, sess Sessi
 	api, ok := peers[sess.PeerNode]
 	if !ok {
 		// 控制器不可达：不能把用户永远挂在「正在接听」里。
-		return s.failLocal(sess, req)
+		return s.failLocal(ctx, sess, req)
 	}
 	// 🔴 上行也**必须带 data**。这里曾经传的是 Frame:nil，后果是跨节点接通后
 	// call.offer / call.answer / call.ice 的 data 全是 null：状态机一路走到
@@ -669,7 +669,7 @@ func (s *Service) forward(ctx context.Context, account store.Account, sess Sessi
 		DeviceKey: req.DeviceKey,
 	})
 	if err != nil || ack.Result != federation.CallResultDelivered {
-		return s.failLocal(sess, req)
+		return s.failLocal(ctx, sess, req)
 	}
 	if req.Action == ActionAccept {
 		if snap, won := s.reg.Accept(sess.CallID, req.DeviceKey); won {
@@ -743,21 +743,41 @@ func decodeFrame[T any](raw any) (T, error) {
 var errNilFrame = errors.New("avcall: 跨节点信令缺少 frame")
 
 // failLocal 是「控制器不可达」时的本地兜底：把这通电话在本机终结掉。
-func (s *Service) failLocal(sess Session, req SignalRequest) (SignalResponse, error) {
-	_, out := s.reg.Finish(sess.CallID, ActionICEFailed, ReasonPeerOffline)
+//
+// 🔴 它是**对端节点唯一的终结出口**（对端没有 45s 定时器，见 X33），所以这里
+// 有三个不能违反的约束：
+//
+//  1. `Finish` 的返回值**必须被判**，`!out.Won` 时不许再声明终态；
+//  2. 「落库 / 推终态 / 立碑」**必须走 finalize**，不许在这里再抄一遍
+//     （原来它自己推了一帧、立了个碑，但**从来没落库** —— 于是这条路径上
+//     打过的电话在库里完全不存在，而 admin 的通话记录会少掉最需要排查的那一类）；
+//  3. 返回体的 `state` **必须来自 Finish 给的快照**，不许硬编码 StateEnded。
+//
+// 曾经的写法是 `_, out := Finish(...)` + 无条件 `return {State: StateEnded}`，
+// 而 transition 当时不认 ActionICEFailed（ringing 分支闭集里没有它）→
+// Finish 静默返 Won=false，不推终态、不 Retire、不落库，会话仍占着忙标记，
+// 但**客户端收到了 ended**：它据此停止一切上行，两端永久分叉。
+func (s *Service) failLocal(ctx context.Context, sess Session, req SignalRequest) (SignalResponse, error) {
+	snap, out := s.reg.Finish(sess.CallID, ActionICEFailed, ReasonPeerOffline)
+	if snap.State == "" {
+		// 会话已经不在登记表里（墓碑过期 / 进程重启 / 本来就不是这通）：
+		// 没有任何可报的状态，只能如实 404 让客户端把 UI 收敛到「已结束」。
+		return SignalResponse{}, apiErr(ErrCodeCallNotFound, "通话已结束")
+	}
 	if out.Won {
-		s.pushTo(sess.CalleeID, ws.FrameCallState, ws.CallStateData{
-			CallID: sess.CallID, Seq: sess.Seq + 1, State: StateEnded,
-			Result: ResultFailed, Reason: ReasonPeerOffline,
-			StartedAt: sess.RingAt.UTC().Format(time.RFC3339),
-			EndedAt:   s.now().UTC().Format(time.RFC3339),
-		}, nil)
-		s.reg.Retire(sess.CallID)
+		// finalize 里已经包含「落库 → 两端推帧 → 通知对端 → 立碑」四件事。
+		// 它顺带会尝试一次跨节点转发（正是刚才失败的那条链路），
+		// 失败只记一条「不重试」的日志 —— 这条路径的语义本来就是「控制器不可达」。
+		s.finalize(ctx, snap, out, req)
 	}
 	if req.Action == ActionAccept {
+		// 接听无法送达控制器 = 这通电话没接成。回错误让客户端收敛到
+		// 「接听失败」，而不是回 200 让它在原地等。
 		return SignalResponse{}, apiErr(ErrCodeCallNotFound, "对端节点不可达")
 	}
-	return SignalResponse{Seq: sess.Seq + 1, State: StateEnded}, nil
+	// 没赢（并发的一方已经终结）时如实报当前状态，让客户端按状态纠偏 ——
+	// 「我以为我终结了」和「它确实终结了」是两件事，返回体只能说后者。
+	return SignalResponse{Seq: snap.Seq, State: snap.State}, nil
 }
 
 // ── 终结 ──────────────────────────────────────────────────────
@@ -889,18 +909,29 @@ func (s *Service) Inbound(ctx context.Context, node int16, req federation.CallSi
 			MediaType: req.MediaType, Driver: false, PeerNode: node,
 		}
 		actual, outcome := s.reg.ReserveFor(sess, nil, devices)
+		// 🔴 created 决定「这一次投递失败时能不能撤销」（X30）。
+		// 只有占位是我这一次建的，撤销才是「收回我自己刚做的事」；
+		// 重复投递时撤掉的是**上一次合法建立的会话**。
+		created := outcome == ReserveOK
 		switch outcome {
 		case ReserveBusy:
 			return federation.CallSignalAck{Result: federation.CallResultBusy}
 		case ReserveDuplicateCallID:
-			// 重复投递（同一 call_id 又来一次）：已经登记过，把帧再推一遍即可，
-			// 幂等。此时不能占位也不能算忙 —— 那是**同一通**电话。
+			// 重复投递（同一 call_id 又来一次）：**已经登记过**，只把帧再推
+			// 一遍即可，占位与忙标记都不动 —— 那是同一通电话，不是第二通。
+			// 这里原来是个空块（注释写着「幂等」，块里一个字都没有），
+			// 于是紧接着的那句无条件 Abort 会删掉前一次合法建立的会话。
 			actual = devices
 		}
 		sent := s.local.PushDevices(req.ToAccount,
 			actual, ws.NewFrame(ws.FrameCallInvite, req.Frame))
 		if len(sent) == 0 {
-			s.reg.Abort(req.CallID)
+			// 一台都没写出去 = 这条 invite 一个字节都没落到设备上。
+			// 只有 created 为真才允许撤销；Abort 自己还有一道「只撤未投递的
+			// ringing」闸，两道条件都要过，且被挡掉时必须留下日志。
+			if created && !s.reg.Abort(req.CallID) {
+				s.log.Warn("撤销占位被拒（已投递或已终结）", "call", req.CallID)
+			}
 			return notHere
 		}
 		// 对端节点的 RingAt 只用于它自己的界面显示：终态与时长由控制器算，

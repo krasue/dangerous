@@ -136,6 +136,10 @@ func (r *Registry) ReserveFor(s *Session, callerDevices, calleeDevices []string)
 	}
 
 	s.State = StateRinging
+	// 占位刚建立 = 一定还没投递。显式清零而不是「反正新结构体是零值」：
+	// 复用 Session 对象（例如重放测试）时，上一轮的 delivered=true 会让
+	// Abort 闸判错方向。
+	s.delivered = false
 	s.uplink = make(map[string]uint64)
 	s.CallerDevices = append([]string(nil), callerDevices...)
 	s.CalleeDevices = append([]string(nil), actual...)
@@ -171,16 +175,38 @@ func (r *Registry) engagedLocked(device string) (*Session, bool) {
 	return s, true
 }
 
-// Abort 撤销一次未送达的占位（投递失败时用）。
+// Abort 撤销一次**未送达的占位**（投递失败 / 一台设备都没写出去时用）。
 //
 // 必须连同忙标记与幂等索引一起清：只删 byCall 会留下「这个人永远忙」的死绑定，
 // 而它只在失败路径上出现 —— 也就是几乎不会有人碰到的路径。
-func (r *Registry) Abort(callID string) {
+//
+// 🔴 闸（X30）：只允许撤销 `ringing` **且尚未投递**的会话。
+//
+// 为什么闸不能写成「`timer == nil` 就拒绝」：那个判据两头都错。
+//   - 对端节点（Driver=false）**永远不起定时器**，所以它投递成功之后
+//     timer 仍是 nil。「timer==nil 就允许撤销」会删掉一通真的在响的电话
+//     —— 45s 定时器没了、主叫永远停在「正在呼叫」，正是这条闸要挡的东西；
+//   - 「timer==nil 就拒绝」则挡掉本方法存在的**唯一**合法场景：占位刚建好、
+//     还没投递，那一刻 timer 必然是 nil。
+//
+// 所以判据只能是「状态 + 是否投递过」这两个事实的组合，而「有没有投递过」
+// 由 Session.delivered 这个独立布尔表达（见其注释）。
+//
+// Retire 之后再来一次 Abort 是一条**合法路径**（`timer.Stop(); timer=nil; Abort(id)`），
+// 它在闸下变成一个无害的空操作：不 panic、不产生第二行、不留死绑定。
+//
+// 返回值：true = 真的撤销了占位。调用方据此决定要不要记日志 ——
+// 「被闸挡掉」必须可见，否则又变成一次静默无操作。
+func (r *Registry) Abort(callID string) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	s, ok := r.byCall[callID]
 	if !ok {
-		return
+		return false
+	}
+	if s.State != StateRinging || s.delivered {
+		// 已投递（在响 / 已接通）或已终结：不许删。
+		return false
 	}
 	if s.timer != nil {
 		s.timer.Stop()
@@ -188,6 +214,14 @@ func (r *Registry) Abort(callID string) {
 	}
 	r.unbindLocked(s)
 	delete(r.byCall, callID)
+	// 幂等索引也必须清（这段注释原来写着「必须连同幂等索引一起清」，
+	// 但代码只删了 byCall —— 注释说 A、代码做 B，正是最容易骗过 review 的形状）。
+	if k := clientCallKey(s.CallerID, s.ClientCallID); k != "" {
+		if cur, ok := r.byClientCall[k]; ok && cur == callID {
+			delete(r.byClientCall, k)
+		}
+	}
+	return true
 }
 
 // Delivered 记录「invite 真的送到了」，并启动 45s 定时器。
@@ -225,6 +259,9 @@ func (r *Registry) Delivered(callID string, peerNode int16,
 		s.CalleeDevices = append([]string(nil), calleeDevices...)
 	}
 	s.PeerNode = peerNode
+	// 🔴 「已投递」是 Abort 闸的唯一判据（见 Abort 注释）。两条分支都要置：
+	// 对端节点投递成功后没有定时器，它那侧的会话同样不能被撤销。
+	s.delivered = true
 	return true
 }
 

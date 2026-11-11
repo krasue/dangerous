@@ -120,6 +120,28 @@ func transition(from, action string, reason string) (to, result, resReason strin
 			// 时长约束允许、但界面上会显示成「通话 0 秒」的脏行。
 			r, rs := ResultForCancel()
 			return StateEnded, r, rs, true
+		case ActionICEFailed:
+			// 🔴 这一条是**终结出口**，不是「ICE 出问题时的边角处理」。
+			//
+			// 对端节点（Driver=false）**没有 45s 定时器** —— Delivered 只给
+			// 控制器起表，因为两个定时器会产生两个终态（两行落库、两帧推送）。
+			// 于是「控制器不可达」时，对端节点唯一的出口就是 failLocal，而它
+			// 走的正是这个动作。这张表原来没有这一条，后果不是「少一个终态」：
+			// transition 返 ok=false → Finish 静默返 Won=false → 不推终态、
+			// 不 Retire、不落库，而调用方又硬编码 `State: StateEnded` 回给
+			// 客户端 —— 客户端据此停止一切上行，服务端内存里那通电话仍是
+			// ringing 且**占着忙标记**：两端永久分叉，那台机器上这个人一直
+			// 显示「通话中」，只有墓碑过期或进程重启能解。
+			//
+			// 落 failed 而不是 canceled：界面要显示「连接失败」，不是「通话 0 秒」。
+			// reason 由调用方给：failLocal 是「控制器不可达」（peer_offline），
+			// 客户端上报的 ICE 失败是 ice_failed —— 两者的用户动作不同
+			// （重试打给对方 vs 换个网络），不该合并成一个码。
+			r := reason
+			if r == "" {
+				r = ReasonICEFailed
+			}
+			return StateEnded, ResultFailed, r, true
 		}
 	case StateConnected:
 		switch action {
@@ -190,6 +212,15 @@ type Session struct {
 
 	// uplink 是每个设备的**上行** seq 水位（REST 重试幂等）。
 	uplink map[string]uint64
+
+	// delivered 表示「invite 真的落到过至少一台设备上」。
+	//
+	// 🔴 它必须是一个**独立的布尔**，不能从 timer 推导：
+	// 对端节点（Driver=false）投递成功后**仍然没有定时器**（终态由控制器
+	// 下发），所以「timer == nil」在对端节点上同时覆盖「还没投递」和
+	// 「已经在响」两种状态 —— 拿它当「未送达」的判据，两头都会错。
+	// 这是同一个坑的第 10 次：用一个字段的某个值去表达另一件事的「没有」。
+	delivered bool
 
 	timer *time.Timer
 	// retiredAt 是立碑时刻（终态之后）。零值表示还没终结。

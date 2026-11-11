@@ -27,6 +27,10 @@ type fakeLocal struct {
 	frames   map[int64][]ws.Frame
 	byDevice map[string][]ws.Frame
 	total    int
+	// dropPushes 模拟「在线表说这台设备在，但帧一字节都写不出去」
+	// —— 也就是 LocalDeliverer 里 PushToDevice 返回 ErrDeviceOffline 的那一刻。
+	// 它必须在**读在线表之后**发生才有可能被测出来，所以只能注入，不能靠改状态。
+	dropPushes bool
 }
 
 func newFakeLocal() *fakeLocal {
@@ -48,6 +52,9 @@ func (f *fakeLocal) goOffline(account int64) { f.setOnline(account) }
 func (f *fakeLocal) Push(accountID int64, fr ws.Frame, exclude []string) []string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.dropPushes {
+		return nil
+	}
 	skip := map[string]struct{}{}
 	for _, e := range exclude {
 		skip[e] = struct{}{}
@@ -67,9 +74,19 @@ func (f *fakeLocal) Push(accountID int64, fr ws.Frame, exclude []string) []strin
 func (f *fakeLocal) PushDevices(accountID int64, devices []string, fr ws.Frame) []string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.dropPushes {
+		return nil
+	}
 	sent := append([]string(nil), devices...)
 	f.recordLocked(accountID, sent, fr)
 	return sent
+}
+
+// setDropPushes 开关「连接刚好在读取之后断掉」这个窗口。
+func (f *fakeLocal) setDropPushes(drop bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.dropPushes = drop
 }
 
 // recordLocked 记账：按账号记一份（countOf 用），按设备记一份（断言「哪台收到」）。

@@ -63,7 +63,7 @@ sequenceDiagram
   N->>H: PushToAccount B call.invite media_type
   H-->>B: WS call.invite 文案等 media_type
   H-->>A: WS call.ringing
-  N->>N: AfterFunc 45s 加 Registry.Bind 状态 ringing
+  N->>N: RingAt 取本机时钟 收到 delivered 那刻<br/>AfterFunc 45s 加 Registry.Bind 状态 ringing
   A->>A: 紧接 acquireCamera 仅当 media_type 为 video<br/>失败只设 camera_unavailable
   B->>B: 接听前不做任何媒体判断<br/>来电文案严格等 media_type
   B->>B: 用户点接听后 acquire audio+video 失败退 audio
@@ -79,11 +79,11 @@ sequenceDiagram
   B->>N: POST signal answer
   N->>H: PushToAccount A call.answer
   H-->>A: WS call.answer 后 setRemoteDescription
-  par ICE trickle 双向
-    A->>N: POST signal ice candidate
-    N->>H: PushToAccount B call.ice
-    B->>N: POST signal ice candidate
-    N->>H: PushToAccount A call.ice
+  par ICE 批量上行 满 3 条或 200ms 先到者 flush complete 强制 flush
+    A->>N: POST signal ice candidates 数组
+    N->>H: PushToAccount B call.ice candidates
+    B->>N: POST signal ice candidates 数组
+    N->>H: PushToAccount A call.ice candidates
   end
   Note over A,B: ICE succeeded 后双方 connected 到 active 并开始计时<br/>渲染以轨道为准 不以 media_type 预判
   A->>A: getStats 判定 relay_used 加汇总 relay_bytes_in out
@@ -115,8 +115,9 @@ sequenceDiagram
   N0->>N1: POST /federation/call/signal mode=ring action=invite 预算 2.5s
   N1->>N1: authenticateS2S 校验签名 后 忙检查
   N1->>B: WS call.invite
-  N1-->>N0: 200 result=delivered devices=[d1]
-  N0->>N0: 定案 ringing 记 PeerNode=n1 启动 45s 定时器
+  N1-->>N0: 200 result=delivered devices=[d1] 若本地忙则同时置 busy=true
+  N0->>N0: 定案优先级 任一 delivered 则 ringing 大于 任一 busy 则 busy 大于 全 false 则 peer_offline
+  N0->>N0: 定案 ringing 记 PeerNode=n1 RingAt 取本机时钟 启动 45s 定时器
   N0-->>A: 201 state=ringing
   B->>N1: POST signal accept
   N1->>N0: POST /federation/call/signal mode=relay action=accept
@@ -125,14 +126,14 @@ sequenceDiagram
   A->>N0: POST signal offer
   N0->>N1: 转发 mode=relay action=offer
   N1->>B: WS call.offer
-  B->>B: createAnswer 后逐候选 trickle
-  par ICE 候选跨节点
-    B->>N1: POST signal ice
-    N1->>N0: 转发 ice
-    N0->>A: WS call.ice
-    A->>N0: POST signal ice
-    N0->>N1: 转发 ice
-    N1->>B: WS call.ice
+  B->>B: createAnswer 后候选进缓冲 满 3 条或 200ms 先到者 flush
+  par ICE 候选跨节点 批量 单通应 3 到 5 次 S2S POST
+    B->>N1: POST signal ice candidates 数组
+    N1->>N0: 转发 ice candidates 原样透传 不去重不排序
+    N0->>A: WS call.ice candidates
+    A->>N0: POST signal ice candidates 数组
+    N0->>N1: 转发 ice candidates 原样透传
+    N1->>B: WS call.ice candidates
   end
   Note over A,T: 直连失败 ICE 提名 relay 候选对<br/>媒体经 n1 中转 不落盘 不持久化 不录制
   B-->T: DTLS-SRTP 媒体 上行

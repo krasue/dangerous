@@ -1,9 +1,14 @@
 # 架构设计：语音消息 + 1v1 语音通话 + 1v1 视频通话
 
 > 项目：**危险**（Dangerous）　目标版本：`v0.39.0`　迁移：`0037`
-> 上游文档：`docs/PRD-AV-v1.0.md`（**现行 759 行，v1.4 定稿 = 唯一权威**）
-> 撰写：高见远（架构）　修订：2026-11-12 **第 3 版（对齐 PRD v1.4 定稿）**：§8.4 冻结为
-> **单一路径 + 麦克风前置 / 摄像头后置**；§9 冲突清单已全部回写收敛。　状态：**评审中**
+> 上游文档：`docs/PRD-AV-v1.0.md`（**定稿版，与本文同批提交 = 唯一权威**）
+> ⚠️ 引用 PRD 一律用**章节号**，不要用"现行 N 行"——PRD 在定稿过程中改过四轮行数
+> （759→777→783→788），用行数做锚点必然对不上。
+> 撰写：高见远（架构）　修订：2026-11-12 **第 4 版（对齐 PRD 定稿，含四条实现级补充）**：
+> §8.4 冻结为**单一路径 + 麦克风前置 / 摄像头后置**；§9 冲突清单已全部回写收敛；
+> 本版新增 **D1 流水线可重跑（§2.8.4）/ D2 跨节点忙与定案优先级（§2.3）/
+> D3 45s 用本机时钟（§2.4）/ D4 ICE 候选批量（§2.6.1，P0）**。
+> 状态：**定稿**
 >
 > 本文件只写「怎么建」，不写完整实现代码。DDL 草案、信令 schema、接口契约、
 > 函数签名为准；`.go` / `.tsx` 的具体实现由工程师完成。
@@ -32,11 +37,16 @@
 | **J8** | **能力 = 三个维度各自独立结论**，每个 `{kind, reasonCode, text, reason, contextDetail}`。`kind` 只有 **4 个 + 1 个隐藏**（`ok`/`degrade`/`retry`/`no`/hidden），原因码 **14 项** | 布尔值必然错一半；三态覆盖不了 `degrade`（想通但不想露脸）与 `retry`（关掉占用软件就能好）。详见 §2.8 |
 | **J9** | **群成员关系判在本机目录上**（`room_members` 已整份复制），主叫节点单点授权；被叫节点**不再二次授权** | 被叫节点的副本可能落后一轮，二次授权会把「刚拉进群就能打电话」变成 403，而通话**没有重试语义**（不像消息有 directory_pending 可重试） |
 | **J10** | **零新依赖**（前端不加任何 npm 包，后端不加任何 Go module） | 全部能力由 WebRTC 原生 API + 现有 `crypto` / `media` / `ws` / `federation` 承担。详见 §3 |
-| **J11** | **能力判定是「四步流水线」**（事实采集 → 单维度定码 → 微信叠加 → 跨维度校验），**顺序不可调换**，必须在 `useAvCapability()` 内部一次跑完 | `degrade` 不是独立状态，是「视频不可用 **且** 语音可用」的联合结论。散到各调用点必漏第 ④ 步，漏掉的表现正是「按钮显示可用、点下去失败」。详见 §2.8.4 |
+| **J11** | **能力判定是「四步流水线」**（事实采集 → 单维度定码 → 微信叠加 → 跨维度校验），**顺序不可调换**，集中在 `useAvCapability()` 内部执行，且**可重跑**（见 J17） | `degrade` 不是独立状态，是「视频不可用 **且** 语音可用」的联合结论。散到各调用点必漏第 ④ 步，漏掉的表现正是「按钮显示可用、点下去失败」。详见 §2.8.4 |
 | **J12** | **媒体解析是单路径，麦克风前置、摄像头后置**：`preparing` 本地态**只申请 `{audio}`** → 拿到麦克风才发 `invite{media_type}` → 之后（`calling` 期间、45s 计时同时在跑）再申请 `{video}`。**`preparing` 是唯一不由信令驱动的状态** | PRD §8.4 冻结口径。**结构性保证 vs 补偿逻辑**：麦克风是通话的必要条件、摄像头不是。只把必要条件当前置闸门，就同时拿到「幽灵呼叫 = 0」（麦克风不可用时**根本不发 invite**）与「对方立刻响」（摄像头不阻塞信令）。历史上翻过的方向——P/Q 双路径、双前置、双后置——**都不作数**，详见 §2.9 |
 | **J13** | **媒体释放收敛成单点 `releaseMedia()`**，**8 个出口全部经过它**：`preparing` 取消 / 准备 30s 超时 / 麦克风不可用 / **`invite` 发送失败** / `rejected` / `missed` / `failed` / `ended` | 媒体在 `preparing` 就已获取，**即使从未接通麦克风也已开着**。八个分支各写一次 `track.stop()` 必漏，漏掉的现象是「无人通话时麦克风指示灯长亮」——对隐私定位的产品，信任损伤不可逆。其中最容易漏的是「`invite` 发送失败」（WS 断线/服务端报错：媒体已在手、呼叫没发出去）。详见 §2.10 |
 | **J14** | **权限（能不能呼）与能力（技术上能不能）严格分离**：范围外**隐藏入口**，`reasonCode` 只描述能力与环境，**绝不复用** | 混在一起后，排障永远无法回答「是设备不行，还是关系不行」；且会出现「探测说支持、按钮却没了」的矛盾。详见 §2.8.7 |
 | **J15** | **安全上下文只用 `window.isSecureContext` 判**，三态细分（`secure` / `cert_untrusted` / `insecure_http`），且**排在任何 `mediaDevices` 存在性判断之前** | 点「继续访问」绕过证书警告时 `location.protocol` 仍是 `'https:'` 而 `isSecureContext` 是 `false`。判错会把「证书问题」误报成「浏览器不支持 WebRTC」，进而砍掉整个微信分支。详见 §2.8.3 |
+| **J16** | **跨节点 RPC 的具体形态 = `federation.Client.doWith` 签名同步 POST**，逐节点 2.0s / 总预算 2.5s / 并行扇出 / 失败不重试不入队。**不是长连接，也不是"复用节点间 WS"** | 仓库里**没有 node↔node 的 WS**（`grep -rli websocket server/internal/` 只命中 5 个客户端接入文件），"复用"实为从零建第三套机制；且 WS 断开分不清「没收到」与「回包丢了」，而一次性 POST 的超时语义**天然等于没送到**。详见 §2.2 末 |
+| **J17** | **能力流水线必须可重跑**（`Facts` 是可订阅 store，不是常量快照），三个触发点各自 patch 后**整条重跑 ②→③→④** | PRD §9.3.2 要求「结果回来后立刻重跑并刷新入口，不允许先显示可用之后静默不更新」。写成"一次跑完"在 WebKit 上**必然**复现该缺陷，而且看起来像偶发（只在首次点视频后出现）。详见 §2.8.4 |
+| **J18** | **跨节点定案优先级**：任一 `delivered` → `ringing` **＞** 任一 `busy` → `busy` **＞** 全 false → `peer_offline`；且**被叫设备本地忙必须上行 `reject{reason:'busy'}`** | 先判 busy 会把「手机在通话、平板空闲」判成 `busy`，**丢掉一通本可接通的电话**；静默忽略 busy 则让主叫白等 45s 拿到 `missed` 而不是 `busy`（PRD T8）——**状态机语义错误，不是体验问题**。详见 §2.3 |
+| **J19** | **45s 的 `RingAt` 用控制器本机时钟**（收到 delivered 回执那一刻），**不采信对端回传时间戳**；落库 `started_at` 用同一个值 | n0 是树莓派、**无 RTC**，跨节点时钟偏差可到秒级。用对端时间会让超时变成「45s ± 未知偏差」，提前触发即**误判无人接听**。项目已在此坑踩过一次。详见 §2.4 |
+| **J20** | **ICE 候选必须批量上行**（满 3 条或 200ms 先到者 flush，`icegatheringstate==='complete'` 强制 flush），帧里 `candidates` **永远是数组**，服务端原样透传 | PRD P0-05④ 的验收是「跨节点建连 **+1.5s** 以内」。逐条上行是 10–20 次 S2S 请求，**单这一项就能撞穿指标**；批量后每端 2–4 次。这不是优化，是达标的最小改造。详见 §2.6.1 |
 
 ---
 
@@ -142,9 +152,29 @@
   吊销校验全部复用（`authenticateS2S` / `fedAPIToNode`）。新增的只有一个
   URL path 和两个 Go struct。
 
+#### 为什么不是「复用两节点间的 WS」，也不是「独立长连接」
+
+> **本节关闭 PRD §15 原 Open Question ①。** 那条问题给的两个候选**都不成立**，
+> 结论已回写 PRD §15.1；这里是论证，防止后来人重新提这个方案。
+
+1. **「复用两节点间既有 WS」的前提是假的。** 仓库里**没有 node↔node 的 WS**。
+   `grep -rli websocket server/internal/` 只命中 5 个文件：
+   `httpapi/ws.go`、`ws/server.go`、`ws/hub.go`、`ws/frame.go`、`ws/server_test.go`
+   —— 全部是**客户端接入**通道（`ws/ticket.go` 是它的鉴权环节：一次性票据
+   `?ticket=`，30s TTL、单次消费，文件里没有 "websocket" 这个词所以不在命中里）。
+   节点之间**从来没有长连接**，所以"复用"实际上等于从零建第三套机制，一点都不省。
+2. **独立长连接要付的代价，正好落在呼叫最不能容忍的地方。** 建一套 node↔node
+   长连接要同时解决：dial 超时、重连退避、心跳与半开检测、请求-响应
+   `pending map`、重放防护。更要命的是**语义**：WS 断开时分不清「对端没收到」
+   还是「对端收到了但回包丢了」——这两件事对呼叫的处理是**相反**的（前者报
+   `failed`，后者该继续等 `accept`）。一次性 POST 的超时语义**天然等于
+   「没送到」**，不需要推断，这是决定性的。
+
+**定案：`federation.Client.doWith` 签名同步 POST**（与 `SendNotice` 同层），
+逐节点 2.0s / 总预算 2.5s / 并行扇出 / 失败不重试不入队。
+
 > **诚实交代代价**：n0 的 cpolar 隧道抖动时，跨节点呼叫会**立即失败**而不是
-> 「晚 30 秒接通」。这是正确的取舍 —— 没有人需要 30 秒后才响的来电。PRD
-> Open Question #1 倾向「复用 outbox」，此处**明确不采纳**，理由如上。相应地，
+> 「晚 30 秒接通」。这是正确的取舍 —— 没有人需要 30 秒后才响的来电。
 > 「隧道断了」与「人不在线」对呼叫是同一个产品结局（打不通），只是错误码
 > 不同（`node_unreachable` / `peer_offline`），便于排查。
 
@@ -159,10 +189,37 @@
                         ├─ 本地 Hub 里有被叫的在线设备？ → 本地振铃，直接定案
                         └─ 否则并行 POST 所有可达邻居 /federation/call/signal
                               （mode=ring, timeout=2.5s）
-                              每台回 {delivered:bool, reason, devices:[]}
+                              每台回 {result, busy:bool, devices:[]}（契约见 §5.3 ⑦）
                         ├─ 任一 delivered=true → 定案：ringing，记下 peer_node
-                        └─ 全部 false        → 定案：peer_offline（**一个字节的 invite 都没发出去**）
+                        ├─ 否则任一 busy=true  → 定案：busy（不要再等 45s）
+                        └─ 全部 false/false     → 定案：peer_offline（**一个字节的 invite 都没发出去**）
 ```
+
+#### 定案优先级（**顺序不可调换**）与 `busy` 的上行义务
+
+三个候选定案结果之间是**优先级**关系，不是互斥判断，先判哪个决定了对端体验：
+
+| 顺序 | 条件 | 定案 | 为什么必须排在这个位置 |
+|---|---|---|---|
+| 1 | **任一节点** `delivered=true` | `ringing`，并记下 `peer_node` | 多设备下必然出现「手机在通话、平板空闲」：只要**一台**设备真的响起来了，就必须让主叫进入 `ringing`。**先判 busy 会把一通本可以接通的电话判成 `busy`** |
+| 2 | 否则**任一节点** `busy=true` | `busy`（`call.busy`，PRD T8） | 主叫应立即看到「对方正在通话中」，而不是白等 45 秒后收到 `missed` |
+| 3 | 全部 `delivered=false` 且 `busy=false` | `peer_offline` | 没有任何设备在线 |
+
+**被叫节点有两个必须做的动作，缺一个就出错：**
+
+1. **本地已有通话时，必须在 S2S 回执里置 `busy:true`**（而不是只回 `delivered:false`）。
+   只回 `false` 的后果是控制器分不清「在通话」和「不在线」，把 `busy` 降级成
+   `peer_offline`/`missed` —— **这是产品语义错误，不是体验瑕疵**（PRD T8 明确要求
+   「对方正在通话中」）。
+2. **被叫设备本地已在通话时，收到 `call.invite` 必须上行 `reject{reason:'busy'}`**，
+   不许静默忽略。静默忽略走的是「45s 无人接听 → `missed`」这条路，主叫会
+   **白等 45 秒并拿到错误的终态**（`missed` 而不是 `busy`）。
+   `reject{reason:'busy'}` 由控制器映射为 `call.busy`，**不落 `call_sessions` 的
+   `rejected`**（拒接与忙在统计上是两件事）。
+
+> **为什么"查通话会话表"不可行**：PRD D8 的措辞是「查会话表判忙」，但本设计
+> **只在终结时落库一行**（§2.4），通话进行中表里没有行；跨节点更没有全局视图。
+> 忙状态只能靠**在线的那个节点自己回答**，这正是 `busy:bool` 放在 S2S 回执里的原因。
 
 `peer_node` 是**投递时观测到的、不是查出来的**：谁回了 `delivered:true`，谁就是
 这通话的对端节点，通话期间所有下行帧都钉到它。这与 `home_node` 的区别正是
@@ -201,7 +258,7 @@ type Entry struct {                 // 每个活跃会话一条
     MediaType string                // audio | video（= invite.media_type，全链路同一个词）
     State     string                // ringing | connected
     Seq       uint64                // 下行帧单调序号（见 §5.2）
-    RingAt    time.Time             // invite 送达时刻（= started_at）
+    RingAt    time.Time             // 收到 delivered 回执那一刻（本机时钟，见下）
     ConnectedAt time.Time           // 零值 = 未接通
     CallerDevices []string          // 振铃时命中/主叫的设备
     CalleeDevices []string
@@ -210,6 +267,29 @@ type Entry struct {                 // 每个活跃会话一条
 }
 ```
 
+#### 45 秒的起算点：**控制器本机时钟**，不采信对端回传的时间戳
+
+PRD §11.3 定的是「45s 从 `invite` **送达对端节点**起算，不是从落库起算」。
+落地时的唯一实现方式：
+
+```
+t0 := time.Now()            // 控制器本机 monotonic 时钟，在 S2S 回执判定 delivered=true 的那一刻
+entry.RingAt = t0
+entry.timer  = time.AfterFunc(AV_RING_TIMEOUT_MS*time.Millisecond, onRingTimeout)
+```
+
+- **不要用对端回执里的时间戳**（如 `delivered_at`）来算 `RingAt`。理由不是"麻烦"，
+  是**这些机器的时钟本来就不可信**：n0 是树莓派、**没有 RTC**，重启后时间靠 NTP
+  慢慢追；跨节点两台的时钟偏差可能到秒级甚至更差。用对端时间会让 45s 变成
+  「45s ± 未知偏差」，超时提前触发是**误判无人接听**（用户还在等，来电界面已经消失）。
+  **项目已经在这个坑里踩过一次**，不要为了"看起来更准"再踩第二次。
+- 只用 `time.Now()` 且只用**本机**的值；`started_at` 落库也用这个 `t0`，让
+  「库里的 `started_at`」与「内存里计时器的起点」**是同一个时间值**，排查时不会
+  出现两个相差几秒的"开始时间"。
+- 服务端不感知 `preparing`（客户端本地态），因此 30s 本地准备计时器与这里的 45s
+  **完全不相干**，也**不可能合并**（PRD P0-06 明确要求两个独立计时器）。
+
+
 **「忙」怎么判**：另有一张 `byAccount map[int64]callRef`。它的有效性判据是
 「该 entry 关联的 device_id 仍在 `Hub.OnlineDevices(account)` 里」——
 **用 Hub 的在线表当活性权威**，这样设备崩了、浏览器关了，忙标记会自愈，
@@ -217,7 +297,7 @@ type Entry struct {                 // 每个活跃会话一条
 
 **落库时机：只在终结时 `INSERT` 一行。** 理由：
 
-- 不需要「未完成呼叫怎么恢复」这套逻辑（PRD Open Question #4 的答案就是
+- 不需要「未完成呼叫怎么恢复」这套逻辑（PRD §15.1 ④ **已关闭**的结论就是
   「重启即作废」，而单行终结写入让这句话**没有副作用** —— 没有孤儿行要清）。
 - 没有 UPDATE 抖动（一条通话最多 1 次写）。
 - 幂等靠 `ON CONFLICT (call_id) DO NOTHING`：重复的 `hangup`、超时与挂断
@@ -270,7 +350,7 @@ type Entry struct {                 // 每个活跃会话一条
   传入的正文**。
   这条设计的用途：`< v0.39.0` 的前端不走 `isImage` 分支，会把它渲染成普通
   文字气泡 —— **老客户端看到的是「[语音] 12″」而不是一个空气泡**。
-  零版本嗅探、零服务端降级改写逻辑（回答 PRD Open Question #5）。
+  零版本嗅探、零服务端降级改写逻辑（PRD §15.2 旧客户端渲染条已按此关闭）。
 - 联邦：`outboundKindFor` 放行 `voice`，`pushMessage` 复用 image 的 blob 元数据
   分支并带上 `duration_ms`。
 
@@ -297,6 +377,44 @@ host > srflx > relay，relay 只在没有可用的直连对时才会被提名。
 **重协商一律避免**：静音 = `track.enabled=false`；关摄像头 = `track.enabled=false`
 （保留 sender，不 `removeTrack`）。整个通话**只有一次** offer/answer。
 这一条消掉了 glare、SDP 版本冲突、`setRemoteDescription` 时序这一整类 bug。
+
+#### 2.6.1 ⚠️ ICE 候选必须**批量合并**发送（P0，不是优化）
+
+**这一节存在的唯一原因是 PRD P0-05④ 的验收标准**：「跨节点建连耗时不超过
+同节点的 **+1.5s**」。这是**可验收的指标**，不是体感描述。
+
+一次正常 gather 会产生 **10–20 条候选**（host 若干 + srflx 若干 + relay 若干）。
+若逐条上行，跨节点就是 **10–20 次 S2S POST**：单次按 100ms 算已经 2 秒，
+**单这一项就能把 +1.5s 撞穿**；隧道抖动时单次 POST 可能逼近 2.0s 上限，
+叠加只会更糟。所以合并发送是**为了达标必须做的最小改造**，不是锦上添花。
+
+**客户端规则（最小实现，不要做成状态机）：**
+
+| 规则 | 值 | 说明 |
+|---|---|---|
+| 缓冲触发条件 | **攒满 3 条** 或 **距 flush 超过 200ms**，**先到者触发** | 两个条件用同一个 `flush()`，不要各写一份 |
+| 强制 flush | `pc.icegatheringstate === 'complete'` | **必须做**，否则最后不足 3 条的尾巴会一直卡在缓冲里，等到 ICE 超时 |
+| 发送动作 | 一次 `POST signal {action:'ice', candidates:[…]}` | 数组清空后继续缓冲 |
+| flush 之后 | 仍有 trickle 候选 → **照同一条路径**继续 | 不需要特殊分支 |
+| 重复候选 | **必须容忍，不做去重** | ICE 对候选顺序不敏感、对重复不敏感；去重逻辑本身才是 bug 来源 |
+| 排列顺序 | 保持 gather 顺序 | 不需要排序，也不需要按类型分组 |
+
+**服务端规则：透传数组，不拆包、不排序、不去重。** 下行 `call.ice` 原样携带
+`candidates[]`，被叫端逐条 `addIceCandidate`（逐条 try/catch，单条失败不影响其余 ——
+`addIceCandidate` 会让**整个 promise reject**，不 catch 会中断后续候选）。
+
+**验收（可数的事实，比"感觉快一点"有用）**：跨节点单通电话（音频，双端都在
+NAT 后、需要 relay）的 **ICE 上行 S2S 请求数**：
+
+| 指标 | 目标 | 怎么算 |
+|---|---|---|
+| 每端 ICE 上行次数 | **2–4 次** | `ceil(候选数 / 3)`；典型一次 gather 出 6–12 条候选 |
+| 两端合计 | **个位数（4–8 次）** | 两端相加 |
+| 反例（批量没生效） | **10–20 次** | 候选数与请求数一一对应即为逐条发送 |
+
+判据是**量级**不是精确值：出现十几条就说明批量没生效。核对方式：抓
+`federation` 出站日志，数 `POST /federation/call/signal` 且 body 里
+`action='ice'` 的条数。
 
 ### 2.7 ★ 关键判断六：通话记录提示条走「派生视图」
 
@@ -443,7 +561,7 @@ export interface AvCapabilitySet {
 （iOS 14.2 上 canary 偶发通过；以 canary 为准就会把系统级限制静默改成"支持"，
 然后用户在真实呼叫时失败）。两者不一致时，探测页必须**显式标注不一致**。
 
-#### 2.8.4 四步流水线（顺序不可调换，必须在 `useAvCapability()` 内一次跑完）
+#### 2.8.4 四步流水线（顺序不可调换，集中在 `useAvCapability()` 内执行，且**可重跑**）
 
 `degrade` **不是独立状态**，是「视频不可用 **且** 语音可用」的**联合结论**。
 散到各调用点必漏第 ④ 步，漏掉的表现正是「按钮显示可用、点下去失败」。
@@ -462,6 +580,44 @@ A/B 禁用"的漏洞——这正是 2.8.6 要堵的洞。
 // 只写结构，不写实现
 export function runPipeline(facts: Facts, config: AvConfig): AvCapabilitySet
 ```
+
+#### 流水线必须**可重跑**，不是"一次跑完"（⚠️ 照"一次跑完"实现会出错）
+
+PRD §9.3.2 的可执行性说明要求：「结果回来之前视频维度按 `ok` 渲染；结果回来后
+**立刻重跑 ②→③→④ 并刷新入口**，不允许『先显示可用、之后静默不更新』」。
+这条把 `runPipeline` 从"启动时算一次"变成了**纯函数 + 可重入**，有五个要点：
+
+1. **`Facts` 是可变 `store`，不是常量快照。** 它必须能被后续事件**写回**，
+   否则"重跑"只能读到旧值。形状上是一个订阅式容器（`FactsStore`）：
+   `get()` / `patch(dim, patch)` / `subscribe(fn)`，内部带 `observedAt` 时间戳。
+   **不要让 `Facts` 变成组件里的 `useState` 初值**——那样写回要靠层层传回调，
+   必然有一处漏传。
+2. **三个重跑触发点，缺一个就有"静默不更新"的窗口**：
+   - **① 挂载时**：跑 `probeA()`（零副作用）→ `patch` 三份事实 → 重跑；
+   - **② `probeB()`（canary）回来时**：`patch` → 重跑（canary 能**下判**：
+     把 `ok` 改成 `perm_denied_*` / `device_busy` / `canary_fake_success`，
+     但**不能上判**，见 §2.8.3）；
+   - **③ 用户首次点视频、实测返回 `NotAllowedError`/`NotFoundError` 时**：
+     `patch(videoCall)` → 重跑。这是 WebKit 上 `perm_denied_cam` 的**唯一**
+     到手时机（N10 乐观放行）。
+3. **必须整条重跑 ②→③→④，不许"只补丁式改视频维度"。** 因为 ④ 是**跨维度**
+   校验：视频维度从 `ok` 变成 `perm_denied_cam` 之后，`degrade` 的资格取决于
+   **语音维度**的当前结论；而语音维度可能在同一时刻被 ② 或 ③ 改过。
+   只改视频维度 = 用旧的语音结论做校验 = 得到一个**可能非法**的 `degrade`
+   （违反 §2.8.6）。**②③④ 是幂等纯函数，重跑成本是一次对象比较，没有理由省。**
+4. **入口按钮与探测页订阅同一份输出，不允许各算一遍。** `useAvCapability()`
+   返回的是**同一个 `AvCapabilitySet` 引用**（`FactsStore` 的订阅者）。若聊天页
+   自己再跑一次 `runPipeline`，就会出现「探测页说不可用、入口按钮还是亮的」——
+   这正是 §2.8 开头要消灭的现象。
+5. **`observedAt` 防老化覆盖 + 等值跳过重渲染。**
+   - 每个维度的事实带 `observedAt`；异步结果回来时若 `observedAt` **早于**当前
+     已存值的 `observedAt`，**丢弃**（防止慢的旧探测覆盖快的新结论）。
+   - 重跑结果与上一份 `AvCapabilitySet` **逐字段相等时直接跳过 setState**，
+     不做无意义重渲染（`kind`/`reasonCode`/`text`/`hidden` 四个字段比即可）。
+
+> **为什么这五条必须写进文档**：PRD 的验收案例是"先显示可用、之后静默不更新"
+> 算缺陷。若实现成"一次跑完"，WebKit 上**必然**复现这个缺陷，而且看起来像
+> 偶发——因为它只在用户第一次点视频之后才出现。**这是设计缺口，不是实现 bug。**
 
 #### 2.8.5 微信 A/B 叠加：两个动作，不能合并成一件
 
@@ -984,9 +1140,10 @@ ROLLBACK;   -- 在事务里试插，不留数据
 // call.offer / call.answer
 { "call_id":"...", "seq":4, "sdp":"v=0\r\n..." }
 
-// call.ice      逐候选
-{ "call_id":"...", "seq":5, "candidate":"candidate:...",
-  "sdp_mid":"0", "sdp_mline_index":0 }
+// call.ice      ▸ 批量（见 §2.6.1）：**永远是数组**，单条也包成数组
+{ "call_id":"...", "seq":5,
+  "candidates":[ { "candidate":"candidate:...", "sdp_mid":"0", "sdp_mline_index":0 },
+                 { "candidate":"candidate:...", "sdp_mid":"0", "sdp_mline_index":0 } ] }
 
 // call.hangup   对端挂断
 { "call_id":"...", "seq":6, "reason":"peer_offline"|"network"|"background"|"" }
@@ -1025,15 +1182,40 @@ ROLLBACK;   -- 在事务里试插，不留数据
 
 ```jsonc
 POST /api/v1/calls/{call_id}/signal
-{ "action":"accept"|"reject"|"cancel"|"answer"|"ice"|"hangup",
+{ "action":"accept"|"reject"|"cancel"|"answer"|"offer"|"ice"|"ice_failed"|"hangup",
   "seq":1,
   "sdp":"...",                       // answer 时
-  "candidate":"...","sdp_mid":"0","sdp_mline_index":0,   // ice 时
+  "candidates":[                     // ice 时：数组，单条也包成数组（§2.6.1）
+    { "candidate":"...", "sdp_mid":"0", "sdp_mline_index":0 } ],
+  "reason":"busy",                   // reject 时必填；被叫本地忙必须发这个（§2.3）
   "device_key":"<客户端稳定设备键>",   // accept 时必填：多设备抢占靠它
   "active_ms":0,                     // hangup 时可带：客户端自测的通话时长
   "relay_used":false,                // hangup 时可带：getStats() 判定结果
   "media_state":{ "muted":false, "cam_off":false } }
 ```
+
+> **⚠️ 协议纪律：一个字段只能有一种类型。** `candidates` **永远是数组**，
+> 即使只有一条也写 `candidates:[c]`，**不允许**出现「有时是数组、有时是对象」
+> 两种形状。这类不一致在跨版本兼容时会爆（老客户端按对象解析新服务端的数组，
+> 或者反向），而且爆在通话建立的关键路径上。原 v1 草稿里的顶层
+> `candidate` / `sdp_mid` / `sdp_mline_index` 三个字段**全部作废**，不要留兼容分支。
+> 服务端对数组**不做去重、不排序、不拆包**（ICE 对顺序与重复都不敏感）。
+
+**八个上行 `action` 的归属**（`offer` 与 `ice_failed` 别漏，它们也是上行）：
+
+| action | 谁发 | 服务端动作 |
+|---|---|---|
+| `accept` | 被叫 | CAS `ringing→connected`，取消 45s，向其余设备推 `answered_elsewhere` |
+| `reject` | 被叫 | `ended(rejected)`；带 `reason:'busy'` 时是 `ended(busy)`（§2.3） |
+| `cancel` | 主叫（振铃期放弃） | `ended(canceled)` |
+| `offer` | **主叫** | 原样转 `call.offer` 给被叫 |
+| `answer` | **被叫** | 原样转 `call.answer` 给主叫 |
+| `ice` | 双向 | 透传 `candidates[]` 数组（§2.6.1） |
+| `ice_failed` | 双向（15s 未 connected，T15） | `ended(failed, ice_failed)` 并落库 |
+| `hangup` | 双向（已接通后挂断） | `ended(ended)` + `duration_ms` |
+
+> `offer` / `answer` 用 `call.offer` / `call.answer` 帧下行，**不是** `call.ice`；
+> 它们与 `ice` 共用同一条 REST 上行通道，只是 `action` 不同。
 
 ### 5.3 HTTP 接口契约
 
@@ -1152,9 +1334,22 @@ req  { "mode":"ring"|"relay", "call_id":"...", "seq":3,
        "frame":{ /* 要原样下发的 call.* data，不含 type */ },
        "exclude_devices":["<device_key>"] }
 200  { "result":"delivered"|"not_here"|"busy"|"unknown_call",
+       "busy":false,                    // 账号级忙状态，与 result 正交，见下表
        "devices":["<device_key>", "..."] }
 ```
 
+**`result` 与 `busy` 的关系是「两个正交事实 + 一条派生规则」**，不是两个并列的结论：
+
+| `delivered`(=result=='delivered') | `busy` | `result` 取值 | 含义 |
+|---|---|---|---|
+| `true` | `false` | `delivered` | 正常振铃 |
+| `true` | **`true`** | `delivered` | **合法组合**：账号在别的设备上通话中，但**这台机器上还有空闲设备**，已经响了 → 控制器判 `ringing`（不能判 busy，否则丢掉一通能接的电话） |
+| `false` | `true` | `busy` | 所有在线设备都在通话中 |
+| `false` | `false` | `not_here` / `unknown_call` | 本机没有该账号的在线设备 / 没有这个会话 |
+
+- **派生规则（唯一真相）**：`result='busy'` **当且仅当** `delivered=false && busy=true`。
+  其余情况下 `result` 描述投递结果，`busy` 描述账号状态。**这条不变式要被单测断言**，
+  否则两个字段迟早互相矛盾。
 - `mode=ring`：目标账号可能不在这台机器上 → `not_here` 是正常答案。
 - `mode=relay`：通话已建立、目标被钉在这台机器上 → 找不到会话答 `unknown_call`。
 - `devices` 回执让控制器知道「振铃打到了哪几个设备」，用于 accept 之后向
@@ -1167,7 +1362,8 @@ req  { "mode":"ring"|"relay", "call_id":"...", "seq":3,
 |---|---|---|---|
 | `ringing` | `accept`（被叫，首设备） | `connected` | `ConnectedAt=now()`；取消 45s 定时器；向其余被叫设备推 `answered_elsewhere`；`byAccount` 标记双方忙 |
 | `ringing` | `accept`（第二台设备，CAS 失败） | — | 只回 200 + 当前 `state`，不改状态；该设备收到 `answered_elsewhere` |
-| `ringing` | `reject` | `ended(rejected)` | 落库；清忙标记；下行 `call.state` |
+| `ringing` | `reject{reason:'busy'}`（被叫本地已在通话） | `ended(busy)` | 落库 `result=busy`（**不是 `rejected`**，统计上是两件事）；下行 `call.busy` 给主叫 | 
+| `ringing` | `reject`（其它 / 无 reason） | `ended(rejected)` | 落库；清忙标记；下行 `call.state` |
 | `ringing` | `cancel`（主叫） | `ended(canceled)` | 同上；被叫侧归 `missed` 的**展示**由客户端决定（T6/T13） |
 | `ringing` | 45s 定时器 | `ended(missed, no_answer)` | 落库（**服务端自己终结，不依赖客户端醒着**）；下行 `call.state` 给双方 |
 | `ringing` | 扇出回执 `busy` | `ended(busy)` | 落库 |
@@ -1188,7 +1384,7 @@ req  { "mode":"ring"|"relay", "call_id":"...", "seq":3,
 | 服务端功能开关（**不是原因码**） | `av_enabled` `av_video_enabled` `av_relay_enabled` `av_cross_node_enabled` | `httpapi/av_config.go` |
 | REST 错误码 | `invalid_call` `not_callable` `self_busy` `peer_busy` `peer_offline` `call_not_found` `call_state_invalid` `not_call_party` `av_disabled` `av_video_disabled` `av_cross_node_disabled` `relay_unavailable` `rate_limited` | `httpapi/calls.go` |
 | 额度/配额 | **本版不存在**（Q8 不设硬上限）—— 因此 `quota` **不是**合法 `reason` 值，见 §9.3 X13 | — |
-| S2S 裁决 | `delivered` `not_here` `busy` `unknown_call` | `federation_call.go` |
+| S2S 裁决 | `delivered` `not_here` `busy` `unknown_call` + 独立布尔 `busy`（正交事实，派生规则见 §5.3 ⑦） | `federation_call.go` |
 
 `quota` **不作为 reason 出现**（Q8 / §13.3 N1：不设硬上限、本版不实现强制结束）。
 **因此 PRD §7.2 的 T19（中继配额耗尽 → `ended` + `quota`）在本版永不触发**，
@@ -1237,11 +1433,11 @@ sequenceDiagram
   B->>N: POST signal {answer, sdp}
   N->>H: PushToAccount(A, call.answer)
   H-->>A: call.answer → setRemoteDescription
-  par ICE trickle 双向
-    A->>N: POST signal {ice, candidate}
-    N->>H: PushToAccount(B, call.ice)
-    B->>N: POST signal {ice, candidate}
-    N->>H: PushToAccount(A, call.ice)
+  par ICE trickle 双向（**批量**：满 3 条或 200ms，§2.6.1）
+    A->>N: POST signal {ice, candidates:[c1,c2,c3]}
+    N->>H: PushToAccount(B, call.ice{candidates:[…]})
+    B->>N: POST signal {ice, candidates:[c1,c2,c3]}
+    N->>H: PushToAccount(A, call.ice{candidates:[…]})
   end
   Note over A,B: ICE succeeded → 双方 connected→active，计时开始
   A->>A: getStats() 判 relay_used + 汇总 relay_bytes_in/out
@@ -1485,6 +1681,20 @@ sequenceDiagram
   `duration_ms=0`。
 - 幂等：同一个 `hangup` 连发 5 次 → 只有 1 行、只推 1 次终态帧、5 次都返 200。
 - 忙：A↔B 通话中，C 呼 B → 409 `peer_busy`；A 挂断后 C 立刻能呼通（忙标记自愈）。
+- **忙（跨节点）**：B 在 n1 通话中，C 在 n0 呼 B → **n1 的 S2S 回执 `busy:true`**，
+  n0 立即回 409 `peer_busy`（**不许等 45s**）。反例断言：回执里只置
+  `delivered:false` 而不置 `busy` 时，测试必须失败。
+- **忙（被叫设备侧）**：B 已在通话中，其设备收到 `call.invite` → 上行
+  `reject{reason:'busy'}` → 控制器下发 `call.busy`，`call_sessions.result='busy'`
+  （**不是 `rejected`**）。反例断言：静默忽略 → 主叫 45s 后收到 `missed` → 用例失败。
+- **45s 起算点**：`RingAt` 必须等于「控制器收到 delivered 回执」的本机时刻；
+  把 S2S 回执里的 `delivered_at` 伪造成 +30s（模拟对端时钟超前）后，
+  超时**仍在 45s±200ms** 触发（不允许变成 75s 或 15s）。
+- **ICE 批量**：跨节点单通音频通话（双端 NAT 后、实际走 relay），数
+  `POST /federation/call/signal` 且 `action='ice'` 的条数 —— **每端 2–4 次、
+  两端合计 4–8 次（个位数）**，不是 10–20 次（判据是量级，见 §2.6.1 验收表）。
+  服务端日志里一次 `call.ice` 的 `candidates` 长度为 1–3，且 **`icegatheringstate`
+  到 complete 后不再有残留缓冲**（最后一帧必须发出）。
 - 鉴权：非好友、非同一个活跃群 → 403 `not_callable`；**同群非好友 → 201**
   （这条必须有用例，Q1/Q5 的核心）。
 - 跨节点：n0 用户呼 n1 用户能通（真机/双进程联调），`call_sessions` 两边各 1 行、
@@ -1517,9 +1727,14 @@ sequenceDiagram
 3. `pipeline.ts`（**决策层**）：四步流水线 ①事实 → ②单维度定码（10 级优先级）
    → ③微信叠加（判定叠加仅 `ok`/`unknown`；文案叠加所有码）→ ④跨维度校验
    （`degrade` 合法性）。产出 `AvCapabilitySet`。
+   **必须是幂等纯函数，且必须能被反复调用**（§2.8.4 后半）：`Facts` 用可订阅的
+   store 承载（不是组件 `useState` 初值），三个触发点（挂载 `probeA` / `probeB`
+   回来 / 首次点视频实测）各自 `patch` 后**整条重跑 ②→③→④**，不许只改视频维度。
 4. `useAvCapability.ts`：唯一入口 hook；合并 `GET /av/config` 的四个功能开关
    （**开关不是原因码**，关闭 → `hidden` + 独立文案）；
    probeA/probeB 结果按 `location.origin` 存 `sessionStorage`，probeB 24h TTL。
+   **入口与探测页订阅同一份 `AvCapabilitySet`**（不各跑一遍）；
+   事实带 `observedAt`，旧结果不覆盖新结论；输出逐字段相等时跳过重渲染。
 5. `media.ts`：`acquireMic()` / `acquireCamera()` / **`canaryMic()`（与正式采集两条路径）** / **`releaseMedia()`**（唯一出口，**支持部分释放 + 幂等**）。
 6. `recorder.ts`：MIME 运行时探测（webm/opus → mp4 → 失败抛可读错误，UI 降级为
    纯文字）；60s 上限（常量）、58s 起提示、切后台丢弃。
@@ -1548,6 +1763,14 @@ sequenceDiagram
 - `insecure_context` 三态：用「https 但证书不受信」的地址访问 → `hidden` 且
   `contextDetail==='cert_untrusted'`；用 `http://` 访问 → `insecure_http`。
   **两种都不得误报成 `unsupported_api`。**
+- **流水线可重跑（WebKit 场景，必须单测 + 真机各一次）**：模拟 iOS Safari
+  （`permissions.query({name:'camera'})` 抛错、未授权时 `enumerateDevices()` 为空）
+  → 首次渲染 `videoCall.kind==='ok'`；用户点视频 → 实测返回 `NotAllowedError`
+  → **同一份输出在 100ms 内变成 `no` + `perm_denied_cam`**，且入口按钮与探测页
+  **同时**变化（不允许只有一处刷新）。
+- **流水线可重跑（degrade 合法性不能靠旧值）**：先让 `voiceCall` 因
+  `perm_denied_mic` 变 `no`，再让视频实测返回 `perm_denied_cam` → 视频维度必须是
+  `no`（取语音的码），**不得**因为「上一次跑的时候语音还是 ok」而给出 `degrade`。
 - 无摄像头设备（`enumerateDevices` 只有 audioinput）：`videoCall` = `no` +
   `no_cam_device`；`audioinput` 也为 0 时 = `unknown`（乐观放行，不拦）。
 - 录一条 10s 语音：中位发送耗时 ≤1.5s；气泡显示 `10″` 且宽度明显大于 3s 的。
@@ -1573,7 +1796,10 @@ sequenceDiagram
 1. `signal.ts`：7 个接口封装 + `/av/config` 缓存（`min(ttl, 1800s)`）+ 下行帧 TS 类型。
 2. `webrtc.ts`：`PeerSession`（gUM → PC → offer/answer → trickle ICE →
    `getStats()` 判 `relay_used`）；**只有一次 offer/answer**，静音/关摄像头只用
-   `track.enabled`。
+   `track.enabled`。**ICE 必须批量**（§2.6.1）：`onicecandidate` 进缓冲，
+   满 **3** 条或 **200ms** 先到者 `flush()`，`icegatheringstate==='complete'`
+   **强制 flush**；帧是 `{action:'ice', candidates:[{candidate,sdp_mid,sdp_mline_index}]}`
+   —— **数组，单条也包成数组**。**不去重、不排序**。
 3. `callMachine.ts`：PRD §7 的 **10 态** reducer（含 `preparing`，纯函数，便于单测）。
    **`preparing` 的三个出口必须穷举**：麦克风到手 → `calling`；麦克风失败 → `idle`；
    取消 / 30s 超时 → `idle`。**不存在 `idle → calling` 直通路径。**
@@ -1614,6 +1840,14 @@ sequenceDiagram
   远端显示头像占位；再开可恢复（**无需重协商**）。
 - 跨节点（n0↔n1）语音与视频各通一次；双方都核对 `relay_used` 与实际
   `getStats()` 一致。
+- **ICE 批量（可数的事实，不说"感觉快"）**：跨节点单通电话（双端 NAT 后、
+  实际 relay）里，**本端发出的 `action='ice'` 上行请求 ≤4 次**（满 3 条合并后的
+  必然结果；超过 6 次说明缓冲没生效、在逐条发，不是 10–20 次）；
+  `icegatheringstate` 到 `complete` 后**缓冲必须空**（抓最后一帧确认尾巴没丢）；
+  重复候选原样发出、被对端容忍，**不因为重复导致 ICE 失败**。
+- **被叫本地忙要上行 busy**：B 在通话中，其设备收到 `call.invite` →
+  必须看到 `reject{reason:'busy'}` 出站；主叫侧收到 `call.busy`（不是等 45s 的
+  `missed`）。
 - 覆盖层：从任意页面（含朋友圈、文章页）收到来电都能全屏弹出；
   关闭后 `document.body.style.overflow` 已恢复（**硬断言**，否则整页不能滚）。
 - `document.body` 下能查到覆盖层节点（portal 生效）；`.ptr-body` 下没有。
@@ -1660,6 +1894,8 @@ AV_MAX_VOICE_MS         = 60000   // 语音消息上限（Q9）
 AV_VOICE_HINT_MS        = 58000   // 开始显示剩余秒数
 AV_CANARY_MS            = 500     // 探测 B 的 live 等待上限
 AV_ICE_CONNECT_TIMEOUT  = 15000   // connected 后 ICE 未完成 → failed（T15）
+AV_ICE_BATCH_MAX        = 3       // ICE 候选批量上限（§2.6.1）—— 为达成 P0-05④ 的 +1.5s
+AV_ICE_BATCH_MS         = 200     // 未满 3 条时的最长缓冲时间，与 MAX 先到者触发
 AV_CALL_RATE_PER_MIN    = 6       // 单账号发起频率（N8）
 AV_RELAY_SOFT_LIMIT_MS  = { audio: 120*60*1000, video: 45*60*1000 }  // 仅告警，不阻断
 
@@ -1694,6 +1930,20 @@ AV_RELAY_SOFT_LIMIT_MS  = { audio: 120*60*1000, video: 45*60*1000 }  // 仅告�
 duration_ms 一律由服务端算：min(客户端上报 active_ms, ended_at - connected_at)。
 永不采信客户端时钟（树莓派无 RTC，项目已踩过)。
 relay_bytes_in/out 采信客户端 getStats() 汇总（拿不到就 0），**只用于成本可见性**。
+**例外要写清：45s 计时器的 RingAt 用控制器本机时钟**（收到 delivered 回执那一刻），
+不用对端回传时间戳 —— 「不采信客户端时钟」说的是**不许用别人的时钟算时长**，
+不是说自己的计时器也不能用 `time.Now()`。这两件事不要混。
+
+── 跨节点三条纪律（写错得到的不是慢，是错误的终态/错误的时钟）──
+1. **定案优先级不可调换**：任一 `delivered` → `ringing` ＞ 任一 `busy` → `busy`
+   ＞ 全 false → `peer_offline`。先判 busy 会把「一台在忙、一台空闲」判成 busy，
+   直接丢掉一通本可接通的电话。
+2. **被叫设备本地忙必须上行 `reject{reason:'busy'}`**，不许静默忽略。
+   静默忽略 = 主叫白等 45s 并拿到 `missed` 而不是 `busy`（PRD T8）。
+   被叫节点在 S2S 回执里同理必须置 `busy:true`，只回 `delivered:false` 是错的
+   （控制器分不清「在通话」与「不在线」）。
+3. **帧字段只有一种类型**：`candidates` 永远是数组，单条也包成数组。
+   协议里不允许一个字段两种形状 —— 跨版本兼容时必爆，而且爆在建连关键路径。
 
 ── 鉴权（三条，缺一不可）──────────────────────────────
 1. 呼叫权限（**权限层**）：好友 AreFriends() ∪ 同活跃群 ShareActiveRoom()。目标账号被删除/停用 → 403。
@@ -1718,6 +1968,24 @@ relay_bytes_in/out 采信客户端 getStats() 汇总（拿不到就 0），**只
 · 前端输入框字号 ≥16px
 · 版本流程：先 bump VERSION 再 npm run build；部署后跑 deploy/check-live.sh
 
+── 引用纪律（本需求踩过 4 次的坑，写在这里防第 5 次）──────
+**凡是引用别的文档 / 别人的代码 / 别人说"已改完"的结论，落笔前重新读一次源文件，
+并用可枚举的方式确认。** 不要引用记忆里的版本，也不要引用对方的口头确认。
+
+具体做法（三种都做过，都真拦下过错误）：
+· 引用 PRD 某条 → `grep -n "<那一句的特征词>" docs/PRD-AV-v1.0.md`，**贴出命中的行号**，
+  再读上下文。行号是证据，记忆不是。
+· 判断"某机制能不能复用" → `grep -rli <关键词> server/internal/`，**看命中的文件是不是
+  真的那一层**。本设计就是靠这一步证伪了「复用节点间既有 WS」——
+  命中的 5 个文件全是客户端接入通道，节点之间没有长连接。
+· 引用"文档说 X 行" → 先 `wc -l` 再看是不是同一份文件（本仓库有多份 PRD 副本，
+  本需求 PRD 在定稿过程中真实改过 759→777→783→788 四轮，**用行数做锚点必然对不上**）。
+· 引用"工程师已按新契约实现" → 去看 struct 字段与注释，不看渠道消息。
+  （本需求真实案例：架构稿漏了 `offer` 这个上行 action，照文档实现会没有 offer 上行。）
+
+> **为什么写成纪律而不是口号**：复核**同时能证伪和证实**——它既抓到了"读了旧副本"，
+> 也确认了"产品经理真的改到位了"。省下这一步的代价，是把错的口径当成事实写进契约。
+
 ── 前端禁止事项（本需求特有，违反任一条都是产品事故）──
 · probeB() 严禁出现在 App.tsx / main.tsx / 任何 useEffect 的启动路径
 · 严禁在 ChatWindowPage 里自己判 navigator.mediaDevices（只用 useAvCapability）
@@ -1731,6 +1999,9 @@ relay_bytes_in/out 采信客户端 getStats() 汇总（拿不到就 0），**只
 · **严禁因缓存"之前拒绝过"就永久禁用入口**（每次真实申请一次）
 · 严禁两条语音并发播放（只经 av/player.ts）
 · 严禁在通话中 removeTrack 或二次 createOffer（只用 track.enabled）
+· **严禁逐条发送 ICE 候选**（必须经 §2.6.1 缓冲：满 3 条或 200ms 先到者触发，
+  `icegatheringstate==='complete'` **强制 flush**，否则尾巴卡死到 ICE 超时）
+· **严禁对 candidates 去重或排序**（ICE 对顺序/重复都不敏感，去重逻辑本身是 bug 源）
 · 严禁把 TURN 凭证写进前端常量或 localStorage
 · server 下发的 text 在 kind==='voice' 时必须忽略（那是给老客户端看的兜底）
 
@@ -1741,6 +2012,7 @@ relay_bytes_in/out 采信客户端 getStats() 汇总（拿不到就 0），**只
 · 不得让服务端感知 `preparing`（不写库、不起定时器、不下发帧）
 · 不得在 /av/config 里下发明文 turn 共享密钥（只下发派生出的 username/credential）
 · 不得给 call_sessions 加 home_node / fed_seq / origin_node（不参与复制）
+· **不得对上行 `candidates[]` 拆包/去重/排序/限长**（原样透传，见 §2.6.1）
 · 不得按用量拦截通话（Q8 不设硬上限）—— 只记录 + 软阈值告警
 ```
 
@@ -1748,8 +2020,9 @@ relay_bytes_in/out 采信客户端 getStats() 汇总（拿不到就 0），**只
 
 ## 9. 待拍板事项 与 **冲突清单（已全部收敛）**
 
-> **状态**：截至 `PRD-AV-v1.0.md` **v1.4（759 行）**，上一轮报上去的
-> 8 条「PRD × 代码冲突」与 11 条「PRD 内部矛盾」**已全部回写进 PRD**，
+> **状态**：截至 `PRD-AV-v1.0.md` **定稿版（与本文同批提交）**，上一轮报上去的
+> 8 条「PRD × 代码冲突」与 **12 条「PRD 内部矛盾」**（X11–X22）**已全部回写进 PRD**，
+> PRD §15 的四条 Open Question 也已**逐条写上结论并声明关闭**。
 > 本文与 PRD 现在**没有未决分歧**。
 > 下面两张表不再是"等产品改文档"的清单，而是**追溯 + 防回退检查单**：
 > 谁哪天看到 PRD 又写回旧口径，照第三列驳回。
@@ -1782,7 +2055,7 @@ relay_bytes_in/out 采信客户端 getStats() 汇总（拿不到就 0），**只
 | **X9** | §10.3：n0 一次视频中继约占 3 Mbps 上行 | 成立；但 **n0↔n0 的通话若走中继，媒体会绕道 n1（阿里云）**，用云流量承载家庭内网对话 | ⚠️ 不改方案（n0 在双重 NAT 后无法自建 TURN）。`deploy/` 文档必须写清：n0↔n0 的 `relay_used` 占比单独看，异常高先查家宽 NAT 形态 |
 | **X10** | 「中继是硬约束，必须做配额」 | 与 Q8「不设硬上限、不阻断通话」冲突 | ✅ 只记录 + 只读聚合 + 软阈值告警（语音 120 min/日、视频 45 min/日），**不拦截** |
 
-### 9.3 上一轮报上去的 11 条 **PRD 内部矛盾**（已全部回写，防回退）
+### 9.3 上一轮报上去的 **12 条 PRD 内部矛盾**（已全部回写，防回退）
 
 | # | 旧的 A 处（已作废） | 现口径 | PRD 落点 |
 |---|---|---|---|
@@ -1797,10 +2070,18 @@ relay_bytes_in/out 采信客户端 getStats() 汇总（拿不到就 0），**只
 | **X19** | §9.3.2「第 ④ 步**始终可执行**」 | **不是"永远可执行"**：WebKit 首次渲染拿不到 `perm_denied_cam`，④ 步在"拿到真实结果之后"执行 | §9.3.2 可执行性说明（v1.2-final 更正）+ N10 |
 | **X20** | §11.3「45s **从 `invite` 落库起算**」 | 45s 从 `invite` **送达对端节点**起算；**不得为计时 INSERT 未完成行** | §11.3 超时条 |
 | **X21** | §11.2 `call_id` 写作 **uuid** 类型 | `TEXT 'call_<hex>'`，与全站 `msg_` / `blob_` 风格一致 | §11.2 数据模型 |
+| **X22** | §7 状态机写 **9 个状态**（漏了客户端本地态 `preparing`） | **10 个状态全部实现**（含 `preparing`）；`preparing` 只为麦克风把关，`calling` 内摄像头失败**不改变状态** | P0-06 + §7 |
 
 > **还剩 2 条属"设计层细化、PRD 未写但也不矛盾"**，不是分歧、不需要 PRD 改：
 > **X4**（上下行两个 `seq` 计数器分开）与 **X9**（n0↔n0 绕道 n1 的观测建议）。
 > 它们是实现细节，工程师按本文做即可。
+
+> **另 3 条"PRD 措辞级"问题已由产品经理处理**（不涉及设计变更，仅记录防回退）：
+> **E1** P0-08⑤「起播即开摄像头」与「失败则通话照常建立」两句打架 → 统一为
+> 「预览起点 = 摄像头流到手那一刻」；
+> **E2** §15 四条 Open Question 均已被本设计关闭 → 已改为带结论的表；
+> **E3** T0c 把「用户主动取消」与「30s 超时」共用「未获得麦克风权限」是**错误归因**
+> （用户自己点了取消，却被告知权限有问题）→ 拆成两句文案。
 
 ---
 

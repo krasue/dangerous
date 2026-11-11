@@ -93,6 +93,8 @@ classDiagram
   class DeliverVerdict {
     +Node int16
     +Result string
+    +Delivered bool
+    +Busy bool
     +Devices stringList
   }
 
@@ -192,15 +194,20 @@ classDiagram
     +Action string
     +Seq uint64
     +SDP string
-    +Candidate string
-    +SDPMid string
-    +SDPMlineIndex int
+    +Candidates candidateList
+    +Reason string
     +DeviceKey string
     +ActiveMS int
     +RelayUsed bool
     +RelayBytesIn int64
     +RelayBytesOut int64
     +MediaState MediaState
+  }
+
+  class Candidate {
+    +Candidate string
+    +SDPMid string
+    +SDPMlineIndex int
   }
 
   class MediaState {
@@ -242,6 +249,16 @@ classDiagram
     +canary string
     +camVerdict string
     +micVerdict string
+    +observedAt number
+  }
+
+  class FactsStore {
+    <<store 可订阅 不是常量快照>>
+    -byDim FactsMap
+    +get() Facts
+    +patch(dim string, next Facts) bool
+    +subscribe(fn FactsCb) unsubscribe
+    -isStale(dim string, at number) bool
   }
 
   class Probe {
@@ -255,7 +272,7 @@ classDiagram
   }
 
   class Pipeline {
-    <<module pipeline.ts 决策层>>
+    <<module pipeline.ts 决策层 幂等纯函数>>
     +run(facts Facts, cfg AvConfigView) AvCapabilitySet
     -codeOf(dim string, facts Facts) AvReason
     -applyWechat(codes reasonList) reasonList
@@ -315,15 +332,18 @@ classDiagram
   class PeerSession {
     -pc RTCPeerConnection
     -stream MediaStream
+    -iceBuf candidateList
+    -lastFlushMS int
     +prepare(mediaType string, ice IceServerSet) PromiseVoid
     +createOffer() PromiseString
     +applyAnswer(sdp string) PromiseVoid
     +applyRemoteOffer(sdp string) PromiseString
-    +addRemoteCandidate(c string, mid string, idx int) PromiseVoid
+    +addRemoteCandidates(cs candidateList) PromiseVoid
     +setMuted(m bool)
     +setCamOff(b bool)
     +detectRelayUsed() PromiseBool
     +activeMS() int
+    +flushIce()
     +close()
     +onIceCandidate(cb SdpCb)
     +onIceState(cb StateCb)
@@ -408,8 +428,15 @@ classDiagram
   CallStore ..> RelayUsageRow
   AvConfigView o-- IceServer
   CallSessionView ..> CallSessionRow : 派生
+  UplinkSignal o-- Candidate : ICE 候选数组 单条也包成数组
+  UplinkSignal o-- MediaState
+  PeerSession ..> Candidate : 批量缓冲后一次上行
+  SignalApi ..> UplinkSignal : 序列化
 
   Probe ..> Facts : 产出
+  FactsStore o-- Facts : 三份事实 各带 observedAt
+  Probe ..> FactsStore : 三个触发点 patch
+  Pipeline --> FactsStore : 读整份事实后重跑
   Pipeline --> Probe : 消费事实
   Pipeline ..> AvCapabilitySet : 产出
   Pipeline ..> AvCapability : 产出

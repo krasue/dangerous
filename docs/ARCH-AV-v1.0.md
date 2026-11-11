@@ -772,6 +772,25 @@ isWeChat() && AV_WECHAT_BRANCH[dim] === 'B' && baseCode ∈ { 'ok', 'unknown' }
 不是单个 `AV_WECHAT_BRANCH`（**这是对 PRD §9.2 "只改一个常量"的实现细化**：
 一个对象字面量，仍然只改一处）。
 
+#### 2.8.5.1 微信分支待实测矩阵
+
+`AV_WECHAT_BRANCH` 当前三维度全为 `B`（拦截）。下列格子**只有真机实测才能改**，
+`isWeChat()` 目前只判 `/MicroMessenger/i`，无法区分宿主；改之前不得按推测放行。
+
+| 宿主 | UA 标记 | 当前结论 | 依据 | 待实测动作 |
+|---|---|---|---|---|
+| iOS 微信 | `iPhone; ... MicroMessenger/` | 拦截 | PRD §13.3 W1（真机实测不通） | 已实测，仅需复测新版本 |
+| Android 微信 | `Android ... MicroMessenger/` + `WeChat/arm64` | 拦截 | 同上 | 已实测，仅需复测新版本 |
+| **企业微信（移动）** | `wxwork/4.x` + `MicroMessenger/` | 拦截 | ❗**无证据**，按 fail-closed 挡 | 需真机：wxwork 内 `getUserMedia` / `RTCPeerConnection` |
+| **企业微信（桌面 Win/Mac）** | `wxwork/` + 桌面 UA | 拦截 | ❗**无证据**（大概率 Chromium） | 需真机：能否建立通话 |
+| **桌面微信（Win/Mac）** | `WindowsWechat(0x...)` / `MacWechat` | 拦截 | ❗**无证据**（大概率 Chromium） | 需真机：同上 |
+| **小程序 webview** | `... miniProgram/wx...` | 拦截 | 已知更严（部分基础库无 `mediaDevices`） | 需真机：确认是否有 `mediaDevices` |
+| QQ 浏览器 | `MQQBrowser/` + `MicroMessenger/` | 拦截 | 结论方向正确，文案正确 | 低优先 |
+| iPadOS 13+（桌面版 UA） | `Macintosh` + `maxTouchPoints>1` | **fail-open**（不拦） | ❗取不到版本号，iOS 14.3 硬规则失效 | 需真机：确认 iPadOS 14.2 实机行为 |
+
+1. `maxTouchPoints>1 + Macintosh` 只解决「这是不是 iOS」，**不解决版本** —— iPadOS 桌面 UA 里没有 `OS <数字>` 段，`iosVersion()` 必然返回 `null`。真正的保护是 canary + 协商探测。
+2. 上表「无证据」四格是**待实测**，不是「已否决」。任何一格改 `A` 之前，必须先在真机上走通一次完整通话并留记录，**不得按内核推测放行**。
+
 #### 2.8.6 `degrade` 的合法性校验（跨维度，不是优先级）
 
 **规则：`degrade` 仅在降级目标维度（语音通话）为 `ok` 或 `unknown` 时才成立。**
@@ -2421,7 +2440,7 @@ relay_bytes_in/out 采信客户端 getStats() 汇总（拿不到就 0），**只
   「这通电话**没有振铃期**」是一个**真实存在的语义**（占位期就被终结）。两个事实撞在一起，
   代码只能把零值 `0001-01-01` 当作真实时间戳写进去。**而且没有任何东西拦得住它**：
   跨度检查是 `ended_at >= started_at`，`0001 < 2026` 一路绿灯；这一列在**全部测试里零断言**。
-  （怎么补属**实现现状**那一层，契约不写 —— 与规则 D 同一分工。）
+  （修法归 §9.2 对应条目与提交信息，**不进契约**。）
 
 **B．判「有没有发生过某件事」，用那件事自己写的字段，不用它的副作用字段**（本需求）
   防的是「用事件顺带留下的痕迹反推事件本身」—— 痕迹在**分支不一致**时会撒谎。

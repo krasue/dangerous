@@ -182,6 +182,10 @@ func TestAbortRefusesAfterDeliveredOnNodeZero(t *testing.T) {
 //
 // 而这条路径恰恰是最需要闸的：对端节点没有定时器，会话一旦被抹掉就
 // 没有任何东西能把它收敛到终态，用户看到的是「电话响着响着就没了」。
+//
+// 🔴 本用例是 `RingAt` 判据的**唯一**守护者 —— driver / n0 两格被 `timer != nil`
+// 兜住（它们起得到 45s 定时器，交卷后 timer 非空，闸靠那半句也能拒绝），删了这格，
+// 判据失守而其余四条仍然全绿。删我之前先补一条同形状的 relay 用例。
 func TestAbortRefusesAfterDeliveredOnRelayNode(t *testing.T) {
 	h := newHarness(t, time.Hour, nil)
 	a, b := h.readyPair(t)

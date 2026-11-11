@@ -376,21 +376,23 @@ entry.timer  = time.AfterFunc(AV_RING_TIMEOUT_MS*time.Millisecond, onRingTimeout
 
 
 **「忙」怎么判**：另有一张占用索引 —— **键必须是设备，不是账号**
-（`busyDevices map[deviceID]callID`；写成 `byAccount map[int64]callRef` 就退回账号级短路，
-与 §2.3「设备级减法」直接冲突）。它的有效性判据是
-「该 entry 关联的 device_id 仍在 `Hub.OnlineDevices(account)` 里」——
-**用 Hub 的在线表当活性权威**，这样设备崩了、浏览器关了，忙标记会自愈，
-不需要监听 WS 关闭事件（不必改 `ws` 包）。
+（写成账号级的 `byAccount` 就退回账号级短路，与 §2.3「设备级减法」直接冲突）。
 
-> **⚠️ 现状说明（本段是判据，不是现状描述 —— 实现要向它靠，不是它向实现靠）**：
-> 上面这段话在 `fb975ce` **之前**是不成立的：那时的 `Registry.Busy` 是**账号级**，且
-> `if s.State == StateConnected { return s.clone(), true }` **无条件成立**，根本不看
-> 设备还在不在线 → 「手机崩了、浏览器关了，那台机器上这个人就一直忙」。
-> **`fb975ce` 之后已与判据一致**（`byAccount` 整张删除，改为 `busyDevices` 设备键；
-> `Busy()` 只遍历 `Hub.OnlineDevices(account)` + `engagedLocked(dev)`）。
-> 可核对的表述：`Busy()` 的输入**只有** `Hub.OnlineDevices(account)`，不在这个集合里的
-> 设备一律不参与忙判定；`engagedLocked` 只负责解开「会话已不存在 / 已终结」的陈旧绑定，
-> **活性归 Hub，陈旧归 Registry，两个职责不许混在同一个函数里**。
+它的**有效性判据是行为性的**：一条占用**只在「那台设备此刻确实在线」时才算数**。
+设备崩了、浏览器关了、断线重连换了设备键，占用都必须**自愈**（而不是等人去清理）——
+所以「还在不在线」的权威只能有一个：**活性归在线表，陈旧归占用索引**，
+两个职责不许塞进同一个函数（否则「设备离线」与「会话已终结」会互相背锅，
+而这两件事的自愈时机完全不同）。这样也不需要监听 WS 关闭事件（不必改 `ws` 包）。
+
+> **实现现状（以代码为准，本段不是判据）**：占用索引是设备键；判忙时只遍历
+> **本机此刻在线的设备**，不在这个集合里的设备一律不参与判定；占用索引自身只负责
+> 解开「会话已不存在 / 已终结」的陈旧绑定。上面那段才是**判据** ——
+> 实现要向它靠，不是它向实现靠。
+
+> **⚠️ 历史（`fb975ce` 之前）**：那时判忙是**账号级**的，且「会话已接通」这一条
+> **无条件成立**、根本不看设备还在不在线 → 「手机崩了、浏览器关了，那台机器上这个人就一直忙」。
+> `fb975ce` 之后已与判据一致（账号级索引整张删除，改为设备键；判忙只叠加两项：
+> 本机在线设备 × 未被别的通话占用的设备）。
 > 历史与失效模式见 §9.2 **X32**（那里还记着一件容易漏的事：这条修的是**判据**，
 > 不等于顺手修好了**并发**）。
 
@@ -1242,38 +1244,85 @@ ROLLBACK;   -- 在事务里试插，不留数据
   "started_at":"2026-11-12T10:00:00Z", "ring_timeout_ms":45000 }
 
 // call.ringing  主叫侧：确认对端已开始振铃（文案 → 「正在等待对方接听」）
-{ "call_id":"...", "seq":2 }
+//   ▸ seq 与本次 invite **同号**（Invite 只发一次号，两帧共用；见下「生产者」表）
+{ "call_id":"...", "seq":1 }
 
 // call.accept   主叫侧：被叫已接听 → 主叫建 PC、发 offer
-{ "call_id":"...", "seq":3 }
+{ "call_id":"...", "seq":2 }
 
 // call.reject   主叫侧：被叫拒接（不回 busy，语义不同）
-{ "call_id":"...", "seq":3 }
+//   ▸ **保留常量，当前无生产者**：拒接表现为 call.state{state:'ended',result:'rejected'}
+{ "call_id":"...", "seq":2 }
 
 // call.cancel   被叫侧：主叫取消
-{ "call_id":"...", "seq":3, "reason":"caller_cancel" }
+//   ▸ **保留常量，当前无生产者**：取消表现为 call.state{state:'ended',result:'canceled'}
+{ "call_id":"...", "seq":2, "reason":"caller_cancel" }
 
 // call.busy     主叫侧：对端在通话中
-{ "call_id":"...", "seq":3 }
+//   ▸ **保留常量，当前无生产者**：忙表现为 call.state{state:'ended',result:'busy'}
+{ "call_id":"...", "seq":2 }
 
 // call.offer / call.answer
-{ "call_id":"...", "seq":4, "sdp":"v=0\r\n..." }
+{ "call_id":"...", "seq":3, "sdp":"v=0\r\n..." }
 
 // call.ice      ▸ 批量（见 §2.6.1）：**永远是数组**，单条也包成数组
-{ "call_id":"...", "seq":5,
+//               ▸ 服务端 nil 切片会序列化成 null（`omitempty` 没加），前端写 `?? []`
+{ "call_id":"...", "seq":4,
   "candidates":[ { "candidate":"candidate:...", "sdp_mid":"0", "sdp_mline_index":0 },
                  { "candidate":"candidate:...", "sdp_mid":"0", "sdp_mline_index":0 } ] }
 
 // call.hangup   对端挂断
-{ "call_id":"...", "seq":6, "reason":"peer_offline"|"network"|"background"|"" }
+//   ▸ **保留常量，当前无生产者**：挂断表现为 call.state{state:'ended',result:'ended'}
+{ "call_id":"...", "seq":5, "reason":"peer_offline"|"network"|"background"|"" }
 
 // call.state    终态快照 / 状态纠偏（幂等权威）
-{ "call_id":"...", "seq":7, "state":"ringing"|"connected"|"ended",
+//   ▸ result / reason / ended_at 三个字段带 `omitempty`，非终态帧里**整个字段不存在**
+{ "call_id":"...", "seq":6, "state":"ringing"|"connected"|"ended",
   "result":"ended"|"missed"|"rejected"|"failed"|"busy"|"canceled",
   "reason":"no_answer"|"caller_cancel"|"ice_failed"|"network"|
            "peer_offline"|"background"|"answered_elsewhere"|"restart"|"",
   "duration_ms":0, "started_at":"...", "ended_at":"..." }
 ```
+
+**「生产者」表 —— 11 个常量里只有 7 个真的有帧被发出去**（前端按这张表写 handler）：
+
+| 帧 | `data` 结构 | 唯一的写点（生产者） | 状态 |
+|---|---|---|---|
+| `call.invite` | `CallInviteData` | `Service.Invite`（扇出**之前**构造一次，各节点原样复用同一帧）+ `Service.Inbound` 的 ring 分支（对端节点投递 / 重复投递重推） | ✅ |
+| `call.ringing` | `CallControlData` | `Service.Invite` 的 `Delivered` 成功之后（只推主叫，seq 与 invite 同号） | ✅ |
+| `call.accept` | `CallControlData` | `Service.drive` 的 `accept` 分支（只推主叫） | ✅ |
+| `call.offer` | `CallSDPData` | `Service.drive` 的 `offer` 分支（推对端 + 跨节点 relay） | ✅ |
+| `call.answer` | `CallSDPData` | `Service.drive` 的 `answer` 分支（同上） | ✅ |
+| `call.ice` | `CallICEData` | `Service.drive` 的 `ice` 分支（1 批上行 ↔ 1 帧下行，不拆不并） | ✅ |
+| `call.state` | `CallStateData` | `Service.finalize`（`failLocal` / `onRingTimeout` 都走它）+ `Service.drive` 的 accept 分支（`answered_elsewhere`）+ `Service.Inbound` 的 relay 分支 | ✅ **终态唯一权威** |
+| `call.reject` | `CallControlData` | **无** | 🚫 保留常量，当前无生产者 |
+| `call.cancel` | `CallControlData` | **无** | 🚫 保留常量，当前无生产者 |
+| `call.busy` | `CallControlData` | **无**（连映射都没被走到） | 🚫 保留常量，当前无生产者 |
+| `call.hangup` | `CallControlData` | **无** | 🚫 保留常量，当前无生产者 |
+
+> **为什么留着这四个常量**：它们是帧命名空间的**保留字**，删常量要连带改
+> `frameTypeForAction` 的映射表，属净负收益。但「有常量」**不等于**「有帧」——
+> 前端按常量表写 handler 是这轮最容易犯的错：写了四个永远不会进来的分支，
+> 而真正决定终态的 `call.state` 反倒没当成唯一出口。
+>
+> **🔴 T04 硬要求：除 `call.state` 外，不许任何帧驱动 UI 收敛。**
+> `call.busy` / `call.reject` / `call.cancel` / `call.hangup` **不许写 handler**；
+> 即使写了，也必须保证「不依赖它们也能收敛到终态」。
+> 判据：把这四个 `case` 全删掉，通话的每一条路径（接通 / 拒接 / 取消 / 挂断 / 超时 /
+> 忙 / 对端离线 / ICE 失败 / 双设备抢占）都必须照样收敛到终态界面。
+
+**`omitempty` 的三个字段：前端必须按「可能不存在」写**
+
+| 字段 | 不出现在 JSON 里的时机 | 写错会出什么现象 |
+|---|---|---|
+| `data.result` | `state != 'ended'`（ringing / connected 帧） | `data.result === ''` **永远为假**（类型不同：`undefined !== ''`）。这么写的分支永远不进 → 终态文案与通话记录拿不到 `result`，界面停在「通话结束」而分不清是拒接还是超时。正确写法：`data.result ?? ''`，或显式判 `=== undefined` |
+| `data.reason` | 没有原因码时 | 同上；`switch (data.reason)` 会落到 `default`，把「无原因」渲染成「未知原因」 |
+| `data.ended_at` | `state != 'ended'` | `new Date(undefined)` = **Invalid Date**，`Date.now() - new Date(undefined)` = `NaN` → 界面显示 `NaN 秒` / `NaN:NaN`，而且**不报错**。必须先判存在再算 |
+
+> 这三个字段的共性：**「字段不存在」和「字段是空串」在 JS 里不是一回事**。
+> 服务端用 `omitempty` 表达「无」，前端用 `=== ''` 表达「无」—— 两者永远不会相等。
+> 这不是风格问题：**它让「无数据」静默变成「有数据但值是空的」**，而这种错在真机上
+> 表现为「文案不对」，在单测里表现为「通过」（mock 里字段总是有值）。
 
 > **🔴 显式禁令：`state` 是闭集三值 `ringing | connected | ended`，永远只有这三个。**
 > `canceled` 是 **`result`** 的词，**不是 `state` 的词**。任何把 `canceled` 写进
@@ -1333,6 +1382,19 @@ ROLLBACK;   -- 在事务里试插，不留数据
 | `lastDownSeq` | **只与收到的下行 `seq` 比** | `seq <= lastDownSeq` → 整帧丢弃；否则应用并更新 |
 | `lastUpSeq` | 只与自己发的上行 `seq` 比 | 每次发送 +1，用于 REST 重试幂等 |
 
+**去重键是 `(call_id, seq)`，而且必须按本设备记账** —— 下面三句都是硬要求：
+
+1. **`lastDownSeq` 按 `call_id` 各存一份**，不跨通话复用（`seq` 是每 `call_id` 一个计数器）。
+2. **同一 `seq` 会出现在不同设备上**，这不是重复：`Invite` 只发一次号，`invite`（发给被叫设备）
+   与 `ringing`（发给主叫）**共用同一个 seq**；`accept` 与随后的 `answered_elsewhere`
+   也是同一个 seq 发给不同设备。所以「我见过 `seq=1`」只对自己这台设备成立，
+   **多设备之间不能共享水位**（共享了 = 一台设备收到的帧会把另一台的帧挤掉）。
+3. **不加 `frame_type` 进键。** 加了以后，「服务端违约给同一设备发同 `seq` 两帧」
+   会**静默通过**（类型不同就不去重）；不加则表现为**丢帧**（可见）。
+   **与其让不变量被悄悄放宽，不如让它一违反就露出来。**
+   dev 模式下补一条可执行要求：收到「同 `(call_id, seq)` 但 `frame_type` 不同」时
+   `console.error` —— 这是「服务端违约当场现形」的唯一实现手段（线上静默丢帧即可）。
+
 > **禁止按帧类型分别决定是否去重**（如「`ice` 不去重、只对 `call.state` 排序」）。
 > 一旦有两条规则，实现者必然漏掉其中一条：漏「去重」→ WS 重连时重复 `addIceCandidate`
 > 与重复 `setRemoteDescription`；漏「排序」→ 终态帧被旧帧覆盖。**统一一条，永远不用想。**
@@ -1355,8 +1417,17 @@ POST /api/v1/calls/{call_id}/signal
   "device_key":"<客户端稳定设备键>",   // accept 时必填：多设备抢占靠它
   "active_ms":0,                     // hangup 时可带：客户端自测的通话时长
   "relay_used":false,                // hangup 时可带：getStats() 判定结果
+  "relay_bytes_in":0,                // 🔴 hangup 时必须带：getStats() 汇总的中继入向字节
+  "relay_bytes_out":0,               // 🔴 hangup 时必须带：中继出向字节
   "media_state":{ "muted":false, "cam_off":false } }
 ```
+
+> **🔴 `relay_bytes_in` / `relay_bytes_out` 不报 = Q8 成本可见性整块静默失效。**
+> 这两列（`call_sessions.relay_bytes_in/out`）是「中继到底花了多少钱」的**唯一数据源**，
+> 服务端拿不到就写 0。**而 0 与「无数据」在库里长得一模一样** ——
+> 报表上会显示「本月中继流量 0」，不是「没有数据」，几个月都不会有人怀疑。
+> 前端照本文档的样例拼 body 时若漏了这两个字段，验收也会过（接口 200、通话正常），
+> **只有账单会告诉你**。§5.1 的 `call_sessions` 列注释与 §2.6 的 `getStats()` 汇总口径是同一件事。
 
 > **⚠️ 协议纪律：一个字段只能有一种类型。** `candidates` **永远是数组**，
 > 即使只有一条也写 `candidates:[c]`，**不允许**出现「有时是数组、有时是对象」
@@ -1369,8 +1440,9 @@ POST /api/v1/calls/{call_id}/signal
 
 | 项 | 规定 | 理由 |
 |---|---|---|
-| 元素类型 | **只用一个 Go 类型**（上行 `SignalRequest.Candidates` 与下行 `ws.CallICEData.Candidates` 共用同一个 `ws.CallICECandidate`） | 两套定义就是给字段名拼错留口子：`sdpMid` / `sdp_mid` 混一次，候选就被静默丢弃 |
-| `omitempty` | **不加**，`candidates` 永远出现 | 加了会让「空数组」与「字段缺失」在 JSON 里同形，服务端没法区分「客户端没发」与「发了个空」 |
+| 元素类型 | **只用一个 Go 类型**：上行 `SignalRequest.Candidates` 与下行 `ws.CallICEData.Candidates` 都用 `ws.CallICECandidate` | 两套定义就是给字段名拼错留口子：`sdpMid` / `sdp_mid` 混一次，候选就被静默丢弃 |
+| 下行 `omitempty` | `ws.CallICEData.candidates` **没有** `omitempty` → 服务端 `nil` 切片会序列化成 `null` | 所以**前端必须写 `data.candidates ?? []`**；写成 `for (c of data.candidates)` 在 `null` 上会抛 |
+| 上行 `omitempty` | `SignalRequest.candidates` **有** `omitempty` —— 但**该结构体只被 decode**（客户端→服务端），tag 对线上字节没有任何影响 | ⚠️ 两个方向不同：下行是 encode、上行是 decode。**不要为了「两边对齐」去改这个 tag**，那是零行为变更的提交，在冻结期不值当；把文档写准就够了 |
 | 单批上限 | **64 条** | 不是「防空包」，是**放大效应**：上行信令是唯一把客户端数据原样扇出的路径，无上限时一条手工请求能让对端逐条 `addIceCandidate` 到主线程卡死 |
 | 校验 | 空数组 / 超 64 条 / 任一候选 `candidate` 为空串 → **`invalid_call`** | 宁可拒绝一次明显的坏请求，也不要让坏数据进入对端的主线程 |
 
@@ -1447,6 +1519,18 @@ req  { "peer_id":9, "media_type":"audio"|"video", "client_call_id":"<newId()>" }
 `client_call_id` 幂等：同一 `client_call_id` 重复 POST 直接返回既有 `call_id`
 （照抄 `client_msg_id` 的成熟做法，避免「点两次响了两次」）。
 
+> **🔴 方法警告（不只是这一处字段说明）：201 的 body 由 handler 手工拼装，
+> 不要按 `InviteResponse` 结构体推断返回字段。**
+> `InviteResponse.Peer` 的 tag 是 `json:"-"`（`Existing` 也是），任何「把结构体直接
+> `writeJSON` 出去」的路径都会**丢掉 `peer`** —— 看起来 201 就不返回对端信息。
+> 但真实实现是 handler 另拼了一个 map，`peer` 确实返回。
+> **只看结构体会得出一个错误结论，而且这个结论看上去非常合理**（"tag 是 `-`，
+> 那当然不返回"）。这是本项目同一族的第 N 例：`storage_path=''` 被当成稳态
+> （真相是懒加载前的样子）、`PublicAccount` 没有状态字段（状态在别处 join）、
+> `/av/config` 的下发形状由 view 层决定而不是由 config 结构体决定。
+> **通则**：判断「某个接口返回什么」，必须读**写入路径**（handler / 序列化点），
+> 不能只读**声明**（结构体 / 文档 / 注释）。
+
 #### ③ `POST /api/v1/calls/{call_id}/signal`
 
 ```jsonc
@@ -1455,6 +1539,9 @@ req  { "peer_id":9, "media_type":"audio"|"video", "client_call_id":"<newId()>" }
 410 { "error":{ "code":"call_not_found", ... } }        // 已终结或本节点无此会话
 403 { "error":{ "code":"not_call_party", ... } }        // 不是我参与的通话
 ```
+
+> 顺一条同族说明：`ok:true` 是 **handler 拼的**，`SignalResponse` 结构体里**没有**这个字段
+> （它只有 `seq` / `state`）。前端按 body 写、不按结构体写 —— 与上一节 201 的警告同一条纪律。
 
 #### ④ `GET /api/v1/calls/sessions?peer_id=9&limit=50&before=<RFC3339>`
 
@@ -2050,6 +2137,13 @@ sequenceDiagram
    除 `cameraUnavailable` 外逐字段相等」，且**不得**落到 `failed`。
 4. `CallProvider.tsx`：`realtime.tsx` 新增 `subscribeAvFrames`；`CallProvider`
    订阅并驱动状态机；暴露 `useCall()`。
+   **🔴 只给「有生产者」的 7 个帧写 handler**（§5.2「生产者」表）：
+   `call.busy` / `call.reject` / `call.cancel` / `call.hangup` 是**保留常量、当前无生产者**，
+   不许写 handler；即使写了，也必须保证「不依赖它们也能收敛到终态」。
+   **除 `call.state` 外，不许任何帧驱动 UI 收敛。** 判据：把这四个 `case` 全删掉，
+   每一条路径（接通 / 拒接 / 取消 / 挂断 / 超时 / 忙 / 对端离线 / ICE 失败 / 双设备抢占）
+   都必须照样收敛到终态界面。另外三个 `omitempty` 字段按「可能不存在」写：
+   `data.result === ''` **永远为假**（`undefined !== ''`）。
 5. `CallOverlay.tsx`：`createPortal(document.body)`（**硬性**）、body 滚动锁、
    安全区、`prefers-reduced-motion`、深色底白字（强制 `#F5222D` 挂断钮）、
    来电/通话两形态同组件。层级高于 `ActionSheet` 与图片大图。
@@ -2300,6 +2394,27 @@ relay_bytes_in/out 采信客户端 getStats() 汇总（拿不到就 0），**只
   两类错的具体形状：`timer` 在对端节点上永不改变，于是**同一个 `nil` 值在两个分支上指相反的事实**；
   冗余缓存则是把同一事实抄成两份，**新增一条必须永远同步的不变量**（本需求为此来回四次，见 §8「契约写作纪律」）。
 
+── 测试纪律（本需求新增，两条；**都由变异实验抓出来，不是理论**）────────────
+· **D．任何一条判据都必须知道「哪条用例是它唯一的守护者」，并在那条用例里注明。**
+  可执行判据：**删掉任意一条用例，都必须能说出「哪条判据失去了监护人」**。
+  说不出 → 这条用例不承重；说得出 → 那条用例的注释里必须写明
+  「我是 X 的唯一守护者，删我之前先补一条」。
+  本需求实例：`Abort` 闸去掉「尚未投递」那半条件后，**只有跨节点 relay 那一格红**，
+  控制器 / n0 两格仍绿 —— 因为它们有 45s 定时器，被 `timer != nil` 那半句**顺带兜住**了。
+  推论比现象重要：**删掉那条 relay 用例，这条判据就失去监护人，而另外几条依然全绿** ——
+  用例集自洽、实际失守。**多条用例覆盖同一条判据时，通常只有一条真正承重**；
+  它们全绿会让人误以为「有四五个人在看守」，实际只有一个。
+· **E．断言里不许出现与被测实现同源的推导式。**
+  可执行判据：把被测实现换成它的**错误版本**（`snap.Seq + 1`、`sess.Seq + 1`、`time.Now()` 之类），
+  这条断言**必须能红**；红不了它就是**恒真**，不是断言。
+  本需求实例：终态帧 seq 的断言写成「等于 `lastIssued + 1`」，而实现是「`Finish` 拿新鲜快照再取号」——
+  两者**恰好同值**，于是断言恒真，连变异都不红；改成「帧 seq 必须等于该 `call_id` 计数器的当前值」
+  之后才分得开。
+  **E 与 D 互相引用**：D 问「谁来守护这条判据」，E 问「这个守护者是不是真的在守护」——
+  **一个恒真断言既是「没人在看」，又让 D 的答案看起来像有人看**，这是两者最危险的组合。
+  同族的另一种形态：`byClientCall` 那处**恒真的幂等判断**（看起来在防重复，实际永远通过）。
+  **恒真断言在 code review 里看不出来，只有变异能抓** —— 所以「能红」不是测试风格，是**测试的定义**。
+
 ── 前端禁止事项（本需求特有，违反任一条都是产品事故）──
 · probeB() 严禁出现在 App.tsx / main.tsx / 任何 useEffect 的启动路径
 · 严禁在 ChatWindowPage 里自己判 navigator.mediaDevices（只用 useAvCapability）
@@ -2385,7 +2500,8 @@ relay_bytes_in/out 采信客户端 getStats() 汇总（拿不到就 0），**只
 | **X33** | （没人明写，但结构上极易被假定）「两个节点各有一个 45s 定时器」 | `Registry.Delivered`（`registry.go:199-230`）**只给 `s.Driver == true`（控制器）起 `time.AfterFunc`**；**对端节点（非 Driver）没有定时器**，它的终态只能由控制器下发。理由：两个定时器会产生**两个终态** —— 两边各自 `Finish` 都 `Won=true`，两行落库、两帧推送，主叫收到两次 ended。代价：对端在「控制器不可达」时**必须有一条不依赖定时器的出口** | ✅ 这不是 bug，但它**正是 X31 致命的结构原因**：`failLocal` 就是对端唯一的终结路径，而它当时在 `ringing` 空转 —— 所以 X31 不是"某条边角路径没人测"，是**那条路径被设计成唯一出口**。同时记住 `Delivered` 的对端分支**必须带设备列表**（代码注释已写明：空列表会让忙判定立刻变成不忙，同一台机器就能被同时呼两次） |
 | **X34** | 「终结 = 落库 + 推帧，这两件事总是一起发生」 | **第一半（`failLocal` 不落库）本版已修**：它原来只做 `Finish` → 推 `call.state` → `Retire`，**不调 `finalize`**（那是「落库 + 推终态」的唯一入口）、也没有 `ctx`，于是「控制器不可达、由对端自己终结」的那通电话**全网零行 `call_sessions`** —— 界面说「通话失败」，通话记录里一条都没有。现在它走 `finalize`：**落自己那一行**（`recorded_by_node = 本机`）、推终态帧、立碑；`ctx` 用**自己开的 5s 内部超时**、不继承调用方 —— 理由：这个错误码客户端拿不到，等调用方超时只会变成「挂断按钮 30 秒无响应」。**同族第二处（`9f3cf45` 已修）**：`Inbound` 的 `ReserveDuplicateCallID` 分支 (a) 把 `actual` 直接置成 `devices`（**全部**在线设备，含已被别的通话占用的 → **双响**）；(b) 一帧都写不出去时**回 `notHere`** —— 而这条会话可能**早就在响**（`RingAt` 非零），控制器把 `notHere` 读成「对端离线」→ 走 `failLocal` 把一通**正在响**的电话终结掉；(c)「早就在响」与「上一次一个字节都没投出去」是要给**相反答案**的两种状态，而分支**一个都没区分**。（`Abort` 那半已被 `created` 挡住，剩下的正是「返回值」这半） | **通则保留 —— 而且正是它促成了修复**：**给任何路径加上「唯一出口」这个称号时，必须同时问一句「这条出口要不要留痕」；唯一出口的缺陷不是「少一条路」，是「整条链路没有备份」。** ⚠️ 我当初给它写的两个不修理由**都已被驳倒**：① 「补落库要引入『非控制器也能写终态』的例外、代价太大」—— **那个例外本来就存在**（对端节点在 `Inbound` 的 relay 分支照样 `InsertCallSession`，只是 `RecordedByNode` 填自己）；② 「概率极低」—— 那是**排期**理由，不是不修理由。现在是按**行为口径**分两格（判据不写字段名 —— 见 X30 ④ 第 1 层）：　**格 i（这次邀请已经落到过设备上 ＝ 它早就在响）** → 回 `delivered` + **上次实际送达的那批设备**（`sess.CalleeDevices`，**不是** `devices`：那些设备**早就收到过** invite；同时**不重推、不撤销**）。重复投递只可能是「控制器没收到上一次 ack」或「以后有人给 `fanoutRing` 加了重试」，两种情况下事实都是**已送达**，回 `notHere` 等于把一通正在响的电话判死。　**格 ii（建过占位、但一个字节都没投出去）** → 只对**它当时占用过的那批设备**重推一次（同样不是 `devices` —— 那会把 invite 推给已被别的通话占用的设备 → 双响），仍一帧发不出才回 `notHere`：这时「没人收到」是**事实**，`notHere` 是诚实的。　**第三件事（`actual = devices` 那行）同一次一并修掉了** —— 它和 X30 是**同一颗地雷**（今天不可达：`PostCallSignal` 不重试、`ClientCallID` 幂等在扇出之前就返回 `Existing`；谁加重试，它当天就变成双响），所以不留在「下次顺手」。　回归用例 `TestAbortGateInRealInterleave` 用注入的「在线表说设备在、帧一字节写不出去」窗口把两格都钉住了（变异：关掉格 i 的判据 → 回 `not_here`，红）。 |
 | **X35** | 「`purgeLocked` 会回收一切过期会话，所以内存不会漏」（没人写过，但读代码时极易这样假定） | **它只回收「碑」**：条件是 `State == StateEnded && retiredAt` 非零且已过期。**对端节点（非 `Driver`）的 `ringing` 会话永远不满足这个条件 → 永不回收**；而 `Abort` 也拒它（`RingAt` 非零 = 已投递）→ 那个账号在那台节点上**永久占线，直到进程重启**。这是「控制器不可达」故事里**最后一个洞**，与 X31 同族、同根因：**对端节点的终结出口只有一条，那条出口没走到就是永久泄漏** | **P1，本版修**。判据**只用时间**：`!Driver && State == ringing && !RingAt.IsZero() && now-RingAt > 2×ringTimeout` —— 控制器有 45s 定时器，**超过 45s 不可能还存在合法的 ringing**。（读这一行时别和 X30 ④ 打架：这里的 `RingAt` 非零是**做时间差之前的有效性守卫**，不是「有没有投递过」的判断；两件事在正常路径上恒同步，所以看起来像同一件事 —— 这正是「同一事实两份表达」最难自查的地方。）三条纪律：　① 🔴 **不许把「该账号在本机没有在线设备」当条件**：设备在线、但客户端睡过去（后台 / 锁屏）时它**恒为假**，泄漏照样留着 —— 把活性判断拉进来是**制造新洞**，不是加保险。　② 🔴 **不许塞进 `purgeLocked` 的循环**：`purgeLocked` 只删过期碑，回收孤儿是**状态变更** —— 按 X32 那条「活性归 Hub、陈旧归 Registry」的分工，一个函数不许混第三个职责；抽 `retireLocked(s)` 共用，新函数由 `purgeLocked` **开头**调用，**不能直接调 `Retire`**（会重入锁）。　③ 收的是**立碑**不是删除 —— 重复 `hangup` 仍必须幂等 200。　**已知残留（不为它加字段）**：`RingAt` 为零值的会话必须跳过（那是投递进行中的微秒窗口），这类「占了位、一帧没投出、`Abort` 又没走成」的会话仍会漏。**另一条残留（当前不可达，只记）**：`Delivered` 只在 `r.onTimeout != nil` 时才给控制器起表，所以 `onTimeout` 没装配时 **Driver 的会话也不会超时** |
-
+| **X36** | 「主叫的每台在线设备都会收到这通电话的帧」（读 `pushTo(accountID, …)` 的签名很容易这样假定） | **主叫在「非控制器节点」上的其他设备，整通电话零帧**：推送只走本机 Hub；跨节点只有 relay，而 relay 的收件人**恒为对端那个「被叫」账号** —— 主叫账号永远不是跨节点推送的收件人。所以通话正在进行，那台设备**界面上没有任何提示**，它不知道自己账号在通话中 | **P3，本版不修（已知不对称）**。**定性必须写准，否则会被当成品界 bug 去重开**：① 这**不是**「同一账号能同时开两通」的正确性缺陷 —— PRD ⑱ 已把并发语义降到**设备级**，并**明确接受**「同一人可在两台设备各接一通」；那台设备的「忙」由它自己兜（本地通话中收到 invite → 上行 `reject{reason:'busy'}`）。② 真正要记的只有**第一条后果：UX 不对称** —— 那台设备不知道有通话在进行。**补齐的代价**：给跨节点 relay 加一条「按账号扇出到所有节点」的旁路，与本版「推送与存储分离、每个节点只管本机设备」的收敛方向相反。**不要并进 X32** —— X32 是判据粒度错误，这条是设计取舍 |
+| **X37** | 「终结 = 落库 + 推帧，客户端收到终态帧就算结束了」 | **`finalize` 的顺序是「① 落库 → ② 推帧」**（修 `TestRingTimeoutMissed` 的 flake 时确认：fake 存储在 `InsertCallSession` **内部**就把行塞进 channel，用例从 channel 拿到行的那一刻 ② 可能还没执行）。所以进程若在两者之间崩溃，会出现**库里有终态行、客户端没收到终态帧** —— 界面停在一个不会动的「通话中」，重启后记录里却有这通电话 | **P3，本版不修（不改服务端顺序），但它是一条对客户端的契约**：**客户端必须有「重连后回查」的兜底** —— WS 重连 / 回到前台时，对仍在「通话中」的 `call_id` 重新取状态（或拉一次通话记录），**不能只靠「我收到了终态帧」判定通话结束**。本版单节点概率极低（崩溃窗口只有一次内存推帧），但这条契约在联邦下是**必需**的：对端节点的终态本来就依赖控制器下发，它拿不到就只能回查 |
 
 ### 9.3 上一轮报上去的 **12 条 PRD 内部矛盾**（已全部回写，防回退）
 

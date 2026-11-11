@@ -1,0 +1,363 @@
+// 客户端通话状态机（web/src/av/callMachine.ts）自测：零依赖、不进 vite build。
+//
+// 测的是**纯 reducer**：没有 React、没有网络、没有定时器，所以每条迁移都能
+// 用手拨事件精确复现。这里守的是几条「写错了界面上看不出来」的红线：
+//   · 除 `call.state` 外没有任何帧能收敛终态（结构性：action 联合里就没那几个成员）；
+//   · `result` / `reason` / `ended_at` 带 omitempty，键**不存在**时不能当成空串；
+//   · 摄像头失败**不产生状态迁移**（T2b：逐字段相等，只有标记变化）；
+//   · 终态不可逆（WS 重连会重放旧帧）；
+//   · 每个非终态状态都有定时器（任何状态都不许"停住不动"）。
+//
+// 跑法（Node ≥ 22.6）：
+//   node --experimental-strip-types web/scripts/av-callmachine.selftest.ts
+
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+
+let passed = 0;
+const failures: string[] = [];
+
+function check(name: string, ok: boolean, detail: string): void {
+  if (ok) {
+    passed += 1;
+    return;
+  }
+  failures.push(`${name}：${detail}`);
+}
+
+function eq(name: string, actual: unknown, expected: unknown): void {
+  check(name, actual === expected, `期望 ${String(expected)}，实际 ${String(actual)}`);
+}
+
+// ── 铺源码到临时目录（Node ESM 要求显式扩展名）──────────────
+const SRC = new URL('../src/av/', import.meta.url);
+const FILES = ['wechat.ts', 'media.ts', 'probe.ts', 'pipeline.ts', 'signal.ts', 'callMachine.ts'] as const;
+
+const staged = mkdtempSync(join(tmpdir(), 'av-cm-'));
+process.on('exit', () => {
+  rmSync(staged, { recursive: true, force: true });
+});
+for (const f of FILES) {
+  const src = readFileSync(new URL(f, SRC), 'utf8');
+  writeFileSync(join(staged, f), src.replace(/from '(\.\/[A-Za-z0-9_-]+)'/g, "from '$1.ts'"));
+}
+
+const cm = (await import(pathToFileURL(join(staged, 'callMachine.ts')).href)) as unknown as typeof import(
+  '../src/av/callMachine.ts'
+);
+const { reduce, isTerminal, timersFor, terminalText, IDLE, shouldApplyDownSeq } = cm;
+type CallSnapshot = import('../src/av/callMachine.ts').CallSnapshot;
+type CallAction = import('../src/av/callMachine.ts').CallAction;
+
+function run(state: CallSnapshot, actions: CallAction[]): CallSnapshot {
+  return actions.reduce((s, a) => reduce(s, a), state);
+}
+
+const CALLER_START: CallAction[] = [
+  { type: 'local/prepare', role: 'caller', callId: null, mediaType: 'audio', peerId: 2, peerName: 'bob' },
+  { type: 'local/prepared', callId: 'call_1' },
+];
+
+// ── 1. 主叫 happy path ─────────────────────────────────────
+{
+  let s = run({ ...IDLE }, CALLER_START);
+  eq('1.1 preparing → calling', s.phase, 'calling');
+  eq('1.2 角色', s.role, 'caller');
+  eq('1.3 callId 落位', s.callId, 'call_1');
+
+  s = reduce(s, { type: 'frame/ringing', data: { call_id: 'call_1', seq: 1 } });
+  eq('1.4 ringing 帧不改变状态（仅文案）', s.phase, 'calling');
+  eq('1.5 但记下 ringAck', s.ringAck, true);
+
+  s = reduce(s, { type: 'frame/accept', data: { call_id: 'call_1', seq: 2 } });
+  eq('1.6 accept → connected', s.phase, 'connected');
+
+  s = reduce(s, { type: 'local/media-connected' });
+  eq('1.7 ICE 成功 → active', s.phase, 'active');
+
+  s = reduce(s, { type: 'local/hangup' });
+  eq('1.8 挂断 → ended', s.phase, 'ended');
+  eq('1.9 文案', terminalText(s), '通话已结束');
+}
+
+// ── 2. 🔴 结构性红线：没有那四个帧的入口 ───────────────────
+{
+  const src = readFileSync(new URL('callMachine.ts', new URL('../src/av/', import.meta.url)), 'utf8');
+  for (const forbidden of ['frame/reject', 'frame/cancel', 'frame/hangup', 'frame/busy']) {
+    check(
+      `2.x action 联合里不得存在 ${forbidden}`,
+      !src.includes(`'${forbidden}'`),
+      `源码里出现了 ${forbidden} —— 这四种帧没有生产者，写 handler 就等于把"永不触发"的路径当成终态出口`,
+    );
+  }
+  check('2.5 只有 call.state 能写终态', src.includes("case 'frame/state'"), 'frame/state 的 case 不见了');
+}
+
+// ── 3. call.state 的终态映射（PRD §7.2）─────────────────────
+{
+  const callerInCalling = run({ ...IDLE }, CALLER_START);
+
+  const rejected = reduce(callerInCalling, {
+    type: 'frame/state',
+    data: { call_id: 'call_1', seq: 3, state: 'ended', result: 'rejected' },
+  });
+  eq('3.1 rejected', rejected.phase, 'rejected');
+  eq('3.2 rejected 文案', terminalText(rejected), '对方已拒绝');
+
+  const missed = reduce(callerInCalling, {
+    type: 'frame/state',
+    data: { call_id: 'call_1', seq: 3, state: 'ended', result: 'missed', reason: 'no_answer' },
+  });
+  eq('3.3 missed', missed.phase, 'missed');
+  eq('3.4 missed 文案', terminalText(missed), '无人接听');
+
+  const busy = reduce(callerInCalling, {
+    type: 'frame/state',
+    data: { call_id: 'call_1', seq: 3, state: 'ended', result: 'busy' },
+  });
+  eq('3.5 busy → failed', busy.phase, 'failed');
+  eq('3.6 busy 文案', terminalText(busy), '对方正在通话中');
+
+  const iceFailed = reduce(callerInCalling, {
+    type: 'frame/state',
+    data: { call_id: 'call_1', seq: 3, state: 'ended', result: 'failed', reason: 'ice_failed' },
+  });
+  eq('3.7 ice_failed → failed', iceFailed.phase, 'failed');
+  eq('3.8 ice_failed 文案', terminalText(iceFailed), '连接失败');
+
+  const peerOffline = reduce(callerInCalling, {
+    type: 'frame/state',
+    data: { call_id: 'call_1', seq: 3, state: 'ended', result: 'ended', reason: 'peer_offline' },
+  });
+  eq('3.9 peer_offline 文案', terminalText(peerOffline), '对方已断开');
+
+  const elsewhere = reduce(callerInCalling, {
+    type: 'frame/state',
+    data: { call_id: 'call_1', seq: 3, state: 'ended', result: 'canceled', reason: 'answered_elsewhere' },
+  });
+  eq('3.10 双设备竞态 → ended（主叫侧）', elsewhere.phase, 'ended');
+  eq('3.11 双设备竞态文案', terminalText(elsewhere), '已在其它设备接听');
+}
+
+{
+  // 被叫：主叫取消 → **未接**（T13，不是已拒接）。
+  const callee = run({ ...IDLE }, [
+    {
+      type: 'frame/invite',
+      data: {
+        call_id: 'call_2',
+        seq: 1,
+        media_type: 'audio',
+        from: { id: 7, username: 'alice', nickname: 'A' },
+        started_at: '2026-11-12T10:00:00Z',
+        ring_timeout_ms: 45000,
+      },
+    },
+  ]);
+  eq('4.1 invite → ringing', callee.phase, 'ringing');
+  eq('4.2 主叫昵称', callee.peerName, 'A');
+
+  const canceled = reduce(callee, {
+    type: 'frame/state',
+    data: { call_id: 'call_2', seq: 2, state: 'ended', result: 'canceled', reason: 'caller_cancel' },
+  });
+  eq('4.3 被叫侧取消 → missed', canceled.phase, 'missed');
+  eq('4.4 文案', terminalText(canceled), '对方已取消');
+
+  // 主叫侧同一个 result 是 ended。
+  const caller = run({ ...IDLE }, CALLER_START);
+  const callerCanceled = reduce(caller, {
+    type: 'frame/state',
+    data: { call_id: 'call_1', seq: 3, state: 'ended', result: 'canceled', reason: 'caller_cancel' },
+  });
+  eq('4.5 主叫侧同一个 result 是 ended', callerCanceled.phase, 'ended');
+}
+
+// ── 5. 🔴 omitempty：键不存在 ≠ 空串 ────────────────────────
+{
+  const caller = run({ ...IDLE }, CALLER_START);
+  // 终态帧**只有** state 与 seq：没有 result / reason / ended_at。
+  const bare = reduce(caller, { type: 'frame/state', data: { call_id: 'call_1', seq: 3, state: 'ended' } });
+  eq('5.1 无 result 的终态帧仍是终态', bare.phase, 'ended');
+  eq('5.2 reason 落成空串而不是 "undefined"', bare.reason, '');
+  eq('5.3 ended_at 落成空串', bare.endedAt, '');
+
+  // 非终态帧里 result 键不存在 → 不许因为「读不到 result」就停在 connected 不收敛。
+  const connected = reduce(caller, { type: 'frame/state', data: { call_id: 'call_1', seq: 3, state: 'connected' } });
+  eq('5.4 state=connected → connected', connected.phase, 'connected');
+  eq('5.5 非终态帧不写 result', connected.result, '');
+}
+
+// ── 6. 去重与乱序 ──────────────────────────────────────────
+{
+  const caller = run({ ...IDLE }, CALLER_START);
+  const s1 = reduce(caller, { type: 'frame/accept', data: { call_id: 'call_1', seq: 2 } });
+  eq('6.1 seq 2 生效', s1.phase, 'connected');
+
+  // 同 seq 重放（WS 重连）→ 整帧丢弃。
+  const s2 = reduce(s1, { type: 'frame/state', data: { call_id: 'call_1', seq: 2, state: 'ended', result: 'ended' } });
+  eq('6.2 同 seq 的帧被丢弃', s2.phase, 'connected');
+
+  // 更旧的 seq（乱序）→ 丢弃。
+  const s3 = reduce(s2, { type: 'frame/ringing', data: { call_id: 'call_1', seq: 1 } });
+  eq('6.3 旧 seq 被丢弃', s3.lastDownSeq, 2);
+
+  check('6.4 水位函数：严格大于才应用', shouldApplyDownSeq(5, 5) === false && shouldApplyDownSeq(5, 6) === true, '判据不是严格大于');
+  check('6.5 水位函数：非法 seq 一律丢弃', shouldApplyDownSeq(0, NaN) === false, 'NaN 被当成有效序号');
+
+  // 🔴 上行 seq 不许进这个水位：本 reducer 根本没有上行字段（结构性）。
+  const fields = Object.keys(s1);
+  check('6.6 状态里没有上行 seq 字段', !fields.includes('lastUpSeq') && !fields.includes('upSeq'), `字段：${fields.join(',')}`);
+}
+
+// ── 7. 终态不可逆 ──────────────────────────────────────────
+{
+  const caller = run({ ...IDLE }, CALLER_START);
+  const ended = reduce(caller, {
+    type: 'frame/state',
+    data: { call_id: 'call_1', seq: 3, state: 'ended', result: 'rejected' },
+  });
+  eq('7.1 先到 rejected', ended.phase, 'rejected');
+
+  // 迟到的 connected / accept 不许把终态改回去。
+  const late = run(ended, [
+    { type: 'frame/state', data: { call_id: 'call_1', seq: 9, state: 'connected' } },
+    { type: 'frame/accept', data: { call_id: 'call_1', seq: 10 } },
+    { type: 'local/media-connected' },
+  ]);
+  eq('7.2 终态不被迟到帧改写', late.phase, 'rejected');
+
+  // 唯一合法出口。
+  const cleared = reduce(ended, { type: 'local/close-after-terminal' });
+  eq('7.3 展示完成 → idle', cleared.phase, 'idle');
+}
+
+// ── 8. T2b：摄像头失败不产生状态迁移 ──────────────────────
+{
+  let s: CallSnapshot = run({ ...IDLE }, CALLER_START);
+  s = reduce(s, { type: 'frame/accept', data: { call_id: 'call_1', seq: 2 } });
+  const before = { ...s };
+  const after = reduce(s, { type: 'local/camera-unavailable' });
+  eq('8.1 状态不变', after.phase, before.phase);
+  eq('8.2 打上 cameraUnavailable 标记', after.cameraUnavailable, true);
+  // 逐字段相等（除 cameraUnavailable）：这条是 PRD 明写的单测要求。
+  const diff = Object.keys(after).filter(
+    (k) => k !== 'cameraUnavailable' && JSON.stringify((after as unknown as Record<string, unknown>)[k]) !==
+      JSON.stringify((before as unknown as Record<string, unknown>)[k]),
+  );
+  eq('8.3 除标记外逐字段相等', diff.join(','), '');
+  eq('8.4 通话照常继续', after.phase, 'connected');
+}
+
+// ── 9. 每个非终态状态都有定时器（不许停住不动）──────────────
+{
+  const phases: CallSnapshot['phase'][] = ['idle', 'preparing', 'calling', 'ringing', 'connected', 'active'];
+  for (const p of phases) {
+    const t = timersFor(p);
+    if (p === 'idle') {
+      eq('9.x idle 没有定时器', t, null);
+    } else {
+      check(`9.x ${p} 必须有定时器`, t !== null, '没有定时器的状态会永远停在那里');
+    }
+  }
+  check('9.6 preparing 的 30s 与 calling 的 45s 是两个计时器', timersFor('preparing')?.preparingMs === 30000, 'preparing 不是 30s');
+  check('9.7 connected 的 15s ICE 兜底', timersFor('connected')?.iceMs === 15000, 'connected 没有 15s');
+  check('9.8 active 的媒体看门狗', timersFor('active')?.mediaWatchdogMs === 15000, 'active 没有看门狗');
+  eq('9.9 终态没有定时器', timersFor('ended'), null);
+}
+
+// ── 10. T0c：preparing 的三个出口三句文案 ──────────────────
+{
+  const base = run({ ...IDLE }, [{ type: 'local/prepare', role: 'caller', callId: null, mediaType: 'audio', peerId: 2, peerName: 'bob' }]);
+  eq('10.1 preparing', base.phase, 'preparing');
+
+  const cancelled = reduce(base, { type: 'local/cancel' });
+  eq('10.2 用户取消 → ended', cancelled.phase, 'ended');
+  eq('10.3 用户取消的文案不提权限', /权限/.test(terminalText(cancelled)), false);
+
+  const denied = reduce(base, { type: 'local/prepare-failed', reason: 'perm_denied_mic', note: '麦克风权限被拒绝' });
+  eq('10.4 麦克风不可用 → failed', denied.phase, 'failed');
+  eq('10.5 原因码保留', denied.reason, 'perm_denied_mic');
+
+  const timeout = reduce(base, { type: 'local/prepare-timeout' });
+  eq('10.6 本地 30s → ended', timeout.phase, 'ended');
+  eq('10.7 30s 文案说明是权限', timeout.note, '未获得麦克风权限，已取消');
+}
+
+// ── 11. T14：非 idle 收到 invite 不弹来电界面 ──────────────
+{
+  let s = run({ ...IDLE }, CALLER_START);
+  const before = s.phase;
+  s = reduce(s, {
+    type: 'frame/invite',
+    data: {
+      call_id: 'call_other',
+      seq: 1,
+      media_type: 'audio',
+      from: { id: 9, username: 'carol', nickname: 'C' },
+      started_at: '2026-11-12T10:00:00Z',
+      ring_timeout_ms: 45000,
+    },
+  });
+  eq('11.1 正在通话时收到 invite 不改状态', s.phase, before);
+  eq('11.2 也不改成 ringing', s.phase === 'ringing', false);
+  eq('11.3 但水位推进', s.lastDownSeq, 1);
+}
+
+// ── 12. 被叫 T10 / T11 ─────────────────────────────────────
+{
+  const invite: CallAction = {
+    type: 'frame/invite',
+    data: {
+      call_id: 'call_2',
+      seq: 1,
+      media_type: 'video',
+      from: { id: 7, username: 'alice', nickname: 'A' },
+      started_at: '2026-11-12T10:00:00Z',
+      ring_timeout_ms: 45000,
+    },
+  };
+  const ringing = run({ ...IDLE }, [invite]);
+  const accepted = reduce(ringing, { type: 'local/accept' });
+  eq('12.1 接听 → connected', accepted.phase, 'connected');
+  // media_type 是 UX 提示（主叫意图），不是媒体事实 —— 状态机上只是记录下来。
+  eq('12.2 media_type 只是记录', ringing.mediaType, 'video');
+
+  const rejected = reduce(ringing, { type: 'local/reject', busy: false });
+  eq('12.3 拒接 → rejected', rejected.phase, 'rejected');
+  const busy = reduce(ringing, { type: 'local/reject', busy: true });
+  eq('12.4 本设备忙 → failed(busy)', busy.phase, 'failed');
+  eq('12.5 忙的原因码', busy.reason, 'busy');
+}
+
+// ── 13. state 是闭集三值：canceled 是 result 的词 ───────────
+{
+  const caller = run({ ...IDLE }, CALLER_START);
+  const canceledAsState = reduce(caller, {
+    type: 'frame/state',
+    data: { call_id: 'call_1', seq: 3, state: 'canceled' as unknown as 'ended', result: 'canceled' },
+  });
+  eq('13.1 非法 state 不驱动迁移', canceledAsState.phase, 'calling');
+  eq('13.2 但水位推进（避免死循环重放）', canceledAsState.lastDownSeq, 3);
+  check('13.3 canceled 永远不是 phase', canceledAsState.phase !== ('canceled' as unknown as string), 'canceled 被写进了 phase');
+}
+
+// ── 14. isTerminal 的闭集 ──────────────────────────────────
+{
+  eq('14.1 ended 是终态', isTerminal('ended'), true);
+  eq('14.2 missed 是终态', isTerminal('missed'), true);
+  eq('14.3 rejected 是终态', isTerminal('rejected'), true);
+  eq('14.4 failed 是终态', isTerminal('failed'), true);
+  eq('14.5 connected 不是终态', isTerminal('connected'), false);
+  eq('14.6 idle 不是终态', isTerminal('idle'), false);
+}
+
+// ── 结果 ────────────────────────────────────────────────────
+if (failures.length > 0) {
+  console.error(`av-callMachine 自测失败 ${failures.length} 条 / 共 ${passed + failures.length} 条：`);
+  for (const f of failures) console.error('  · ' + f);
+  process.exit(1);
+}
+console.log(`av-callMachine 自测通过：${passed} 条断言`);

@@ -109,6 +109,27 @@ func TestOutboundKindFor(t *testing.T) {
 			m.ConversationType, m.PeerID, m.RoomID = "room", nil, &room
 			m.RecalledAt = &recalled
 		}, store.OutboxKindRecall},
+		// 🔴 撤回态的**媒体**消息（v0.39.0 修的真实缺陷）。
+		//
+		// RecallMessage 的实现是 `SET blob_id = NULL, recalled_at = now()`，
+		// 所以「已撤回的语音/图片」必然没有 blob_id、也必然没有 duration_ms 的语义。
+		// 若撤回判据写在 kind 判据**之后**，这三条会从 kind 分支静默 return ""：
+		// 撤回任务不入队、不报错、**没有任何日志**，对端永久保留那条本该消失的消息。
+		//
+		// 这三条用例的价值不在今天，在于半年后有人「整理判断顺序」时它会红。
+		{"图片（已撤回、blob 已置空）", func(m *store.MessageRow) {
+			m.Kind, m.BlobID, m.RecalledAt = "image", nil, &recalled
+		}, store.OutboxKindRecall},
+		{"语音（已撤回、blob 与时长都已置空）", func(m *store.MessageRow) {
+			m.Kind, m.BlobID, m.DurationMS, m.RecalledAt = "voice", nil, nil, &recalled
+		}, store.OutboxKindRecall},
+		{"群里的语音（已撤回）", func(m *store.MessageRow) {
+			m.ConversationType, m.PeerID, m.RoomID = "room", nil, &room
+			m.Kind, m.BlobID, m.RecalledAt = "voice", nil, &recalled
+		}, store.OutboxKindRecall},
+		{"已撤回但 blob 还在（半更新 / 旧数据）", func(m *store.MessageRow) {
+			m.Kind, m.BlobID, m.RecalledAt = "voice", &blobID, &recalled
+		}, store.OutboxKindRecall},
 	}
 	for _, c := range cases {
 		m := base

@@ -371,6 +371,21 @@ func outboundKindFor(row store.MessageRow) string {
 	default:
 		return ""
 	}
+	// 🔴 撤回必须判在 kind **之前**（v0.39.0 修）。
+	//
+	// 撤回的实现是 `SET blob_id = NULL, recalled_at = now()`（store.RecallMessage），
+	// 也就是说撤回态的 image / voice **一定没有 blob_id**。而下面 kind 分支对
+	// image/voice 的第一条判据就是「blob_id 为空 → 坏数据 → return ""」。
+	// 于是已撤回的语音/图片从这里静默返回空串：撤回任务不入队、**不报错、无日志**，
+	// 对端永久保留一条本该消失的消息。
+	//
+	// 判据顺序因此必须反过来：**先确认这是不是一条撤回**，是就根本不该走
+	// 「正文是否完整」那套校验 —— 撤回要发的是「让这条消失」，不需要正文、blob
+	// 或时长。上面的会话类型/参与者校验必须留在最前面：没有 peer 的撤回同样
+	// 不知道发给谁。
+	if row.RecalledAt != nil {
+		return store.OutboxKindRecall
+	}
 	switch row.Kind {
 	case "text":
 		// ok
@@ -393,9 +408,6 @@ func outboundKindFor(row store.MessageRow) string {
 		}
 	default:
 		return ""
-	}
-	if row.RecalledAt != nil {
-		return store.OutboxKindRecall
 	}
 	return store.OutboxKindMessage
 }

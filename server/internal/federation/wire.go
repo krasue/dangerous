@@ -36,6 +36,10 @@ type PushMessage struct {
 	// **不能用消息里的成员列表**：那等于让发送方决定「这条消息该给谁看」。
 	RoomID int64  `json:"room_id,omitempty"`
 	Kind   string `json:"kind"`
+	// DurationMS 只对 kind=voice 有意义（v0.39.0，毫秒，1..60000）。
+	// 与 messages.duration_ms 同值：气泡宽度按它映射，接收端没有别的来源。
+	// 接收端必须校验范围 —— 一条 duration=10^9 的语音会让前端算出荒谬的宽度。
+	DurationMS int `json:"duration_ms,omitempty"`
 	// Text 是替换过敏感词的明文（敏感词替换只在源节点做一次，
 	// 接收端不再替换：重复替换会把「已替换」的内容再切一刀）。
 	Text            string    `json:"text,omitempty"`

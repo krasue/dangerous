@@ -140,6 +140,10 @@ func (app *App) buildMessageViews(ctx context.Context, rows []store.MessageRow) 
 			}
 			mv.Text = string(plain)
 			mv.BlobID = m.BlobID
+			// 时长与 blob 一起下发，且**只在未撤回时**下发。
+			// 已撤回的语音只剩一行「已撤回」提示，带个时长反而会让新客户端
+			// 以为还能播（点了没声音），也让「撤回后载荷为空」这条原则出现例外。
+			mv.DurationMS = m.DurationMS
 		}
 		if m.SenderID == nil {
 			mv.SenderDeleted = true

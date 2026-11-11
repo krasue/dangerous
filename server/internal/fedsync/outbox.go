@@ -380,6 +380,17 @@ func outboundKindFor(row store.MessageRow) string {
 		if row.BlobID == nil || *row.BlobID == "" {
 			return ""
 		}
+	case "voice":
+		// 同样的理由，再多一条：时长也要在范围内。
+		// 对端的 messages_duration_ms_check 会拒绝越界值，于是这条任务会无限重试，
+		// 而本机日志里只有一行「出站任务失败」—— 与其制造一串永远失败的队列任务，
+		// 不如在这里判死并留痕。
+		if row.BlobID == nil || *row.BlobID == "" {
+			return ""
+		}
+		if row.DurationMS == nil || *row.DurationMS < 1 || *row.DurationMS > 60000 {
+			return ""
+		}
 	default:
 		return ""
 	}
@@ -433,23 +444,30 @@ func (s *Syncer) pushMessage(ctx context.Context, api string, it store.OutboxIte
 	} else {
 		msg.PeerID = *row.PeerID
 	}
-	// 图片：只带元数据。元数据读不到（被清理了）就别发 ——
-	// 发一条「有图但拉不到」的消息，比对端根本没收到更糟：
-	// 用户看到的是一个永远转圈的图片框，而两边日志都干净。
-	if row.Kind == "image" {
+	// 图片与语音都只带元数据。元数据读不到（被清理了）就别发 ——
+	// 发一条「有内容但拉不到」的消息，比对端根本没收到更糟：
+	// 用户看到的是一个永远转圈的框，而两边日志都干净。
+	if row.Kind == "image" || row.Kind == "voice" {
 		blob, berr := s.store.GetImageBlob(ctx, *row.BlobID)
 		if berr != nil {
-			return &federation.S2SError{Path: "local", Status: 404, Body: "图片元数据已不存在"}
+			return &federation.S2SError{Path: "local", Status: 404, Body: "媒体元数据已不存在"}
 		}
-		pb := &federation.PushBlob{
+		msg.Blob = &federation.PushBlob{
 			ID: blob.BlobID, Width: blob.Width, Height: blob.Height,
 			Mime: blob.Mime, ByteSize: blob.ByteSize,
 			SHA256:    hex.EncodeToString(blob.SHA256),
 			ExpiresAt: blob.ExpiresAt,
 		}
-		msg.Blob = pb
 		// 图片消息的正文是空串（上传时 Seal("")），对端拿到也不需要它。
-		msg.Text = ""
+		// 语音**不清空**：那个「[语音] 12″」是给老客户端显示的兜底正文，
+		// 清掉之后对端的老版本前端会画出一个空气泡。
+		if row.Kind == "image" {
+			msg.Text = ""
+		}
+	}
+	// 时长与消息一起过网：对端没有第二个来源能算出它（时长是元数据，不在密文里）。
+	if row.Kind == "voice" && row.DurationMS != nil {
+		msg.DurationMS = *row.DurationMS
 	}
 	if row.ClientMsgID != nil {
 		msg.ClientMsgID = *row.ClientMsgID

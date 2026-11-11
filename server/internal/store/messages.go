@@ -59,9 +59,13 @@ type MessageRow struct {
 	Kind             string
 	ContentCipher    []byte
 	BlobID           *string
-	KeyVersion       int
-	HitCount         int
-	CreatedAt        time.Time
+	// DurationMS 是语音消息的时长（毫秒，1..60000），其它 kind 恒为 nil。
+	// 🔴 明文列，不进密文：气泡宽度按秒数映射（1″ 与 60″ 差 3 倍），渲染时必须读得到；
+	// 而「这条 12 秒」推不出「说了什么」，与 HitCount 同属元数据。
+	DurationMS *int
+	KeyVersion int
+	HitCount   int
+	CreatedAt  time.Time
 	// RecalledAt 非空表示已被发送者撤回（v0.13.0，迁移 0013）。
 	// 此时 ContentCipher 已是空串的密文、BlobID 为 NULL，原文不可恢复。
 	RecalledAt *time.Time
@@ -72,10 +76,18 @@ type MessageRow struct {
 	Sender          *PublicAccount // nil 且 SenderID 有值 = 已注销用户（墓碑）
 }
 
+// messageColumns 是 messages 的**唯一**列清单（带 m. 前缀，供 JOIN 使用）。
+//
+// 🔴 加列时必须同时改三处，漏一处的后果各不相同：
+//  1. 这里 —— 4 条 SQL 共用（本文件 3 条 + mentions.go:117），改一次全生效；
+//  2. scanMessageRow 的 []any 顺序 —— **漏改就是所有消息读取时 panic 或错列**，
+//     而且只在运行期出现，编译期毫无提示；
+//  3. CreateMessage 的 INSERT 列 / RETURNING / Scan —— 它不走这个常量（写入路径
+//     要显式列出字段），所以常量变更不会自动传导过去。
 const messageColumns = `m.id, m.message_id, m.client_msg_id, m.conversation_type,
 	m.conversation_key, m.sender_id, m.peer_id, m.room_id, m.kind,
-	m.content_cipher, m.blob_id, m.key_version, m.hit_count, m.created_at, m.recalled_at,
-	m.quoted_message_id`
+	m.content_cipher, m.blob_id, m.duration_ms, m.key_version, m.hit_count, m.created_at,
+	m.recalled_at, m.quoted_message_id`
 
 // scanMessageRow 按 messageColumns 顺序扫描。
 // Sender 由 handler 用 ListPublicAccountsByIDs 批量补齐（只取白名单四列），
@@ -86,7 +98,7 @@ func scanMessageRow(m *MessageRow) []any {
 	return []any{
 		&m.ID, &m.MessageID, &m.ClientMsgID, &m.ConversationType,
 		&m.ConversationKey, &m.SenderID, &m.PeerID, &m.RoomID, &m.Kind,
-		&m.ContentCipher, &m.BlobID, &m.KeyVersion, &m.HitCount, &m.CreatedAt,
+		&m.ContentCipher, &m.BlobID, &m.DurationMS, &m.KeyVersion, &m.HitCount, &m.CreatedAt,
 		&m.RecalledAt, &m.QuotedMessageID,
 	}
 }
@@ -103,8 +115,12 @@ type CreateMessageParams struct {
 	Kind             string
 	ContentCipher    []byte
 	BlobID           *string
-	KeyVersion       int
-	HitCount         int
+	// DurationMS 只允许 kind='voice' 且 1..60000；其它 kind 必须为 nil。
+	// DDL 的 messages_duration_ms_check 会拦，但 handler 也必须先判 ——
+	// 让脏数据走到数据库，用户看到的是 503「发送失败」，排查时却没有任何线索。
+	DurationMS *int
+	KeyVersion int
+	HitCount   int
 	// QuotedMessageID 是被引用消息的对外 ID（v0.20.0）。nil 表示不带引用。
 	// 校验（同会话 / 未撤回 / 非 system）由 handler 在落库前完成。
 	QuotedMessageID *string
@@ -150,19 +166,20 @@ func (s *Store) CreateMessage(ctx context.Context, p CreateMessageParams) (Creat
 		INSERT INTO messages
 			(message_id, client_msg_id, conversation_type, conversation_key,
 			 sender_id, peer_id, room_id, kind, content_cipher, blob_id,
-			 key_version, hit_count, quoted_message_id)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+			 duration_ms, key_version, hit_count, quoted_message_id)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
 		RETURNING id, message_id, client_msg_id, conversation_type, conversation_key,
 		          sender_id, peer_id, room_id, kind, content_cipher, blob_id,
-		          key_version, hit_count, created_at, recalled_at, quoted_message_id`,
+		          duration_ms, key_version, hit_count, created_at, recalled_at,
+		          quoted_message_id`,
 		p.MessageID, p.ClientMsgID, p.ConversationType, p.ConversationKey,
 		p.SenderID, p.PeerID, p.RoomID, p.Kind, p.ContentCipher, p.BlobID,
-		p.KeyVersion, p.HitCount, p.QuotedMessageID,
+		p.DurationMS, p.KeyVersion, p.HitCount, p.QuotedMessageID,
 	).Scan(
 		&row.ID, &row.MessageID, &row.ClientMsgID, &row.ConversationType,
 		&row.ConversationKey, &row.SenderID, &row.PeerID, &row.RoomID, &row.Kind,
-		&row.ContentCipher, &row.BlobID, &row.KeyVersion, &row.HitCount, &row.CreatedAt,
-		&row.RecalledAt, &row.QuotedMessageID,
+		&row.ContentCipher, &row.BlobID, &row.DurationMS, &row.KeyVersion,
+		&row.HitCount, &row.CreatedAt, &row.RecalledAt, &row.QuotedMessageID,
 	)
 	if err != nil {
 		// 并发同 client_msg_id：命中 messages_client_idem_uq 唯一索引，
@@ -270,16 +287,10 @@ func (s *Store) MessageByClientID(ctx context.Context, senderID int64, clientMsg
 		return m, ErrNotFound
 	}
 	err := s.pool.QueryRow(ctx, `
-		SELECT id, message_id, client_msg_id, conversation_type, conversation_key,
-		       sender_id, peer_id, room_id, kind, content_cipher, blob_id,
-		       key_version, hit_count, created_at, recalled_at, quoted_message_id
-		  FROM messages WHERE sender_id = $1 AND client_msg_id = $2`,
+		SELECT `+messageColumns+`
+		  FROM messages m WHERE m.sender_id = $1 AND m.client_msg_id = $2`,
 		senderID, clientMsgID,
-	).Scan(
-		&m.ID, &m.MessageID, &m.ClientMsgID, &m.ConversationType, &m.ConversationKey,
-		&m.SenderID, &m.PeerID, &m.RoomID, &m.Kind, &m.ContentCipher, &m.BlobID,
-		&m.KeyVersion, &m.HitCount, &m.CreatedAt, &m.RecalledAt, &m.QuotedMessageID,
-	)
+	).Scan(scanMessageRow(&m)...)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return m, ErrNotFound
 	}
@@ -293,15 +304,9 @@ func (s *Store) GetMessageByID(ctx context.Context, id int64) (MessageRow, error
 		return m, ErrNotFound
 	}
 	err := s.pool.QueryRow(ctx, `
-		SELECT id, message_id, client_msg_id, conversation_type, conversation_key,
-		       sender_id, peer_id, room_id, kind, content_cipher, blob_id,
-		       key_version, hit_count, created_at, recalled_at, quoted_message_id
-		  FROM messages WHERE id = $1`, id,
-	).Scan(
-		&m.ID, &m.MessageID, &m.ClientMsgID, &m.ConversationType, &m.ConversationKey,
-		&m.SenderID, &m.PeerID, &m.RoomID, &m.Kind, &m.ContentCipher, &m.BlobID,
-		&m.KeyVersion, &m.HitCount, &m.CreatedAt, &m.RecalledAt, &m.QuotedMessageID,
-	)
+		SELECT `+messageColumns+`
+		  FROM messages m WHERE m.id = $1`, id,
+	).Scan(scanMessageRow(&m)...)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return m, ErrNotFound
 	}
@@ -319,15 +324,9 @@ func (s *Store) GetMessageByPublicID(ctx context.Context, messageID string) (Mes
 		return m, ErrNotFound
 	}
 	err := s.pool.QueryRow(ctx, `
-		SELECT id, message_id, client_msg_id, conversation_type, conversation_key,
-		       sender_id, peer_id, room_id, kind, content_cipher, blob_id,
-		       key_version, hit_count, created_at, recalled_at, quoted_message_id
-		  FROM messages WHERE message_id = $1`, messageID,
-	).Scan(
-		&m.ID, &m.MessageID, &m.ClientMsgID, &m.ConversationType, &m.ConversationKey,
-		&m.SenderID, &m.PeerID, &m.RoomID, &m.Kind, &m.ContentCipher, &m.BlobID,
-		&m.KeyVersion, &m.HitCount, &m.CreatedAt, &m.RecalledAt, &m.QuotedMessageID,
-	)
+		SELECT `+messageColumns+`
+		  FROM messages m WHERE m.message_id = $1`, messageID,
+	).Scan(scanMessageRow(&m)...)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return m, ErrNotFound
 	}

@@ -80,7 +80,29 @@ func TestOutboundKindFor(t *testing.T) {
 			m.Kind = "image"
 			m.BlobID = &empty
 		}, ""},
-		{"未知 kind", func(m *store.MessageRow) { m.Kind = "voice" }, ""},
+		// v0.39.0：语音也是「元数据过网」，判据比图片多一条 —— 时长必须在范围内。
+		// 对端的 messages_duration_ms_check 会拒绝越界值，于是任务无限重试，
+		// 而本机日志只有一行「出站任务失败」。
+		{"语音（blob + 时长齐全）", func(m *store.MessageRow) {
+			ms := 12000
+			m.Kind, m.BlobID, m.DurationMS = "voice", &blobID, &ms
+		}, store.OutboxKindMessage},
+		{"语音（缺 blob）", func(m *store.MessageRow) {
+			ms := 12000
+			m.Kind, m.DurationMS = "voice", &ms
+		}, ""},
+		{"语音（缺时长）", func(m *store.MessageRow) {
+			m.Kind, m.BlobID = "voice", &blobID
+		}, ""},
+		{"语音（时长 0）", func(m *store.MessageRow) {
+			ms := 0
+			m.Kind, m.BlobID, m.DurationMS = "voice", &blobID, &ms
+		}, ""},
+		{"语音（时长 60001）", func(m *store.MessageRow) {
+			ms := 60001
+			m.Kind, m.BlobID, m.DurationMS = "voice", &blobID, &ms
+		}, ""},
+		{"未知 kind", func(m *store.MessageRow) { m.Kind = "file" }, ""},
 		{"没有发送者", func(m *store.MessageRow) { m.SenderID = nil }, ""},
 		{"没有接收者", func(m *store.MessageRow) { m.PeerID = nil }, ""},
 		{"群消息且已撤回", func(m *store.MessageRow) {

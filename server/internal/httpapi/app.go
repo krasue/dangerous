@@ -312,6 +312,9 @@ func NewRouter(app *App) http.Handler {
 	mux.HandleFunc("POST /api/v1/images", app.withAccount(app.handleUploadImage))
 	mux.HandleFunc("GET /api/v1/images/probe", app.withAccount(app.handleProbeImage))
 	mux.HandleFunc("GET /api/v1/images/{blob_id}", app.withAccount(app.handleGetImage))
+	// v0.39.0 语音消息上传。下载**复用** GET /images/{blob_id} —— 不是省事，
+	// 而是刻意让语音与图片共用同一条密文/TTL/跨节点懒拉管线（架构 §2.5）。
+	mux.HandleFunc("POST /api/v1/voices", app.withAccount(app.handleUploadVoice))
 
 	// ── T03/C2–C6：管理后台 ──
 	mux.HandleFunc("GET /api/v1/admin/users", app.withApprover(app.handleAdminListUsers))

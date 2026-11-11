@@ -1,9 +1,11 @@
 package httpapi
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -28,9 +30,21 @@ type sendMessageRequest struct {
 	Text             string `json:"text"`
 	BlobID           string `json:"blob_id"`
 	DeviceKey        string `json:"device_key"` // 可选：发起 REST 的设备标识
+	// DurationMS 是语音消息时长（v0.39.0，毫秒）。只有 kind='voice' 才允许非零，
+	// 其它 kind 带上来一律 400 —— 静默忽略会让客户端以为「设上了」。
+	DurationMS int `json:"duration_ms"`
 	// QuotedMessageID 是被引用消息的对外 ID（v0.20.0）。空串 = 不带引用。
 	QuotedMessageID string `json:"quoted_message_id"`
 }
+
+// 语音消息时长边界，与迁移 0037 的 messages_duration_ms_check 逐字一致。
+//
+// 上限 60000 是产品口径（60 秒自动发送），不是技术限制：再长的语音消息
+// 在聊天场景里没人听，而它会让一条消息的存储与传输成本线性上升。
+const (
+	minVoiceDurationMS = 1
+	maxVoiceDurationMS = 60000
+)
 
 // maxQuotedMessageIDLen 与 message_id 的生成长度上限一致（msg_ + 随机串）。
 // 超长直接 400，不浪费一次 DB 往返。
@@ -85,22 +99,27 @@ func (app *App) handleSendMessage(w http.ResponseWriter, r *http.Request, a stor
 		writeError(w, http.StatusBadRequest, "invalid_message", "会话类型不合法")
 		return
 	}
-	if req.Kind != "text" && req.Kind != "image" {
-		writeError(w, http.StatusBadRequest, "invalid_message", "消息类型不合法")
-		return
-	}
-	if req.Kind == "text" {
+	switch req.Kind {
+	case "text":
 		if req.BlobID != "" {
 			writeError(w, http.StatusBadRequest, "invalid_message", "文字消息不能带 blob_id")
+			return
+		}
+		if req.DurationMS != 0 {
+			writeError(w, http.StatusBadRequest, "invalid_message", "文字消息不能带 duration_ms")
 			return
 		}
 		if utf8.RuneCountInString(req.Text) > maxMessageRunes {
 			writeError(w, http.StatusBadRequest, "message_too_long", "消息最多 5000 字")
 			return
 		}
-	} else {
+	case "image":
 		if req.Text != "" {
 			writeError(w, http.StatusBadRequest, "invalid_message", "图片消息不能带正文")
+			return
+		}
+		if req.DurationMS != 0 {
+			writeError(w, http.StatusBadRequest, "invalid_message", "图片消息不能带 duration_ms")
 			return
 		}
 		req.BlobID = strings.TrimSpace(req.BlobID)
@@ -109,12 +128,36 @@ func (app *App) handleSendMessage(w http.ResponseWriter, r *http.Request, a stor
 			return
 		}
 		// 只能引用自己上传且未过期 / 未清理的 blob，杜绝挂别人的图片。
-		blob, berr := app.Store.GetImageBlob(r.Context(), req.BlobID)
-		if berr != nil || blob.OwnerID == nil || *blob.OwnerID != a.ID ||
-			blob.PurgedAt != nil || !blob.ExpiresAt.After(time.Now().UTC()) {
+		if !app.ownUsableBlob(r.Context(), req.BlobID, a.ID) {
 			writeError(w, http.StatusBadRequest, "invalid_message", "图片不存在或已过期")
 			return
 		}
+	case "voice":
+		// 🔴 语音消息的正文**一律由服务端合成**，客户端上送的任何正文都不采信。
+		//
+		// 原因不是洁癖：这个正文唯一的用途是给**不认识 kind='voice' 的老客户端**
+		// 显示一行「[语音] 12″」。如果允许客户端自定义，就等于允许它在别人的
+		// 聊天记录里写入一段看起来像正文的文字 —— 一条语音消息可以伪装成任何话。
+		if req.Text != "" {
+			writeError(w, http.StatusBadRequest, "invalid_message", "语音消息不能带正文")
+			return
+		}
+		req.BlobID = strings.TrimSpace(req.BlobID)
+		if req.BlobID == "" {
+			writeError(w, http.StatusBadRequest, "invalid_message", "语音消息缺少 blob_id")
+			return
+		}
+		if req.DurationMS < minVoiceDurationMS || req.DurationMS > maxVoiceDurationMS {
+			writeError(w, http.StatusBadRequest, "invalid_message", "语音时长超出范围（1–60000 毫秒）")
+			return
+		}
+		if !app.ownUsableBlob(r.Context(), req.BlobID, a.ID) {
+			writeError(w, http.StatusBadRequest, "invalid_message", "语音不存在或已过期")
+			return
+		}
+	default:
+		writeError(w, http.StatusBadRequest, "invalid_message", "消息类型不合法")
+		return
 	}
 
 	// client_msg_id 幂等：重复请求直接返回既有消息的视图（不重复落库）。
@@ -251,13 +294,19 @@ func (app *App) handleSendMessage(w http.ResponseWriter, r *http.Request, a stor
 	// 原文（req.Text）在此之后不再被引用，绝不进入日志 / 错误 / 审计 / 预览持久化。
 	hitCount := 0
 	textToSeal := ""
-	if req.Kind == "text" {
+	switch req.Kind {
+	case "text":
 		textToSeal = req.Text
 		if app.Replacer != nil {
 			res := app.Replacer.Replace(req.Text)
 			textToSeal = res.Text
 			hitCount = res.HitCount
 		}
+	case "voice":
+		// 兜底正文由服务端合成，客户端送不上来（上面 voice 分支已拒绝非空正文）。
+		// 它存在的唯一目的是让不认识 kind='voice' 的老客户端显示成一行文字，
+		// 而不是一个空气泡 —— 老版本前端只判 isImage，其余一律当文本渲染。
+		textToSeal = voiceFallbackText(req.DurationMS)
 	}
 
 	// @ 提及（v0.20.0）：只在群里解析（私聊 @ 没有语义），且用**替换后**明文解析，
@@ -304,12 +353,21 @@ func (app *App) handleSendMessage(w http.ResponseWriter, r *http.Request, a stor
 	if req.BlobID != "" {
 		blobID = &req.BlobID
 	}
+	// 时长只对语音有意义；其它 kind 必须是 nil，否则会撞 DDL 的
+	// messages_duration_ms_check（那条约束宁可让请求失败，也不允许
+	// 一条文字消息带着一个没人解释的 12000）。
+	var durationMS *int
+	if req.Kind == "voice" {
+		v := req.DurationMS
+		durationMS = &v
+	}
 
 	result, err := app.Store.CreateMessage(r.Context(), store.CreateMessageParams{
 		MessageID: messageID, ClientMsgID: clientMsgID,
 		ConversationType: req.ConversationType, ConversationKey: conversationKey,
 		SenderID: a.ID, PeerID: peerID, RoomID: roomID,
 		Kind: req.Kind, ContentCipher: cipher, BlobID: blobID,
+		DurationMS: durationMS,
 		KeyVersion: app.MsgCipher.KeyVersion(), HitCount: hitCount,
 		QuotedMessageID:     quotedID,
 		MentionedAccountIDs: mentionedIDs,
@@ -357,7 +415,11 @@ func (app *App) handleSendMessage(w http.ResponseWriter, r *http.Request, a stor
 		MessageID: messageID, ClientMsgID: clientMsgID,
 		ConversationType: req.ConversationType, ConversationKey: conversationKey,
 		Sender: &senderView, Kind: req.Kind, Text: textToSeal, BlobID: blobID,
-		CreatedAt: store.TimeString(result.Message.CreatedAt),
+		// 🔴 这是 MessageView 的两个构造点之一（另一处是 views.go 的 buildMessageViews）。
+		// 只改一处的现象是「自己发的语音没有时长、别人发的有」——
+		// 而且只有对着两台设备同时看才看得出来。
+		DurationMS: durationMS,
+		CreatedAt:  store.TimeString(result.Message.CreatedAt),
 	}
 
 	// 引用块回填（v0.20.0）：与 buildMessageViews 共用同一套降级逻辑
@@ -411,6 +473,9 @@ func (app *App) handleSendMessage(w http.ResponseWriter, r *http.Request, a stor
 		switch {
 		case req.Kind == "image":
 			body = "[图片]"
+		case req.Kind == "voice":
+			// 锁屏上不需要秒数：能看清「是条语音」就够，数字只会挤掉发信人名字。
+			body = "[语音]"
 		case req.ConversationType == "room":
 			body = senderName + "：" + textToSeal
 			if len(mentionedIDs) > 0 {
@@ -923,4 +988,41 @@ func intersectIDs(ids, allowed []int64) []int64 {
 		return nil
 	}
 	return out
+}
+
+// ownUsableBlob 判断一个 blob 是不是「我上传的、没被清理、还没过期」。
+//
+// 图片与语音共用同一套判定，因为它们落在同一张 image_blobs 表、走同一条
+// 密文与 TTL 管线（架构 §2.5）。分开写两套的后果是某天只在语音那边漏掉
+// PurgedAt 判断，于是已清理的语音仍能被挂到新消息上，播放时永远 404。
+func (app *App) ownUsableBlob(ctx context.Context, blobID string, accountID int64) bool {
+	if app.Store == nil || blobID == "" {
+		return false
+	}
+	blob, err := app.Store.GetImageBlob(ctx, blobID)
+	if err != nil {
+		return false
+	}
+	if blob.OwnerID == nil || *blob.OwnerID != accountID {
+		return false
+	}
+	if blob.PurgedAt != nil {
+		return false
+	}
+	return blob.ExpiresAt.After(time.Now().UTC())
+}
+
+// voiceFallbackText 把时长换算成「[语音] 12″」。
+//
+// 四舍五入到秒而不是向下取整：0.6 秒的语音显示成「0″」会让人以为自己没录上。
+// 最小 1 秒、最大 60 秒（与发送路径的范围校验一致）。
+func voiceFallbackText(durationMS int) string {
+	sec := (durationMS + 500) / 1000
+	if sec < 1 {
+		sec = 1
+	}
+	if sec > 60 {
+		sec = 60
+	}
+	return "[语音] " + strconv.Itoa(sec) + "″"
 }

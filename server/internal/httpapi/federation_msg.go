@@ -116,9 +116,9 @@ func (app *App) handleFederationMessage(w http.ResponseWriter, r *http.Request) 
 			"该会话类型尚未支持跨节点投递")
 		return
 	}
-	// ③ kind 只能是 text / image（v0.27.0 起图片可以跨节点，但只同步元数据）。
-	//    别的 kind（未来的语音 / 文件）在这里明确拒绝，不静默落库 ——
-	//    落库之后前端拿到一个不认识的 kind 只会显示成空消息。
+	// ③ kind 只能是 text / image / voice。别的 kind（未来的文件 / 视频消息）
+	//    在这里明确拒绝，不静默落库 —— 落库之后前端拿到一个不认识的 kind
+	//    只会显示成空消息，而「有人收不到」会变成一个没人发现的 bug。
 	switch in.Kind {
 	case "text":
 	case "image":
@@ -132,9 +132,35 @@ func (app *App) handleFederationMessage(w http.ResponseWriter, r *http.Request) 
 				"图片标识不合法")
 			return
 		}
+	case "voice":
+		// 语音的 blob 元数据同样必须齐全：只落消息不落元数据，接收端会得到
+		// 一条「有语音但拉不到」的记录，播放时永远 404。
+		//
+		// 🔴 缺任何一项都回 409 让对端重试/留痕，而不是「先落库再说」：
+		//    先落库就再也没机会补，因为对端拿到 200 就把任务标完成了。
+		if in.Blob == nil || in.Blob.ID == "" {
+			writeError(w, http.StatusBadRequest, federation.FedErrBadMessage,
+				"语音消息缺少 blob 元数据")
+			return
+		}
+		if !validBlobID(in.Blob.ID) {
+			writeError(w, http.StatusBadRequest, federation.FedErrBadMessage,
+				"语音标识不合法")
+			return
+		}
+		if in.DurationMS < minVoiceDurationMS || in.DurationMS > maxVoiceDurationMS {
+			writeError(w, http.StatusBadRequest, federation.FedErrBadMessage,
+				"语音时长超出范围（1–60000 毫秒）")
+			return
+		}
+		if strings.TrimSpace(in.Blob.Mime) == "" {
+			writeError(w, http.StatusBadRequest, federation.FedErrBadMessage,
+				"语音缺少 MIME 类型")
+			return
+		}
 	default:
 		writeError(w, http.StatusConflict, federation.FedErrUnsupported,
-			"目前只支持跨节点投递文字与图片消息")
+			"目前只支持跨节点投递文字、图片与语音消息")
 		return
 	}
 	if in.Text != "" && utf8.RuneCountInString(in.Text) > maxMessageRunes {
@@ -320,7 +346,8 @@ func (app *App) handleFederationMessage(w http.ResponseWriter, r *http.Request) 
 	// 因为 InsertRemoteImageBlob 自己也是幂等的。
 	//
 	// 只写元数据、不写字节：字节在源节点，等有人真的查看时再说（懒拉）。
-	if in.Kind == "image" {
+	// 语音走同一条路（v0.39.0）：同一个 blob 通道、同一套懒拉与 TTL。
+	if in.Kind == "image" || in.Kind == "voice" {
 		exp := in.Blob.ExpiresAt
 		ttlCap := time.Now().UTC().Add(app.Config.ImageTTL())
 		if exp.IsZero() || exp.After(ttlCap) {
@@ -369,18 +396,29 @@ func (app *App) handleFederationMessage(w http.ResponseWriter, r *http.Request) 
 		quoted = &v
 	}
 
+	// 图片与语音都要把 blob 引用写进 messages.blob_id；其它 kind 必须为 NULL
+	// （迁移 0037 的 messages_blob_kind_check 会拦）。
 	var blobID *string
-	if in.Kind == "image" {
+	if in.Kind == "image" || in.Kind == "voice" {
 		id := in.Blob.ID
 		blobID = &id
+	}
+
+	// 时长只对语音有值，其余 kind 留 nil —— 否则会撞 messages_duration_ms_check，
+	// 表现为「同一条语音在发起节点成功、在接收节点 503 无限重试」。
+	var durationMS *int
+	if in.Kind == "voice" {
+		v := in.DurationMS
+		durationMS = &v
 	}
 
 	created, ierr := app.Store.InsertRemoteMessage(r.Context(), store.IncomingMessage{
 		MessageID: in.MessageID, ClientMsgID: clientMsgID,
 		ConversationType: in.ConversationType, ConversationKey: in.ConversationKey,
 		SenderID: in.SenderID, PeerID: in.PeerID, RoomID: in.RoomID, Kind: in.Kind,
-		ContentCipher: cipher, BlobID: blobID, KeyVersion: app.MsgCipher.KeyVersion(),
-		HitCount: in.HitCount, CreatedAt: createdAt,
+		ContentCipher: cipher, BlobID: blobID, DurationMS: durationMS,
+		KeyVersion: app.MsgCipher.KeyVersion(),
+		HitCount:   in.HitCount, CreatedAt: createdAt,
 		QuotedMessageID: quoted,
 		OriginNode:      mustParseNodeID(peer.ID),
 		RecipientIDs:    recipients,
@@ -471,6 +509,11 @@ func (app *App) notifyInboundMessage(r *http.Request, in federation.PushMessage,
 	body := in.Text
 	if in.Kind == "image" && body == "" {
 		body = "[图片]"
+	}
+	// 语音的正文正常情况下由源节点合成（「[语音] 12″」）。这里再兜一层：
+	// 老版本源节点不理解 voice 时可能给出空串，锁屏上就成了「某某：」后面什么都没有。
+	if in.Kind == "voice" && body == "" {
+		body = "[语音]"
 	}
 	// 群聊的通知标题该是群名，正文前缀发信人；私聊则是「发信人 + 正文」。
 	// 与本地发送路径（messages.go 的 pushConv / pushTitle）保持同一口径，

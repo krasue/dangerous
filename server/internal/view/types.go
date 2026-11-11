@@ -61,6 +61,10 @@ type MessageView struct {
 	Kind             string      `json:"kind"`
 	Text             string      `json:"text"`
 	BlobID           *string     `json:"blob_id"`
+	// DurationMS 是语音消息时长（v0.39.0）。omitempty：只有 kind='voice' 才有值，
+	// 不填时下发的 JSON 与 v0.38 逐字一致 —— 老客户端不会被新字段影响，
+	// 新客户端看到 nil 也不会把一条文本消息画成 0 秒语音。
+	DurationMS *int `json:"duration_ms,omitempty"`
 	// Recalled 为 true 表示已撤回（v0.13.0）：Text 恒为空串、BlobID 恒为 nil，
 	// 客户端据此渲染「你撤回了一条消息」而不是空气泡。
 	Recalled  bool   `json:"recalled"`

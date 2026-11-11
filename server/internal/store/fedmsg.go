@@ -37,10 +37,13 @@ type IncomingMessage struct {
 	PeerID int64
 	// RoomID 只对群消息有意义（v0.29.0）。两列互斥：私聊 peer_id 有值 room_id 为 NULL，
 	// 群聊反过来 —— 与本地写入路径（CreateMessage）保持同一形状。
-	RoomID          int64
-	Kind            string
-	ContentCipher   []byte
-	BlobID          *string
+	RoomID        int64
+	Kind          string
+	ContentCipher []byte
+	BlobID        *string
+	// DurationMS 只对 kind='voice' 有值（毫秒，1..60000）。
+	// 与本地发送路径同一口径：明文列、不进密文。
+	DurationMS      *int
 	KeyVersion      int
 	HitCount        int
 	CreatedAt       time.Time
@@ -97,14 +100,14 @@ func (s *Store) InsertRemoteMessage(ctx context.Context, m IncomingMessage) (boo
 		INSERT INTO messages
 			(message_id, client_msg_id, conversation_type, conversation_key,
 			 sender_id, peer_id, room_id, kind, content_cipher, blob_id,
-			 key_version, hit_count, created_at, quoted_message_id, origin_node)
-		VALUES ($1,$2,$3,$4,$5,NULLIF($6::bigint,0),NULLIF($15::bigint,0),$7,$8,$9,$10,$11,$12,$13,$14)
+			 duration_ms, key_version, hit_count, created_at, quoted_message_id, origin_node)
+		VALUES ($1,$2,$3,$4,$5,NULLIF($6::bigint,0),NULLIF($15::bigint,0),$7,$8,$9,$16,$10,$11,$12,$13,$14)
 		ON CONFLICT (message_id) DO NOTHING
 		RETURNING id`,
 		m.MessageID, m.ClientMsgID, m.ConversationType, m.ConversationKey,
 		m.SenderID, m.PeerID, m.Kind, m.ContentCipher, m.BlobID,
 		m.KeyVersion, m.HitCount, m.CreatedAt, m.QuotedMessageID, m.OriginNode,
-		m.RoomID,
+		m.RoomID, m.DurationMS,
 	).Scan(&localID)
 
 	switch {

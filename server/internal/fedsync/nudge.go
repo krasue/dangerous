@@ -46,35 +46,32 @@ const (
 	dirPullMaxPages = 5
 )
 
-// KickSync 请同步器「尽快跑一轮」。
+// KickSync 请同步器「尽快跑一轮」（v0.36.0 / v0.38.1 改为排队式）。
 //
-// 与直接调 StartAsync 的区别：**有一轮在跑时不会把这次请求丢掉**。
-// 这不是洁癖 —— 对端注册完一个人敲过来的那一下，如果正好撞上本机的 60 秒轮次，
-// 被丢掉的结果就是「刚注册的人在这台还是登录不了」，一直等到下一轮。
-// 用户看到的仍然是「不同步」，而这次与他抱怨的原始问题一模一样。
+// 🔴 v0.38.0 及以前的实现是「短重试」：最多 8 次 × 250ms，等不到空就放弃。
+// 实测代价很大 —— 一轮完整同步要几秒，若轻推恰好落在轮中，票就被丢掉，
+// 对端只能等 60 秒 ticker。验收里表现为「文章 9.8 秒才到」（判据 5 秒），
+// 而日志一片干净：因为"放弃"只记一条 Info，看起来像正常限流。
 //
-// 实现是「短重试」：最多 kickRetries 次、每 kickRetryGap 一次。
-// 一轮最长 3 分钟，这里不打算等满 —— 等过了 2 秒还没空，说明确实在忙长任务，
-// 那时用户重试登录会走 PullDirectoryOnly 兜底（见 auth.go），不至于卡住。
+// 现在的做法是**往容量 1 的 channel 里投一张票**，由 Run 的 select 消费：
+//
+//	· Run 是单协程，一轮在跑时它阻塞在 cycle 里，读不到 channel；
+//	· 于是这张票留着，cycle 一返回立刻被取走 → 马上再跑一轮；
+//	· 连续来一百次轻推也只排队一次（容量 1），不会把请求线程堵住。
+//
+// 这就是「不丢、不排队爆炸、不阻塞调用方」三件事同时成立。
 func (s *Syncer) KickSync(reason string) {
-	if s == nil {
+	if s == nil || s.kick == nil {
 		return
 	}
-	go func() {
-		for i := 0; i < kickRetries; i++ {
-			if _, ok := s.StartAsync(reason, nil); ok {
-				return
-			}
-			time.Sleep(kickRetryGap)
-		}
-		s.log.Info("联邦：轻推时本机一直在同步，本次轻推放弃（登录兜底仍可用）", "reason", reason)
-	}()
+	select {
+	case s.kick <- struct{}{}:
+		s.log.Debug("联邦：已排队一轮即时同步", "reason", reason)
+	default:
+		// 已经有一张票在队里，等价于「本来就会马上跑」，不用再投。
+		s.log.Debug("联邦：已有待跑的即时同步，本次轻推合并", "reason", reason)
+	}
 }
-
-const (
-	kickRetries  = 8
-	kickRetryGap = 250 * time.Millisecond
-)
 
 // NudgeOutbox 立刻叫醒出站派发器。
 //

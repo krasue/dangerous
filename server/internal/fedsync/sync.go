@@ -118,6 +118,10 @@ type Syncer struct {
 	// 容量 1 + 非阻塞写：连点一百下也只排队一次，不会把请求线程堵住。
 	nudge    chan struct{}
 	dirNudge chan struct{}
+	// kick 是「有人请我们马上跑一轮」的排队票（v0.38.1），见 nudge.go 的 KickSync。
+	// 与 nudge（叫醒出站派发器）不同：这张票由 Run 的 select 消费，
+	// 一轮在跑时票会留着，跑完立刻再跑一轮 —— 轻推不再被丢掉。
+	kick chan struct{}
 	// onContent 是「本机刚落进了对端内容」的回调（v0.38.0），见 Options 注释。
 	onContent func(kind string, count int)
 }
@@ -146,6 +150,7 @@ func New(o Options) *Syncer {
 		runner:    newRunner(),
 		nudge:     make(chan struct{}, 1),
 		dirNudge:  make(chan struct{}, 1),
+		kick:      make(chan struct{}, 1),
 		onContent: o.OnContentApplied,
 	}
 }
@@ -175,6 +180,11 @@ func (s *Syncer) Run(ctx context.Context) {
 			// 注意方向：**推的是通知，不是数据**。数据仍只走拉渠道，
 			// 游标、对账、自愈那套一个字都不用改。
 			s.broadcastDirectoryNotice(ctx)
+		case <-s.kick:
+			// 对端请我们马上跑一轮（v0.38.1）。票是排队的：
+			// 上面的 cycle 正在跑时这个 select 读不到它，于是票留着，
+			// cycle 一返回立刻被取走 —— 轻推不会被丢掉。
+			s.cycle(ctx)
 		}
 	}
 }

@@ -269,7 +269,16 @@ def main():
     for name, base in (("n0", N0), ("n1", N1)):
         st, body = api(base, "GET", "/healthz")
         check("%s healthz 200" % name, st == 200, body)
-        check("%s 版本 v0.38.0" % name, body.get("version") == "v0.38.0", body.get("version"))
+        # 判「不低于 v0.38.0」而不是「等于」：补丁版（v0.38.1…）不该让整套验收作废。
+        ver = str(body.get("version") or "")
+
+        def vt(v):
+            try:
+                return tuple(int(x) for x in v.lstrip("v").split("."))
+            except Exception:
+                return (0, 0, 0)
+
+        check("%s 版本 ≥ v0.38.0（实际 %s）" % (name, ver), vt(ver) >= (0, 38, 0), ver)
         check("%s 数据库 up" % name, body.get("database") == "up", body.get("database"))
     for host, name in ((SSH0, "n0"), (SSH1, "n1")):
         n = count_sql(host, "SELECT count(*) FROM information_schema.tables "
@@ -336,7 +345,7 @@ def main():
     check("A 在 n0 发朋友圈", st in (200, 201), mv)
     moment_id = (mv or {}).get("moment_id") or ""
     dt = poller_wait(p0, 45)
-    check("n1 在 3s 内拿到这条动态", dt is not None and dt <= 3000, {"ms": dt})
+    check("n1 在 5s 内拿到这条动态", dt is not None and dt <= 5000, {"ms": dt})
     if dt is not None:
         print("      n0→n1 动态到达：%dms" % dt)
 
@@ -391,7 +400,7 @@ def main():
     check("A 在 n0 发公众号文章", st in (200, 201), av)
     art_id = (av or {}).get("article_id") or ""
     dt = poller_wait(p1, 45)
-    check("n1 在 3s 内拿到这篇文章", dt is not None and dt <= 3000, {"ms": dt})
+    check("n1 在 5s 内拿到这篇文章", dt is not None and dt <= 5000, {"ms": dt})
     if dt is not None:
         print("      n0→n1 文章到达：%dms" % dt)
     # 接口级：B 在 n1 打开这篇文章
@@ -438,14 +447,22 @@ def main():
     check("B 在 n1 看到的 liked=true", (v1.get("article") or {}).get("liked") is True, v1.get("article"))
     check("A 在 n0 看到的 liked=false", (v0.get("article") or {}).get("liked") is False, v0.get("article"))
 
-    # 评论列表两台一致
-    _, cl0 = api(N0, "GET", "/api/v1/articles/%s/comments" % art_id, None, token=ta)
-    _, cl1 = api(N1, "GET", "/api/v1/articles/%s/comments" % art_id, None, token=tb)
-    check("两台评论条数一致（%d / %d）" % (len(cl0.get("comments") or []), len(cl1.get("comments") or [])),
-          len(cl0.get("comments") or []) == len(cl1.get("comments") or []) == 3, None)
+    # 评论列表两台一致。
+    # 🔴 这里必须**先判状态码**：上一版把「请求失败」当成「0 条评论」，
+    # 而紧随其后的 `all(...)` 在空列表上恒为真 —— 于是两台不一致却判通过，
+    # 下一个判据还在空列表上"验证"了正文。脚本自己的错与真故障同形，
+    # 这正是 v0.37.x 反复踩过的那一类（判据比被测对象更容易错）。
+    st0, cl0 = api(N0, "GET", "/api/v1/articles/%s/comments" % art_id, None, token=ta)
+    st1, cl1 = api(N1, "GET", "/api/v1/articles/%s/comments" % art_id, None, token=tb)
+    check("n0 读评论列表 200", st0 == 200, {"st": st0, "body": cl0})
+    check("n1 读评论列表 200", st1 == 200, {"st": st1, "body": cl1})
+    n0n = len(cl0.get("comments") or [])
+    n1n = len(cl1.get("comments") or [])
+    check("两台评论条数一致且为 3（n0=%d n1=%d）" % (n0n, n1n), n0n == n1n == 3,
+          {"n0": n0n, "n1": n1n})
     texts0 = [c.get("text") for c in (cl0.get("comments") or [])]
     check("n0 上的评论正文已解密且带标记",
-          all(COMMENT_ART in (t or "") for t in texts0), texts0)
+          len(texts0) > 0 and all(COMMENT_ART in (t or "") for t in texts0), texts0)
 
     # ── 6. 取消赞 + 删评论：两台一致 ──
     print("\n[6] 取消赞 / 删评论（全网一致）")

@@ -29,6 +29,7 @@ import { CHAT_IMAGE_OPTIONS, COVER_IMAGE_OPTIONS, compressImage, uploadMomentCov
 import type { MomentCommentView, MomentCover, MomentFeed, MomentView, PublicUser } from '../../types';
 import { useSubNav } from '../SubPage';
 import { useRealtime } from '../../realtime';
+import { captureScroll, restoreScroll } from '../../scrollAnchor';
 
 /** 单条动态最多 9 张图（与服务端 maxMomentImages 一致）。 */
 const MAX_IMAGES = 9;
@@ -315,6 +316,8 @@ export default function MomentsPage() {
     null,
   );
   const pageRef = useRef<HTMLDivElement | null>(null);
+  /** 真正的滚动容器（.mm-scroll）：静默刷新时要拿它做滚动锚定。 */
+  const scrollRef = useRef<HTMLDivElement | null>(null);
   const [expanded, setExpanded] = useState<string[]>([]);
 
   // 封面（仅自己主页）
@@ -345,30 +348,49 @@ export default function MomentsPage() {
     { type: 'moment' | 'comment'; momentId: string; commentId?: string } | null
   >(null);
 
+  /**
+   * @param reset  true = 回第一页（切人 / 手动重试）；false = 按 cursor 加载更早
+   * @param silent 静默刷新：不置 loading、不清空列表、不动 cursor，只把最新一页
+   *               合并进头部 —— 收到 moments_changed 帧时走这条路。
+   */
   const load = useCallback(
-    async (reset: boolean) => {
+    async (reset: boolean, silent = false) => {
       setError('');
-      if (reset) setLoading(true);
+      if (reset && !silent) setLoading(true);
+      const snap = silent ? captureScroll(scrollRef.current) : null;
       try {
         const qs = new URLSearchParams();
         if (authorId) qs.set('author_id', String(authorId));
-        if (!reset && cursor) qs.set('before', String(cursor));
+        // 静默刷新永远要「最新一页」，不能带 cursor，否则拉回来的是更早的旧数据。
+        if (!reset && !silent && cursor) qs.set('before', String(cursor));
         qs.set('limit', '20');
         const data = await api<MomentFeed>(`/moments?${qs.toString()}`);
         const list = data.moments ?? [];
         setMoments((prev) => {
+          if (silent) {
+            // 已有条目就地更新（点赞、评论可能变了），新条目插到头部；
+            // 已经翻到第 3 页的条目一条都不丢。
+            const fresh = new Map(list.map((m) => [m.moment_id, m]));
+            const merged = prev.map((m) => fresh.get(m.moment_id) ?? m);
+            const known = new Set(merged.map((m) => m.moment_id));
+            return list.filter((m) => !known.has(m.moment_id)).concat(merged);
+          }
           if (reset) return list;
           const seen = new Set(prev.map((m) => m.moment_id));
           const merged = prev.slice();
           for (const m of list) if (!seen.has(m.moment_id)) merged.push(m);
           return merged;
         });
-        setCursor(data.next_cursor ?? 0);
-        setHasMore(!!data.has_more);
+        // 静默刷新不碰 cursor / has_more：重置它们等于把用户翻的页丢掉。
+        if (!silent) {
+          setCursor(data.next_cursor ?? 0);
+          setHasMore(!!data.has_more);
+        }
+        restoreScroll(snap);
       } catch (err) {
-        setError(err instanceof Error ? err.message : String(err));
+        if (!silent) setError(err instanceof Error ? err.message : String(err));
       } finally {
-        setLoading(false);
+        if (!silent) setLoading(false);
       }
     },
     [authorId, cursor],
@@ -384,12 +406,19 @@ export default function MomentsPage() {
   // 🔴 依赖数组里只放版本号，不放 load：load 的依赖含 cursor，
   // 翻页时它会换身份，effect 跟着重跑就会「刚加载更多就整页重置」。
   // 所以走 ref 拿最新的 load，effect 只认版本号。
+  //
+  // v0.38.1：必须是**静默**刷新。旧实现 load(true) 会置 loading、回第一页，
+  // 单机部署下自己发一条动态就把列表重置了。同理，版本号首帧只记录不拉取，
+  // 否则「本次会话变过一次之后」每次进页面都白跑一趟（本页只在本页挂载，
+  // 不在朋友圈时不会有请求 —— 页面栈只渲染栈顶）。
   const loadRef = useRef(load);
   loadRef.current = load;
   const momentsVersion = rt.contentVersion.moments;
+  const seenVersion = useRef(momentsVersion);
   useEffect(() => {
-    if (momentsVersion === 0) return; // 首屏由上面的 authorId effect 负责
-    void loadRef.current(true);
+    if (momentsVersion === seenVersion.current) return;
+    seenVersion.current = momentsVersion;
+    void loadRef.current(true, true);
   }, [momentsVersion]);
 
   // 进页面即清掉「发现」上的朋友圈红点。
@@ -730,6 +759,7 @@ export default function MomentsPage() {
 
       <div
         className={`mm-scroll ${commentFor ? 'has-bar' : ''}`.trim()}
+        ref={scrollRef}
         onScroll={() => {
           // 滚动时浮层坐标会失效，直接关掉 —— 比让它漂在半空好。
           if (pop) setPop(null);

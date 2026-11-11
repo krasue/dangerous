@@ -12,6 +12,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from '../../api';
 import { ImageMessage } from '../../components/ImageMessage';
 import { useRealtime } from '../../realtime';
+import { captureScroll, restoreScroll, scrollableParent } from '../../scrollAnchor';
 import type { ArticleFeed, ArticleView } from '../../types';
 import SubPage, { useSubNav } from '../SubPage';
 
@@ -39,25 +40,51 @@ export default function ArticlesPage() {
   const [loading, setLoading] = useState(true);
   const [more, setMore] = useState(false);
   const [error, setError] = useState('');
+  const listRef = useRef<HTMLDivElement | null>(null);
 
+  /**
+   * @param cursor 翻页游标（首屏传空）
+   * @param append true = 「加载更多」，追加到尾部
+   * @param silent 静默刷新：不置 loading、不清空列表、不重置 cursor，
+   *               只把第一页的新数据合并进头部 —— 收到内容变更帧时走这条路。
+   */
   const load = useCallback(
-    async (cursor: string, append: boolean) => {
+    async (cursor: string, append: boolean, silent = false) => {
       setError('');
       if (append) setMore(true);
-      else setLoading(true);
+      else if (!silent) setLoading(true);
+      // 静默刷新不挪动阅读位置：新条目插在头部会把下面整体推下去，这里补回去。
+      const snap = silent ? captureScroll(scrollableParent(listRef.current)) : null;
       try {
         const q = `/articles?limit=20${tab === 'mine' ? '&mine=1' : ''}${
           cursor ? `&before=${encodeURIComponent(cursor)}` : ''
         }`;
         const data = await api<ArticleFeed>(q);
-        setItems((prev) => (append ? prev.concat(data.articles) : data.articles));
-        setNext(data.next || '');
+        const page = data.articles ?? [];
+        setItems((prev) => {
+          if (append) return prev.concat(page);
+          if (!silent) return page;
+          // 已有条目就地更新（状态可能从「已发布」变成「已下架」），新条目插到头部。
+          const fresh = new Map(page.map((x) => [x.article_id, x]));
+          const merged = prev.map((x) => fresh.get(x.article_id) ?? x);
+          const known = new Set(merged.map((x) => x.article_id));
+          return page.filter((x) => !known.has(x.article_id)).concat(merged);
+        });
+        // cursor 只在真正的首屏 / 翻页时更新：静默刷新重置它会让「加载更多」跳页。
+        if (!silent) setNext(data.next || '');
+        restoreScroll(snap);
       } catch (err) {
-        setError(err instanceof Error ? err.message : String(err));
-        if (!append) setItems([]);
+        // 静默刷新失败不弹横幅、更不清空列表：用户正在读的东西不该因为
+        // 一次后台刷新失败而消失，下一帧变更会再试。
+        if (!silent) {
+          setError(err instanceof Error ? err.message : String(err));
+          if (!append) setItems([]);
+        }
       } finally {
-        setLoading(false);
-        setMore(false);
+        if (!silent) {
+          setLoading(false);
+          setMore(false);
+        }
       }
     },
     [tab],
@@ -68,14 +95,23 @@ export default function ArticlesPage() {
   }, [load]);
 
   // v0.38.0：别人（本机另一台设备 / 对端节点）发了新文章或改了状态 →
-  // 列表就地刷新，不用退出重进。只是重拉第一页，代价很小。
+  // 列表就地刷新，不用退出重进。
   const rt = useRealtime();
   const loadRef = useRef(load);
   loadRef.current = load;
   const articlesVersion = rt.contentVersion.articles;
+  /**
+   * 已消费到的版本号：首帧只记录、不拉取。
+   *
+   * 旧写法「版本号 !== 0 就拉」会让本次会话里出现过任意一次变更之后的
+   * 每一次进页都多拉一遍（首屏 effect 已经拉过了）。
+   */
+  const seenVersion = useRef(articlesVersion);
   useEffect(() => {
-    if (articlesVersion === 0) return; // 首屏由上面的 load effect 负责
-    void loadRef.current('', false);
+    if (articlesVersion === seenVersion.current) return;
+    seenVersion.current = articlesVersion;
+    // 静默：不置 loading（列表不闪回「正在加载」）、不丢已翻页的数据与 cursor。
+    void loadRef.current('', false, true);
   }, [articlesVersion]);
 
   return (
@@ -134,7 +170,7 @@ export default function ArticlesPage() {
         </div>
       )}
 
-      <div className="art-list">
+      <div className="art-list" ref={listRef}>
         {items.map((a) => (
           <div
             key={a.article_id}

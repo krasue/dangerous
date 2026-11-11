@@ -1,6 +1,8 @@
 package fedsync
 
 import (
+	"io"
+	"log/slog"
 	"testing"
 	"time"
 )
@@ -58,5 +60,41 @@ func TestNilSyncerNudgeIsSafe(t *testing.T) {
 	s.NotifyDirectoryChanged()
 	if n, err := s.PullDirectoryOnly(t.Context()); n != 0 || err != nil {
 		t.Fatalf("nil Syncer 的 PullDirectoryOnly = (%d, %v)，期望 (0, nil)", n, err)
+	}
+}
+
+// TestKickSyncQueuesExactlyOnce 钉住「排队式轻推」的三条性质（v0.38.1）。
+//
+// 旧实现是「短重试 2 秒」，实测代价是：一轮同步跑几秒，轻推落在轮中就被丢掉，
+// 对端只能等 60 秒 ticker（验收里表现为文章 9.8 秒才到，而日志一片干净）。
+// 现在改成投一张票：不丢、合并、不阻塞。
+func TestKickSyncQueuesExactlyOnce(t *testing.T) {
+	s := &Syncer{log: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		kick: make(chan struct{}, 1)}
+
+	// 1. 不阻塞：连投 1000 次必须立刻返回。
+	done := make(chan struct{})
+	go func() {
+		for i := 0; i < 1000; i++ {
+			s.KickSync("test")
+		}
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("KickSync 阻塞了：必须是容量 1 的 channel + 非阻塞写")
+	}
+
+	// 2. 合并：容量 1，所以队列里只有一张票。
+	if n := len(s.kick); n != 1 {
+		t.Fatalf("队列里应有 1 张票（合并后），实际 %d", n)
+	}
+
+	// 3. 消费后可以再投 —— 否则「跑完这一轮」之后轻推永远失效。
+	<-s.kick
+	s.KickSync("again")
+	if n := len(s.kick); n != 1 {
+		t.Fatalf("消费后应能再投一张票，实际队列长度 %d", n)
 	}
 }

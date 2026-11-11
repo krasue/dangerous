@@ -2818,6 +2818,14 @@ textarea.ui-input { height: auto; min-height: 84px; padding: 11px 12px; line-hei
 }
 .art-action:active { background: var(--panel-2); }
 .art-action[data-on='true'] { color: var(--red); }
+/* 点赞请求在飞时按钮是 disabled 的，但**不能变灰**：灰掉像「赞不了」，
+   而实际只是这一下正在提交。保持原色，只禁用命中。 */
+.art-action:disabled { opacity: 1; cursor: default; }
+.art-action-hint {
+  font-size: 12px;
+  line-height: 1.3;
+  color: var(--red);
+}
 /* 🔴 SVG 呈现属性不吃 CSS 变量（v0.17.0 的教训）：颜色一律走 style/fill 由组件给，
    这里只保证图形随字号缩放。 */
 .art-action svg { width: 18px; height: 18px; display: block; }
@@ -2839,7 +2847,10 @@ textarea.ui-input { height: auto; min-height: 84px; padding: 11px 12px; line-hei
   padding: 10px 16px;
   border-top: 1px solid var(--line);
 }
-.art-comment:first-of-type { border-top: 0; }
+/* 第一条不要分隔线。:first-of-type 不管用 —— 评论区第一个子元素是
+   .art-comments-head（有「更早的 N 条」时还会多一个按钮），所以用相邻兄弟选择器。 */
+.art-comments-head + .art-comment { border-top: 0; }
+.art-comments-earlier + .art-comment { border-top: 0; }
 .art-comment-main { flex: 1 1 auto; min-width: 0; }
 .art-comment-name {
   font-size: 13px;
@@ -2867,10 +2878,33 @@ textarea.ui-input { height: auto; min-height: 84px; padding: 11px 12px; line-hei
   background: transparent;
   color: var(--text-3);
   font-size: 12px;
-  padding: 0;
   cursor: pointer;
+  /* 手指要能点中：视觉还是那行 12px 小字，但命中区撑到 44×44。
+     用负 margin 把多出来的高度/宽度抵消掉，否则每条评论会凭空高出一截、
+     「删除」也会被推离时间戳。 */
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 44px;
+  min-width: 44px;
+  padding: 0 8px;
+  margin: -13px -8px;
 }
 .art-comment-del:active { color: var(--red); }
+/* 「查看更早的 N 条评论」：只在还有更早的评论时出现在列表顶部。 */
+.art-comments-earlier {
+  display: block;
+  width: 100%;
+  min-height: 40px;
+  padding: 0 16px;
+  border: 0;
+  background: transparent;
+  color: var(--link);
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+.art-comments-earlier:disabled { color: var(--text-3); cursor: default; }
 .art-comments-empty {
   padding: 14px 16px 18px;
   font-size: 14px;
@@ -2880,12 +2914,31 @@ textarea.ui-input { height: auto; min-height: 84px; padding: 11px 12px; line-hei
 
 .art-comment-bar {
   display: flex;
+  align-items: flex-start;
   gap: 8px;
   margin-top: 12px;
+  /* iPhone 底部指示条会压住发送按钮：底部再加一个安全区。
+     先写不带 env 的一条，老内核（不认 env）落到普通 16px。 */
+  padding: 0 16px 16px;
+  padding: 0 16px calc(16px + env(safe-area-inset-bottom, 0px));
 }
-.art-comment-input {
+/* 输入框 + 字数：竖排，字数贴在输入框右下，不挤占发送按钮的位置。 */
+.art-comment-field {
   flex: 1 1 auto;
   min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.art-comment-count {
+  font-size: 11px;
+  line-height: 1;
+  color: var(--text-3);
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.art-comment-input {
+  width: 100%;
   /* 🔴 16px 是硬约束：小于 16px 时 iOS Safari 会在聚焦时整页放大，
      而放大后页面再也缩不回去（微信浏览器的老毛病）。 */
   font-size: 16px;
@@ -2893,13 +2946,20 @@ textarea.ui-input { height: auto; min-height: 84px; padding: 11px 12px; line-hei
   padding: 10px 12px;
   border: 1px solid var(--line);
   border-radius: 8px;
-  background: var(--panel);
+  /* 用 panel-2 而不是 panel：评论卡片本身是 panel 底，
+     同色输入框在暗色主题下会糊在卡片里看不出边界。 */
+  background: var(--panel-2);
   color: var(--text);
   resize: none;
   font-family: inherit;
+  /* 高度由 JS 按 scrollHeight 自适应（最多 4 行），这里只兜住单行。 */
+  overflow-y: hidden;
 }
 .art-comment-send {
   flex: 0 0 auto;
+  /* 与单行输入框同高（10+10 内边距 + 一行 23px + 2px 边框），
+     输入框长高时按钮留在第一行旁边。 */
+  min-height: 45px;
   padding: 0 16px;
   border: 0;
   border-radius: 8px;

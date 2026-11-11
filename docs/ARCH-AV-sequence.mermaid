@@ -1,0 +1,206 @@
+%% 危险 v0.39.0 —— 语音消息 + 1v1 通话：五条主链路
+%% 文件号：SEQUENCE-00 主叫媒体时序（单路径）
+%%         SEQUENCE-01 同节点通话 / SEQUENCE-02 跨节点通话（走 relay）
+%%         SEQUENCE-03 45s 超时（服务端自终结）/ SEQUENCE-04 语音消息发送
+%% 说明：下行信令走 WS（call.* 帧），上行信令一律走 REST。
+%%       WS 是单向通道，拿不到同步裁决 —— 这是「幽灵呼叫 = 0」的前提。
+%%       口径依据：PRD-AV-v1.0.md §8.4（麦克风前置 / 摄像头后置，单路径）。
+
+%% ═══════════════════════════════════════════════════════════════════
+%% SEQUENCE-00 · 主叫媒体时序：preparing 只申请麦克风，摄像头后置
+%% ═══════════════════════════════════════════════════════════════════
+sequenceDiagram
+  autonumber
+  participant U as 用户
+  participant P as CallProvider
+  participant C as pipeline.ts 能力决策
+  participant M as media.ts 唯一出入口
+  participant N as 服务端
+
+  U->>C: 点通话图标
+  C->>C: runPipeline 四步<br/>事实 到 单维度定码 到 微信叠加 到 跨维度校验
+  alt kind 为 no 或 hidden
+    C-->>U: Toast 说明原因 到此为止
+  else kind 为 ok degrade retry
+    C-->>P: 允许发起
+    P->>U: 立刻显示 preparing 正在准备 加 取消按钮
+    P->>M: acquireMic getUserMedia audio only
+    alt 麦克风到手
+      M-->>P: audio track
+      P->>N: POST /calls peer_id media_type 主叫意图
+      N-->>P: 201 ringing
+      Note over P: 45s 服务端定时器从这一刻起算<br/>30s 本地 preparing 定时器到此取消
+      P->>M: acquireCamera getUserMedia video only
+      alt 摄像头到手
+        M-->>P: video track
+        Note over P: 视频通话正常 预览起点就是这一刻
+      else 摄像头被拒或无设备
+        M-->>P: 失败
+        Note over P: 只设本地 camera_unavailable<br/>不回改 invite 不回改来电文案 不 cancel
+      end
+    else 麦克风被拒 或 无麦克风设备 或 取消 或 30s 超时
+      M-->>P: 失败或取消
+      P->>M: releaseMedia 唯一出口
+      P->>U: 未获得麦克风权限 已取消
+      Note over P,N: 一个 invite 都没发出去<br/>对方一秒都不响 幽灵呼叫 等于 0
+    end
+  end
+
+%% ═══════════════════════════════════════════════════════════════════
+%% SEQUENCE-01 · 同节点通话（A、B 都连在 n1）
+%% ═══════════════════════════════════════════════════════════════════
+sequenceDiagram
+  autonumber
+  participant A as 客户端A 主叫
+  participant N as n1 httpapi+avcall
+  participant H as ws.Hub n1
+  participant B as 客户端B 被叫
+
+  Note over A: 见 SEQUENCE-00：麦克风已到手，preparing 已过
+  A->>N: POST /calls peer_id=B media_type
+  N->>N: 鉴权：好友 并集 同活跃群
+  N->>N: 忙检查 byAccount 加 Hub 活性
+  N->>H: PushToAccount B call.invite media_type
+  H-->>B: WS call.invite 文案等 media_type
+  H-->>A: WS call.ringing
+  N->>N: AfterFunc 45s 加 Registry.Bind 状态 ringing
+  A->>A: 紧接 acquireCamera 仅当 media_type 为 video<br/>失败只设 camera_unavailable
+  B->>B: 接听前不做任何媒体判断<br/>来电文案严格等 media_type
+  B->>B: 用户点接听后 acquire audio+video 失败退 audio
+  B->>N: POST signal accept device_key
+  N->>N: CAS ringing 到 connected 并取消定时器
+  N->>H: PushToAccount A call.accept
+  H-->>A: WS call.accept
+  A->>A: new RTCPeerConnection ice_servers<br/>addTrack 后 createOffer
+  A->>N: POST signal offer
+  N->>H: PushToAccount B call.offer
+  H-->>B: WS call.offer
+  B->>B: setRemoteDescription 后 createAnswer
+  B->>N: POST signal answer
+  N->>H: PushToAccount A call.answer
+  H-->>A: WS call.answer 后 setRemoteDescription
+  par ICE trickle 双向
+    A->>N: POST signal ice candidate
+    N->>H: PushToAccount B call.ice
+    B->>N: POST signal ice candidate
+    N->>H: PushToAccount A call.ice
+  end
+  Note over A,B: ICE succeeded 后双方 connected 到 active 并开始计时<br/>渲染以轨道为准 不以 media_type 预判
+  A->>A: getStats 判定 relay_used 加汇总 relay_bytes_in out
+  A->>N: POST signal hangup active_ms relay_used relay_bytes
+  N->>N: INSERT call_sessions ON CONFLICT DO NOTHING
+  N->>H: PushToAccount B call.state ended
+  H-->>B: WS call.state ended
+  N-->>A: 200 state=ended
+  A->>A: releaseMedia 唯一出口
+  B->>B: releaseMedia 唯一出口
+
+%% ═══════════════════════════════════════════════════════════════════
+%% SEQUENCE-02 · 跨节点通话（A 在 n0，B 在 n1，ICE 选中 relay 候选对）
+%% ═══════════════════════════════════════════════════════════════════
+sequenceDiagram
+  autonumber
+  participant A as 客户端A n0
+  participant N0 as n0 控制器
+  participant N1 as n1 对端节点
+  participant B as 客户端B n1
+  participant T as coturn n1
+
+  A->>N0: GET /av/config
+  N0-->>A: 开关 + TURN 凭证
+  Note over A: preparing 已过 麦克风已到手 才发 invite
+  A->>N0: POST /calls peer_id=B media_type
+  N0->>N0: 鉴权走本地目录 好友 并集 同群
+  N0->>N0: 本地 Hub 无 B 的在线设备 需扇出
+  N0->>N1: POST /federation/call/signal mode=ring action=invite 预算 2.5s
+  N1->>N1: authenticateS2S 校验签名 后 忙检查
+  N1->>B: WS call.invite
+  N1-->>N0: 200 result=delivered devices=[d1]
+  N0->>N0: 定案 ringing 记 PeerNode=n1 启动 45s 定时器
+  N0-->>A: 201 state=ringing
+  B->>N1: POST signal accept
+  N1->>N0: POST /federation/call/signal mode=relay action=accept
+  N0->>N0: CAS ringing 到 connected 取消定时器
+  N0->>A: WS call.accept 控制器就在 A 的节点 直接本地推
+  A->>N0: POST signal offer
+  N0->>N1: 转发 mode=relay action=offer
+  N1->>B: WS call.offer
+  B->>B: createAnswer 后逐候选 trickle
+  par ICE 候选跨节点
+    B->>N1: POST signal ice
+    N1->>N0: 转发 ice
+    N0->>A: WS call.ice
+    A->>N0: POST signal ice
+    N0->>N1: 转发 ice
+    N1->>B: WS call.ice
+  end
+  Note over A,T: 直连失败 ICE 提名 relay 候选对<br/>媒体经 n1 中转 不落盘 不持久化 不录制
+  B-->T: DTLS-SRTP 媒体 上行
+  T-->A: 中继转发 下行
+  Note over T: 阿里云带宽在此消耗<br/>一路视频按上下行各 1.5 Mbps 估
+  A->>N0: POST signal hangup relay_used=true active_ms relay_bytes
+  N0->>N0: INSERT call_sessions recorded_by_node=0
+  N0->>N1: 转发 hangup
+  N1->>N1: INSERT call_sessions recorded_by_node=1 同一 call_id 各库一行
+  N1->>B: WS call.state ended
+  N0-->>A: 200 state=ended
+  A->>A: releaseMedia
+  B->>B: releaseMedia
+
+%% ═══════════════════════════════════════════════════════════════════
+%% SEQUENCE-03 · 45 秒无人接听（服务端自终结，不依赖客户端醒着）
+%% ═══════════════════════════════════════════════════════════════════
+sequenceDiagram
+  autonumber
+  participant A as 主叫
+  participant N0 as n0 控制器
+  participant N1 as n1
+  participant B as 被叫 可能已锁屏
+
+  A->>N0: POST /calls
+  N0->>N1: invite 扇出 mode=ring
+  N1->>B: WS call.invite
+  N1-->>N0: 200 delivered
+  N0->>N0: AfterFunc 45s
+  N0-->>A: 201 ringing
+  Note over B: 一直未接听 或被系统冻结
+  N0->>N0: 定时器触发 后 ended result=missed reason=no_answer
+  N0->>N0: INSERT call_sessions 不依赖任何客户端
+  N0->>A: WS call.state ended missed no_answer
+  N0->>N1: 转发 mode=relay state=ended
+  N1->>B: WS call.state ended 若客户端已死 丢弃不影响正确性
+  A->>A: releaseMedia 终态之一
+  Note over N0,N1: 进程重启 定时器与 Registry 一起消失<br/>因为只在终结落库 库里没有孤儿行
+
+%% ═══════════════════════════════════════════════════════════════════
+%% SEQUENCE-04 · 语音消息发送（复用图片密文通道）
+%% ═══════════════════════════════════════════════════════════════════
+sequenceDiagram
+  autonumber
+  participant U as 用户
+  participant C as ChatWindowPage
+  participant R as av/recorder
+  participant S as 服务端
+  participant O as 对象存储
+
+  U->>C: 按住 按住说话
+  C->>R: start
+  R->>R: MediaRecorder.isTypeSupported 探测<br/>先 webm-opus 再 mp4 都不支持则降级纯文字
+  R-->>C: 计时与音量回调 驱动浮层
+  U->>C: 松手 或 60s 自动停 或 上滑取消
+  alt 上滑取消
+    C->>R: cancel
+    Note over R,S: 不发请求 不落任何数据
+  else 正常发送
+    R-->>C: Blob 加 duration_ms
+    C->>S: POST /voices multipart
+    S->>S: 好友 群成员 禁言校验 后 容器嗅探
+    S->>S: Seal bytes ImageAAD blob_id
+    S->>O: Put images/YYYY/MM/blob_id.bin
+    S-->>C: blob_id 加 expires_at
+    C->>S: POST /messages kind=voice blob_id duration_ms client_msg_id
+    S->>S: 合成兜底正文 语音N秒 后 Seal 落库
+    S-->>C: MessageView kind=voice duration_ms
+    Note over C: 气泡按时长映射宽度 波形按进度点亮
+    Note over S: 老客户端渲染兜底正文 而不是空气泡
+  end

@@ -1,0 +1,432 @@
+%% 危险 v0.39.0 —— 语音消息 + 1v1 通话：新增类型与关系
+%% 说明：本图只画**本次新增/改动的类型**，既有的 ws.Frame / federation.Client /
+%%       ws.Hub / store.Store 作为被依赖方出现，不展开其内部。
+%% 为了在任何 Mermaid 渲染器里都能出图，方法签名刻意保持扁平：
+%%       参数类型写在括号里，返回值只写一个名字，不写 (T, error) 元组。
+
+classDiagram
+  direction LR
+
+  %% ══════════════════ 服务端 avcall：内存态 ══════════════════
+
+  class Registry {
+    -mu sync.RWMutex
+    -byCall map~string,Entry~
+    -byAccount map~int64,string~
+    +Bind(e Entry) error
+    +Unbind(callID string)
+    +Get(callID string) Entry
+    +CASState(callID string, from string, to string) bool
+    +IsBusy(accountID int64) bool
+    +ActiveDevices(callID string) stringList
+  }
+
+  class Entry {
+    +CallID string
+    +CallerID int64
+    +CalleeID int64
+    +MediaType string
+    +State string
+    +Seq uint64
+    +RingAt timeTime
+    +ConnectedAt timeTime
+    +CallerDevices stringList
+    +CalleeDevices stringList
+    +PeerNode int16
+    +AnswerDevice string
+    -timer TimerPtr
+  }
+
+  class Session {
+    +CallID string
+    +CallerID int64
+    +CalleeID int64
+    +MediaType string
+    +State string
+    +Result string
+    +Reason string
+    +StartedAt timeTime
+    +ConnectedAt timeTime
+    +EndedAt timeTime
+    +DurationMS int
+    +RelayUsed bool
+    +RelayBytesIn int64
+    +RelayBytesOut int64
+    +NextSeq() uint64
+    +CanApply(action string) bool
+    +Finalize(result string, reason string) CallSessionRow
+  }
+
+  class Service {
+    -reg Registry
+    -store CallStore
+    -hub wsHub
+    -deliver Deliverer
+    -cfg configConfig
+    +Invite(callerID int64, peerID int64, mediaType string, clientCallID string) Session
+    +Signal(accountID int64, callID string, action string, in UplinkSignal) Session
+    +DeliverInbound(sig federationCallSignal) federationCallSignalAck
+    +Finalize(callID string, result string, reason string)
+    -startRingTimer(callID string, d timeDuration)
+  }
+
+  class Deliverer {
+    <<interface>>
+    +Ring(targetAccount int64, frame wsFrame, exclude stringList) DeliverVerdict
+    +Relay(node int16, targetAccount int64, frame wsFrame, exclude stringList) DeliverVerdict
+  }
+
+  class LocalDeliverer {
+    -hub wsHub
+    +Ring(targetAccount int64, frame wsFrame, exclude stringList) DeliverVerdict
+    +Relay(node int16, targetAccount int64, frame wsFrame, exclude stringList) DeliverVerdict
+  }
+
+  class FederatedDeliverer {
+    -client federationClient
+    -cfg configConfig
+    +Ring(targetAccount int64, frame wsFrame, exclude stringList) DeliverVerdict
+    +Relay(node int16, targetAccount int64, frame wsFrame, exclude stringList) DeliverVerdict
+    -fanout(frame wsFrame, exclude stringList) verdictList
+  }
+
+  class DeliverVerdict {
+    +Node int16
+    +Result string
+    +Devices stringList
+  }
+
+  class TurnIssuer {
+    -secret bytes
+    -urls stringList
+    -ttl int
+    +Issued(accountID int64) IceServerSet
+    +Enabled() bool
+  }
+
+  class IceServerSet {
+    +TTLSeconds int
+    +Servers iceServerList
+  }
+
+  class IceServer {
+    +URLs stringList
+    +Username string
+    +Credential string
+  }
+
+  class Sweeper {
+    -store CallStore
+    -every timeDuration
+    +Start(ctx Context)
+    +Stop()
+    -loop(ctx Context)
+  }
+
+  %% ══════════════════ 服务端 store ══════════════════
+
+  class CallSessionRow {
+    +CallID string
+    +CallerID int64
+    +CalleeID int64
+    +MediaType string
+    +Result string
+    +Reason string
+    +StartedAt timeTime
+    +EndedAt timeTime
+    +DurationMS int
+    +RelayUsed bool
+    +RelayBytesIn int64
+    +RelayBytesOut int64
+    +RecordedByNode int16
+    +CreatedAt timeTime
+  }
+
+  class RelayUsageRow {
+    +Bucket string
+    +AccountID int64
+    +Username string
+    +MediaType string
+    +Calls int64
+    +RelayMS int64
+    +RelayBytesIn int64
+    +RelayBytesOut int64
+  }
+
+  class CallStore {
+    <<interface>>
+    +InsertCallSession(ctx Context, row CallSessionRow) error
+    +ListCallSessionsByPeer(ctx Context, accountID int64, peerID int64, before timeTime, limit int) sessionRowList
+    +DeleteCallSessionsBefore(ctx Context, before timeTime) int64
+    +RelayUsage(ctx Context, from timeTime, to timeTime, groupBy string) usageRowList
+    +ShareActiveRoom(ctx Context, a int64, b int64) bool
+  }
+
+  %% ══════════════════ 服务端对外 DTO ══════════════════
+
+  class AvConfigView {
+    +Av bool
+    +VoiceMsg bool
+    +VoiceCall bool
+    +VideoCall bool
+    +Relay bool
+    +CrossNode bool
+    +RingTimeoutMS int
+    +IceTTL int
+    +IceServers iceServerList
+  }
+
+  class CallSessionView {
+    +CallID string
+    +MediaType string
+    +Result string
+    +Reason string
+    +Mine string
+    +PeerID int64
+    +StartedAt string
+    +EndedAt string
+    +DurationMS int
+  }
+
+  class UplinkSignal {
+    +Action string
+    +Seq uint64
+    +SDP string
+    +Candidate string
+    +SDPMid string
+    +SDPMlineIndex int
+    +DeviceKey string
+    +ActiveMS int
+    +RelayUsed bool
+    +RelayBytesIn int64
+    +RelayBytesOut int64
+    +MediaState MediaState
+  }
+
+  class MediaState {
+    +Muted bool
+    +CamOff bool
+  }
+
+  %% ══════════════════ 前端：能力 = 事实层 + 决策层 ══════════════════
+
+  class AvCapability {
+    +kind AvKind
+    +hidden bool
+    +reasonCode AvReason
+    +category AvCategory
+    +text string
+    +reason string
+    +contextDetail SecureContextKind
+    +degradeTo string
+  }
+
+  class AvCapabilitySet {
+    +voiceMsg AvCapability
+    +voiceCall AvCapability
+    +videoCall AvCapability
+    +canaryState string
+    +rerunCanary() PromiseVoid
+    +canCall(peerID int64) bool
+  }
+
+  class Facts {
+    +secureContext SecureContextKind
+    +hasGUM bool
+    +hasRecorder bool
+    +canCreateOffer bool
+    +iosVersion number
+    +audioInputs int
+    +videoInputs int
+    +recorderMime string
+    +canary string
+    +camVerdict string
+    +micVerdict string
+  }
+
+  class Probe {
+    <<module probe.ts 事实层>>
+    +probeA(cfg AvConfigView) Facts
+    +probeB() PromiseFacts
+    +probeSecureContext() SecureContextKind
+    -iosVersion(ua string) number
+    -pickRecorderMime() string
+    -deviceCounts(devices deviceInfoList) deviceCounts
+  }
+
+  class Pipeline {
+    <<module pipeline.ts 决策层>>
+    +run(facts Facts, cfg AvConfigView) AvCapabilitySet
+    -codeOf(dim string, facts Facts) AvReason
+    -applyWechat(codes reasonList) reasonList
+    -applyTextOverlay(cap AvCapability) AvCapability
+    -validateDegrade(caps AvCapabilitySet) AvCapabilitySet
+  }
+
+  class WechatBranch {
+    <<module wechat.ts>>
+    +AV_WECHAT_BRANCH WechatBranchMap
+    +isWeChat(ua string) bool
+    +branchFor(dim string) string
+  }
+
+  class MediaManager {
+    <<module media.ts 唯一出入口>>
+    +acquireMic() PromiseMediaSession
+    +acquireCamera() PromiseMediaSession
+    +canaryMic() PromiseCanaryResult
+    +releaseMedia(s MediaSession, why string)
+    +current() MediaSession
+    +previewStart() MediaStreamPtr
+    -pollLive(t MediaStreamTrackPtr, ms number) bool
+  }
+
+  class MediaSession {
+    +audio MediaStreamTrackPtr
+    +video MediaStreamTrackPtr
+    +acquiredAt number
+    +released bool
+  }
+
+  %% ══════════════════ 前端：媒体与状态机 ══════════════════
+
+  class Recorder {
+    +start() PromiseVoid
+    +stop() PromiseRecorded
+    +cancel()
+    +onTick(cb TickCb)
+    -pickMime() string
+  }
+
+  class RecordedAudio {
+    +blob Blob
+    +durationMS int
+    +mime string
+  }
+
+  class Player {
+    <<singleton player.ts>>
+    +play(blobId string, durationMS int) PromiseVoid
+    +pause()
+    +stop()
+    +current() string
+  }
+
+  class PeerSession {
+    -pc RTCPeerConnection
+    -stream MediaStream
+    +prepare(mediaType string, ice IceServerSet) PromiseVoid
+    +createOffer() PromiseString
+    +applyAnswer(sdp string) PromiseVoid
+    +applyRemoteOffer(sdp string) PromiseString
+    +addRemoteCandidate(c string, mid string, idx int) PromiseVoid
+    +setMuted(m bool)
+    +setCamOff(b bool)
+    +detectRelayUsed() PromiseBool
+    +activeMS() int
+    +close()
+    +onIceCandidate(cb SdpCb)
+    +onIceState(cb StateCb)
+  }
+
+  class CallMachine {
+    <<reducer callMachine.ts>>
+    +initial CallState
+    +reduce(s CallState, ev CallEvent) CallState
+    +isTerminal(state string) bool
+    +canAccept(s CallState) bool
+    +canHangup(s CallState) bool
+  }
+
+  class CallState {
+    +phase string
+    +callID string
+    +mediaType string
+    +peer PeerBrief
+    +lastSeq uint64
+    +result string
+    +reason string
+    +startedAt string
+    +durationMS int
+    +muted bool
+    +camOff bool
+    +relayUsed bool
+    +cameraUnavailable bool
+    +prepareDeadlineAt number
+  }
+
+  class CallProvider {
+    <<React context>>
+    +useCall() CallContextValue
+    -onAvFrame(frame wsFrame)
+    -startCall(peerID int64, mediaType string) PromiseVoid
+    -preparePhase(peerID int64, mediaType string) PromiseVoid
+    -accept() PromiseVoid
+    -reject() PromiseVoid
+    -hangup() PromiseVoid
+    -finishTerminal(why string)
+  }
+
+  class CallOverlay {
+    <<portal to document.body>>
+    +props CallState
+    +onAccept()
+    +onReject()
+    +onHangup()
+    +onToggleMute()
+    +onToggleCam()
+    +onToggleSpeaker()
+  }
+
+  class SignalApi {
+    <<module signal.ts>>
+    +getAvConfig(force bool) PromiseConfig
+    +invite(peerID int64, mediaType string, clientCallID string) PromiseSession
+    +sendSignal(callID string, in UplinkSignal) PromiseSession
+    +listSessions(peerID int64, before string) PromiseSessions
+    +uploadVoice(blob Blob, meta VoiceMeta) PromiseUpload
+  }
+
+  %% ══════════════════ 关系 ══════════════════
+
+  Service --> Registry : 持有
+  Service --> Session : 创建并迁移
+  Registry o-- Entry : 聚合
+  Session --> CallSessionRow : Finalize 产出
+  Service --> Deliverer : 依赖接口
+  Service --> TurnIssuer : 生成凭证
+  Service --> CallStore : 落库与查询
+  Deliverer <|.. LocalDeliverer : 实现
+  Deliverer <|.. FederatedDeliverer : 实现
+  FederatedDeliverer ..> federationClient : 复用签名通道
+  LocalDeliverer ..> wsHub : PushToAccount 与 PushToDevice
+  FederatedDeliverer ..> DeliverVerdict : 产出
+  TurnIssuer ..> IceServerSet : 产出
+  IceServerSet o-- IceServer
+  Sweeper --> CallStore : TTL 清理
+  CallStore ..> CallSessionRow
+  CallStore ..> RelayUsageRow
+  AvConfigView o-- IceServer
+  CallSessionView ..> CallSessionRow : 派生
+
+  Probe ..> Facts : 产出
+  Pipeline --> Probe : 消费事实
+  Pipeline ..> AvCapabilitySet : 产出
+  Pipeline ..> AvCapability : 产出
+  WechatBranch ..> Pipeline : 提供三维度分支常量
+  AvCapabilitySet o-- AvCapability
+
+  MediaManager ..> MediaSession : 产出
+  Probe ..> MediaManager : canary 采集与释放
+  CallProvider --> MediaManager : 全部获取与释放
+  CallProvider --> AvCapabilitySet : 入口 kind 判定
+
+  Recorder ..> RecordedAudio : 产出
+  PeerSession ..> IceServerSet : 消费
+  CallProvider --> CallMachine : 驱动
+  CallProvider --> PeerSession : 持有
+  CallProvider --> SignalApi : 上行
+  CallProvider --> CallOverlay : 渲染
+  CallMachine ..> CallState : 归约
+  CallOverlay ..> CallState : 消费
+  Recorder ..> SignalApi : 上传

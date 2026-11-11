@@ -1,0 +1,1880 @@
+# 架构设计：语音消息 + 1v1 语音通话 + 1v1 视频通话
+
+> 项目：**危险**（Dangerous）　目标版本：`v0.39.0`　迁移：`0037`
+> 上游文档：`docs/PRD-AV-v1.0.md`（**现行 759 行，v1.4 定稿 = 唯一权威**）
+> 撰写：高见远（架构）　修订：2026-11-12 **第 3 版（对齐 PRD v1.4 定稿）**：§8.4 冻结为
+> **单一路径 + 麦克风前置 / 摄像头后置**；§9 冲突清单已全部回写收敛。　状态：**评审中**
+>
+> 本文件只写「怎么建」，不写完整实现代码。DDL 草案、信令 schema、接口契约、
+> 函数签名为准；`.go` / `.tsx` 的具体实现由工程师完成。
+>
+> **口径纪律（重要）**：凡本文与聊天记录冲突，以 **PRD 现行正文**为准；
+> 本文与 PRD 仍冲突的，一律列在 §9.2「PRD 内部矛盾 / PRD × 代码冲突」里，
+> **不自行拍板**，报主理人改文档。
+>
+> **阅读顺序建议**：先看 §1 结论表，再看 §2.2（outbox 为什么不能用）与
+> **§2.8～§2.10（能力模型 / 单路径媒体时序 / 媒体释放，本次修订变化最大的三节）**，
+> 最后按 §7 的任务逐条落。
+
+---
+
+## 1. 结论摘要（先看这个）
+
+| # | 判断 | 一句话理由 |
+|---|---|---|
+| **J1** | **通话信令不复用 fedsync outbox**，改用同步的 S2S RPC | outbox 是「本地成功、送达是后台的事」，而呼叫**没有「本地成功」**这个状态：拿不到对端「有人振铃了」的同步答复，就必然产生幽灵呼叫。详见 §2.2（**PRD §11.3 已同步改为同步 S2S RPC，两侧一致**） |
+| **J2** | 跨节点信令走**「投递即鉴权」扇出**：主叫节点把 invite 并行投给所有可达邻居，哪台机器上有目标账号的在线设备，哪台投递成功并回执 | 这是现有 `allPeerNodes()` 广播哲学的延续（v0.32.0 起消息就不再按 `home_node` 定向）。**全程不查 `home_node`**，异地登录天然成立 |
+| **J3** | 通话**状态只在内存**（每节点一个 `Registry`），**只在终结时落一行** `call_sessions` | 通话状态活不到 45 秒以外，落表只带来 UPDATE 抖动与「重启后残留幽灵会话」。单行终结写入 = 没有孤儿行，不需要清理未完成呼叫 |
+| **J4** | 服务端 45s 定时器 = 主叫节点上的 `time.AfterFunc`。**「重启即作废」可接受**，且因为 J3 不会留下脏数据 | 详见 §2.4 |
+| **J5** | 语音消息 blob **完全复用图片通道**：同一张 `image_blobs` 表、同一个 `crypto.ImageAAD`、同一条 `GET /images/{blob_id}` 下载路由、同一个 30 天 TTL 清理器 | 换 AAD 会同时打断三条既有路径（TTL 清理、跨节点懒拉、字节后台补齐）。复用 = 零改动继承四套机制。详见 §2.5 |
+| **J6** | 网络选路：**单个 `RTCPeerConnection` + `iceTransportPolicy:'all'`**，直连优先由 ICE 候选优先级天然保证；`relay_used` / `relay_bytes_*` 由 `getStats()` 的实际选中候选对判定上报 | 不做「先 STUN 失败再重建 PC」的两段式：多花 5–10s、多一套失败态，换不来带宽收益（relay 候选只占分配不占流量） |
+| **J7** | **通话记录提示条不新增 `kind='system'` 消息行**，改为服务端 `/calls/sessions` 派生 + 前端按时间合并 | 代码库里 `kind='system'` 是**只被引用、从未写入**的僵尸取值（见 §9.2 X2）。硬塞 system 消息要动 `message_deliveries`（未读数）、outbox 白名单、history 分页四处核心路径 |
+| **J8** | **能力 = 三个维度各自独立结论**，每个 `{kind, reasonCode, text, reason, contextDetail}`。`kind` 只有 **4 个 + 1 个隐藏**（`ok`/`degrade`/`retry`/`no`/hidden），原因码 **14 项** | 布尔值必然错一半；三态覆盖不了 `degrade`（想通但不想露脸）与 `retry`（关掉占用软件就能好）。详见 §2.8 |
+| **J9** | **群成员关系判在本机目录上**（`room_members` 已整份复制），主叫节点单点授权；被叫节点**不再二次授权** | 被叫节点的副本可能落后一轮，二次授权会把「刚拉进群就能打电话」变成 403，而通话**没有重试语义**（不像消息有 directory_pending 可重试） |
+| **J10** | **零新依赖**（前端不加任何 npm 包，后端不加任何 Go module） | 全部能力由 WebRTC 原生 API + 现有 `crypto` / `media` / `ws` / `federation` 承担。详见 §3 |
+| **J11** | **能力判定是「四步流水线」**（事实采集 → 单维度定码 → 微信叠加 → 跨维度校验），**顺序不可调换**，必须在 `useAvCapability()` 内部一次跑完 | `degrade` 不是独立状态，是「视频不可用 **且** 语音可用」的联合结论。散到各调用点必漏第 ④ 步，漏掉的表现正是「按钮显示可用、点下去失败」。详见 §2.8.4 |
+| **J12** | **媒体解析是单路径，麦克风前置、摄像头后置**：`preparing` 本地态**只申请 `{audio}`** → 拿到麦克风才发 `invite{media_type}` → 之后（`calling` 期间、45s 计时同时在跑）再申请 `{video}`。**`preparing` 是唯一不由信令驱动的状态** | PRD §8.4 冻结口径。**结构性保证 vs 补偿逻辑**：麦克风是通话的必要条件、摄像头不是。只把必要条件当前置闸门，就同时拿到「幽灵呼叫 = 0」（麦克风不可用时**根本不发 invite**）与「对方立刻响」（摄像头不阻塞信令）。历史上翻过的方向——P/Q 双路径、双前置、双后置——**都不作数**，详见 §2.9 |
+| **J13** | **媒体释放收敛成单点 `releaseMedia()`**，**8 个出口全部经过它**：`preparing` 取消 / 准备 30s 超时 / 麦克风不可用 / **`invite` 发送失败** / `rejected` / `missed` / `failed` / `ended` | 媒体在 `preparing` 就已获取，**即使从未接通麦克风也已开着**。八个分支各写一次 `track.stop()` 必漏，漏掉的现象是「无人通话时麦克风指示灯长亮」——对隐私定位的产品，信任损伤不可逆。其中最容易漏的是「`invite` 发送失败」（WS 断线/服务端报错：媒体已在手、呼叫没发出去）。详见 §2.10 |
+| **J14** | **权限（能不能呼）与能力（技术上能不能）严格分离**：范围外**隐藏入口**，`reasonCode` 只描述能力与环境，**绝不复用** | 混在一起后，排障永远无法回答「是设备不行，还是关系不行」；且会出现「探测说支持、按钮却没了」的矛盾。详见 §2.8.7 |
+| **J15** | **安全上下文只用 `window.isSecureContext` 判**，三态细分（`secure` / `cert_untrusted` / `insecure_http`），且**排在任何 `mediaDevices` 存在性判断之前** | 点「继续访问」绕过证书警告时 `location.protocol` 仍是 `'https:'` 而 `isSecureContext` 是 `false`。判错会把「证书问题」误报成「浏览器不支持 WebRTC」，进而砍掉整个微信分支。详见 §2.8.3 |
+
+---
+
+## 2. 实现方案总览
+
+### 2.1 分层与模块
+
+```
+┌──────────────────────── 浏览器（web/src/av/）────────────────────────┐
+│ ── 能力·事实层（只产出事实，不做任何产品决策）──────────────────────│
+│  probe.ts       probeA(零副作用) / probeB(canary，仅用户意图触发)     │
+│                 → Facts：三份原始事实，互不合并、互不覆盖              │
+│ ── 能力·决策层（把事实变成 kind + reasonCode + 文案）────────────────│
+│  pipeline.ts    四步流水线 ①事实 → ②单维度定码 → ③微信叠加 → ④跨维度  │
+│  wechat.ts      AV_WECHAT_BRANCH 常量（真机实测后只改这一处）          │
+│  useAvCapability.ts  唯一入口 hook：三维度各出一个 AvCapability        │
+│ ── 媒体（唯一获取/释放单点）────────────────────────────────────────│
+│  media.ts       acquireMic / acquireCamera / canaryMic / releaseMedia() │
+│ ── 通话本体 ────────────────────────────────────────────────────────│
+│  recorder.ts    MediaRecorder 封装 + MIME 运行时探测                  │
+│  player.ts      单例 <audio>，全局同时只播一条                        │
+│  webrtc.ts      PeerSession（PC / getStats→relay_used；渲染以轨道为准）│
+│  signal.ts      上行 REST + 下行帧类型定义                            │
+│  callMachine.ts 客户端状态机（PRD §7 的 10 态，含本地态 preparing）    │
+│  CallProvider.tsx  唯一持有通话状态 + 帧分发 + 媒体生命周期           │
+│  CallOverlay.tsx   portal→document.body 的全屏覆盖层（来电/通话同组件）│
+└──────────────────────────────┬───────────────────────────────────────┘
+                               │ 上行 REST（带同步裁决）
+                               │ 下行 WS 帧 call.*（推送）
+┌──────────────────────────────▼───────────────────────────────────────┐
+│ httpapi/calls.go        客户端入口：发起 / 上行信令 / 通话记录          │
+│ httpapi/av_config.go    GET /av/config：功能开关 + 短期 TURN 凭证       │
+│ httpapi/voices.go       POST /voices：语音密文上传（复用图片管线）      │
+│ httpapi/admin_calls.go  中继用量只读聚合（Q8：只记录不拦截）            │
+│ httpapi/federation_call.go   S2S 入站：/federation/call/signal        │
+├──────────────────────────────────────────────────────────────────────┤
+│ internal/avcall/         ★ 新包：与 httpapi 无反向依赖                │
+│   registry.go   每节点内存登记表（谁在通话中 / 活跃会话）              │
+│   session.go    Session 结构与合法迁移表                              │
+│   service.go    编排：invite 扇出 / 上行分流 / 45s 定时器 / 终结落库    │
+│   deliver.go    投递抽象（本地 Hub / 远端 S2S），两个实现一个接口      │
+│   turn.go       coturn `use-auth-secret` 短期凭证（HMAC-SHA1）        │
+│   sweeper.go    30 天 TTL 清理循环                                    │
+├──────────────────────────────────────────────────────────────────────┤
+│ store/calls.go    call_sessions 读写 + 聚合 + TTL 删除                │
+│ store/messages.go duration_ms 列；store/rooms.go ShareActiveRoom()    │
+│ fedsync/outbox.go outboundKindFor 放行 voice；pushMessage 带时长       │
+│ federation/       PushMessage.DurationMS；CallSignal 结构与 S2S 方法   │
+│ ws/frame.go       call.* 帧类型 + data 结构体                         │
+└──────────────────────────────────────────────────────────────────────┘
+```
+
+**为什么把编排放进独立 `internal/avcall` 而不是塞进 `httpapi`**：45s 定时器、扇出、
+登记表都是**长生命周期状态**，放在 handler 里就只能靠包级变量；而且 S2S 入站
+（`httpapi`）与出站（`fedsync` 同层）都要用同一份编排。`avcall` 只依赖
+`store` / `ws` / `federation` / `config`，不依赖 `httpapi`，无环。
+
+**为什么前端把 `probe` 与 `pipeline` 拆成两个文件**：这不是分层洁癖，是因为两者
+**混在一起会必然写错**。探测页只允许输出事实（`ok` / `perm_denied_*` /
+`no_*_device` / `canary_fake_success` / `unsupported_api` / `insecure_context` /
+`negotiation_unavailable`），**`wechat_blocked` 是应用层的产品结论，探测页测不出来**。
+一旦让 `probe()` 里出现 A/B 分支，就会出现「探测页显示 ok、线上按钮被隐藏」这种
+永远对不上的两套结论。同理，`degrade` 是**跨维度**的联合结论，只能在
+`pipeline.ts` 的第 ④ 步算出来，写在 `probe()` 里必然漏（见 §2.8）。
+
+### 2.2 ★ 关键判断一：呼叫信令**不能**走 fedsync outbox
+
+这是本设计最重要的一个判断，逐条对比语义而不是凭直觉。
+
+#### outbox 的设计前提（摘自 `fedsync/outbox.go` 文件头与实现）
+
+| 属性 | 实际值 | 对「呼叫」意味着什么 |
+|---|---|---|
+| 语义 | 「本地成功即成功，送达是后台的事，失败退避重试，最终一致」 | 呼叫**没有「本地成功」**。用户盯着「正在呼叫…」，此时唯一有意义的事实是「对端设备开始振铃了」，而这只有对端节点能回答 |
+| 节奏 | `outboxTick=2s`，另有 `NudgeOutbox` 入队即发 | 好路径上单跳 ≈ 50–200ms，可接受；但**首次发送的同步 HTTP 超时是 25s**，且同节点组内**串行** |
+| 重试 | `backoff 1s,2s,4s…`，上限 5min，`maxDirectoryPendingAttempts=20`（≈1h 后回收） | 一个 45 秒就过期的事件，允许它在 1 小时内被重发 **20 次**。t+50s 到达的 `invite` 会让被叫响铃，而主叫侧早已进 `missed` 终态 —— **一次呼叫两个终态** |
+| 判死 | 非可重试 4xx（除 `directory_pending`）→ 立刻判死并留 ERROR | 想落地"过期即弃"，必须给 outbox 加 per-item TTL 列 + 改 `ListDueOutbox` / `dispatchOne` / `MarkOutboxDead` 三处 |
+| 顺序 | 按节点分组、**组内按 id 严格串行** | 一个卡死的对端占住 25s，同组后面的文本消息一起等。把通话帧塞进这条队列，等于用「电话」的故障拖累「文字」 |
+| 粒度 | 一行一个持久任务 | ICE 候选天然是 10–20 个瞬时快照，全部变成持久行 + 每行一次 S2S POST + 一份清理负担 |
+
+#### 结论
+
+**outbox 不承载呼叫信令。** 三条硬理由，按重要性排序：
+
+1. **它拿不回同步裁决。** PRD G3 红线「幽灵呼叫 = 0」要求：拦截必须发生在发
+   `call.invite` 之前，而这需要一次同步问答（对端在不在线 / 忙不忙）。outbox
+   是「投出去就不管」，两者在语义上不兼容。
+2. **它的过期语义是错的。** 45s TTL vs 1h 重试窗口。要改就得动共享派发器，
+   而派发器是所有跨节点消息、好友事件、撤回的唯一通道 —— 为音视频一个功能
+   给它加 TTL 分支，故障半径覆盖全站。
+3. **它会把通话故障传染给文字。** 组内串行 + 25s 首次超时。
+
+#### 那跨节点信令用什么
+
+**同步的、不落盘的、不重试的 S2S RPC**，跑在**已有的签名通道**上
+（`federation.Client.doWith` + `SignS2S` + `authenticateS2S`，与
+`SendNotice` 完全同类）：
+
+- 端到端 2.5s 预算，逐节点 2.0s。**拿不到回执就是没送到**，不猜。
+- 一次失败不重试、不入队、不落盘。用户看到的是可读原因 + 「重试」按钮
+  （PRD D6：同一 `call_id` 最多重试 2 次）。
+- **不新增第三套机制**：签名、nonce 防重放、清单解析、`PeerAPI` 覆盖表、
+  吊销校验全部复用（`authenticateS2S` / `fedAPIToNode`）。新增的只有一个
+  URL path 和两个 Go struct。
+
+> **诚实交代代价**：n0 的 cpolar 隧道抖动时，跨节点呼叫会**立即失败**而不是
+> 「晚 30 秒接通」。这是正确的取舍 —— 没有人需要 30 秒后才响的来电。PRD
+> Open Question #1 倾向「复用 outbox」，此处**明确不采纳**，理由如上。相应地，
+> 「隧道断了」与「人不在线」对呼叫是同一个产品结局（打不通），只是错误码
+> 不同（`node_unreachable` / `peer_offline`），便于排查。
+
+### 2.3 ★ 关键判断二：跨节点投递 = 扇出 + 「投递即鉴权」
+
+**不查 `home_node`**（铁律 7）。沿用 v0.32.0 的做法：不猜「人住在哪台」，而是
+问「谁的设备连在哪台」。而设备在线表 `ws.Hub.byAccount` 是**每节点内存**的，
+所以只能靠扇出问出来。
+
+```
+主叫 POST /calls  ──►  主叫节点（控制器）
+                        ├─ 本地 Hub 里有被叫的在线设备？ → 本地振铃，直接定案
+                        └─ 否则并行 POST 所有可达邻居 /federation/call/signal
+                              （mode=ring, timeout=2.5s）
+                              每台回 {delivered:bool, reason, devices:[]}
+                        ├─ 任一 delivered=true → 定案：ringing，记下 peer_node
+                        └─ 全部 false        → 定案：peer_offline（**一个字节的 invite 都没发出去**）
+```
+
+`peer_node` 是**投递时观测到的、不是查出来的**：谁回了 `delivered:true`，谁就是
+这通话的对端节点，通话期间所有下行帧都钉到它。这与 `home_node` 的区别正是
+铁律 7 要求的：异地登录时 `home_node` 是错的，而观测到的连接节点永远是对的。
+
+**被叫节点在 S2S 侧只做两件事**：① 校验签名（`authenticateS2S`，机器可信）；
+② 把自己 Hub 里该账号的在线设备全推一遍。**不做好友/群成员二次授权**（J9）。
+真正的授权在主叫节点完成，那里有人际关系的完整本地副本。
+
+**多设备**：扇出会把被叫在所有节点的所有在线设备一起振铃（这是对的：否则
+「手机响了、笔记本的来电界面永远接不通」）。首个 `accept` 通过 CAS 抢占，
+控制器随后向**其余设备**逐个推 `call.state{state:'canceled', reason:'answered_elsewhere'}`。
+
+### 2.4 ★ 关键判断三：状态只在内存，终结才落库
+
+**服务端只有 3 个状态**，PRD §7 的 10 个状态（含本地态 `preparing`）是**客户端**状态机
+—— 其中 `preparing` **对服务端完全不可见**（不发信令、不写库、不起定时器）：
+
+| 服务端 | 含义 | 客户端两侧各自怎么叫 |
+|---|---|---|
+| `ringing` | invite 已送达、等被叫动作 | 主叫 = `calling`，被叫 = `ringing` |
+| `connected` | 已接听，媒体建立中/已建立 | 两侧 = `connected` → `active`（由客户端 ICE 事件推进） |
+| `ended` | 终态（带 `result` + `reason`） | `ended`/`missed`/`rejected`/`failed` |
+
+服务端不区分 `connected` 与 `active`：因为「首帧到达」只有浏览器知道，
+服务端若也维护一份就成了两个真相。`call.state` 帧把 `connected` 下发，客户端
+自己按 ICE 成功与否推进到 `active`。
+
+**内存结构**（`avcall.Registry`）：
+
+```go
+type Entry struct {                 // 每个活跃会话一条
+    CallID    string
+    CallerID  int64
+    CalleeID  int64
+    MediaType string                // audio | video（= invite.media_type，全链路同一个词）
+    State     string                // ringing | connected
+    Seq       uint64                // 下行帧单调序号（见 §5.2）
+    RingAt    time.Time             // invite 送达时刻（= started_at）
+    ConnectedAt time.Time           // 零值 = 未接通
+    CallerDevices []string          // 振铃时命中/主叫的设备
+    CalleeDevices []string
+    PeerNode  int16                 // 观测到的对端节点
+    timer     *time.Timer           // 45s
+}
+```
+
+**「忙」怎么判**：另有一张 `byAccount map[int64]callRef`。它的有效性判据是
+「该 entry 关联的 device_id 仍在 `Hub.OnlineDevices(account)` 里」——
+**用 Hub 的在线表当活性权威**，这样设备崩了、浏览器关了，忙标记会自愈，
+不需要监听 WS 关闭事件（不必改 `ws` 包）。
+
+**落库时机：只在终结时 `INSERT` 一行。** 理由：
+
+- 不需要「未完成呼叫怎么恢复」这套逻辑（PRD Open Question #4 的答案就是
+  「重启即作废」，而单行终结写入让这句话**没有副作用** —— 没有孤儿行要清）。
+- 没有 UPDATE 抖动（一条通话最多 1 次写）。
+- 幂等靠 `ON CONFLICT (call_id) DO NOTHING`：重复的 `hangup`、超时与挂断
+  竞态、双节点的重复投递都不会产生第二行。
+
+代价：进程在通话中途崩掉，这条通话没有记录。**接受**。`call_sessions` 的
+用途是「用量可见 + 排查」（Q2 的用途 + Q8 的成本可见性），丢一条崩溃中的记录不影响任何判断。
+
+**跨节点时两节点各写自己的一行**（同一 `call_id`，各自的库里）：
+主叫节点写主叫视角，被叫节点写被叫视角。这样每个账号在**自己登录的节点**
+都能读到「我参与过的这通话」，且每个账号在全局只被计一次（配额聚合不会
+重复计）。**这张表不参与联邦复制**，因此不会 PK 冲突。
+
+### 2.5 ★ 关键判断四：语音消息完全复用图片通道
+
+先纠正一处**PRD 与代码不符**（详见 §9 冲突 X1）：本项目的媒体**不是客户端
+加密**，而是「TLS 传输明文 → 服务端用本机 KEK 封成 `.bin` 落盘」，
+`handleUploadImage` 里就是 `app.MsgCipher.Seal(decoded.Bytes, crypto.ImageAAD(blobID))`。
+这决定了语音也走同一条路。
+
+复用清单（**全部零改动**，这是本设计最大的省力点）：
+
+| 机制 | 复用方式 |
+|---|---|
+| 表 | `image_blobs`（`mime` 列写 `audio/webm` / `audio/mp4`，`width/height=0`） |
+| 密文封装 | `crypto.ImageAAD(blobID)` —— 与图片同一命名空间 |
+| 路径 | `images/YYYY/MM/<blob_id>.bin`（**仍放 `images/` 树下**，见下） |
+| 下载 | 既有 `GET /api/v1/images/{blob_id}`，`Content-Type` 由 `image_blobs.mime` 决定 |
+| 访问控制 | 既有 `CanAccessImageBlob`（它按 `messages.blob_id` 反查会话成员） |
+| TTL 清理 | 既有 `media.Cleaner`（按 `expires_at` + `storage_path`，与路径/类型无关） |
+| 跨节点懒拉 | 既有 `handleFederationBlob`（用 `ImageAAD` 解 —— **这正是不能换 AAD 的原因**） |
+| 字节后台补齐 | 既有 `replicator`（按 `image_blobs.storage_path=''` 扫缺，与路径无关） |
+
+**为什么 AAD 不换命名空间**：换 `voice:` 前缀要同步改
+`handleFederationBlob`、`fetchBlobIntoLocal`、`handleGetImage` 三处，任一处漏改
+就是「语音在源节点能播、跨节点永远损坏」，且日志干净。收益只有「命名更漂亮」。
+**不做。**（副作用：一条语音 blob 也能被 `<img>` 打开 —— 它渲染不出来，无害。）
+
+**为什么路径仍放 `images/` 下**：备份脚本、部署文档、`deploy/` 里的对象目录
+约定都以 `images/` 为前缀。为了语义整洁新建 `voices/` 树，换来的是一处只在
+「恢复备份」时才暴露的坑。
+
+**唯一新增**：`POST /api/v1/voices`（`httpapi/voices.go`）+ 音频容器嗅探。
+不复用 `handleUploadImage` 是因为后者强制 `DecodeAutoOrient`（图像专用）。
+
+**消息体**：
+
+- `messages.kind = 'voice'`，`blob_id` 必填，`duration_ms` 明文列（1–60000）。
+- `content_cipher` 存**服务端合成的兜底正文**（如 `[语音] 12″`），**不接受客户端
+  传入的正文**。
+  这条设计的用途：`< v0.39.0` 的前端不走 `isImage` 分支，会把它渲染成普通
+  文字气泡 —— **老客户端看到的是「[语音] 12″」而不是一个空气泡**。
+  零版本嗅探、零服务端降级改写逻辑（回答 PRD Open Question #5）。
+- 联邦：`outboundKindFor` 放行 `voice`，`pushMessage` 复用 image 的 blob 元数据
+  分支并带上 `duration_ms`。
+
+### 2.6 ★ 关键判断五：选路策略（不做两段式重建）
+
+PRD P0-10 ② 要求「先尝试直连（host/srflx），失败后降级 relay」。落地方式：
+
+**单个 `RTCPeerConnection`，`iceServers = [STUN, TURN]`，
+`iceTransportPolicy:'all'`（默认）。**
+
+为什么这就等于「优先直连」：候选对的选择由 ICE 自身的候选优先级决定，
+host > srflx > relay，relay 只在没有可用的直连对时才会被提名。**gather relay
+候选不消耗媒体带宽**（只是向 coturn 申请一个 allocation），真正花阿里云流量
+的是被**选中**的 relay 对。
+
+为什么**不**做「先 STUN 失败再关掉重建 PC」：会多花 5–10s（gather + 重建 +
+重新协商）、多一个「第一次失败但第二次也许成功」的失败态、并且要处理
+第一次 PC 的清理竞态。PRD 的意图是省带宽，而上面的机制已经达成。
+
+`relay_used` 的判定（Q2 已决建表，这一列与 `relay_bytes_*` 是 Q8 成本可见性的唯一数据源）：`pc.getStats()` → 找 `state==='succeeded'`
+且 `nominated` 的 `candidate-pair` → 查 `localCandidateId`/`remoteCandidateId`
+的 `candidateType` → 任一为 `'relay'` 即 `true`。挂断时随上行 `hangup` 上报。
+
+**重协商一律避免**：静音 = `track.enabled=false`；关摄像头 = `track.enabled=false`
+（保留 sender，不 `removeTrack`）。整个通话**只有一次** offer/answer。
+这一条消掉了 glare、SDP 版本冲突、`setRemoteDescription` 时序这一整类 bug。
+
+### 2.7 ★ 关键判断六：通话记录提示条走「派生视图」
+
+PRD P0-12 要求「会话流里插入一条居中系统提示」。现状：
+`messages.kind` 的 CHECK 里有 `'system'`，`quoteReject` 里有
+`if original.Kind == "system"`，但**全仓库没有任何一处写入 system 消息**。
+它是个只为防御而存在的僵尸取值。
+
+若真去写 `kind='system'` 消息行，要同时改：`message_deliveries` 未读数
+（PRD 明确要求不累加未读）、`fedsync.outboundKindFor` 白名单、`ListHistory`、
+WS 的 `ingestMessages`、老客户端渲染 —— 五处核心路径，收益一行 UI。
+
+**采用方案**：`GET /api/v1/calls/sessions?peer_id=&limit=` 返回该会话的通话
+记录，前端按 `started_at` 与已加载消息**按时间合并**渲染成居中提示条。
+
+- 合并规则（写死，避免歧义）：只在「消息时间窗 **早于** 最早一条已加载消息的
+  session 不显示」时截断；`loadMore` 之后重新合并当前已加载时间窗。
+- 不累加未读：因为它根本不是消息，天然不进未读计数。
+- 老客户端：完全不发这个请求，行为逐字不变。
+- 双端可见：两端各读自己节点上的那一行 `call_sessions`（§2.4）。
+- 可点击回拨（P1）：提示条带 `call_id`，前端按 `media` 直接发起，不需要额外接口。
+
+### 2.8 ★ 关键判断七：能力模型 = 三维度 × (4+1 kind) × 14 原因码
+
+#### 2.8.1 三个维度，不是一个布尔
+
+`voiceMsg` / `voiceCall` / `videoCall` **各自独立出一个结论**，互不推导。
+理由不是"更细致"，是**同一个"视频不可用"背后有两种产品行为完全相反的情况**：
+
+| 情况 | 正确行为 | 压成 `videoSupported:false` 会怎样 |
+|---|---|---|
+| 摄像头权限被拒（麦克风正常） | **降级为语音继续通话**（用户想通，只是不想露脸） | 按钮置灰，白丢一通电话 |
+| 机器没有摄像头 | **置灰**（降级毫无意义） | 用户点进去全程看"摄像头权限未开启"，跑去设置里翻半天 |
+
+所以三个维度**各返回一个原因码**，入口的视觉/交互（`kind`）**由原因码映射得出**，
+不允许业务层自己拼。同理 `codec_unsupported`（只影响 `MediaRecorder`）与
+`negotiation_unavailable`（只影响 `RTCPeerConnection`）**不得合并** —— 合并会把
+"能发语音消息的人"的整个语音功能一起关掉。
+
+#### 2.8.2 数据结构（4 个 `kind` + 隐藏态 / 14 个原因码）
+
+```ts
+// 全站只允许这 4 个 kind，不允许第五种颜色或第五种交互
+export type AvKind = 'ok' | 'degrade' | 'retry' | 'no';
+
+// 14 个原因码，与 PRD §9.3 表逐行对应，不多不少
+export type AvReason =
+  // ① 环境不成立（排障分类 env）
+  | 'insecure_context' | 'unsupported_api' | 'os_too_old' | 'wechat_blocked'
+  // ② 能力/权限/设备（排障分类 capability）
+  | 'codec_unsupported' | 'negotiation_unavailable'
+  | 'perm_denied_mic' | 'perm_denied_cam'
+  | 'no_mic_device' | 'no_cam_device'
+  | 'device_busy' | 'canary_fake_success'
+  | 'unknown' | 'ok';
+
+export type AvCategory = 'env' | 'capability';   // 环境问题 / 能力问题，文案走两条模板
+export type SecureContextKind = 'secure' | 'cert_untrusted' | 'insecure_http';
+
+export interface AvCapability {
+  kind: AvKind;
+  hidden: boolean;            // true = 整个按钮不渲染（只有 insecure_context / unsupported_api 会是 true）
+  reasonCode: AvReason;
+  category: AvCategory;       // 排障用；决定用「换环境」还是「去开权限」的文案模板
+  text: string;               // 可直接展示的中文，业务层不得自行拼接
+  reason: string;             // 一行技术事实（探测页原值可见，便于 QA 逐条比对）
+  contextDetail: SecureContextKind | null;  // 仅 insecure_context 时非 null
+  degradeTo?: 'audio';        // 仅 kind==='degrade' 时有值（降级目标就是语音通话）
+}
+
+export interface AvCapabilitySet {
+  voiceMsg:  AvCapability;
+  voiceCall: AvCapability;
+  videoCall: AvCapability;
+  canaryState: 'idle' | 'running' | 'done';   // 探测 B 的可见状态（探测页展示）
+  rerunCanary: () => Promise<void>;           // 只有 `retry` 态会调它；绝不放启动路径
+}
+```
+
+**服务端开关不进 `reasonCode`。** `av_enabled` / `av_video_enabled` /
+`av_cross_node_enabled` 是**功能开关**（`/av/config` 的布尔），关闭时对应入口
+`hidden` + 独立文案（"功能维护中"）。把它塞进 14 个码里会污染"能力"语义，
+也会让探测页在灰度期显示一堆红码。
+
+**`kind` × 原因码映射（实现照抄，不得发挥）**：
+
+| `kind` | 样式 | 点击行为 | 由哪些码映射 |
+|---|---|---|---|
+| `ok` | 正常图标按钮 | 直接执行 | `ok`、`unknown` |
+| `degrade` | **琥珀**，右上 6px 琥珀点，**保持可点** | 直接执行，执行前给**一次** Toast 提示 | `perm_denied_cam`（且语音维度可用，见 2.8.6） |
+| `retry` | **琥珀**，文案"暂不可用，点击重试"，**保持可点** | 点击即重跑探测 B，**不弹错误框** | `device_busy` |
+| `no` | **红色禁用** `opacity:.4` `cursor:not-allowed` | **不执行动作，但必须 Toast 说明原因**（零假按钮） | `os_too_old`、`perm_denied_mic`、`no_mic_device`、`no_cam_device`、`negotiation_unavailable`、`codec_unsupported`、`wechat_blocked`、`canary_fake_success` |
+| 隐藏 | 不渲染 | — | `unsupported_api`、`insecure_context` |
+
+两条最容易写错、必须写在代码注释里：
+
+- **`degrade` 与 `retry` 绝不能画成红色禁用。** `degrade` 画红 = 把"想通但不想露脸"
+  判成"你不能打电话"；`retry` 画红 = 让用户以为要重启电脑，其实关掉占着麦的
+  会议软件就好。
+- **`no` 必须可点出原因**，`disabled` 元素要挂点击代理（或外层 span 承接），
+  否则用户会反复戳并认定"这软件坏了"。
+
+**文案是两张表、按码直取，业务层不得写第二套映射**（否则必然出现"探测页一套、
+应用里另一套"）：`CODE_TEXT[reasonCode]` 给用户读的一句话，
+`CODE_HINT[reasonCode]` 表示"能不能自行修复"。`perm_denied_mic`（去翻权限）与
+`no_mic_device`（换设备）**绝不能共用同一句**——`text` 字段就是取这两张表的结果，
+业务层直接用，不要自己拼。
+
+探测页除这 4 个业务 `kind` 外还会有第 5 个显示值 **`wait`（还没测完）**：
+那是 UI 过渡态，**不是业务 kind**，应用层入口不得出现第五种样式。
+
+#### 2.8.3 判定优先级（10 级）与安全上下文三态
+
+多条件同时成立时**按序取第一个命中**，不允许"谁先跑完用谁"：
+
+| 序 | 码 | 备注 |
+|---|---|---|
+| 1 | `insecure_context` | **必须先判**。非安全上下文下浏览器**根本不暴露** `navigator.mediaDevices`，不先判就会误报成"内核不支持" |
+| 2 | `unsupported_api` | API 真不存在 |
+| 3 | `os_too_old` | 硬规则（iOS < 14.3） |
+| 4 | `negotiation_unavailable` | `RTCPeerConnection` 在但 `createOffer()` 抛错 |
+| 5 | `wechat_blocked` | 平台策略（**只能由应用层叠加得出**，见 2.8.5） |
+| 6 | `perm_denied_*` / `no_*_device` | 用户侧 / 设备侧 |
+| 7 | `device_busy` | 临时占用，可重试 |
+| 8 | `canary_fake_success` | 最后一道观测 |
+| 9 | `codec_unsupported` | 只影响录音，范围最窄 |
+| 10 | `ok` / `unknown` | 放行 |
+
+**安全上下文三态（只用 `window.isSecureContext`，绝不用 `location.protocol` 代替）**：
+
+| 判定 | `contextDetail` | 结果 | 文案方向 |
+|---|---|---|---|
+| `isSecureContext === true` | `secure` | 继续往下判 | — |
+| `false` 且 `location.protocol === 'https:'` | `cert_untrusted` | `insecure_context` / 隐藏 | **证书问题**：先修证书；不是"浏览器不支持" |
+| `false` 且 `protocol` 为 `http:` | `insecure_http` | `insecure_context` / 隐藏 | **协议问题**：换 HTTPS 域名 |
+
+为什么必须是三态而不是一个布尔：点「继续访问」绕过证书警告时，
+`location.protocol` 仍是 `'https:'`，而 `isSecureContext` 是 `false`。判错会把
+**证书问题**误报成**浏览器不支持 WebRTC**，进而砍掉整个微信分支——而 cpolar 的
+证书链正好出过问题（PRD §9.4 纪律 2 + D11）。三种 `contextDetail` 的排查指向
+完全不同，合并成一个布尔等于把排查线索烧掉。
+
+**canary 只能"下判"，不能"上判"**：canary 通过**不能**推翻 `os_too_old` 这类硬规则
+（iOS 14.2 上 canary 偶发通过；以 canary 为准就会把系统级限制静默改成"支持"，
+然后用户在真实呼叫时失败）。两者不一致时，探测页必须**显式标注不一致**。
+
+#### 2.8.4 四步流水线（顺序不可调换，必须在 `useAvCapability()` 内一次跑完）
+
+`degrade` **不是独立状态**，是「视频不可用 **且** 语音可用」的**联合结论**。
+散到各调用点必漏第 ④ 步，漏掉的表现正是「按钮显示可用、点下去失败」。
+
+| 步 | 做什么 | 产出 |
+|---|---|---|
+| **① 事实采集** | `probeA()`（零副作用）+ `probeB()`（canary，需用户意图），**按三个维度各自产出原始事实** | `Facts`（三份，互不覆盖） |
+| **② 单维度定码** | 每个维度内按 2.8.3 的 10 级优先级取出**唯一**一个 `reasonCode` | `code[3]` |
+| **③ 微信叠加** | 对三个维度分别叠加 A/B 结论：**判定叠加**（仅 `ok`/`unknown` 可被改判）+ **文案叠加**（所有码都换行动建议） | `code[3]` 更新 |
+| **④ 跨维度校验** | 若 `videoCall.kind === 'degrade'`，检查 `voiceCall` 是否可用；不可用则视频维度**改取语音维度的码**，`degrade` 资格取消 | 最终 `kind[3]` |
+
+**③ 必须在 ④ 之前。** 先校验再叠加会出现"校验时语音看起来可用、叠加后语音被
+A/B 禁用"的漏洞——这正是 2.8.6 要堵的洞。
+
+```ts
+// 只写结构，不写实现
+export function runPipeline(facts: Facts, config: AvConfig): AvCapabilitySet
+```
+
+#### 2.8.5 微信 A/B 叠加：两个动作，不能合并成一件
+
+`wechat_blocked` **不是探测页能测出来的事实**，它是"真机实测 + A/B 定论"之后的
+产品结论。职责划分：
+
+| 层 | 职责 | 禁止 |
+|---|---|---|
+| `probe.ts` | 只输出事实（`ok` / `perm_denied_*` / `no_*_device` / `canary_fake_success` / `unsupported_api` / `insecure_context` / `negotiation_unavailable`） | 不得硬编码 A/B 结论、不得按微信版本号区间猜 `wechat_blocked` |
+| `pipeline.ts` | 在事实之上叠加 A/B 常量，产出最终 `reasonCode` + `kind` + 文案 | 不得把 A/B 结论散落到各页面 |
+
+**(1) 判定叠加（改变结论）**：只在底层为 `ok` / `unknown` 时，才改判成
+`wechat_blocked` → `no`。产出条件写死为：
+
+```ts
+isWeChat() && AV_WECHAT_BRANCH[dim] === 'B' && baseCode ∈ { 'ok', 'unknown' }
+```
+
+`pipeline.ts`（即 `useAvCapability()`）是它的**唯一产出点**，探测页永不产出它。
+底层已是 `insecure_context` / `unsupported_api` /
+`os_too_old` 时**保留底层码**——用户真实问题更上游，改成 `wechat_blocked` 会给
+错建议。典型：**微信内 + iOS 13 的正确答案是 `os_too_old`**（"需 iOS 14.3 及以上"），
+**不是** `wechat_blocked`（"在浏览器打开"）——换成浏览器也打不了，那条建议是假的。
+
+**(2) 文案叠加（不改变结论）**：微信环境下**任何**码的"怎么办"都要换成微信里
+可行的路径（如 `perm_denied_mic` → "微信内被拒后通常无法重新授权，请点右上角
+「…」→ 在浏览器打开后重试"）。理由：微信内被拒权限后基本没有自救路径，
+照抄浏览器文案等于让用户走到死路。
+
+**A/B 结论必须按维度独立**：录音（`MediaRecorder`）与通话（`getUserMedia` +
+`RTCPeerConnection`）是两套 API，实测**可能得出"录音可用、通话不可用"**。
+所以 `wechat_blocked` 是**最多三个独立结论**，禁止压缩成一个全局布尔。
+常量形状因此是 `{ voiceMsg: 'A'|'B', voiceCall: ..., videoCall: ... }`，
+不是单个 `AV_WECHAT_BRANCH`（**这是对 PRD §9.2 "只改一个常量"的实现细化**：
+一个对象字面量，仍然只改一处）。
+
+#### 2.8.6 `degrade` 的合法性校验（跨维度，不是优先级）
+
+**规则：`degrade` 仅在降级目标维度（语音通话）为 `ok` 或 `unknown` 时才成立。**
+否则视频维度**不得**显示 `degrade`，必须取语音通话维度的码。
+
+| 组合 | 错误表现 | 正确答案 |
+|---|---|---|
+| 摄像头被拒 + **麦克风也被拒** | 显示"可降级为语音"，点下去连语音都打不了 | `perm_denied_mic` / `no` |
+| 摄像头被拒 + **微信 B（通话不可用）** | 同上 | `wechat_blocked` / `no` |
+| 摄像头被拒 + **iOS 14.2** | 引导用户点，点了还是不通 | `os_too_old` / `no` |
+| 摄像头被拒 + **无麦克风设备** | 同上 | `no_mic_device` / `no` |
+| 摄像头被拒 + **`createOffer` 失败** | 同上 | `negotiation_unavailable` / `no` |
+| 摄像头被拒 + 麦克风正常 | — | `perm_denied_cam` / **`degrade`**（正向用例，必须保住） |
+
+**这不是"优先级高低"，而是"降级目标是否存在"。** 写进 2.8.3 的线性优先级表
+会写错——2.8.3 是**单维度内**排序，本节是**跨维度一致性约束**，两层不可混。
+
+> ⚠️ **WebKit 上的一个现实（与 PRD §9.3.2 可执行性说明不一致，已报 §9.2 X19）**：
+> Safari 未实现 `permissions.query({name:'camera'})`，未授权时 `enumerateDevices()`
+> 返回空表，所以**渲染入口那一刻拿不到 `perm_denied_cam`**。本设计的处理：
+> 视频入口初始给 `ok`（乐观放行，PRD §9.3 纪律 3），用户点击后在
+> `preparing` 链路里真实申请摄像头，失败才落到 `degrade` / §8.4 步 4 的
+> `camera_unavailable` 路径。**入口的 degrade 资格判定依然存在**（④ 步照跑），
+> 只是它的输入来自"上一次实测缓存"，首次为 `unknown`。
+
+#### 2.8.7 权限与能力严格分离：范围外隐藏，绝不复用原因码
+
+| 判断 | 是什么 | 谁来判 | 表现 |
+|---|---|---|---|
+| **能不能呼这个人** | **权限**（`好友 ∪ 同群非好友` + 目标节点在联邦白名单） | `canCall(peerId)`，走目录数据 | 范围外**隐藏入口** |
+| **这台设备/环境能不能通话** | **能力** | `useAvCapability()` 的 14 码 | `ok`/`degrade`/`retry`/`no`/隐藏 |
+
+**绝不允许**出现"因为不是好友所以 `perm_denied_*`"这类混用。混在一起的后果：
+排障时永远无法回答「是设备不行，还是关系不行」，而且会出现
+**"探测说支持、按钮却没了"** 的矛盾——用户会认为是 bug。
+
+`canCall()` 与能力判定在 UI 上是**两个独立的取反条件**：
+`visible = canCall(peer) && !cap.hidden`，`kind` 只由 `cap` 决定。
+群聊会话页**不出现**通话入口（同群非好友只能从群成员资料页发起，PRD §13.3 N5）。
+
+#### 2.8.8 探测 A / 探测 B 的职责与红线
+
+**探测 A（零副作用）**，`App` 挂载时跑，**绝不调 `getUserMedia`**：
+
+1. `probeSecureContext()` → 三态（2.8.3），非 `secure` 直接 `insecure_context`（**第一步**）
+2. `navigator.mediaDevices?.getUserMedia` 不存在 → `unsupported_api`
+3. `RTCPeerConnection` 在但 `createOffer()` 抛错（用一个空 PC 试一次，随即 `close()`）
+   → `negotiation_unavailable`（**只影响通话维度，语音消息仍可用**）
+4. UA 解析 iOS < 14.3 → `os_too_old`。iPadOS 桌面 UA 伪装成 macOS，
+   用 `navigator.maxTouchPoints > 1 && /Macintosh/` 识别
+5. `MediaRecorder.isTypeSupported('audio/webm;codecs=opus')` 与 `('audio/mp4')`
+   **都 false** → `codec_unsupported`（**只影响 voiceMsg**）
+6. `enumerateDevices()`（不弹权限框）**仅作辅助**：
+   - `videoinput` = 0 **且** `audioinput` > 0 → `no_cam_device`（视频 `no`）
+   - 任一为 0 但无法确认 → **`unknown`**，乐观放行。**枚举为 0 不得判"无设备"**
+     （iOS Safari 未授权时返回空表）
+7. 以上都不命中 → `ok`
+
+**探测 B（canary 实采，≤500ms）**，只有两个触发时机：① 用户主动点「开始检测」；
+② 该 origin 上麦克风**已授权**（`navigator.permissions.query({name:'microphone'})`
+=== `'granted'`；Safari 不支持该 API → 一律视为未授权）。
+`getUserMedia({audio:true})` → 等 `track.readyState === 'live'`（最多 500ms）
+→ **立刻 `releaseMedia()`**。500ms 内没进 live → `canary_fake_success`。
+**结果按 `location.origin` 分键存 `sessionStorage` 24h，不做跨域复用（D11）。**
+
+> 🔴 **canary 与呼叫实采必须是两条代码路径，不许复用一个函数。**
+> canary：≤500ms 轮询 `readyState` 后**立刻停流**；呼叫：正式采集、stream 交给
+> `RTCPeerConnection` 并**保留全程**。复用的两种坏法——「canary 把自己的流停掉」
+> 与「canary 的超时逻辑掐断正式呼叫」——都只在真机上偶发，单测抓不住。
+> `media.ts` 因此提供**两个入口**（`acquireMic` / `canaryMic`），
+> 只有 `releaseMedia()` 是共用出口。
+
+**`no_cam_device` 的确认时机（D5 的核心）**：以 `getUserMedia` 抛 `NotFoundError`
+为主判据，**只能在用户第一次实际尝试视频时确认**，确认后按 origin + 设备缓存
+（缓存只作提示，见 §2.10）。这一条同时约束 `no_mic_device`：
+**"设备不存在"是需要实证的结论，不能靠枚举猜。**
+
+> 🔴 **把 `probeB` 写进 `App.tsx` 挂载流程就是产品事故**：每个新用户一开应用就撞
+> 权限弹窗。设计上它必须是**被点击才会调用**的函数，代码注释写清原因；
+> QA 有「首次登录后 3 分钟内无权限弹窗」这条硬断言（§7 T04 验收）。
+>
+> 🔴 **不得因为"之前拒绝过"就永久禁用视频入口**：用户可能已在系统设置里改过
+> 权限、也可能换了设备。缓存只作提示，**每次都要真实申请一次**
+> （iOS 被拒后再调通常立即失败、不弹窗，成本≈0）。这与 D5「枚举为空 ≠ 设备
+> 不存在」是同一条原则：**缓存的状态 ≠ 当前状态**。
+
+---
+
+### 2.9 ★ 关键判断八：媒体解析只有**一条路径**（麦克风前置、摄像头后置）
+
+**先把四个容易搞混的词分开**（这四个词一起用，谁先读懂谁就少返工一次）：
+
+| 词 | 含义 | 不是什么 |
+|---|---|---|
+| **单路径** | 只有**一条**执行时序，不存在分支两套 | **不是**"两个都前置" |
+| **麦克风前置** | `{audio}` 在 **`invite` 之前**申请，拿不到就**不发 invite** | 不是"麦克风和摄像头一起前置" |
+| **摄像头后置** | `{video}` 在 **`invite` 之后**（`calling` 期间）申请，失败不影响通话 | 不是"摄像头不用申请" |
+| **`preparing`** | 只覆盖**麦克风**的本地态（无信令、无计时上报） | 不是"等两个设备都就绪"的等待页 |
+
+**一句话原理：麦克风是通话的必要条件，摄像头不是。只把必要条件当前置闸门。**
+
+由此同时拿到两条红线，且都是**结构性**的：
+
+- **「幽灵呼叫 = 0」不是靠补偿逻辑**——麦克风不可用时**根本不发 `invite`**，
+  对方一秒都不响。不是"发了再 `cancel`"。
+- **对方立刻响**——摄像头不阻塞信令，它在 `calling` 期间继续申请
+  （45s 计时同时在跑）。
+
+**被否掉的方向（别再回头）**：
+
+| 方向 | 为什么不做 |
+|---|---|
+| 两个都后置（`invite` 立刻发，媒体全在响铃期间申请） | 麦克风失败时 `invite` 已发出，只能靠 `cancel` 补救，**对方已经响过** → 破 G3 |
+| 两个都前置（等麦克风+摄像头都齐才发 `invite`） | 首次视频通话连弹两个权限框才响铃；摄像头被拒的用户每次都要多等一次弹窗 |
+| ~~P/Q 双路径~~（能预判的平台前置、不能预判的后置） | 同一件事两套时序 = 两套 bug；且"能不能预判"本身在 WebKit 上不可判定。**PRD §8.4 已宣布作废** |
+
+**主叫侧时序（唯一口径，照 PRD §8.4 逐步实现）**：
+
+| 步 | 状态 | 动作 | 关键点 |
+|---|---|---|---|
+| 1 | `preparing` | **界面立刻可见**："正在准备…" + 取消按钮 | 这一瞬间就是"点了有反应"的正面回答 |
+| 2 | `preparing` | **只申请 `{audio: true}`** | 必须在点击的**同步调用链**里发起，不能先 `await` 网络 |
+| 3a | → `calling` | 麦克风到手 → **立即发 `invite{media_type:<主叫选择>}`** | **不等摄像头**；45s **从此刻起算** |
+| 3b | → `idle` | 麦克风被拒 / 无麦克风设备 | **不发 `invite`**；本地报 `perm_denied_mic` / `no_mic_device`；被叫**全程无感知** |
+| 3c | → `idle` | 用户取消 / 本地 **30s** 无结果 | 不发信令；文案「未获得麦克风权限，已取消」 |
+| 4 | `calling` | 紧接申请 `{video:true}`（仅 `media_type==='video'`） | 失败 → 本地 `camera_unavailable`，**不回改 invite、不回改来电文案、不 cancel** |
+| 5 | `connected`/`active` | 若 `camera_unavailable` | 主叫侧「摄像头权限未开启，已以语音接通」；被叫侧「对方已关闭摄像头」 |
+
+**两个计时器在时间轴上不重叠（这一点常被工程师问，写死）**：
+
+```
+   |<── 30s 本地计时（只管麦克风）──>|        45s 服务端计时（只管对方接听）
+idle ── preparing ────────────────── calling ────────────────────────── connected
+                    ↑                                              ↑
+              麦克风到手才发 invite                        accept 才停 45s
+```
+
+- **30s 严格早于 `invite`**：它到点时**一个信令都还没发**，所以「30s 超时」不可能被误解成"无人接听"。
+- **45s 严格晚于 `invite`**：从 `invite` 送达那一刻起算（内存 `Entry.RingAt`），**不是**从进 `preparing` 起算。
+- 因此**不存在**「主叫还在权限弹窗上、而 45s 已经在跑」的窗口 —— 这个窗口只在前置了 `invite` 的方案里才有，本方案结构上消除。
+
+**一条不可达路径（留给读代码的人，不要当流程实现）**：混合方案下**不存在**
+「`calling` 期间发现麦克风不可用 → 主动 `call.cancel`」这条迁移 —— 麦克风在
+`invite` 之前就已判定完毕，走到 `calling` 就说明麦克风已经在手。
+**不实现该分支**；若实现者在 `calling` 里读到 `track.ended`（如用户中途撤销权限），
+按 PRD §7.2 **T17/T20 的"媒体中断"处理**（→ `failed`/`ended`），**不要**新造一个
+"麦克风失败 → cancel"的迁移。
+
+**被叫侧时序**：来电文案 **= `invite.media_type`（主叫意图）**，**接听前不做任何
+媒体判断**（iOS 三条路全堵：首次必弹窗、`permissions.query` 在 WebKit 未实现、
+无缓存可用）。点「接听」之后才申请**自己的**媒体：先 `{audio, video}`、失败退
+`{audio}`；麦克风拿不到 → 报 `failed` 并主动 `hangup`；摄像头拿不到 → 自身降级 +
+同款说明。**不回溯修改 `media_type`。**
+
+**四条硬约束**：
+
+1. **申请顺序写死**：主叫 `{audio}` → 成功发 `invite` → 再 `{video}`。
+   **不允许**把 `{audio, video}` 合并成一次申请——iOS 上合并会一次弹两个框，
+   且失败时无法区分是哪个被拒。（被叫侧相反：先合并试 `{audio,video}` 再退
+   `{audio}`，因为接听那一刻没有"分两次弹框更好"的收益，只有更快接通。）
+2. **`invite` 不携带 `downgraded_from`**：发起时摄像头结果**尚不可知**，带了
+   就是编造。摄像头降级属端侧事实，用步 5 的一句说明承担，**不进信令**。
+   （此条推翻本文件 v1 的早期写法，以 PRD §8.4 / §11.3 推论三为准。）
+3. **`media_type` 是 UX 提示，不是媒体事实**：`video` 轨真的到了才显示视频区，
+   否则按语音形态渲染。"邀请你视频通话"配一条只有音频的 SDP **完全合法**；
+   任何一方把它当能力事实用，对端就会等一条永远不来的视频轨。
+4. **`preparing` 不写库、不发信令、不留提示条**；取消与超时对服务端与被叫
+   完全不可见。**30s（本地准备）与 45s（服务端无人接听）是两个计时器，
+   不可合并、不可互相推导**——合并会出现「权限没给却提示无人接听」这种
+   **错误归因**，用户会以为是对方的错。
+5. **T2b：`calling` 期间摄像头失败 = 状态不变。** 只在本端打一个
+   `camera_unavailable` 标记（供接通后渲染与文案使用），**不得产生任何状态迁移**。
+   ⚠️ **摄像头降级绝不表现为通话失败**：这条最容易在"异常兜底写得比较激进"时
+   被写成 `failed` —— 一旦写成 `failed`，就会出现「我只是不想露脸，电话却挂了」，
+   而这正是 PRD 把摄像头排除在必要条件之外要避免的事。单测里要有一条
+   「摄像头 `getUserMedia` 抛 `NotAllowedError` 后，状态机快照与调用前**逐字段相等**
+   （除新增的 `cameraUnavailable`）」。
+
+**`preparing` 阶段不渲染任何视频占位**：那时还没申请摄像头，画一个"摄像头已关闭"
+的框会让用户以为摄像头正在开（且真的会去点开关）。`preparing` 的界面只有
+「正在准备…」+ 取消按钮两件东西。占位框只在**摄像头流真的到手之后**才存在。
+
+> **`media_type` 的契约原句（team-lead 定稿，抄进代码注释，别改写）**：
+> **`media_type` 是 UX 提示（主叫意图），不是媒体事实。真实媒体由 SDP / 轨道决定。
+> 任何一方都不得把 `media_type` 当能力事实用。**
+> 配套：**渲染以轨道为准** —— `video` 轨真到了才显示视频区，没到就显示头像 /
+> 「对方已关闭摄像头」，**不许用 `media_type` 预判该不该渲染视频**。否则会出现
+> 「对端在等一条永远不来的视频轨」。
+
+> 关于"iOS 手势上下文"：技术上 transient activation 有几秒窗口、发一帧 WS 约
+> 100ms，**"先发 invite 再申请媒体"是可行的**。选 `preparing` 的唯一理由是
+> 用**结构性保证**替代**补偿逻辑**（PRD §7.1 特意写明这条，避免后人用错误理由
+> 维护它）。步 2 要求"同步链路里发起"是**实现细节**（避免先 `await` 网络导致
+> 延迟），**不是**这个状态存在的理由。
+
+---
+
+### 2.10 ★ 关键判断九：媒体释放收敛为单点 `releaseMedia()`
+
+媒体在 `preparing` 就已获取 —— **即使这通电话从未接通，麦克风也已经开着**。
+所以释放不是"挂断时顺手做一下"，而是一条独立的产品责任。
+
+**8 个出口，全部经过 `media.ts::releaseMedia()`，禁止在分支里各写一次
+`track.stop()`**（散写必漏）：
+
+| # | 出口 | 最容易漏的原因 |
+|---|---|---|
+| 1 | `preparing` 取消 | 用户主动取消，看起来"什么都没开始" |
+| 2 | `preparing` 30s 超时 | 超时分支通常只改状态 |
+| 3 | 麦克风不可用（T0c） | 以为"没拿到就没有可释放的"——但**被叫侧**（以及浏览器实现差异下）`{audio,video}` 合并申请失败时，可能已经拿到其中一路 |
+| 4 | **`invite` 发送失败**（WS 断线 / 服务端报错） | **最易漏**：媒体已在手、呼叫没发出去，代码路径是异常分支 |
+| 5 | `rejected` | — |
+| 6 | `missed` | — |
+| 7 | `failed` | — |
+| 8 | `ended` | — |
+
+**为什么这条比任何功能条款都重要**：漏掉的现象是"无人通话时麦克风/摄像头指示灯
+长亮"。用户会明确看到"这软件悄悄开着我的麦克风"，对一个以隐私为定位的产品，
+**这种信任损伤不可逆**。
+
+```ts
+// 只有一个写入口；任何新增终态都必须加进它的调用点清单
+export function releaseMedia(session: MediaSession, why: CallEndReason): void
+```
+
+**必须支持「部分释放」——不要假设"要么都有、要么都没有"。** 混合方案下两条轨道
+到手时间不同：麦克风在 `preparing` 就到手，摄像头可能到 `calling` 中期才到手
+（也可能永远不到）。所以：
+
+| 场景 | 实际持有 | `releaseMedia()` 该做什么 |
+|---|---|---|
+| `preparing` 阶段麦克风被拒 | 可能一路都没拿到 | 什么都不做（**不报错**，改成空操作） |
+| `preparing` 被叫侧 `{audio,video}` 合并申请失败 | 可能只拿到一路 | **只停已拿到的那一路** |
+| `invite` 发送失败（媒体在手） | 只有麦克风 | 只停麦克风 |
+| `calling` 期间摄像头到手后 `reject`/`missed` | 麦克风 + 摄像头 | 两路全停 |
+| `active` 挂断 | 两路全停 | 两路全停 |
+
+实现要求：`releaseMedia()` 对每个 track **先判空再 `stop()`**，并把
+`session.released` 置位，**重复调用必须幂等**（终态路径天然会重复调用：
+服务端 `call.state` 与本地动作可能各触发一次）。**幂等 + 判空**这两条加起来，
+才敢说"单点"是真的单点，而不是"单点但会抛异常"。
+
+**摄像头预览的生命周期**：起点是**摄像头流到手那一刻**（可能发生在 `calling`
+期间，不是进 `preparing` 就有）；终点是终态，**与 `releaseMedia()` 同步消失**。
+本版**不做镜像/美颜**（Non-Goals 已排除；镜像还会影响用户判断自己的真实样子）。
+
+**被叫侧同样走 `releaseMedia()`**（他也是用户，也要授权）：`accept` 之后申请、
+任一终态释放。被叫摄像头被拒属独立降级，不影响 `media_type`。
+
+---
+
+## 3. 框架与依赖选型
+
+**结论：零新依赖。**
+
+| 能力 | 用什么 | 为什么不引新东西 |
+|---|---|---|
+| 信令下行 | 既有 WS 帧信封（`ws.Frame`）+ 新增 `call.*` type | 旧客户端 `onFrame` 有 `default: break`，未知 type 天然忽略 |
+| 信令上行 | 既有 REST + `api<T>()` | WS 是**单向推送**（`ws/frame.go` 头注释：发送一律走 REST）。且幽灵呼叫红线要求**同步裁决**，fire-and-forget 的 WS 上行给不了 |
+| S2S 信令 | 既有 `federation.Client` 签名通道 | `SendNotice` 的同类用法，只是这次要读响应体 |
+| WebRTC | 浏览器原生 `RTCPeerConnection` / `getUserMedia` / `getStats` | 无 polyfill 可用也无必要（不支持的设备本来就要降级） |
+| 录音 | 原生 `MediaRecorder`（运行时探测 MIME） | 引 `recordrtc` 之类会进一个 200KB+ 的包，而它内部仍是 `MediaRecorder` |
+| UI | 既有 `styles.css` + `data-theme` + `ActionSheet` + `Avatar` + `SubPage` | PRD §11.1 明确禁止引入第二套设计语言 |
+| TURN | 既有 `crypto/hmac` 手写 HMAC-SHA1 凭证 | coturn REST 凭证算法只有 6 行 |
+
+**npm 依赖增量：0。Go module 增量：0。** 前端包体增量 ≈ 新代码本身（估
+40–60KB 未压缩，压缩后 ~15KB），不动 vendor。
+
+---
+
+## 4. 文件清单
+
+### 4.1 新增
+
+| 路径 | 职责 |
+|---|---|
+| `server/internal/store/migrations/0037_av.sql` | 语音消息列与 CHECK 扩围、`call_sessions` 建表与索引 |
+| `server/internal/avcall/registry.go` | 每节点内存登记表：活跃会话、账号忙标记、按设备反查 |
+| `server/internal/avcall/session.go` | `Session` 结构、服务端 3 态迁移表、`Result`/`Reason` 枚举 |
+| `server/internal/avcall/service.go` | 编排：发起 / 上行分流 / 45s 定时器 / 终结落库 / 多设备抢占 |
+| `server/internal/avcall/deliver.go` | `Deliverer` 接口 + 本地 Hub 实现 + 远端 S2S 实现 |
+| `server/internal/avcall/turn.go` | coturn `use-auth-secret` 短期凭证生成 + `IceServer` 结构 |
+| `server/internal/avcall/sweeper.go` | `call_sessions` 30 天 TTL 清理循环（1h tick） |
+| `server/internal/avcall/errors.go` | 对外错误码常量（`peer_offline` / `peer_busy` / …） |
+| `server/internal/store/calls.go` | `InsertCallSession` / `ListCallSessionsByPeer` / `DeleteCallSessionsBefore` / `RelayUsage` |
+| `server/internal/httpapi/calls.go` | `POST /calls`、`POST /calls/{id}/signal`、`GET /calls/sessions` |
+| `server/internal/httpapi/av_config.go` | `GET /av/config`：开关 + 短期 TURN 凭证 |
+| `server/internal/httpapi/voices.go` | `POST /voices`：音频容器嗅探 + 复用图片密文管线 |
+| `server/internal/httpapi/admin_calls.go` | `GET /admin/calls/relay-usage`（只读聚合，D2） |
+| `server/internal/httpapi/federation_call.go` | S2S 入站 `POST /federation/call/signal` |
+| `web/src/av/probe.ts` | **事实层**：`probeA()` / `probeB()` / `probeSecureContext()` / UA 与 MIME 解析，只产出 `Facts`，**不含任何 A/B 产品结论** |
+| `web/src/av/pipeline.ts` | **决策层**：四步流水线（②单维度定码 / ③微信叠加 / ④跨维度校验）+ `kind`/文案映射表 |
+| `web/src/av/useAvCapability.ts` | 唯一能力入口 hook（跑 `pipeline` 一次出三维度结果 + sessionStorage 按 origin 缓存） |
+| `web/src/av/media.ts` | 媒体唯一出入口：`acquireMic()` / `acquireCamera()` / **`releaseMedia()`（8 个出口）** |
+| `web/src/av/wechat.ts` | `AV_WECHAT_BRANCH` 常量 + `MicroMessenger` UA 解析 |
+| `web/src/av/recorder.ts` | `MediaRecorder` 封装：MIME 运行时探测、60s 上限、中断处理 |
+| `web/src/av/player.ts` | 单例 `<audio>`：全局同时只播一条、播放进度、错误降级 |
+| `web/src/av/webrtc.ts` | `PeerSession`：采集 / PC / ICE / `getStats()` 判 `relay_used` |
+| `web/src/av/signal.ts` | 上行 REST 封装 + 下行帧 TS 类型 + `/av/config` 缓存 |
+| `web/src/av/callMachine.ts` | 客户端 10 态状态机（含 `preparing`，reducer 纯函数，可单测） |
+| `web/src/av/CallProvider.tsx` | 唯一通话状态持有者：订阅 `call.*` 帧、暴露 `useCall()` |
+| `web/src/av/CallOverlay.tsx` | portal→body 的全屏覆盖层（来电/通话同一组件的两形态） |
+| `web/src/av/VoiceRecorderBar.tsx` | 按住说话的录制浮层（计时/波形/上滑取消） |
+| `web/src/av/VoiceMessage.tsx` | 语音气泡（时长映射宽度/波形/进度/过期占位） |
+| `docs/ARCH-AV-v1.0.md` | 本文件 |
+| `docs/ARCH-AV-sequence.mermaid` | 五条主链路的时序图（媒体时序 / 同节点 / 跨节点 / 45s / 语音发送） |
+| `docs/ARCH-AV-class.mermaid` | 新增类型的关系图 |
+
+> 两个 mermaid 文件名**故意不叫** `sequence-diagram.mermaid` / `class-diagram.mermaid`
+> —— 那两个文件是 v0.8.0 的既有产物（IM 基座），不能被本需求覆盖。
+
+### 4.2 修改
+
+| 路径 | 改什么 |
+|---|---|
+| `server/internal/store/migrations/` | 无。新迁移即 `0037`，现有文件一字不动 |
+| `server/internal/config/config.go` | 新增 `AvEnabled` / `AvVideoEnabled` / `AvRelayEnabled` / `AvCrossNodeEnabled` / `TurnSecret` / `TurnURLs` / `TurnTTLSeconds` / `AvRingTimeoutSeconds` / `CallSessionTTLDays` 与对应 `env*` 读取 |
+| `server/internal/ws/frame.go` | 新增 `FrameCallInvite`…`FrameCallState` 常量 + 各 `data` 结构体 |
+| `server/internal/store/messages.go` | `MessageRow.DurationMS`、`messageColumns` 加列、`CreateMessageParams.DurationMS` |
+| `server/internal/store/rooms.go` | 新增 `ShareActiveRoom(ctx, a, b int64) (bool, error)` |
+| `server/internal/view/types.go` | `MessageView.DurationMS *int`（`omitempty`）、`CallSessionView`、`AvConfigView`、`IceServerView` |
+| `server/internal/httpapi/messages.go` | `kind` 放行 `voice`；voice 分支校验 `blob_id` 归属 + `duration_ms` 范围；服务端合成兜底正文 |
+| `server/internal/httpapi/app.go` | 7 条路由注册 + `App.Calls *avcall.Service` 字段 |
+| `server/internal/httpapi/federation_msg.go` | 接收端放行 `kind='voice'`（含 `duration_ms` 与 blob 元数据校验） |
+| `server/internal/fedsync/outbox.go` | `outboundKindFor` 放行 `voice`；`pushMessage` 带 `duration_ms` |
+| `server/internal/federation/wire.go` | `PushMessage.DurationMS`；`CallSignal` / `CallSignalAck` 结构 |
+| `server/internal/federation/s2s.go` | 新增 `PostCallSignal(ctx, apiBase, sig) (CallSignalAck, error)` |
+| `server/cmd/dangerous-server/main.go` | 装配 `avcall.Service` + `sweeper.Start(ctx)`；未开 `AvEnabled` 时不装配 |
+| `web/src/realtime.tsx` | 新增 `subscribeAvFrames(cb)`：把 `type.startsWith('call.')` 的帧转发给订阅者（不改既有 switch 语义）；`call_hint` 通知触发通话记录重拉 |
+| `web/src/pages/MainLayout.tsx` | `RealtimeProvider > CallProvider > MainShell`；`CallOverlay` 由 CallProvider 渲染 |
+| `web/src/pages/sub/ChatWindowPage.tsx` | 顶栏通话入口（窄屏一个图标→ActionSheet，宽屏两图标）；输入区「按住说话」切换；`kind==='voice'` 渲染 `VoiceMessage`；通话记录提示条合并 |
+| `web/src/pages/sub/UserProfilePage.tsx` | 「发消息」下方两个整行按钮（语音通话 / 视频通话） |
+| `web/src/components/UiIcons.tsx` | 听筒 / 摄像机 / 麦克风 / 麦克风静音 / 摄像头关闭 / 挂断 六个图标（内联 SVG，与既有一致） |
+| `web/src/types.ts` | `MessageView.duration_ms?`、`CallSessionView`、`AvCapability` 相关类型 |
+| `web/src/api.ts` | 无结构性改动（`api<T>()` 已够用；AV 接口封装放 `av/signal.ts`） |
+| `web/src/styles.css` | **末尾追加** `.av-*` 区块（覆盖层 / 控制条 / 气泡 / 录制浮层 / 入口图标态）；不新建文件 |
+| `README.md` | 「关于隐私」补三段通话说明（§10.2）+ 界面中继事实 |
+| `deploy/config/server.env.example` | 新增 AV / TURN 变量与注释（含安全组端口清单指引） |
+| `VERSION` | `v0.39.0`（**先 bump 再 build**） |
+| `CHANGELOG.md` | v0.39.0 条目 |
+
+---
+
+## 5. 数据结构与接口
+
+### 5.1 迁移 `0037_av.sql`（DDL 草案）
+
+> 单事务内执行，**不写 BEGIN/COMMIT**（`store.applyOne` 负责）。
+> 文件头注释请按仓库惯例写清「为什么」，不要只写「做了什么」。
+
+```sql
+-- ═══════════════ 0037_av.sql · v0.39.0 ═══════════════
+-- 语音消息（kind='voice' + duration_ms）与通话事件表（call_sessions）。
+
+-- ── A. messages 放行 kind='voice' ───────────────────────────────
+-- 🔴 0004 的列级 CHECK 是 kind IN ('text','image','system')，
+--    不加 'voice' 的话每一条语音消息都会 23514 失败、整条迁移事务回滚。
+ALTER TABLE messages DROP CONSTRAINT IF EXISTS messages_kind_check;
+ALTER TABLE messages ADD  CONSTRAINT messages_kind_check
+  CHECK (kind IN ('text','image','voice','system'));
+
+-- 🔴 第二个拦路虎：0004 的匿名表级 CHECK 写死了「只有 image 能有 blob_id」。
+--    语音消息同样需要 blob_id，不改这里 100% 插不进去。
+--    ⚠️ Postgres 给匿名约束自动命名（messages_check / messages_check1），
+--    写迁移前**必须**先在真库上确认名字：
+--      SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint
+--       WHERE conrelid = 'messages'::regclass AND contype = 'c';
+--    确认后把下面的名字替换成实际值；两条 DROP 都带 IF EXISTS 不会报错，
+--    但漏掉真名会导致「新约束加上了、旧约束还在拦」—— 表现为语音消息
+--    永远 23514，而迁移显示成功。
+ALTER TABLE messages DROP CONSTRAINT IF EXISTS messages_check1;
+ALTER TABLE messages ADD  CONSTRAINT messages_blob_kind_check
+  CHECK ( (kind IN ('image','voice') AND blob_id IS NOT NULL)
+       OR (kind NOT IN ('image','voice') AND blob_id IS NULL) );
+
+-- ── B. 明文时长列（气泡宽度映射必须，不能塞进密文）───────────────
+ALTER TABLE messages ADD COLUMN IF NOT EXISTS duration_ms INT;
+ALTER TABLE messages DROP CONSTRAINT IF EXISTS messages_duration_ms_check;
+ALTER TABLE messages ADD  CONSTRAINT messages_duration_ms_check
+  CHECK ( (kind = 'voice' AND duration_ms IS NOT NULL
+           AND duration_ms BETWEEN 1 AND 60000)
+       OR (kind <> 'voice' AND duration_ms IS NULL) );
+
+-- ── C. 通话事件表（D1：最小字段，不含 IP / 媒体 / 任何可还原内容）──
+-- 只在**终结时**写入一行（见架构 §2.4）。因此不存在「未完成的僵尸行」，
+-- 不需要「重启后修复未完成呼叫」的逻辑。
+-- 🔴 本表**不参与联邦复制**（无 home_node / fed_seq / origin_node）：
+--    它是按节点本地的事件副本，跨节点通话由两节点各写自己的一行。
+--    加进复制反而会 PK 冲突，也会让「谁在什么时候打过给谁」多存一份。
+CREATE TABLE IF NOT EXISTS call_sessions (
+  -- call_id 用 TEXT 存 "call_<hex>"，与既有 message_id / blob_id 同一套
+  -- crypto.NewCallID 生成规则；**不用 uuid 类型**（PRD §11.2 写的是 "uuid"，
+  -- 指语义唯一，不是 PG 类型 —— 见 §9.3 X21）。理由：全站 ID 都是
+  -- 带前缀的 TEXT，混入一个 uuid 列会让日志/排查多一次格式转换。
+  call_id     TEXT PRIMARY KEY,
+  caller_id   BIGINT      NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+  callee_id   BIGINT      NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+  media_type  TEXT        NOT NULL,          -- audio | video（与 invite.media_type 同名同值）
+  result      TEXT        NOT NULL,
+  reason      TEXT        NOT NULL DEFAULT '',
+  started_at  TIMESTAMPTZ NOT NULL,          -- invite 送达（振铃开始）
+  ended_at    TIMESTAMPTZ NOT NULL,
+  duration_ms INT         NOT NULL DEFAULT 0,
+  relay_used  BOOLEAN     NOT NULL DEFAULT false,
+  -- 中继字节数（Q8「必须记录用量」的落点）。来自 getStats() 的
+  -- bytesSent/bytesReceived 汇总，**只在 relay_used=true 时非零**。
+  -- 用途：成本可见性（阿里云账单的前瞻指标），不参与任何拦截判定（Q8 / §13.3 N1）。
+  -- 客户端上报的是「本端视角」的两个方向：in = 收到，out = 发出；
+  -- 服务端不做换算、不猜对端 —— 拿不到就写 0，不编造。
+  relay_bytes_in  BIGINT   NOT NULL DEFAULT 0,
+  relay_bytes_out BIGINT   NOT NULL DEFAULT 0,
+  -- 写入本行的节点号。纯排查用，**绝不参与路由/授权/推送判定**。
+  -- 不叫 home_node：那个词在本项目里指的是「账号归属」，混用会诱导人拿它做判断。
+  recorded_by_node SMALLINT NOT NULL DEFAULT 0,
+  created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+  CONSTRAINT call_sessions_media_check  CHECK (media_type IN ('audio','video')),
+  CONSTRAINT call_sessions_result_check CHECK (result IN
+    ('ended','missed','rejected','failed','busy','canceled')),
+  CONSTRAINT call_sessions_span_check   CHECK (ended_at >= started_at),
+  CONSTRAINT call_sessions_self_check   CHECK (caller_id <> callee_id),
+  CONSTRAINT call_sessions_node_check   CHECK (recorded_by_node BETWEEN 0 AND 1023),
+  -- 只有真通过电话的两种终态才允许带时长：
+  -- ended（正常挂断）与 failed（通话中网络中断，T17）。
+  -- missed/rejected/busy/canceled 一定是零时长 —— 这条约束能挡住
+  -- 「客户端上报了错字段」这类脏数据。
+  CONSTRAINT call_sessions_duration_check
+    CHECK (duration_ms >= 0 AND (duration_ms = 0 OR result IN ('ended','failed'))),
+  -- 字节数只允许非负；relay_used=false 时必须是 0（避免「没走中继却有流量」的脏数据）
+  CONSTRAINT call_sessions_relay_bytes_check
+    CHECK (relay_bytes_in >= 0 AND relay_bytes_out >= 0
+           AND (relay_used OR (relay_bytes_in = 0 AND relay_bytes_out = 0)))
+);
+
+CREATE INDEX IF NOT EXISTS call_sessions_caller_idx
+  ON call_sessions (caller_id, started_at DESC);
+CREATE INDEX IF NOT EXISTS call_sessions_callee_idx
+  ON call_sessions (callee_id, started_at DESC);
+-- 中继时长聚合（Q8 的管理侧只读查询）走这条部分索引。
+CREATE INDEX IF NOT EXISTS call_sessions_relay_idx
+  ON call_sessions (started_at) WHERE relay_used;
+-- 30 天 TTL 清理的扫描键。
+CREATE INDEX IF NOT EXISTS call_sessions_created_idx
+  ON call_sessions (created_at);
+
+-- 🔴 本版**不新增** admin_audit 动作名：中继用量查询是只读的，
+--    不写审计。admin_audit_action_check 保持 0033/0036 的值不动。
+```
+
+**迁移自检（写进任务验收）**：
+
+```sql
+-- 迁移后必须三条都过
+INSERT INTO messages (message_id, conversation_type, conversation_key, sender_id,
+                      peer_id, kind, content_cipher, blob_id, duration_ms)
+VALUES ('msg_test_voice','direct','d:1:2',1,2,'voice','\x00'::bytea,'blob_x',12000);
+ROLLBACK;   -- 在事务里试插，不留数据
+```
+
+### 5.2 信令帧 schema（下行，WS；上行走 REST）
+
+外层沿用 `ws.Frame`：`{v:1, type, ts, data}`。**全部为服务端→客户端**。
+
+```jsonc
+// call.invite   被叫侧：全屏来电界面
+{ "call_id":"call_18f2...", "seq":1, "media_type":"audio"|"video",
+  "from":{ "id":7,"username":"alice","nickname":"A","avatar_object":null },
+  "started_at":"2026-11-12T10:00:00Z", "ring_timeout_ms":45000 }
+
+// call.ringing  主叫侧：确认对端已开始振铃（文案 → 「正在等待对方接听」）
+{ "call_id":"...", "seq":2 }
+
+// call.accept   主叫侧：被叫已接听 → 主叫建 PC、发 offer
+{ "call_id":"...", "seq":3 }
+
+// call.reject   主叫侧：被叫拒接（不回 busy，语义不同）
+{ "call_id":"...", "seq":3 }
+
+// call.cancel   被叫侧：主叫取消
+{ "call_id":"...", "seq":3, "reason":"caller_cancel" }
+
+// call.busy     主叫侧：对端在通话中
+{ "call_id":"...", "seq":3 }
+
+// call.offer / call.answer
+{ "call_id":"...", "seq":4, "sdp":"v=0\r\n..." }
+
+// call.ice      逐候选
+{ "call_id":"...", "seq":5, "candidate":"candidate:...",
+  "sdp_mid":"0", "sdp_mline_index":0 }
+
+// call.hangup   对端挂断
+{ "call_id":"...", "seq":6, "reason":"peer_offline"|"network"|"background"|"" }
+
+// call.state    终态快照 / 状态纠偏（幂等权威）
+{ "call_id":"...", "seq":7, "state":"ringing"|"connected"|"ended",
+  "result":"ended"|"missed"|"rejected"|"failed"|"busy"|"canceled",
+  "reason":"no_answer"|"caller_cancel"|"ice_failed"|"network"|
+           "peer_offline"|"background"|"answered_elsewhere"|"restart"|"",
+  "duration_ms":0, "started_at":"...", "ended_at":"..." }
+```
+
+**`call.invite.media_type` 的三条语义（PRD §11.3 定稿，实现不得违反）**：
+
+1. **取值只有 `audio` / `video`**，禁止 `video-or-audio` 这类暧昧值——被叫侧只凭
+   它决定来电文案（"邀请你语音通话" / "邀请你视频通话"），**不做二次判断**。
+2. **它是 UX 提示（主叫意图），不是媒体事实。** 真实媒体由 SDP / 轨道决定：
+   `video` 轨真的到了才显示视频区。"邀请你视频通话"配一条只有音频的 SDP
+   **完全合法**（主叫在 `calling` 期间摄像头被拒就是这个情形）。
+3. **`invite` 不携带 `downgraded_from`**（以及任何"降级来源"字段）——
+   发起时摄像头结果**尚不可知**，带了就是编造。摄像头降级由端侧 UI 的
+   一句说明承担（§2.9 步 5）。**本文件 v1 草稿里的 `downgraded_from` 全部作废。**
+
+#### 幂等与序号（两个独立计数器，必须分清）
+
+| 计数器 | 谁分配 | 作用域 | 规则 |
+|---|---|---|---|
+| **下行 `seq`** | 控制器（主叫节点）**单点递增** | 每 `call_id` 一个 | 客户端记 `lastSeq`；`seq <= lastSeq` **整帧丢弃**。用途：WS 重连/重复推送后不重复应用，且能识别乱序 |
+| **上行 `seq`** | 发送方客户端，按 `(call_id, device)` 各自递增 | 每 `call_id` × 设备 | 服务端记 `lastUplinkSeq[call_id][device]`；`<=` 直接返 200 幂等（不重复处理）。用途：REST 网络重试 |
+
+**为什么是两套而不是一套**：上行来自两个独立设备并行写入，用单点计数器就要
+对每个候选做一次 CAS，且「谁的 seq 有效」变成竞态问题；两套计数器各自单调、
+各自用途单一，没有共享写点。
+
+#### 上行信令 body
+
+```jsonc
+POST /api/v1/calls/{call_id}/signal
+{ "action":"accept"|"reject"|"cancel"|"answer"|"ice"|"hangup",
+  "seq":1,
+  "sdp":"...",                       // answer 时
+  "candidate":"...","sdp_mid":"0","sdp_mline_index":0,   // ice 时
+  "device_key":"<客户端稳定设备键>",   // accept 时必填：多设备抢占靠它
+  "active_ms":0,                     // hangup 时可带：客户端自测的通话时长
+  "relay_used":false,                // hangup 时可带：getStats() 判定结果
+  "media_state":{ "muted":false, "cam_off":false } }
+```
+
+### 5.3 HTTP 接口契约
+
+所有响应沿用 `writeJSON` / `writeError` 既有形状
+（成功裸对象；失败 `{"error":{"code","message"}}`）。
+
+#### ① `GET /api/v1/av/config`（需登录）
+
+一次拿齐「服务端开关 + 短期 TURN 凭证」，客户端在会话内缓存
+`min(ttl, 1800s)`，过期重取。
+
+```jsonc
+200 { "av": true, "voice_msg": true, "voice_call": true, "video_call": false,
+      "relay": true, "cross_node": true, "ring_timeout_ms": 45000,
+      "ice_ttl": 3600,
+      "ice_servers":[
+        { "urls":["stun:<USER_DOMAIN>:3478"] },
+        { "urls":["turn:<USER_DOMAIN>:3478?transport=udp",
+                  "turn:<USER_DOMAIN>:5349?transport=tcp"],
+          "username":"1793900400:7",
+          "credential":"base64(hmac-sha1(turn_secret, username))" } ] }
+```
+
+- `av=false` 时 `ice_servers` 返回空数组、其余全 false。
+- `relay=false`（`DANGEROUS_AV_RELAY_ENABLED=false`）时**不下发 turn: 条目**
+  —— 客户端不该拿到一个明知不可用的中继。
+- 未配 `DANGEROUS_TURN_SECRET` → 只下发 STUN，且 `relay:false`。
+- 凭证 TTL ≤ 3600s（PRD P0-10 ①），username 里的过期时间戳由 coturn 校验，
+  服务端不需要存任何东西。
+
+#### ② `POST /api/v1/calls`（发起）
+
+```jsonc
+req  { "peer_id":9, "media_type":"audio"|"video", "client_call_id":"<newId()>" }
+201  { "call_id":"call_...", "state":"ringing", "media_type":"audio",
+       "peer":{ "id":9,"username":"bob","nickname":"B","avatar_object":null },
+       "ring_timeout_ms":45000 }
+```
+
+错误码（**全部发生在任何 invite 下发之前**，红线：幽灵呼叫 = 0）：
+
+| HTTP | code | 场景 / 文案 |
+|---|---|---|
+| 400 | `invalid_call` | media 非法 / peer_id 缺失 / 自己呼自己 |
+| 403 | `not_callable` | 既非好友也不同群（Q1 / Q5 已决：好友 ∪ 同群非好友） |
+| 409 | `self_busy` | 主叫自己在通话中 |
+| 409 | `peer_busy` | 对端在通话中（扇出回执 busy） |
+| 409 | `peer_offline` | 所有节点都没有该账号的在线设备（D7，**不发 invite、不排队**） |
+| 503 | `av_disabled` / `av_video_disabled` / `av_cross_node_disabled` | 功能开关 |
+| 503 | `relay_unavailable` | 需要中继而 relay 未启用（跨节点且双方都在对称 NAT 时才会走到） |
+| 429 | `rate_limited` | 单账号每分钟发起上限（防骚扰，默认 6） |
+
+`client_call_id` 幂等：同一 `client_call_id` 重复 POST 直接返回既有 `call_id`
+（照抄 `client_msg_id` 的成熟做法，避免「点两次响了两次」）。
+
+#### ③ `POST /api/v1/calls/{call_id}/signal`
+
+```jsonc
+200 { "ok":true, "seq":3, "state":"connected" }
+409 { "error":{ "code":"call_state_invalid", ... } }   // 动作与状态不匹配
+410 { "error":{ "code":"call_not_found", ... } }        // 已终结或本节点无此会话
+403 { "error":{ "code":"not_call_party", ... } }        // 不是我参与的通话
+```
+
+#### ④ `GET /api/v1/calls/sessions?peer_id=9&limit=50&before=<RFC3339>`
+
+只返回 `caller_id`/`callee_id` 含我的行。用于 §2.7 的派生提示条。
+
+```jsonc
+200 { "sessions":[
+  { "call_id":"call_...", "media_type":"audio", "result":"missed", "reason":"no_answer",
+    "mine":"caller"|"callee", "started_at":"...", "ended_at":"...",
+    "duration_ms":0, "peer_id":9 } ], "has_more":false }
+```
+
+#### ⑤ `POST /api/v1/voices`（multipart，需登录）
+
+字段：`file`（音频容器）、`conversation_type`、`peer_id` / `room_id`。
+服务端：好友 / 群成员校验、禁言校验（与 `handleUploadImage` 同口径）→
+容器嗅探（只接受 `audio/webm`(EBML `1A45DFA3`)、`audio/mp4`(`ftyp`)）
+→ `Seal(bytes, ImageAAD(blobID))` → `image_blobs` 落一行
+（`mime` 取嗅探结果、`width/height=0`、路径 `images/YYYY/MM/<id>.bin`）→
+`{ "blob_id":"blob_...", "expires_at":"...", "mime":"audio/webm", "byte_size":N }`。
+
+上限 4 MiB（60s 音频最坏情况约 480KB，留 8 倍余量），超限 413
+`payload_too_large`。**不写任何明文音频到磁盘**。
+
+#### ⑥ `GET /api/v1/admin/calls/relay-usage?from=&to=&group_by=account|day`
+
+**只读**，仅 admin（`withAdmin`）。Q8 / P0-13 要求的「为将来加护栏留结构」。
+
+```jsonc
+200 { "items":[
+  { "bucket":"2026-11-12", "account_id":7, "username":"alice",
+    "media_type":"video", "calls":3, "relay_ms":540000,
+    "relay_bytes_in":0, "relay_bytes_out":0 },
+  { "bucket":"day", "account_id":7, "media_type":"audio", "calls":8, "relay_ms":900000 } ] }
+```
+
+- `group_by=day` 按日期桶；`=account` 按账号汇总（区间内）。按 `media` 拆分
+  （PRD Q8 的语音/视频分开计预留结构）。
+- 单账号视角 = `caller_id = 我 OR callee_id = 我`，同一个 `call_id` 只计一次。
+- **不写审计、不改 `admin_audit_action_check`。**
+- **不做任何拦截**（Q8：不设硬上限），本接口只出数。
+
+#### ⑦ `POST /api/v1/federation/call/signal`（S2S）
+
+签名通道（`authenticateS2S`）。**永远返回 200 + 裁决体**，不要用 4xx 表达
+「我这台机器上没有这个人」—— 那会被 `S2SError.Retryable()` 归成一类，且调用方
+要解析 body 才能知道原因（`directoryPendingErr` 的那个坑不要再踩一次）。
+
+```jsonc
+req  { "mode":"ring"|"relay", "call_id":"...", "seq":3,
+       "action":"invite"|"accept"|"reject"|"cancel"|"answer"|"ice"|"hangup",
+       "from_account":7, "to_account":9, "media_type":"audio",
+       "frame":{ /* 要原样下发的 call.* data，不含 type */ },
+       "exclude_devices":["<device_key>"] }
+200  { "result":"delivered"|"not_here"|"busy"|"unknown_call",
+       "devices":["<device_key>", "..."] }
+```
+
+- `mode=ring`：目标账号可能不在这台机器上 → `not_here` 是正常答案。
+- `mode=relay`：通话已建立、目标被钉在这台机器上 → 找不到会话答 `unknown_call`。
+- `devices` 回执让控制器知道「振铃打到了哪几个设备」，用于 accept 之后向
+  **其余设备**推 `answered_elsewhere`。
+- `exclude_devices` 支持「接听的那台不必再收到终态帧」。
+
+### 5.4 服务端状态机（权威迁移表）
+
+| 当前 | 动作 | 下一 | 副作用 |
+|---|---|---|---|
+| `ringing` | `accept`（被叫，首设备） | `connected` | `ConnectedAt=now()`；取消 45s 定时器；向其余被叫设备推 `answered_elsewhere`；`byAccount` 标记双方忙 |
+| `ringing` | `accept`（第二台设备，CAS 失败） | — | 只回 200 + 当前 `state`，不改状态；该设备收到 `answered_elsewhere` |
+| `ringing` | `reject` | `ended(rejected)` | 落库；清忙标记；下行 `call.state` |
+| `ringing` | `cancel`（主叫） | `ended(canceled)` | 同上；被叫侧归 `missed` 的**展示**由客户端决定（T6/T13） |
+| `ringing` | 45s 定时器 | `ended(missed, no_answer)` | 落库（**服务端自己终结，不依赖客户端醒着**）；下行 `call.state` 给双方 |
+| `ringing` | 扇出回执 `busy` | `ended(busy)` | 落库 |
+| `connected` | `hangup`（任一方） | `ended(ended)` | `duration_ms = min(client_active_ms, ended_at-connected_at)`；落库 |
+| `connected` | 客户端报 `ice_failed`（15s 未 connected） | `ended(failed, ice_failed)` | 落库 |
+| `ended` | 任何动作 | — | 幂等 200（不重复落库、不重复推送） |
+
+**落库语句**：`INSERT ... ON CONFLICT (call_id) DO NOTHING`。
+
+### 5.5 原因码 / 错误码总表（跨文件约定）
+
+| 类别 | 取值 | 出现处 |
+|---|---|---|
+| 服务端 `result`（落库 + 帧） | `ended` `missed` `rejected` `failed` `busy` `canceled` | `call_sessions.result`、`call.state.data.result` |
+| 服务端 `reason` | `""` `no_answer` `caller_cancel` `ice_failed` `network` `peer_offline` `background` `answered_elsewhere` `restart` | `call_sessions.reason`、`call.state.data.reason`、`call.hangup.data.reason` |
+| 客户端 `AvKind`（4+隐藏） | `ok` `degrade` `retry` `no`（+ `hidden`） | `web/src/av/pipeline.ts` |
+| 客户端 `AvReason`（**14**） | `insecure_context` `unsupported_api` `os_too_old` `negotiation_unavailable` `wechat_blocked` `perm_denied_mic` `perm_denied_cam` `no_mic_device` `no_cam_device` `device_busy` `canary_fake_success` `codec_unsupported` `unknown` `ok` | `web/src/av/probe.ts` + `pipeline.ts` |
+| 服务端功能开关（**不是原因码**） | `av_enabled` `av_video_enabled` `av_relay_enabled` `av_cross_node_enabled` | `httpapi/av_config.go` |
+| REST 错误码 | `invalid_call` `not_callable` `self_busy` `peer_busy` `peer_offline` `call_not_found` `call_state_invalid` `not_call_party` `av_disabled` `av_video_disabled` `av_cross_node_disabled` `relay_unavailable` `rate_limited` | `httpapi/calls.go` |
+| 额度/配额 | **本版不存在**（Q8 不设硬上限）—— 因此 `quota` **不是**合法 `reason` 值，见 §9.3 X13 | — |
+| S2S 裁决 | `delivered` `not_here` `busy` `unknown_call` | `federation_call.go` |
+
+`quota` **不作为 reason 出现**（Q8 / §13.3 N1：不设硬上限、本版不实现强制结束）。
+**因此 PRD §7.2 的 T19（中继配额耗尽 → `ended` + `quota`）在本版永不触发**，
+属 PRD 残留条款，已列入 §9.2 X13 请产品删改。**不要预埋 `quota` 文案与分支**——
+预埋的东西没人测，将来加护栏时它会以"看起来能用"的形态误导实现者。
+
+---
+
+## 6. 程序调用流程
+
+> 时序图的 Mermaid 源文件另存为 `docs/ARCH-AV-class.mermaid` 与
+> `docs/ARCH-AV-sequence.mermaid`（含第三条「45s 超时」链路）。
+
+### 6.1 同节点通话（A、B 都连在 n1）
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant A as 客户端A(主叫)
+  participant N as n1 (httpapi + avcall)
+  participant H as ws.Hub(n1)
+  participant B as 客户端B(被叫)
+
+  A->>N: GET /av/config
+  N-->>A: {开关, ice_servers(TURN 短期凭证)}
+  Note over A: runPipeline(): ①事实 → ②定码 → ③微信叠加 → ④跨维度<br/>kind===no/hidden → 到此为止（Toast 出原因）
+  A->>A: preparing：界面立刻出现（“正在准备…”+ 取消）
+  A->>A: acquireMic() = getUserMedia({audio:true})（点击的同步链路里）
+  Note over A: 麦克风失败/取消/30s 超时 → releaseMedia() → idle<br/>不发 invite（幽灵呼叫 = 0 的结构性保证点）
+  A->>N: POST /calls {peer_id:B, media_type}
+  N->>N: 鉴权(好友∪同群) → 忙检查(byAccount)
+  N->>H: PushToAccount(B, call.invite{media_type})
+  H-->>B: call.invite
+  H-->>A: call.ringing
+  N->>N: AfterFunc(45s) 启动, 落 Entry{ringing}
+  A->>A: acquireCamera({video:true})（仅 media_type=video；失败→camera_unavailable，不回改 invite）
+  B->>B: 用户点“接听”后才申请：先 {audio,video}，失败退 {audio}
+  B->>N: POST /calls/{id}/signal {accept, device_key}
+  N->>N: CAS ringing→connected, 取消定时器
+  N->>H: PushToAccount(A, call.accept)
+  H-->>A: call.accept
+  A->>A: new RTCPeerConnection(ice_servers)<br/>addTrack × N, createOffer
+  A->>N: POST signal {answer? no} → offer
+  N->>H: PushToAccount(B, call.offer)
+  H-->>B: call.offer → setRemoteDescription → createAnswer
+  B->>N: POST signal {answer, sdp}
+  N->>H: PushToAccount(A, call.answer)
+  H-->>A: call.answer → setRemoteDescription
+  par ICE trickle 双向
+    A->>N: POST signal {ice, candidate}
+    N->>H: PushToAccount(B, call.ice)
+    B->>N: POST signal {ice, candidate}
+    N->>H: PushToAccount(A, call.ice)
+  end
+  Note over A,B: ICE succeeded → 双方 connected→active，计时开始
+  A->>A: getStats() 判 relay_used + 汇总 relay_bytes_in/out
+  A->>N: POST signal {hangup, active_ms, relay_used, relay_bytes_in, relay_bytes_out}
+  N->>N: INSERT call_sessions ON CONFLICT DO NOTHING
+  N->>H: PushToAccount(B, call.state{ended})
+  H-->>B: call.state{ended}
+  N-->>A: 200 {state:ended}
+  A->>A: releaseMedia()（唯一出口，8 条路径之一）
+  B->>B: releaseMedia()（被叫侧同样走同一个函数）
+```
+
+### 6.2 跨节点通话（A 在 n0，B 在 n1，走 relay）
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant A as 客户端A(n0)
+  participant N0 as n0 (控制器)
+  participant N1 as n1 (对端节点)
+  participant B as 客户端B(n1)
+  participant T as coturn(n1)
+
+  Note over A: 先 preparing：acquireMic() 拿到麦克风后才发 invite（§2.9）
+  A->>N0: POST /calls {peer_id:B, media_type}
+  N0->>N0: 鉴权(本地目录:好友∪同群)
+  N0->>N0: 本地 Hub 无 B → 需扇出
+  N0->>N1: POST /federation/call/signal {mode:ring, action:invite}  (≤2.5s)
+  N1->>N1: authenticateS2S → 校验 → 忙检查
+  N1->>B: WS call.invite
+  N1-->>N0: 200 {result:delivered, devices:[d1]}
+  N0->>N0: 定案 ringing, PeerNode=n1, 启动 45s 定时器
+  N0-->>A: 201 {state:ringing}
+  B->>N1: POST /calls/{id}/signal {accept}
+  N1->>N0: POST /federation/call/signal {mode:relay, action:accept}
+  N0->>N0: CAS ringing→connected
+  N0->>N1: {mode:relay, action:accept} 下发 call.accept 给 A
+  N1->>A: (经 n1? 不 —— A 在 n0) N0 直接推 A
+  Note over N0,A: 控制器就在 A 的节点，直接 PushToAccount(A)
+  A->>N0: POST signal {offer}
+  N0->>N1: 转发 call.offer
+  N1->>B: WS call.offer
+  B->>B: 若直连失败, ICE 选中 relay 候选对
+  B-->T: DTLS-SRTP 媒体（上行）
+  T-->A: 中继转发（下行）
+  Note over T: 阿里云带宽在此消耗<br/>不落盘 / 不持久化 / 不录制
+  A->>N0: POST signal {hangup, relay_used:true, active_ms}
+  N0->>N0: INSERT call_sessions (recorded_by_node=n0)
+  N0->>N1: 转发 hangup
+  N1->>N1: INSERT call_sessions (recorded_by_node=n1) — 同一 call_id，各库一行
+  N1->>B: WS call.state{ended}
+```
+
+### 6.3 45 秒超时（服务端自己终结）
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant A as 主叫
+  participant N0 as n0 (控制器)
+  participant N1 as n1
+  participant B as 被叫
+
+  N0->>N1: invite (delivered)
+  N0->>N0: AfterFunc(45s)
+  Note over B: 一直未接听（可能已锁屏/睡死）
+  N0->>N0: 定时器触发 → ended(missed, no_answer)
+  N0->>N0: INSERT call_sessions（不依赖客户端醒着）
+  N0-->>A: call.state{ended, missed, no_answer}
+  N0->>N1: {mode:relay, state:ended}
+  N1->>B: call.state{ended}（客户端若已死，丢掉也不影响正确性）
+  Note over N0,N1: 进程重启 → 定时器与 Entry 一起消失<br/>因为只在终结落库，库里没有孤儿行
+```
+
+### 6.4 语音消息发送（复用图片通道）
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant U as 用户
+  participant C as ChatWindowPage
+  participant R as av/recorder
+  participant S as 服务端
+  participant O as 对象存储
+
+  U->>C: 按住「按住说话」
+  C->>R: start()
+  R->>R: MediaRecorder.isTypeSupported 探测 MIME<br/>(webm/opus → mp4 → 失败即降级纯文字)
+  R-->>C: 计时/音量回调（浮层）
+  U->>C: 松手（或 60s 自动停）
+  R-->>C: Blob + duration_ms
+  C->>S: POST /voices (multipart)
+  S->>S: 好友/群成员/禁言校验 → 容器嗅探
+  S->>S: Seal(bytes, ImageAAD(blob_id))
+  S->>O: Put(images/YYYY/MM/<blob_id>.bin)
+  S-->>C: {blob_id, expires_at}
+  C->>S: POST /messages {kind:voice, blob_id, duration_ms, client_msg_id}
+  S->>S: 合成兜底正文 "[语音] 12″" → Seal → 落库
+  S-->>C: MessageView{kind:voice, duration_ms}
+  Note over C: 气泡按时长映射宽度；<br/>老客户端渲染兜底正文而不是空气泡
+```
+
+---
+
+## 7. 任务分解（5 个任务，按依赖顺序）
+
+> 粒度说明：每个任务 **≥3 个文件**、内部含有序子步骤（子步骤不是独立任务）。
+> 硬依赖只有 `T01 → T02/T03 → T04 → T05`，尽量让 T02 与 T03 可并行。
+>
+> **本版相对 v1 草稿的任务变化（评审时重点看这两条）**：
+> - **T04 从「探测」升级成「能力模型」**：`probe.ts`（事实层）+ `pipeline.ts`
+>   （决策层，四步流水线）+ `media.ts`（唯一释放点）。三者**不能合并成一个文件**，
+>   合并必然导致「探测页结论与线上入口结论不一致」。
+> - **T05 多了两条硬活**：`preparing` 本地态（含 30s 独立计时器）与
+>   `releaseMedia()` 的 8 个出口。这两条是"麦克风指示灯长亮"的唯一防线，
+>   **不得以"工期"为由拆分或延后**。
+
+### T01 项目基础设施：迁移 0037 + 开关 + 配置 + 空壳装配
+
+**依赖**：无　**优先级**：P0　**预估**：0.5 天
+
+**涉及文件**
+- 新增 `server/internal/store/migrations/0037_av.sql`
+- 改 `server/internal/config/config.go`
+- 新增 `server/internal/avcall/errors.go`（先落错误码常量与包注释）
+- 新增 `server/internal/store/calls.go`（先落 `InsertCallSession` 与类型）
+- 改 `deploy/config/server.env.example`
+- 改 `VERSION`
+
+**子步骤**
+1. **先**在任一真库上确认 `messages` 的匿名约束名（§5.1 的查询），再写迁移。
+2. 写 `0037_av.sql`，含 A/B/C 三段（CHECK 扩围 → duration_ms → call_sessions）。
+3. `config.go` 加 9 个字段与 `env*` 读取，**默认全关**：
+   `DANGEROUS_AV_ENABLED=false`、`DANGEROUS_AV_VIDEO_ENABLED=false`、
+   `DANGEROUS_AV_RELAY_ENABLED=false`、`DANGEROUS_AV_CROSS_NODE_ENABLED=false`、
+   `DANGEROUS_TURN_SECRET=""`、`DANGEROUS_TURN_URLS=""`（逗号分隔）、
+   `DANGEROUS_TURN_TTL_SECONDS=3600`（钳 300..3600）、
+   `DANGEROUS_AV_RING_TIMEOUT_SECONDS=45`（钳 20..120）、
+   `DANGEROUS_CALL_SESSION_TTL_DAYS=30`（钳 1..365）。
+4. `env.example` 补这些变量的注释，并写明 `DANGEROUS_TURN_SECRET` 必须
+   `chmod 600` 且不入 Git。
+5. `avcall/errors.go` 只放常量与文档注释（先能把包编译过）。
+
+**验收标准**
+- `go build ./... && go vet ./...` 通过。
+- 迁移在空库与「已应用到 0036 的库」上各跑一遍都成功；`0037` 之后再跑一次
+  不报错（幂等）。
+- 迁移后 §5.1 的自检 SQL 三条全过（事务内试插语音行成功）。
+- 现有测试全绿（尤其 `store/*_test.go` 里依赖 messages 约束的用例）。
+- 故意把 `kind='voice'` 且 `blob_id=NULL` 插入 → 必须 23514（证明新 CHECK 生效）。
+
+### T02 服务端：语音消息通道（上传 + 落库 + 联邦）
+
+**依赖**：T01　**优先级**：P0　**预估**：1 天
+
+**涉及文件**
+- 新增 `server/internal/httpapi/voices.go`
+- 改 `server/internal/httpapi/messages.go`
+- 改 `server/internal/store/messages.go`
+- 改 `server/internal/view/types.go`
+- 改 `server/internal/httpapi/federation_msg.go`、`server/internal/federation/wire.go`
+- 改 `server/internal/fedsync/outbox.go`
+- 改 `server/internal/httpapi/app.go`（路由）
+
+**子步骤**
+1. `MessageRow.DurationMS *int` + `messageColumns` 加 `m.duration_ms` + `scanMessageRow`
+   对应加位；`CreateMessageParams.DurationMS`。
+   ⚠️ **实现陷阱（务必先读）**：
+   - `messageColumns` 是**一个共享常量**，被 **4 处** SQL 使用
+     （`store/messages.go` 的 3 处 + `store/mentions.go:117`）。改常量一次全部生效
+     —— 这是好事；但 `scanMessageRow` 的 `[]any` 顺序**必须同步插入**，
+     漏一处就是「所有消息读取 panic / 扫描错列」，而且是运行时才发现。
+   - `view.MessageView` 有**两个**构造点：`views.go:56 buildMessageViews`
+     与 `messages.go:356 handleSendMessage` 里的内联字面量。两处都要填
+     `DurationMS`，只改一处 → 现象是「自己发的语音没有时长、别人发的有」。
+2. `MessageView.DurationMS *int \`json:"duration_ms,omitempty"\``（旧前端零影响）。
+3. `handleSendMessage`：`kind` 放行 `voice`；voice 分支 —— 拒绝客户端正文、
+   校验 `duration_ms ∈ [1,60000]`、校验 blob 归属（照抄 image 分支的
+   `OwnerID==我 && PurgedAt==nil && ExpiresAt>now`）、**服务端合成**兜底正文
+   `[语音] N″`（N 由 duration_ms 换算，四舍五入到秒）。
+4. `handleUploadVoice`：容器嗅探（EBML / ftyp），mime 由嗅探定；好友/群成员/
+   禁言校验与 `handleUploadImage` 同口径；`Seal(bytes, ImageAAD(blobID))`；
+   路径 `images/YYYY/MM/<blob_id>.bin`；`image_blobs` 落行（`width=height=0`）。
+5. 联邦接收端：`kind='voice'` 放行（要求 `blob_id` 合法 + `duration_ms` 在范围内
+   + blob 元数据齐全，缺任何一项 409 而不是「先落库再说」）；
+   `InsertRemoteImageBlob` 复用。
+6. `outboundKindFor` 放行 `voice`（没有 `blob_id` 的语音消息是坏数据 → 返回 `""`，
+   与 image 同处置）；`pushMessage` 带 `DurationMS`。
+
+**验收标准**
+- 语音消息能从 A 发到 B（同节点、跨节点各一次），两端 `GET /images/{blob_id}`
+  都能播（`Content-Type` 为 `audio/webm` 或 `audio/mp4`）。
+- 上传一个非音频容器（如 MP4 视频或 JPEG）到 `/voices` → 400，且对象存储里
+  没有新文件。
+- 60s 上限：`duration_ms=60001` → 400；`=60000` → 201。
+- 老客户端视角：用 v0.38.7 的前端登录，收到语音消息时**渲染出「[语音] 12″」
+  文字气泡**，不崩、不出现空气泡、不 console 报错。
+- 30 天 TTL：把 `expires_at` 手工改到过去 → `media.Cleaner` 一轮后
+  `purged_at` 非空、文件消失、下载返回 410。
+- 联邦：n0 发语音给 n1 用户，n1 侧 `image_blobs` 有元数据行且
+  `storage_path=''`；点播放时懒拉成功（这条要真跨节点跑）。
+
+### T03 服务端：通话信令、状态机、TURN 凭证、落库与聚合
+
+**依赖**：T01　**优先级**：P0　**预估**：2.5 天（本需求最重的任务）
+
+**涉及文件**
+- 新增 `server/internal/avcall/{registry,session,service,deliver,turn,sweeper}.go`
+- 新增 `server/internal/httpapi/{calls,av_config,admin_calls,federation_call}.go`
+- 改 `server/internal/store/calls.go`、`server/internal/store/rooms.go`
+- 改 `server/internal/ws/frame.go`
+- 改 `server/internal/federation/wire.go`、`s2s.go`
+- 改 `server/internal/httpapi/app.go`、`server/cmd/dangerous-server/main.go`
+
+**子步骤（严格按序）**
+1. `ws/frame.go`：**11 个** `FrameCall*` 常量（`invite`/`ringing`/`accept`/`reject`/
+   `cancel`/`busy`/`offer`/`answer`/`ice`/`hangup`/`state`）+ 各 `data` 结构体（§5.2 定稿）。
+   `invite.data` 的字段名是 **`media_type`**（不是 `media`），见 §8 命名表。
+2. `store/rooms.go::ShareActiveRoom`；`store/calls.go` 四个方法
+   （`InsertCallSession` 用 `ON CONFLICT DO NOTHING`、`ListCallSessionsByPeer`、
+   `DeleteCallSessionsBefore`、`RelayUsage`）。
+3. `avcall/registry.go`：`Entry` + `byCall`/`byAccount`；`IsBusy` 用
+   `Hub.OnlineDevices` 校活性；`Bind/Unbind/Get/CAS`。
+4. `avcall/deliver.go`：`Deliverer` 接口 + `LocalDeliverer`(Hub) +
+   `FederatedDeliverer`(S2S 扇出，2.5s 总预算、并行、`exclude_devices`)。
+5. `avcall/session.go`：3 态迁移表（§5.4）+ CAS 实现 + 终态落库。
+6. `avcall/service.go`：`Invite`（鉴权→忙→扇出→定案→定时器）、
+   `Signal`（上行分流→迁移→下行）、`finalize`（落库+清忙+推 `call.state`）。
+7. `avcall/turn.go`：`username="<expiry>:<accountID>"`，
+   `credential=base64(HMAC-SHA1(secret, username))`；`secret` 为空则只出 STUN。
+8. `httpapi/*`：7 条路由 + 全部错误码映射；`federation_call.go` 永远回 200 裁决体。
+9. `avcall/sweeper.go` + `main.go` 装配（`AvEnabled` 关时不装配，接口返 503）。
+10. `admin_calls.go`：只读聚合，`withAdmin`。
+
+**验收标准**
+- **幽灵呼叫专门用例**：被叫全节点离线时 `POST /calls` 返回 409 `peer_offline`，
+  且**被叫侧一个 WS 帧都没收到**（用假 Hub 计数断言 `PushToAccount` 未被调用到
+  被叫账号）。
+- 45s 定时器：把 `RING_TIMEOUT` 临时改成 2s，发起后 2s±200ms 内主叫收到
+  `call.state{missed}`，且 `call_sessions` 恰好 1 行、`result='missed'`、
+  `duration_ms=0`。
+- 幂等：同一个 `hangup` 连发 5 次 → 只有 1 行、只推 1 次终态帧、5 次都返 200。
+- 忙：A↔B 通话中，C 呼 B → 409 `peer_busy`；A 挂断后 C 立刻能呼通（忙标记自愈）。
+- 鉴权：非好友、非同一个活跃群 → 403 `not_callable`；**同群非好友 → 201**
+  （这条必须有用例，Q1/Q5 的核心）。
+- 跨节点：n0 用户呼 n1 用户能通（真机/双进程联调），`call_sessions` 两边各 1 行、
+  `recorded_by_node` 分别为 0 与 1。
+- TURN 凭证：手动用返回值 + coturn 的 `turnutils_uclient` 建一次 relay allocation
+  成功；`username` 里的过期时间等于 `now+TTL`。
+- 开关：`AV_ENABLED=false` 时 7 条路由全部 503 `av_disabled`，且
+  `/av/config` 的 `ice_servers` 为空数组。
+- `GET /admin/calls/relay-usage` 在造 3 条 relay 通话后，`relay_ms` 合计正确，
+  且非 admin 访问 403。
+
+### T04 前端：能力模型（探测 + 流水线）+ 语音消息（录制 / 上传 / 气泡 / 播放）
+
+**依赖**：T01、T02　**优先级**：P0　**预估**：2.5 天
+
+**涉及文件**
+- 新增 `web/src/av/{probe,pipeline,useAvCapability,wechat,media,recorder,player,VoiceRecorderBar,VoiceMessage}.tsx?`
+- 改 `web/src/types.ts`、`web/src/pages/sub/ChatWindowPage.tsx`、
+  `web/src/components/UiIcons.tsx`、`web/src/styles.css`
+
+**子步骤**
+1. `wechat.ts`：`export const AV_WECHAT_BRANCH = { voiceMsg:'B', voiceCall:'B', videoCall:'B' } as const;`
+   —— **默认 `'B'`（拦截）**，PRD §13.3 W1 已从架构稿的 `'A'` 改为 `'B'`；
+   三个维度独立（录音与通话是两套 API，实测可能一好一坏）。
+   + `isWeChat()` + `iosVersion()`（含 iPadOS 桌面 UA 伪装识别）。
+2. `probe.ts`（**事实层，只出事实**）：`probeSecureContext()` 三态、
+   `probeA()`（同步、零副作用、**绝不调 `getUserMedia`**）、
+   `probeB()`（canary ≤500ms，结束走 `releaseMedia()`）、UA/MIME 解析。
+   **不得出现任何微信 A/B 判断**（那是 `pipeline.ts` 的事）。
+3. `pipeline.ts`（**决策层**）：四步流水线 ①事实 → ②单维度定码（10 级优先级）
+   → ③微信叠加（判定叠加仅 `ok`/`unknown`；文案叠加所有码）→ ④跨维度校验
+   （`degrade` 合法性）。产出 `AvCapabilitySet`。
+4. `useAvCapability.ts`：唯一入口 hook；合并 `GET /av/config` 的四个功能开关
+   （**开关不是原因码**，关闭 → `hidden` + 独立文案）；
+   probeA/probeB 结果按 `location.origin` 存 `sessionStorage`，probeB 24h TTL。
+5. `media.ts`：`acquireMic()` / `acquireCamera()` / **`canaryMic()`（与正式采集两条路径）** / **`releaseMedia()`**（唯一出口，**支持部分释放 + 幂等**）。
+6. `recorder.ts`：MIME 运行时探测（webm/opus → mp4 → 失败抛可读错误，UI 降级为
+   纯文字）；60s 上限（常量）、58s 起提示、切后台丢弃。
+7. `VoiceRecorderBar.tsx`：录制浮层（计时 + 波形 + 「松开发送 / 上滑取消」），
+   上滑 60px 进入取消态。
+8. `VoiceMessage.tsx`：宽度 `80 + min(d,60)/60*120`（上限 200）、波形分段点亮、
+   `N″`、未播红点、过期灰块「语音已过期」（复用 `ImageMessage` 的过期视觉语言）。
+9. `player.ts`：单例 `<audio>`，`play(blobId)` 前先 `pause()` 掉上一条。
+10. `ChatWindowPage.tsx`：输入区左侧「按住说话」切换；`kind==='voice'` 分支渲染；
+    上传走 `POST /voices` → `sendVoice`。
+11. `styles.css` 末尾追加 `.av-*` 区块，**4 个 `kind` 各自一套样式**
+    （`ok` 常规 / `degrade` 琥珀点 / `retry` 琥珀+文案 / `no` 红禁用）。
+    **禁 `inset` 简写、禁 `100vh/dvh`、输入框字号 ≥16px**。
+
+**验收标准**
+- 首次登录后 **3 分钟内无任何权限弹窗**（`probeB` 未进启动流程的硬断言）。
+- iOS 14.2 UA 模拟：`voiceCall`/`videoCall` = `no` + `os_too_old`，`voiceMsg` = `ok`；
+  点通话图标出中文 Toast，**不出现「点了没反应」**。
+- 微信 UA + 默认 `'B'`：三维度 = `no` + `wechat_blocked`，文案含「在浏览器打开」；
+  把常量临时改 `'A'` 后行为恢复正常（证明只改一处即生效）。
+- **§9.3.2 的 4 个组合用例必须逐条验**（单场景测不出来）：
+  ① 摄像头被拒 + 微信 B → `wechat_blocked` / `no`（**不得出现琥珀降级**）；
+  ② 摄像头被拒 + 麦克风被拒 → `perm_denied_mic` / `no`；
+  ③ 摄像头被拒 + iOS 14.2 → `os_too_old` / `no`；
+  ④ 摄像头被拒 + 麦克风正常 → `perm_denied_cam` / **`degrade`**（正向用例，必须保住）。
+- `insecure_context` 三态：用「https 但证书不受信」的地址访问 → `hidden` 且
+  `contextDetail==='cert_untrusted'`；用 `http://` 访问 → `insecure_http`。
+  **两种都不得误报成 `unsupported_api`。**
+- 无摄像头设备（`enumerateDevices` 只有 audioinput）：`videoCall` = `no` +
+  `no_cam_device`；`audioinput` 也为 0 时 = `unknown`（乐观放行，不拦）。
+- 录一条 10s 语音：中位发送耗时 ≤1.5s；气泡显示 `10″` 且宽度明显大于 3s 的。
+- 语音播放：连点三条 → 任何时刻只有一条在播。
+- 上滑取消：不产生上传请求、不落库（抓 `/voices` 无请求）。
+- 录到 58s 出现剩余秒数提示，60s 自动停止并发送。
+- 老客户端视角已由 T02 覆盖，这里只补充：新前端看到 `kind='voice'` 时
+  **不显示** `text`（忽略兜底正文），只画气泡。
+
+### T05 前端通话 + 集成 + 发布（README 隐私 / 部署 / 回归）
+
+**依赖**：T03、T04　**优先级**：P0　**预估**：2.5 天
+
+**涉及文件**
+- 新增 `web/src/av/{webrtc,signal,callMachine,CallProvider,CallOverlay}.tsx?`
+- 改 `web/src/realtime.tsx`、`web/src/pages/MainLayout.tsx`、
+  `web/src/pages/sub/ChatWindowPage.tsx`、`web/src/pages/sub/UserProfilePage.tsx`、
+  `web/src/styles.css`
+- 改 `README.md`、`deploy/config/server.env.example`、`CHANGELOG.md`、`VERSION`
+- 新增 `deploy/qa-av.py`（跨节点 + relay 验收脚本，与既有 `qa-*.py` 同风格）
+
+**子步骤**
+1. `signal.ts`：7 个接口封装 + `/av/config` 缓存（`min(ttl, 1800s)`）+ 下行帧 TS 类型。
+2. `webrtc.ts`：`PeerSession`（gUM → PC → offer/answer → trickle ICE →
+   `getStats()` 判 `relay_used`）；**只有一次 offer/answer**，静音/关摄像头只用
+   `track.enabled`。
+3. `callMachine.ts`：PRD §7 的 **10 态** reducer（含 `preparing`，纯函数，便于单测）。
+   **`preparing` 的三个出口必须穷举**：麦克风到手 → `calling`；麦克风失败 → `idle`；
+   取消 / 30s 超时 → `idle`。**不存在 `idle → calling` 直通路径。**
+   **摄像头失败（T2b）不产生任何迁移**：单测断言「`NotAllowedError` 后状态快照
+   除 `cameraUnavailable` 外逐字段相等」，且**不得**落到 `failed`。
+4. `CallProvider.tsx`：`realtime.tsx` 新增 `subscribeAvFrames`；`CallProvider`
+   订阅并驱动状态机；暴露 `useCall()`。
+5. `CallOverlay.tsx`：`createPortal(document.body)`（**硬性**）、body 滚动锁、
+   安全区、`prefers-reduced-motion`、深色底白字（强制 `#F5222D` 挂断钮）、
+   来电/通话两形态同组件。层级高于 `ActionSheet` 与图片大图。
+6. **媒体时序（§2.9，最关键的一步，单独实现并单独验）**：
+   - 入口点击 → **同步**进入 `preparing` 并**立刻渲染界面**（"正在准备…"+ 取消），
+     再在**同一个调用链**里 `acquireMic()`；
+   - 麦克风到手才 `POST /calls` 发 `invite`（`media_type` = 主叫意图）；
+   - `invite` 返回后（`calling` 期间）才 `acquireCamera()`；失败只设本地
+     `camera_unavailable`，**不回改 invite、不回改来电文案、不 cancel**；
+   - `preparing` 起 30s 本地定时器，与 45s 服务端定时器**互不影响**。
+7. **媒体释放（§2.10）**：8 个出口全部调用 `media.ts::releaseMedia()`，
+   包括**最容易漏的第 4 条——`invite` 发送失败**（WS 断线/服务端 4xx/5xx：
+   媒体已在手、呼叫没发出去）。代码里**不允许出现第二个 `track.stop()` 调用点**。
+   **必须支持部分释放与重复调用幂等**（只拿到麦克风就结束时只停麦克风）。
+8. 入口：`ChatWindowPage` 顶栏（窄屏一个图标 → ActionSheet 两项；宽屏两图标）；
+   `UserProfilePage` 两个整行按钮；群聊会话**不出现**入口。
+   **取反条件是两个、彼此独立**：`visible = canCall(peer) && !cap.hidden`
+   （权限 vs 能力，§2.8.7）；`kind` 只由能力决定，`no` 态**仍可点出 Toast**。
+9. 通话记录提示条（§2.7）：`GET /calls/sessions` + 按时间合并。
+10. `README.md`「关于隐私」补三段（PRD §10.2）：信令不是内容 / **中继就是媒体流
+    经过我们的节点，运营者在技术上具备录制能力**（发布必做项）/ 这不是 E2EE。
+11. `env.example` 补 TURN 配置与**安全组端口清单注释**；`deploy/` 文档补
+    coturn 只在 n1 的说明。
+12. 版本：**先 `echo v0.39.0 > VERSION` 再 `npm run build`**；部署后
+    `deploy/check-live.sh`。
+
+**验收标准**
+- 同节点语音通话：发起→接通→静音→挂断，全链路通；挂断后 `call_sessions` 1 行、
+  `duration_ms` 与实测差 ≤2s。
+- 同节点视频通话：接通即出画面（Q4 已决：默认开摄像头）；关摄像头后本端显示占位、
+  远端显示头像占位；再开可恢复（**无需重协商**）。
+- 跨节点（n0↔n1）语音与视频各通一次；双方都核对 `relay_used` 与实际
+  `getStats()` 一致。
+- 覆盖层：从任意页面（含朋友圈、文章页）收到来电都能全屏弹出；
+  关闭后 `document.body.style.overflow` 已恢复（**硬断言**，否则整页不能滚）。
+- `document.body` 下能查到覆盖层节点（portal 生效）；`.ptr-body` 下没有。
+- 微信内置浏览器：三个维度常量分别取 `'A'` 与 `'B'` 各跑一次，
+  行为符合 §9.2 两分支（真机结论回来后**只改这个对象的字面量**）。
+- **`preparing` 当场可见**：点通话图标到「正在准备…」出现 ≤ 100ms（不是转圈、
+  不是空白）。这一条直接对应 PRD 的「点了没反应」红线。
+- **幽灵呼叫 = 0（前端侧）**：系统设置里禁用本站麦克风后点通话图标 →
+  被叫（另一台设备）**完全不响**，主叫侧出「未获得麦克风权限，已取消」。
+- **`releaseMedia()` 八出口全验**（逐条造：取消 / 30s 超时 / 麦克风不可用 /
+  **断网后点发起**（invite 发送失败）/ 拒接 / 无人接听 / ICE 失败 / 正常挂断），
+  每条结束后浏览器标签页的**麦克风指示灯必须已熄灭**。
+- **摄像头后置不回改文案**：拒绝摄像头权限后发起视频通话 → 被叫来电文案仍是
+  「邀请你视频通话」（`media_type` = 主叫意图），接通后双方各出一句说明；
+  **不得出现被叫已响铃、主叫因摄像头失败而 `cancel` 的情形**。
+- **视频区以轨道为准**：上述场景中，被叫侧**按语音形态渲染**（大头像 + 呼吸
+  光圈），**不得**出现一块永久黑色的视频区。
+- 切后台 15s 回前台：提示「通话已中断」，状态进 `ended`。
+- `deploy/qa-av.py` 可重复跑通，输出 通话数 / 成功率 / `relay_used` 占比。
+- `deploy/check-live.sh` 全绿；`VERSION` 与 `/healthz` 一致。
+
+---
+
+## 8. 共享知识（跨文件约定）
+
+```
+── 命名（一词一义，全链路不许换词）───────────────────
+call_id            "call_" + unixMilli(hex 12) + 8B(hex 16)      （crypto.NewCallID）
+blob_id            "blob_" + 同上                                  （复用 crypto.NewBlobID）
+conversation_key   direct: "d:<lo>:<hi>"  room: "r:<room_id>"      （store 既有函数，不要手拼）
+media_type         "audio" | "video"  ← wire / DB 列 / Go 字段 / TS 类型**全叫这个**
+                   · 禁止出现 media: "voice" 这类第二种写法（voice 只属于 messages.kind）
+下行帧 type        "call.invite" / ".ringing" / ".accept" / ".reject" / ".cancel"
+                   / ".busy" / ".offer" / ".answer" / ".ice" / ".hangup" / ".state"
+CSS 前缀           .av-*（覆盖层、控制条、气泡、录制浮层、入口图标态）
+                   .av-entry--ok / --degrade / --retry / --no   ← 四态四个类修饰符
+Go 常量前缀        ws.FrameCall*  avcall.Result*  avcall.Reason*
+env 前缀           DANGEROUS_AV_*  /  DANGEROUS_TURN_*  /  DANGEROUS_CALL_SESSION_TTL_DAYS
+
+── 常量（全部集中在一处，禁止散落硬编码）──────────────
+AV_PREPARE_TIMEOUT_MS   = 30000   // 本地：等用户给麦克风（T0c）
+AV_RING_TIMEOUT_MS      = 45000   // 服务端：等对方接听（T7/T12）—— 两个计时器**不可合并**
+AV_MAX_VOICE_MS         = 60000   // 语音消息上限（Q9）
+AV_VOICE_HINT_MS        = 58000   // 开始显示剩余秒数
+AV_CANARY_MS            = 500     // 探测 B 的 live 等待上限
+AV_ICE_CONNECT_TIMEOUT  = 15000   // connected 后 ICE 未完成 → failed（T15）
+AV_CALL_RATE_PER_MIN    = 6       // 单账号发起频率（N8）
+AV_RELAY_SOFT_LIMIT_MS  = { audio: 120*60*1000, video: 45*60*1000 }  // 仅告警，不阻断
+
+── 能力判定的三条边界（混任何一条都会出"两套结论"）──
+· canary 探测 ≠ 呼叫实采：**必须是两条代码路径**
+  canary：≤500ms 轮询 readyState==='live' 后立刻 releaseMedia()；
+  呼叫：正式采集，stream 交给 RTCPeerConnection 并保留全程。
+  复用一个函数的两种坏法：canary 把自己的流停掉 / canary 的超时逻辑掐断正式呼叫。
+  三者（返回值、生命周期、错误处理）都不同，不能合并。
+· `wechat_blocked` 的**唯一产出点**是 `pipeline.ts`（即 `useAvCapability()`），
+  条件 = `isWeChat() && AV_WECHAT_BRANCH[dim] === 'B' && 底层码 ∈ {ok, unknown}`；
+  探测页永不产出它（它不是可测事实，是产品决定）。
+· `permissions.query({name:'camera'})` **不参与 verdict**：iOS Safari 未实现、
+  未授权时不可信。应用层必须**同时兼容"能查"和"不能查"两条路径**，不能只写一条。
+· 文案表两张、按码直取，业务层**不得写第二套映射**：
+  `CODE_TEXT`（给用户看的一句话）与 `CODE_HINT`（能不能自行修复）。
+  `perm_denied_mic`（去翻权限）与 `no_mic_device`（换设备）**绝不能共用一句**。
+· 探测页除 4 个业务 `kind` 外还有一个 **`wait`（还没测完）**，那是 UI 过渡态，
+  **不是业务 kind**，应用层入口不得出现第五种样式。
+
+── 媒体生命周期 ───────────────────────────────────────
+· 释放唯一入口 `releaseMedia()`；**支持部分释放**（麦克风在 preparing 到手、
+  摄像头可能在 calling 中期到手，两者时间不同）：逐 track 判空再 stop，
+  `released` 置位后**重复调用幂等**（终态天然重复触发）。
+· 摄像头预览**起点 = 摄像头流到手那一刻**，不是进 `preparing` 就有；
+  `preparing` 界面不渲染任何视频占位（否则用户以为摄像头正在开）。
+· 申请顺序写死：主叫 `{audio}` → 发 invite → `{video}`；被叫 `{audio,video}` → 退 `{audio}`。
+· `media_type` 是 UX 提示不是媒体事实（原句见 §2.9）；渲染以轨道为准。
+
+── 时间 ──────────────────────────────────────────────
+所有时间戳前端展示用服务端下发的 RFC3339 UTC；前端不参与时长计算。
+duration_ms 一律由服务端算：min(客户端上报 active_ms, ended_at - connected_at)。
+永不采信客户端时钟（树莓派无 RTC，项目已踩过)。
+relay_bytes_in/out 采信客户端 getStats() 汇总（拿不到就 0），**只用于成本可见性**。
+
+── 鉴权（三条，缺一不可）──────────────────────────────
+1. 呼叫权限（**权限层**）：好友 AreFriends() ∪ 同活跃群 ShareActiveRoom()。目标账号被删除/停用 → 403。
+2. 会话权限：通话双方必须是 caller/callee 之一，否则 403 not_call_party。
+3. blob 权限：复用 CanAccessImageBlob（语音与图片同一套）。
+
+── 铁律映射（工程师自查表）────────────────────────────
+· 禁 crypto.randomUUID(  → 一律 newId()（browser_compat_test.go 会拦）
+· 禁 .at(-1)  → ICE 候选取最后一个用 [arr.length-1]
+· 禁 inset 简写 / 100vh / dvh；fixed 覆盖层必须 createPortal(document.body)
+· .dropdown 不 portal（MainLayout 既有注释已说明原因）
+· 换会话不重建组件 → chat 分支的 key={chatKeyOf(params)} 保持不变
+· 禁 dangerouslySetInnerHTML（所有文案走 React 文本节点）
+· n0 是合法节点号：SQL 里当「未初始化」用必须先 NULLIF($n::bigint,0)
+· 禁止用 home_node 做路由/授权/推送判断 —— 改任何此类逻辑先问「异地登录还成立吗」
+· 「推送」与「存储」两条判据：通话状态只走推送（内存），通话记录走存储（终结落库），
+  两者都不许假设对方会替自己兜底
+· 摘要格式 formatDirectoryDigest 返回 "rows:maxSeq"，本需求不碰
+· moment_digest 三段格式与 moments 消费端本需求不碰
+· admin_audit_action_check 白名单本需求**不加值**（聚合查询是只读的）
+· 迁移 0037 单事务、可回退（只加列/加表/换约束，不删数据不改语义）
+· 前端输入框字号 ≥16px
+· 版本流程：先 bump VERSION 再 npm run build；部署后跑 deploy/check-live.sh
+
+── 前端禁止事项（本需求特有，违反任一条都是产品事故）──
+· probeB() 严禁出现在 App.tsx / main.tsx / 任何 useEffect 的启动路径
+· 严禁在 ChatWindowPage 里自己判 navigator.mediaDevices（只用 useAvCapability）
+· **严禁第二个 track.stop() 调用点** —— 所有释放走 media.ts::releaseMedia()
+· **严禁 `await` 任何网络调用之后才 getUserMedia({audio})**（必须先发起采集再发 invite）
+· **严禁把 `{audio, video}` 合并成一次申请**（主叫侧；iOS 会一次弹两框且无法归因）
+· **严禁用 media_type 预判媒体**：渲染以轨道为准，"邀请你视频通话"配纯音频 SDP 合法
+· **严禁在任何分支里回改 invite 的 media_type / 回改来电文案**
+· **严禁用 reasonCode 表达"能不能呼这个人"**（权限问题走 canCall() 隐藏入口）
+· **严禁 `degrade` / `retry` 画成红色禁用**（只有 `no` 是红禁用，隐藏只有两个码）
+· **严禁因缓存"之前拒绝过"就永久禁用入口**（每次真实申请一次）
+· 严禁两条语音并发播放（只经 av/player.ts）
+· 严禁在通话中 removeTrack 或二次 createOffer（只用 track.enabled）
+· 严禁把 TURN 凭证写进前端常量或 localStorage
+· server 下发的 text 在 kind==='voice' 时必须忽略（那是给老客户端看的兜底）
+
+── 服务端禁止事项 ─────────────────────────────────────
+· 不得为呼叫信令向 fedsync_outbox 入队（见 §2.2）
+· 不得用 home_node 决定扇出目标；扇出目标一律来自清单 + PeerAPI 覆盖
+· 不得在 is_secure_context 之外的地方判断「能不能用媒体」
+· 不得让服务端感知 `preparing`（不写库、不起定时器、不下发帧）
+· 不得在 /av/config 里下发明文 turn 共享密钥（只下发派生出的 username/credential）
+· 不得给 call_sessions 加 home_node / fed_seq / origin_node（不参与复制）
+· 不得按用量拦截通话（Q8 不设硬上限）—— 只记录 + 软阈值告警
+```
+
+---
+
+## 9. 待拍板事项 与 **冲突清单（已全部收敛）**
+
+> **状态**：截至 `PRD-AV-v1.0.md` **v1.4（759 行）**，上一轮报上去的
+> 8 条「PRD × 代码冲突」与 11 条「PRD 内部矛盾」**已全部回写进 PRD**，
+> 本文与 PRD 现在**没有未决分歧**。
+> 下面两张表不再是"等产品改文档"的清单，而是**追溯 + 防回退检查单**：
+> 谁哪天看到 PRD 又写回旧口径，照第三列驳回。
+
+### 9.1 仍需产品侧动作（不是设计决策，是等外部事实）
+
+| # | 事项 | 现状 | 影响面 |
+|---|---|---|---|
+| **N7** | 微信内置浏览器**真机实测**未回 | 三维度 `AV_WECHAT_BRANCH` 默认 `'B'`（拦截），两套行为都已实现 | 结论回来后**只改这个对象字面量**，不动任何页面逻辑 |
+| **Q3** | 通话中截屏提示 | PRD §13.2 仍列为待拍板，正文按"不做" | 不做（Web 无法可靠检测，做了是假安全感） |
+| **Q7** | 免打扰会话来电是否响铃 | 同上，正文按"不响铃不震动" | P1-03，不阻塞本版 P0 |
+
+> **已定稿、不再列入**：N1–N6 / N8（PRD §13.3 已回写）、N9（`codec_unsupported` → `no`）、
+> N10（WebKit 首次渲染乐观放行）、W1（微信默认 `'B'`）；
+> 以及本设计的三条核心判断——**outbox 不复用**、**麦克风前置 / 摄像头后置**、
+> **通话提示条走派生视图而非 system 消息**。
+
+### 9.2 代码事实（**不会因为文档改而改，文案必须跟着代码走**）
+
+| # | 曾经的表述 | 代码 / 环境事实 | 现口径（已回写） |
+|---|---|---|---|
+| **X1** | 「音频在客户端加密后上传，服务端只落密文」 | `handleUploadImage` 收**明文**，服务端用本机 KEK `Seal` 后落盘，下载时 `Open` 后发明文。这是**服务端持密钥的静态加密** | ✅ 接口层明文 + 服务端 KEK 加密落盘；**不是客户端加密、不是 E2EE**。README 隐私章节按此写 |
+| **X2** | 「通话结束在会话流插入一条居中系统提示」 | `messages.kind` 有 `'system'` 但**全仓库从未写入**，是僵尸取值；硬塞要动未读数 / outbox 白名单 / 分页 / WS ingest 四处 | ✅ 走 `/calls/sessions` 派生视图 + 前端按时间合并，**不写 messages 表** |
+| **X3** | 「复用现有 WS 承载呼叫信令」（含上行语义） | **WS 是单向推送**（`ws/frame.go` 头注释：发送一律走 REST，WS 只做推送 + ACK + 心跳） | ✅ 只复用**帧信封**：下行 WS `call.*`，**上行一律 REST**（否则拿不到同步裁决） |
+| **X4** | 「每帧带 `call_id` 与单调 `seq`」 | 单计数器无法同时服务**两个并行写设备** | ⚠️ 设计层细化：拆成**下行 `seq`（控制器单点递增）+ 上行 `seq`（每 `(call_id,device)` 各自递增）**，见 §5.2。PRD 未写此细节，但也不矛盾 |
+| **X5** | 「组件复用 `ActionSheet`（已 portal）」 | `ActionSheet` 是**底部面板**，不是全屏覆盖层；覆盖层要自己的 portal + body 滚动锁 | ✅ `ActionSheet` 只用于「长按语音菜单」与「窄屏通话入口两项」；覆盖层是新的 `CallOverlay`，只借鉴其 portal 范式 |
+| **X6** | 「语音消息在旧前端表现为『未知消息类型』占位」 | 老前端 `MessageItem` 只判 `isImage`，其余走 `renderMessageText` → 实际是**空气泡**，不是占位 | ✅ 服务端合成兜底正文 `[语音] 12″`，老客户端渲染成文字气泡。**发布前要验群聊 / 转发 / 通知预览三处同样生效** |
+| **X7** | Open Question #1「我倾向复用 outbox」 | outbox 语义是"本地成功即成功 + 20 次重试 + 无 TTL" | ✅ **明确不采纳**，改同步 S2S RPC（理由 §2.2）。这是唯一推翻过产品倾向的一处，已在 PRD 落地 |
+| **X8** | 「`duration_ms` 落 `media_meta` 更内聚」 | **无 `media_meta` 表**；`image_blobs` 有宽高但无会话语义 | ✅ 落 `messages.duration_ms`（带条件 CHECK），避免视图构建多一次 JOIN |
+| **X9** | §10.3：n0 一次视频中继约占 3 Mbps 上行 | 成立；但 **n0↔n0 的通话若走中继，媒体会绕道 n1（阿里云）**，用云流量承载家庭内网对话 | ⚠️ 不改方案（n0 在双重 NAT 后无法自建 TURN）。`deploy/` 文档必须写清：n0↔n0 的 `relay_used` 占比单独看，异常高先查家宽 NAT 形态 |
+| **X10** | 「中继是硬约束，必须做配额」 | 与 Q8「不设硬上限、不阻断通话」冲突 | ✅ 只记录 + 只读聚合 + 软阈值告警（语音 120 min/日、视频 45 min/日），**不拦截** |
+
+### 9.3 上一轮报上去的 11 条 **PRD 内部矛盾**（已全部回写，防回退）
+
+| # | 旧的 A 处（已作废） | 现口径 | PRD 落点 |
+|---|---|---|---|
+| **X11** | §11.3「跨节点经现有**联邦 outbox** 转发」 | **同步 S2S RPC**，不排队不重试；失败即 `failed` | §11.3 跨节点条 |
+| **X12** | §9.3.2「P 路径 / Q 路径」 | **单路径**（麦克风前置、摄像头后置），P/Q 作废 | §8.4 开头 |
+| **X13** | §7.2 **T19** 中继配额耗尽 → `quota` | **本版不实现**；`quota` 不是合法 reason | §7.2 已删 T19 / §13.3 N1 |
+| **X14** | §9.3 表：`codec_unsupported` = **隐藏** | `no`（红禁用 + 点击给原因） | §9.3 表 + §9.3.1 + N9 说明 |
+| **X15** | §9.1 **D1**「通话图标**隐藏**」 | `no` → **置灰可点**，点击给原因 | §9.1 D1 |
+| **X16** | C6「`/images` + **客户端加密**」 | 明文上传 + 服务端 KEK 加密落盘 | C6 + §10.1 |
+| **X17** | §13.1 备注用「**iOS 手势上下文**」解释媒体前置 | 理由改为**结构性保证 vs 补偿逻辑**；手势上下文说法**已声明不成立**（transient activation 有几秒窗口） | §7.1 注 + §8.4 ⑮ |
+| **X18** | P0-08 ⑤「`invite.media_type` **反映真实结果**」 | `media_type` = **主叫意图（UX 提示）**，不是媒体事实；`invite` 不带降级信息 | §8.4 步 3a/5 + §11.3 契约三条 |
+| **X19** | §9.3.2「第 ④ 步**始终可执行**」 | **不是"永远可执行"**：WebKit 首次渲染拿不到 `perm_denied_cam`，④ 步在"拿到真实结果之后"执行 | §9.3.2 可执行性说明（v1.2-final 更正）+ N10 |
+| **X20** | §11.3「45s **从 `invite` 落库起算**」 | 45s 从 `invite` **送达对端节点**起算；**不得为计时 INSERT 未完成行** | §11.3 超时条 |
+| **X21** | §11.2 `call_id` 写作 **uuid** 类型 | `TEXT 'call_<hex>'`，与全站 `msg_` / `blob_` 风格一致 | §11.2 数据模型 |
+
+> **还剩 2 条属"设计层细化、PRD 未写但也不矛盾"**，不是分歧、不需要 PRD 改：
+> **X4**（上下行两个 `seq` 计数器分开）与 **X9**（n0↔n0 绕道 n1 的观测建议）。
+> 它们是实现细节，工程师按本文做即可。
+
+---
+
+## 10. 运维必做项（发布前置条件，不完成不许发）
+
+### 10.1 coturn 部署（**只能部署在 n1**）
+
+n0 是树莓派在家宽 NAT 后、公网仅 cpolar 隧道：**隧道上跑不了 TURN**
+（UDP 不通、带宽也不成立于 1.5 Mbps × 2）。跨节点中继一律走 n1。
+
+```ini
+# /etc/turnserver.conf（n1）
+listening-port=3478
+tls-listening-port=5349
+# 🔴 REST API 凭证模式：密钥只存在于本机，服务端不需要存任何账号
+use-auth-secret
+static-auth-secret=<DANGEROUS_TURN_SECRET 同值>
+realm=<USER_DOMAIN>
+# 中继端口段。收窄到 49152–65535 是 IANA 动态段，最省事也最不容易和别的服务撞。
+min-port=49152
+max-port=65535
+# 不落盘、不写日志内容：与 README 隐私承诺一致
+no-cli
+no-tlsv1
+no-tlsv1_1
+# 生产建议：关掉明文 3478 只留 5349？—— 不要。UDP 3478 是首选传输，
+# 关掉会把一半移动网络用户变成 TCP 中继，延迟与带宽都变差。
+```
+
+**阿里云安全组必须放行（这是运维必做项，缺一项就会出现「部分用户永远连不上」）**
+
+| 端口 | 协议 | 用途 | 备注 |
+|---|---|---|---|
+| **3478** | **UDP** | TURN/STUN 主传输 | 首选。不放行 → 移动网络用户大面积失败 |
+| **3478** | TCP | TURN over TCP | 兜底（UDP 被封时） |
+| **5349** | TCP | TURN over TLS | 兜底（严格代理/企业网） |
+| **5349** | UDP | TURN over DTLS | 可选，建议一并放行 |
+| **49152–65535** | **UDP** | 中继端口段 | 不放行 → allocation 建得上但媒体不通，**现象是「接通了没声音」**，最难查 |
+| 443 / 80 | TCP | 既有 nginx | 不动 |
+
+> 上线自查：`turnutils_uclient -u <username> -w <credential> -p 3478 <n1>`
+> 建一次 allocation 并跑 10 秒数据。**这一条不过，跨节点通话一定有问题**，
+> 且现场表现为「有时能通有时不能」，不要靠猜。
+
+### 10.2 密钥与配置
+
+- `DANGEROUS_TURN_SECRET`（32 字节 hex）：只存 n1 的
+  `/etc/dangerous/server.env`（**600，属主 root:dangerous**），与
+  `turnserver.conf` 的 `static-auth-secret` 同值，**不进 Git、不进快照、不进日志**。
+- `.gitignore` 已封死 `deploy/config/*.env`；模板里只能写空值。
+
+### 10.3 发布清单
+
+1. `VERSION` → `v0.39.0`（**先 bump 再 build**）。
+2. 迁移 `0037` 在 n1 → n0 顺序应用（表结构变更向后兼容，可先 n1）。
+3. `av_enabled` 等四个开关**保持 false 部署**，然后按 PRD §14 灰度顺序逐个打开（**不可跳级**）：
+   语音消息 → 同节点+仅好友+仅语音 → 同节点视频 → 跨节点（**先 n1→n1 节点内部，再 n0↔n1**）。
+   ⚠️ **`av_relay_enabled` 必须在「同节点语音」阶段之前打开**，否则对称 NAT
+   用户会大面积失败（PRD C4：对称 NAT 下打洞成功率约 40%）。
+4. README「关于隐私」已补三段（§10.2 的 X1 事实版本）—— **发布必做项**。
+5. 灰度期人工观测 `GET /admin/calls/relay-usage`，`relay_ms` 增长曲线就是
+   阿里云账单的前瞻指标。
+6. 回滚：关掉全部 `av_*` 开关即可，**不需要回滚数据库**
+   （`call_sessions` 与 `messages.duration_ms` 对旧版本无影响；
+   语音消息在旧前端渲染成兜底文字，已验证不崩）。
+
+---
+
+## 11. 附：类图与时序图文件
+
+- `docs/ARCH-AV-class.mermaid` —— 新增类型与关系
+- `docs/ARCH-AV-sequence.mermaid` —— 媒体时序 / 同节点 / 跨节点 / 45s 超时 / 语音发送 五条链路
+
+（文件名故意避开既有的 `class-diagram.mermaid` / `sequence-diagram.mermaid`，
+那是 v0.8.0 IM 基座的产物，不能被本需求覆盖。）
+
+**文档结束。**

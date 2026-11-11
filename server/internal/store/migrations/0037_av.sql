@@ -259,6 +259,7 @@ CREATE INDEX IF NOT EXISTS call_sessions_created_idx
 DO $$
 DECLARE
   cname text;
+  col   text;
 BEGIN
   IF NOT EXISTS (
     SELECT 1 FROM information_schema.columns
@@ -267,6 +268,28 @@ BEGIN
   ) THEN
     RAISE EXCEPTION '0037: call_sessions.media_type 列不存在（是不是写成了 media？）';
   END IF;
+
+  -- 🔴 14 列逐条断言，不只断言那一列「特别重要」的。
+  --
+  -- 为什么必须列全量：`CREATE TABLE IF NOT EXISTS` 在表已存在时**整段跳过**，
+  -- 于是「列少了」这件事在主路径完全无感 —— 迁移报绿、接口 201、通话能打通，
+  -- 只有**终结落库**那一刻 42P01/42703，而那条路径是最少被手动走到的。
+  -- QA 的 R7 实验就是 `ALTER TABLE call_sessions DROP COLUMN reason` 之后重跑迁移：
+  -- 迁移绿、写库炸。缺哪一列，异常信息必须点名哪一列 —— 否则排障从「看代码」
+  -- 变成「猜哪一列」。
+  FOREACH col IN ARRAY ARRAY[
+    'call_id', 'caller_id', 'callee_id', 'media_type', 'result', 'reason',
+    'started_at', 'ended_at', 'duration_ms', 'relay_used',
+    'relay_bytes_in', 'relay_bytes_out', 'recorded_by_node', 'created_at'
+  ] LOOP
+    IF NOT EXISTS (
+      SELECT 1 FROM information_schema.columns
+       WHERE table_schema = current_schema()
+         AND table_name = 'call_sessions' AND column_name = col
+    ) THEN
+      RAISE EXCEPTION '0037: call_sessions 缺少列 %（表已存在时 CREATE TABLE IF NOT EXISTS 会整段跳过，所以这类缺失只在「终结落库」那一刻炸）', col;
+    END IF;
+  END LOOP;
 
   IF EXISTS (
     SELECT 1 FROM pg_constraint

@@ -7,16 +7,37 @@
 --   ③ 气泡宽度要按秒数映射，时长必须是明文列，不能塞进密文。
 -- ①②任意一条没改，每一条语音消息都会 23514 失败并让整个迁移事务回滚。
 --
+-- 🔴🔴 本迁移额外修了一个**长期存在的老 bug**（回溯发现，与语音无关）：
+--
+--    0004 的 ② 那条约束写的是「kind='image' ⇒ blob_id IS NOT NULL」，
+--    0013 加 recalled_at（撤回）时只加了一列，**没动这条约束**。
+--    而撤回的实现（store.RecallMessage）必然 `SET blob_id = NULL, recalled_at = now()`。
+--    于是：**图片消息的撤回从 0013（撤回上线）那天起就一直是 500，从来没有成功过一次。**
+--    （同一账号、同一时间窗内的 text 撤回是 200，所以这个 bug 在人工点测里
+--    很容易被「撤回是好的啊」带过去 —— 只有拿图片去撤才会撞上。）
+--
+--    修法只能在这里做（已发布迁移不允许改写），而且必须把「未撤回的 image/voice
+--    仍然必须有 blob_id」这条不变量保住：
+--      - image/voice 且**未撤回** → blob_id 必须非空（原不变量，不放宽）
+--      - image/voice 且**已撤回** → blob_id 允许为 NULL（新增的唯一放宽点）
+--      - 非 image/voice       → blob_id 必须为 NULL（原不变量，不放宽）
+--    放宽点只有「已撤回」这一态，且这一态由服务端写路径唯一产生，
+--    因此不构成「可以随便塞一条没有 blob 的图片消息」的口子。
+--
 -- 🔴 关于 ② 的坑（团队复核过的真实风险）：
 --    Postgres 给匿名 CHECK 自动命名（messages_check / messages_check1 / …），
 --    名字取决于**约束出现的先后**，不是语义。照抄一个猜出来的名字 + IF EXISTS
 --    的后果是「DROP 静默没命中、ADD 照样成功」—— 迁移显示成功，旧约束还在拦，
 --    表现为语音消息永远 23514，且从日志里完全看不出原因。
 --
---    因此这里不赌名字，做了两层：
---      a) 先按真库实测名 messages_check1 删一次（n1 healthy 库 2026-11-12 实测）；
---      b) 再扫一遍 pg_constraint，凡「定义里出现 blob_id 却还没认 voice」的
---         CHECK 一律按**实际查到的 conname** 删掉。
+--    因此这里**只按定义内容删**（扫 pg_constraint，凡「定义里出现 blob_id 却
+--    还没认 voice」的 CHECK 一律按实际查到的 conname 删掉）。
+--    早期版本曾额外有一条「按真库实测名 messages_check1 删一次」的快路径，
+--    已删除：QA 构造「匿名约束名字对调」的环境后证明它会**无条件删掉一条
+--    与本迁移无关的会话完整性约束**（direct ⇒ peer_id NOT NULL AND room_id NULL），
+--    而且 EXIT=0、没有 NOTICE。按名删省下的那一次全表扫描，代价是可能删掉
+--    一条数据完整性不变量 —— 不划算。
+--
 --    最后还有一段自检：如果删完仍存在这种约束，直接 RAISE EXCEPTION 让迁移失败。
 --    宁可迁移报错，也不要留下一条静默的 23514。
 --
@@ -28,14 +49,13 @@ ALTER TABLE messages DROP CONSTRAINT IF EXISTS messages_kind_check;
 ALTER TABLE messages ADD  CONSTRAINT messages_kind_check
   CHECK (kind IN ('text','image','voice','system'));
 
--- ── B. blob_id 约束：语音消息同样需要 blob_id ────────────────────
+-- ── B. blob_id 约束：语音消息同样需要 blob_id，撤回态允许它为空 ──
 
--- b1) 真库实测名（见文件头）。名字对不上也无所谓，下面 b2 会兜住。
-ALTER TABLE messages DROP CONSTRAINT IF EXISTS messages_check1;
-
--- b2) 兜底：按**定义内容**而不是名字查找残留的「blob 只能是图片」约束。
---     正则/字符串匹配的边界要卡死：只认同时含 blob_id 且不含 voice 的 CHECK，
---     避免误伤 conversation_type / duration_ms 那几条。
+-- 按**定义内容**而不是名字查找残留的「blob 只能是图片」约束。
+-- 正则/字符串匹配的边界要卡死：只认同时含 blob_id 且不含 voice 的 CHECK，
+-- 避免误伤 conversation_type / duration_ms 那几条。
+-- 注意 NOT LIKE '%voice%' 同时把本文件下面新建的那条排除在外（它含 voice），
+-- 所以重跑本迁移时不会自己删自己。
 DO $$
 DECLARE
   c record;
@@ -56,7 +76,7 @@ END $$;
 -- 幂等：重跑本文件时先把上次建的同名约束摘掉，避免 duplicate_object。
 ALTER TABLE messages DROP CONSTRAINT IF EXISTS messages_blob_kind_check;
 ALTER TABLE messages ADD  CONSTRAINT messages_blob_kind_check
-  CHECK ( (kind IN ('image','voice') AND blob_id IS NOT NULL)
+  CHECK ( (kind IN ('image','voice') AND (blob_id IS NOT NULL OR recalled_at IS NOT NULL))
        OR (kind NOT IN ('image','voice') AND blob_id IS NULL) );
 
 -- ── C. 明文时长列 ────────────────────────────────────────────────
@@ -102,6 +122,18 @@ BEGIN
     RAISE EXCEPTION '0037: messages_blob_kind_check 未建立';
   END IF;
 
+  -- 🔴 撤回态必须被放行。缺了 recalled_at 这一条的后果不是「语音发不出去」，
+  -- 而是**撤回永远 500**，而那条路径要真的撤回一条图片/语音才走到 ——
+  -- 与 media_type 写错 'voice' 完全同一类：平时一切正常，一按撤回就炸。
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+     WHERE conrelid = 'messages'::regclass AND contype = 'c'
+       AND conname = 'messages_blob_kind_check'
+       AND pg_get_constraintdef(oid) LIKE '%recalled_at%'
+  ) THEN
+    RAISE EXCEPTION '0037: messages_blob_kind_check 没有放行 recalled_at（撤回会 500）';
+  END IF;
+
   IF NOT EXISTS (
     SELECT 1 FROM information_schema.columns
      WHERE table_schema = current_schema()
@@ -109,6 +141,22 @@ BEGIN
   ) THEN
     RAISE EXCEPTION '0037: messages.duration_ms 未建立';
   END IF;
+
+  -- 🔴 这一条是补的：原来只查了「duration_ms **列**在不在」，没查「那条**约束**
+  -- 在不在」。QA 逐条拆掉自检覆盖的四件事时发现，删掉这条 ADD 之后整个迁移
+  -- 仍然 EXIT=0 静默通过，随后 duration_ms=60001 可以正常插入。
+  -- 文件头承诺的是「三层都到位才允许提交」，那四项就都得逐项断言。
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+     WHERE conrelid = 'messages'::regclass AND contype = 'c'
+       AND conname = 'messages_duration_ms_check'
+  ) THEN
+    RAISE EXCEPTION '0037: messages_duration_ms_check 未建立';
+  END IF;
+
+  -- 顺带钉死一件与「按名删」有关的事：本迁移**不许**再出现按匿名约束实测名
+  -- 直接 DROP 的语句。QA 把 messages_check 与 messages_check1 的名字对调之后，
+  -- 那种语句会无条件删掉一条与本迁移无关的会话完整性约束，且全程无 NOTICE。
 END $$;
 
 -- ── E. 通话事件表（最小字段，不含 IP / 媒体 / 任何可还原内容）─────

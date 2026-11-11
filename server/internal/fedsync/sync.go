@@ -567,6 +567,13 @@ func (s *Syncer) syncPeer(ctx context.Context, nodeID int16, n federation.NodeEn
 	} else {
 		res.Articles = ac
 	}
+	if res.Articles > 0 {
+		// 🔴 v0.38.0 补上的一个漏洞：文章**正文**落库后原本不通知前端。
+		// 症状很具体 —— 对端发了新文章，本机库里有了，列表页却要手动刷新。
+		// 验收时被「A 连 n0、B 在 n1 发文章」这一项抓出来：
+		// 评论会推（走 article-events 的回调），文章本身不推。
+		s.notifyContent("articles", res.Articles)
+	}
 
 	// 朋友圈放在文章之后（v0.35.0）：它比文章更"日常"、体量更小，
 	// 但同样不是「能不能登录」的一环。顺序上排在最后的好处是 ——

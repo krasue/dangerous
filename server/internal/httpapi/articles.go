@@ -643,6 +643,10 @@ func (app *App) notifyArticlePublished(ctx context.Context, id string, authorID 
 	// 都涨 fed_seq。少了这一句，对端只能等 60 秒的 ticker，
 	// 而「在这台改完、那台还是旧稿」比「没同步」更让人怀疑系统。
 	app.notifyContentPeers("articles")
+	// 本机连着的浏览器也要一个信号：发草稿同样要出现在自己的列表里。
+	// （原来的实现只在 published 时推 `article_new`，草稿那一下什么都不发，
+	//   于是「点了保存草稿、列表没动」，要退出去重进才看得到。）
+	app.pushContentChanged("articles")
 	if !published || app.Hub == nil {
 		return
 	}

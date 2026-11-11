@@ -267,7 +267,7 @@ def main():
     # ── 0. 两台都在 v0.38.0 ──
     print("\n[0] 两台版本与迁移")
     for name, base in (("n0", N0), ("n1", N1)):
-        st, body = api(base, "GET", "/api/v1/healthz")
+        st, body = api(base, "GET", "/healthz")
         check("%s healthz 200" % name, st == 200, body)
         check("%s 版本 v0.38.0" % name, body.get("version") == "v0.38.0", body.get("version"))
         check("%s 数据库 up" % name, body.get("database") == "up", body.get("database"))
@@ -283,9 +283,9 @@ def main():
 
     # ── 1. 两个用户：A 家 n0，B 家 n1，互为好友 ──
     print("\n[1] 建号（A 家 n0 / B 家 n1）")
-    st, b = register(N0, A_USER, "13900%s01" % TAG[-5:])
+    st, b = register(N0, A_USER, "139%s001" % TAG.zfill(5))
     check("A 在 n0 注册", st in (200, 201), b)
-    st, b = register(N1, B_USER, "13900%s02" % TAG[-5:])
+    st, b = register(N1, B_USER, "139%s002" % TAG.zfill(5))
     check("B 在 n1 注册", st in (200, 201), b)
     # 审批各自在家节点做，然后等目录互相同步（轻推，秒级）。
     set_active(SSH0, A_USER)
@@ -295,6 +295,9 @@ def main():
     b1 = account_id(SSH1, B_USER)
     check("A 有 id", a0.isdigit(), a0)
     check("B 有 id", b1.isdigit(), b1)
+    if not (a0.isdigit() and b1.isdigit()):
+        # 建号失败就没有任何一条后续判据成立，直接收工并打印原因。
+        return summary()
     # 两台都要认识这两个人，否则好友关系的外键会挂不上。
     for _ in range(20):
         have = count_sql(SSH0, "SELECT count(*) FROM accounts WHERE id IN (%s,%s);" % (a0, b1))
@@ -342,9 +345,12 @@ def main():
     lat = []
     for i in range(3):
         mark = "%s_%d" % (COMMENT_MOM, i)
+        # 只认**这一轮**这个作者写下的评论：B 是新号，历史行不可能有。
+        # 不加这个条件的话，上一次验收留下的评论会让轮询器立刻成功，
+        # 于是「到达耗时」恒为几毫秒 —— 看起来完美，其实什么都没测。
         p0 = poller_start(SSH0,
-                          "SELECT 1 FROM moment_comments WHERE content_cipher <> '' "
-                          "AND origin_node IS NOT NULL LIMIT 1;", "n0")
+                          "SELECT 1 FROM moment_comments WHERE author_id = %s "
+                          "AND origin_node IS NOT NULL LIMIT 1 OFFSET %d;" % (b1, i), "n0")
         st, cv = api(N1, "POST", "/api/v1/moments/%s/comments" % moment_id,
                      {"text": mark}, token=tb)
         check("B 在 n1 评论朋友圈 #%d" % i, st in (200, 201), cv)

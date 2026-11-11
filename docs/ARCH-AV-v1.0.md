@@ -361,15 +361,16 @@ entry.timer  = time.AfterFunc(AV_RING_TIMEOUT_MS*time.Millisecond, onRingTimeout
 不需要监听 WS 关闭事件（不必改 `ws` 包）。
 
 > **⚠️ 现状说明（本段是判据，不是现状描述 —— 实现要向它靠，不是它向实现靠）**：
-> **已提交的** `Registry.Busy`（`registry.go:370-390`）是**账号级**，且
+> 上面这段话在 `fb975ce` **之前**是不成立的：那时的 `Registry.Busy` 是**账号级**，且
 > `if s.State == StateConnected { return s.clone(), true }` **无条件成立**，根本不看
 > 设备还在不在线 → 「手机崩了、浏览器关了，那台机器上这个人就一直忙」。
-> 这与上面这句话**直接矛盾**，见 §9.2 **X32**。
-> 工作区里已有一版未提交的设备化改写（`busyDevices` + `ReserveFor` 的设备级减法 +
-> `engagedLocked` 自愈），方向与上面一致 —— 但**没提交就不算数**，别拿工作区当依据。
+> **`fb975ce` 之后已与判据一致**（`byAccount` 整张删除，改为 `busyDevices` 设备键；
+> `Busy()` 只遍历 `Hub.OnlineDevices(account)` + `engagedLocked(dev)`）。
 > 可核对的表述：`Busy()` 的输入**只有** `Hub.OnlineDevices(account)`，不在这个集合里的
 > 设备一律不参与忙判定；`engagedLocked` 只负责解开「会话已不存在 / 已终结」的陈旧绑定，
 > **活性归 Hub，陈旧归 Registry，两个职责不许混在同一个函数里**。
+> 历史与失效模式见 §9.2 **X32**（那里还记着一件容易漏的事：这条修的是**判据**，
+> 不等于顺手修好了**并发**）。
 
 **落库时机：只在终结时 `INSERT` 一行。** 理由：
 
@@ -1884,9 +1885,17 @@ sequenceDiagram
   与「调用方实际使用的 action 集合」之差**必须为空**（这比逐个补 case 可靠）。
 - **`Abort` 顺序契约（X30）**：`Retire` 之后调 `Abort` 必须无害
   （`TestAbortAfterRetireDoesNotPanic`）：不 panic、不产生第二行、不留死绑定。
-  反例断言：把闸写成「`timer == nil` 就拒绝」→ 该用例必须失败。
+  **三条反例断言**（各自独立，缺一条就有一半分支没人守）：① 把闸写成「`timer == nil` 就拒绝」
+  → 用例必须失败；② 把闸写成「`timer != nil` 才算已投递」→ 在**对端节点**（`Driver=false`）上
+  用例必须失败（那边永远没有定时器）；③ 在 `ReserveFor` 之后给 `RingAt` 顺手赋一个 `now()`
+  → 用例必须失败（这是「构造期赋值让 `RingAt.IsZero()` 失效」的守卫）。
 - **忙的自愈（X32）**：B 通话中（d1 占线）→ 掐掉 d1 的 WS → C 呼 B 必须回
   `not_here`/`peer_offline`，**不是 `busy`**（「设备崩了一直忙」就是这个用例要挡的）。
+- **占位的原子性（X32 的第二件事，与上一条不可互相替代）**：两个请求**同时**呼同一个人
+  （`go test -race`，两个 goroutine 一起进 `Invite`）→ 必须恰好一个成功、另一个 409
+  `peer_busy`，且 `busyDevices` 里**没有**被第二个覆盖的残留绑定。
+  反例断言：把「算可用设备」与「占用」拆回两个临界区 → 该用例必须失败
+  （两条会各自都判不忙 → **双响**）。⚠️ 上一条（掐 WS）绿**不能**代替这一条。
 - 忙：A↔B 通话中，C 呼 B → 409 `peer_busy`；A 挂断后 C 立刻能呼通（忙标记自愈）。
 - **忙（跨节点）**：B 在 n1 通话中（B 的**全部**在线设备都在通话）→ n1 回
   `result='busy'` → n0 立即回 409 `peer_busy`（**不许等 45s**）。
@@ -2229,6 +2238,17 @@ relay_bytes_in/out 采信客户端 getStats() 汇总（拿不到就 0），**只
   （`// 无事可做：这里只需重推帧，不重建会话`），**不要写成像是已经处理过了**。
   ⚠️ 这条今天在代码里**触发不了**（`PostCallSignal` 不重试），它守的是**下一个给重试加码的人**。
 
+── 判定纪律（本需求新增，一条；三类事故是同一个形状）────────────
+· **判「有没有发生过某件事」，不许用那件事的副作用字段，要用那件事自己写的那个事实字段。**
+  - ❌ `timer != nil` 判「已投递」—— 对端节点投递**成功**也不起表（X33）
+  - ❌ `PeerNode == 0` 判「未投递 / 没人送达」—— n0 是**合法**节点号（X29 已是第 9 次，当闸就是第 10 次）
+  - ✅ `RingAt.IsZero()` / 一个独立布尔 —— 由那件事本身写，**而且只由它写**
+  **为什么这条值得单列**：副作用字段与事实字段在**正常路径上永远同步**，所以单测 100% 绿；
+  它们只在**分支不一致**时才分开（对端节点不起表、n0、重启后），而那些分支恰好是没有测试的那一半。
+  **推论（同族，别越过）**：一个字段不许兼职表达两件事的「没有」。
+  `timer` 在对端节点上永不改变，于是它同时被当成「还没投递」和「已经响着」——
+  **同一个 nil 值在两个分支上指相反的事实**，这就是它在任何地方都不能当判据的根本原因。
+
 ── 前端禁止事项（本需求特有，违反任一条都是产品事故）──
 · probeB() 严禁出现在 App.tsx / main.tsx / 任何 useEffect 的启动路径
 · 严禁在 ChatWindowPage 里自己判 navigator.mediaDevices（只用 useAvCapability）
@@ -2308,10 +2328,11 @@ relay_bytes_in/out 采信客户端 getStats() 汇总（拿不到就 0），**只
 | **X27** | 「跨节点上行转发就是原样搬运，能丢什么」 | `forward()` 曾传 `Frame: nil` —— 跨节点 `call.offer` / `call.answer` / `call.ice` 到对端 **data 全是 null**：状态机走到 `connected`、界面显示「通话中」，但两端**交换不到一条 SDP 或候选**，即「同节点一切正常、跨节点永远没声音」。这种故障会被归因成「TURN 没配好 / 运营商 NAT 太狠」 | ✅ `forward()` 必须用 `signalFrame()` **重建 data** 并带 `device_key`；**任何把帧跨节点搬运的路径都要有「data 非 null」的断言**——透传是错觉，data 是重建的 |
 | **X28** | 「relay 分支只管推送，状态机自有别处跑」 | `Inbound` 的 relay 分支曾只推送、不跑状态机：被叫转上来的 `accept` 只推给主叫，控制器内存里那通还停在 `ringing` → 主叫发第一条 `offer`/`ice` 时被判「尚未接通」→ **409**，用户看到「跨节点一接通就断」 | ✅ 按 **`sess.Driver`**（我是不是控制器）分流。⚠️ **不能用「带不带 `Session` 快照」区分上下行**：`answered_elsewhere` 那条状态帧也是下行且不带 Session，按 Session 分会**在对端节点上再跑一遍状态机、产生第二个终态**。判据的本质是「**我是谁**」，不是「数据长什么样」 |
 | **X29** | 「`0` 是合法节点号，所以当哨兵用没关系」 | **第 9 次踩同一个坑，这次换了层皮**：`deliveredNode == 0`、`PeerNode == 0` 把 n0（合法节点）当成「没有」——n0 的 delivered 回执被判成「没人送达」→ `peer_offline`；控制器在 n0 时它所有出站信令在 `relayToPeer` 里**静默 return，连一条「转发失败」日志都没有**。以前的形态是 SQL 层 `NULLIF(x,0)`，**这次是 Go 的零值语义**（把 0 当 `false`/空） | ✅ **用布尔表达「有没有」，用数值表达「是哪个」**：`ringOutcome.delivered bool` 表送达，`PeerNode` 只跟 `cfg.NodeID` 比。通则进 §8 编码纪律：**`0` 在布尔语境里永远是错的**（节点号空间 0–1023 且 0 合法） |
-| **X30** | 「重复投递是幂等的 —— 代码里那个 `if !s.reg.Reserve(sess) {}` 空块就是处理它的地方」 | **`Inbound` ring 分支（`avcall/service.go:872-878`）那个块是空的**：注释写「已经登记过（重复投递）：只把帧再推一遍即可，幂等」，**块内一个字都没有**；紧接的 `if len(sent) == 0 { s.reg.Abort(req.CallID) }` 却**无条件撤销按 `req.CallID` 查到的会话**。而 `Registry.Abort`（`registry.go:121-134`）**没有任何状态检查**（`timer.Stop()` + `unbindLocked` + `delete(byCall)`，不分 `ringing`/`connected`）。→ 真出现重复投递，删掉的是**前一次合法建立的会话**：还在 `ringing` 就 Stop 掉 45s 定时器，`onRingTimeout` 里 `reg.Get` → `!ok` → 静默 return，**主叫永远停在「正在呼叫」，无终态帧、无落库、无日志**；已 `connected` 则抹掉**正在进行的通话**。`Abort` 的语义是「撤销一次未送达的**占位**」，而占位只存在于 `ringing` | ⚠️ **先修正可达性，别因为不可达就放过**：这条**今天触发不了** —— `PostCallSignal` 明确「同步、不重试、不入队」（`s2s.go:492-495`），`doWith`（`s2s.go:261-314`）无重试循环；控制器侧重复 `invite` 在 `ClientCallID` 幂等处（`service.go:207-216`）就返回 `Existing`，不再扇出。**所以它不是已发生的 bug，是一颗「等有人给 `fanoutRing` 加一次重试就立刻引爆」的地雷**，而加那次重试的理由永远听起来正当（「隧道抖一下，一通电话就打不通了」）。**按"会触发"修**：① `created := s.reg.Reserve(sess)`，**只有 `created` 为真才允许 `Abort`**；② **`Abort` 自带状态闸**（只许撤销 `ringing` 且尚未 `Delivered` 的占位，其余只记日志）；③ 空块改显式分支（`if created {…} else {只推送，不 Abort}`）。**④ 闸的形状别写错**：`Retire` 之后再 `Abort` 是一条**合法**路径（`s.timer.Stop(); s.timer = nil; Abort(id)`），所以闸**不能写成「`timer == nil` 就拒绝」** —— 那会把这条路径一起挡掉，变成新的死结。闸只看 `State == ringing` **且** 尚未 `Delivered`；断言落成 `TestAbortAfterRetireDoesNotPanic`（要求：不 panic、不产生第二行、不留死绑定）。通则进 §8：**注释里写的「已处理」，必须在紧邻三行内找得到对应语句** |
-| **X31** | 「`Finish` 被调用了就一定给出一个终态；调用方只要调了就一定收敛」 | **`failLocal` 在 `ringing` 空转**（`service.go:746-761`）：它调 `Finish(callID, ActionICEFailed, …)`，而 `transition` 的 `StateRinging` 分支只接了 `accept / reject / cancel / timeout / busy_resp / hangup` —— **没有 `ActionICEFailed`**（`session.go:97-131`）→ 落到 `return from,"","",false` → `Finish` **静默**返 `Won=false`：不推终态、不 `Retire`、不落库，会话仍是 `ringing` 且**占着忙标记**。而 `failLocal` 随后**无条件** `return SignalResponse{State: StateEnded}` —— **返回体说「结束了」，内存里还是 ringing**；客户端据此收敛到 ended，**再不会发任何上行**（它认为已终结）→ 两端状态永久分叉，被叫那台机器上这个人**永久占线**（只有 5 分钟墓碑 / 进程重启能解） | ✅ **`transition` 的动作闭集必须与调用方实际传的 action 对齐**；调用方传一个该状态不接受的 action，`Finish` **静默返 `Won=false`、不报错** —— 这是闭集的好处也是陷阱：**它挡脏值，但也吞掉编程错误**。三条修法：① `Finish` 的返回**必须被判**，`!out.Won` 时不许再声明终态；② 返回体的 `state` **必须来自 `Finish` 返回的 snapshot，不许硬编码 `StateEnded`**（没赢就如实报当前状态，让客户端按状态纠偏）；③ 单测枚举「`transition` 返回 ok 的 (state,action) 全集」与「调用方实际使用的 action 集合」**求差，差集必须为空** —— 这条测试比逐个补 case 可靠 |
-| **X32** | 「忙标记用 Hub 在线表当活性权威，设备崩了会自愈」（§2.3 原话） | **已提交的** `Registry.Busy`（`registry.go:370-390`）是**账号级**：`byAccount[account] → 会话`，且 `if s.State == StateConnected { return s.clone(), true }` **无条件成立**，完全不看设备还在不在线 → 「手机崩了、浏览器关了，那台机器上这个人一直忙」，直到进程重启。**文档判据与实现直接矛盾，而错的是实现**。（工作区有一版未提交的设备化改写，方向对，但**没提交就不算数** —— 别拿工作区当依据。） | ✅ **文档保留 §2.3 原话不改**（实现要向判据靠，不是判据向实现靠）。可核对表述：`Busy()` 的输入**只有** `Hub.OnlineDevices(account)`，不在集合里的设备一律不参与判定；`engagedLocked` 只解开「会话不存在 / 已终结」的**陈旧绑定**，**活性归 Hub、陈旧归 Registry，两个职责不许混进同一个函数**。验证手段：登录两台设备、d1 通话中、把 d2 的连接掐掉 → 再呼该账号应回 `busy`（d1 占线）；把 d1 的 WS 也掐掉 → 应回 `not_here` 而**不是** `busy` |
+| **X30** | 「重复投递是幂等的 —— 代码里那个 `if !s.reg.Reserve(sess) {}` 空块就是处理它的地方」 | **`Inbound` ring 分支（`avcall/service.go:872-878`）那个块是空的**：注释写「已经登记过（重复投递）：只把帧再推一遍即可，幂等」，**块内一个字都没有**；紧接的 `if len(sent) == 0 { s.reg.Abort(req.CallID) }` 却**无条件撤销按 `req.CallID` 查到的会话**。而 `Registry.Abort`（`registry.go:121-134`）**没有任何状态检查**（`timer.Stop()` + `unbindLocked` + `delete(byCall)`，不分 `ringing`/`connected`）。→ 真出现重复投递，删掉的是**前一次合法建立的会话**：还在 `ringing` 就 Stop 掉 45s 定时器，`onRingTimeout` 里 `reg.Get` → `!ok` → 静默 return，**主叫永远停在「正在呼叫」，无终态帧、无落库、无日志**；已 `connected` 则抹掉**正在进行的通话**。`Abort` 的语义是「撤销一次未送达的**占位**」，而占位只存在于 `ringing` | ⚠️ **先修正可达性，别因为不可达就放过**：这条**今天触发不了** —— `PostCallSignal` 明确「同步、不重试、不入队」（`s2s.go:492-495`），`doWith`（`s2s.go:261-314`）无重试循环；控制器侧重复 `invite` 在 `ClientCallID` 幂等处（`service.go:207-216`）就返回 `Existing`，不再扇出。**所以它不是已发生的 bug，是一颗「等有人给 `fanoutRing` 加一次重试就立刻引爆」的地雷**，而加那次重试的理由永远听起来正当（「隧道抖一下，一通电话就打不通了」）。**按"会触发"修**：① `created := s.reg.Reserve(sess)`，**只有 `created` 为真才允许 `Abort`**；② **`Abort` 自带状态闸**（只许撤销 `ringing` 且尚未 `Delivered` 的占位，其余只记日志）；③ 空块改显式分支（`if created {…} else {只推送，不 Abort}`）。**④ 闸必须落到「一个字段」上，不许含糊**：`Retire` 之后再 `Abort` 是一条**合法**路径（`timer.Stop(); timer = nil; Abort(id)`），所以闸**不能写成「`timer == nil` 就拒绝」**——那会把这条路径一起挡掉，变成新的死结。判据是两件事的合取：**`State == ringing`** 且 **「尚未投递过」**；而「尚未投递过」**只许由一个字段表达**：　❌ **`timer == nil`** —— 对端节点（`Driver=false`）的 `Delivered` **根本不起定时器**（X33），它投递成功后 `timer` 仍是 nil：拿它当闸等于**在对端节点上没装闸**；反过来「nil 就拒绝」又挡掉闸存在的唯一合法场景（占位刚建好、还没投递）。**两头都错，只是错的方向相反。**　❌ **`PeerNode == 0`** —— n0 是**合法节点号**，n0 上每一通电话都会被判成「未投递」。这是 X29 的第 10 次同族。　✅ **`RingAt.IsZero()`** —— `Delivered` 的**两个分支**都会写它，而 `ReserveFor` 之后它仍是零值；`session.go` 里 `RingAt` 的字段注释本来写的就是「零值表示尚未送达」。**⚠️ 前提条件必须一起守**：`RingAt` **只许在 `Delivered` 里写** —— 任何「构造时顺手赋个 `now()`」都会让这道闸**静默失效**（这个文件历史上就这么写过一次）。　⚠️ 若另加一个 `delivered bool`：它与 `RingAt.IsZero()` 是**同一事实的两种表达**，**只许留一个**。两个都留着就是两个真相源，闸的正确性取决于「哪个先被写」，而这种 bug 在单测里 100% 绿。断言：`TestAbortAfterRetireDoesNotPanic`（不 panic、不产生第二行、不留死绑定）。通则进 §8：**注释里写的「已处理」，必须在紧邻三行内找得到对应语句** |
+| **X31** | 「`Finish` 被调用了就一定给出一个终态；调用方只要调了就一定收敛」 | **`failLocal` 在 `ringing` 空转**（`service.go:746-761`）：它调 `Finish(callID, ActionICEFailed, …)`，而 `transition` 的 `StateRinging` 分支只接了 `accept / reject / cancel / timeout / busy_resp / hangup` —— **没有 `ActionICEFailed`**（`session.go:97-131`）→ 落到 `return from,"","",false` → `Finish` **静默**返 `Won=false`：不推终态、不 `Retire`、不落库，会话仍是 `ringing` 且**占着忙标记**。而 `failLocal` 随后**无条件** `return SignalResponse{State: StateEnded}` —— **返回体说「结束了」，内存里还是 ringing**；客户端据此收敛到 ended，**再不会发任何上行**（它认为已终结）→ 两端状态永久分叉，被叫那台机器上这个人**永久占线**（只有 5 分钟墓碑 / 进程重启能解） | ✅ **`transition` 的动作闭集必须与调用方实际传的 action 对齐**；调用方传一个该状态不接受的 action，`Finish` **静默返 `Won=false`、不报错** —— 这是闭集的好处也是陷阱：**它挡脏值，但也吞掉编程错误**。三条修法：① `Finish` 的返回**必须被判**，`!out.Won` 时不许再声明终态；② 返回体的 `state` **必须来自 `Finish` 返回的 snapshot，不许硬编码 `StateEnded`**（没赢就如实报当前状态，让客户端按状态纠偏）；③ 单测枚举「`transition` 返回 ok 的 (state,action) 全集」与「调用方实际使用的 action 集合」**求差，差集必须为空** —— 这条测试比逐个补 case 可靠。**现状**：工程侧已在同一批修复里补上 `StateRinging × ActionICEFailed` 分支（提交前不算数）；**这一行仍要留着** —— 它记的是**失效模式**（闭集吞掉编程错误），判据是那条集合求差断言，不是「这个 case 补没补」 |
+| **X32** | 「忙标记用 Hub 在线表当活性权威，设备崩了会自愈」（§2.3 原话） | **`fb975ce` 之前**的 `Registry.Busy`（`registry.go:370-390`）是**账号级**：`byAccount[account] → 会话`，且 `if s.State == StateConnected { return s.clone(), true }` **无条件成立**，完全不看设备还在不在线 → 「手机崩了、浏览器关了，那台机器上这个人一直忙」，直到进程重启。**文档判据与实现直接矛盾，而错的是实现**。✅ **这条判据错已由 `fb975ce` 修掉**（`byAccount` 整张删除 → `busyDevices` 设备键；`Busy()` 只遍历 `hub.OnlineDevices` + `engagedLocked`），「设备全崩后永久占线」不复存在 —— **但别把这一条读成"那一笔顺手把事办完了"**（它同时修的是**另一件事**，见下一列） | ✅ **文档保留 §2.3 原话不改**（实现要向判据靠，不是判据向实现靠）。🔴 **这一行说的是"判据错"，`fb975ce` 同时修掉的还有"并发错"—— 两件事、两种失效模式、测试不能互相替代**：① **判据错**（X32 本体：`connected` 就判忙，不看设备活性）→ 失效模式「设备全崩后永久占线」，修法是让 `Busy()` 的输入只剩 Hub 在线设备；② **并发错**（`ReserveFor` 要解决的：`Busy()` 的检查与「占位」跨了**两个临界区**，两次读之间设备表会变）→ 失效模式「两个主叫同时呼同一人，各自都判不忙 → 双响」，修法是把「算哪些设备可用」与「占用它们」压进**同一把锁**、并把 `actual` 作为唯一投递清单返回。**只修判据不修临界区，双响照旧；只修临界区不修判据，设备崩了照旧永久占线。** 单测同理：「掐掉 WS 变不忙」证明不了「并发不双响」，反之亦然。可核对表述：`Busy()` 的输入**只有** `Hub.OnlineDevices(account)`，不在集合里的设备一律不参与判定；`engagedLocked` 只解开「会话不存在 / 已终结」的**陈旧绑定**，**活性归 Hub、陈旧归 Registry，两个职责不许混进同一个函数**。验证手段：登录两台设备、d1 通话中、把 d2 的连接掐掉 → 再呼该账号应回 `busy`（d1 占线）；把 d1 的 WS 也掐掉 → 应回 `not_here` 而**不是** `busy` |
 | **X33** | （没人明写，但结构上极易被假定）「两个节点各有一个 45s 定时器」 | `Registry.Delivered`（`registry.go:199-230`）**只给 `s.Driver == true`（控制器）起 `time.AfterFunc`**；**对端节点（非 Driver）没有定时器**，它的终态只能由控制器下发。理由：两个定时器会产生**两个终态** —— 两边各自 `Finish` 都 `Won=true`，两行落库、两帧推送，主叫收到两次 ended。代价：对端在「控制器不可达」时**必须有一条不依赖定时器的出口** | ✅ 这不是 bug，但它**正是 X31 致命的结构原因**：`failLocal` 就是对端唯一的终结路径，而它当时在 `ringing` 空转 —— 所以 X31 不是"某条边角路径没人测"，是**那条路径被设计成唯一出口**。同时记住 `Delivered` 的对端分支**必须带设备列表**（代码注释已写明：空列表会让忙判定立刻变成不忙，同一台机器就能被同时呼两次） |
+| **X34** | 「终结 = 落库 + 推帧，这两件事总是一起发生」 | **`failLocal`（`service.go:746-761`）不落库**：它只做 `Finish` → 推 `call.state` → `Retire`，**没有调 `finalize`**（那是「落库 + 推终态」的唯一入口），也没有 `ctx`。→ 控制器不可达、由对端自己终结的这通电话，**全网零行 `call_sessions`** —— 界面上看到「通话失败」，通话记录里**一条都没有**。**同族第二处**：`Inbound` 的 `ReserveDuplicateCallID` 分支把 `actual` 直接置成 `devices`（**全部**在线设备，含已被别的通话占用的 → 双响），并且一帧都写不出去时**回 `notHere`** —— 而这条会话很可能**早就 delivered 过**（`RingAt` 非零）→ 控制器把 `notHere` 读成「对端离线」→ 走 `failLocal` 把一通**正在响**的电话终结掉。（`Abort` 那半已被 `created` 挡住，**剩下的正是「返回值还是 `notHere`」这半**） | **P2，本版不修**（只记事实，不改代码）。理由：要「控制器不可达」与「幂等重投」**同时**成立才撞得上，概率极低；而补落库要新引入一套「非控制器也能写终态」的例外（谁填 `recorded_by_node`、两边各一行还是只一行、怎么去重），**代价大于收益**。但通则必须留：**`failLocal` 是对端节点唯一的终结出口（X33 已论证），所以它自己不落库 = 这条出口上没有任何审计痕迹。** 给任何路径加上「**唯一出口**」这个称号时，必须同时问一句「**这条出口要不要留痕**」—— 唯一出口的缺陷不是「少一条路」，是「**整条链路没有备份**」。第二处的现口径：`ReserveDuplicateCallID` 分支**必须回 `delivered` + 实际送达的设备**（重复投递本身就说明上一次已送到），**不许回 `notHere`** —— 一个「我这里没人」的答案会把一通正在响的电话判死 |
 
 ### 9.3 上一轮报上去的 **12 条 PRD 内部矛盾**（已全部回写，防回退）
 

@@ -1320,10 +1320,12 @@ export default function ArticleEditPage() {
               );
             })}
           </div>
-          <button type="button" className="blk-add" onClick={appendChapter}>
-            <span className="blk-add-icon">H₂</span>
-            <span>章节</span>
-          </button>
+          <div className="blk-add-row">
+            <button type="button" className="blk-add" onClick={appendChapter}>
+              <span className="blk-add-icon">H₂</span>
+              <span>章节</span>
+            </button>
+          </div>
         </div>
       ) : (
         <div className="blk-page">

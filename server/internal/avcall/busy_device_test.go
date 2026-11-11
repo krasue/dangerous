@@ -228,3 +228,49 @@ func TestTombstoneExpiryReturns410(t *testing.T) {
 		t.Fatalf("重复挂断不能产生第二行，实际 %d 行", h.store.rowCount())
 	}
 }
+
+// TestBusySelfHealsWhenDevicesDrop 是 X32 的验证。
+//
+// 忙标记的活性权威必须只有 Hub 的在线表：设备崩了、浏览器关了，它就不在
+// 候选里，那个人也就不该再被判成忙。
+//
+// 两段断言对应两种错法：
+//  1. d1 通话中、d2 断线 → 仍应是 busy（d1 真的占着线），不能因为 d2 没了
+//     就说「他不忙」——那会让两通电话同时打到同一台手机上；
+//  2. d1 也断线 → 必须变成 peer_offline，**不是** busy（「设备崩了一直忙」
+//     正是这条要挡的；两者给用户的动作完全不同：重试 vs 等）。
+func TestBusySelfHealsWhenDevicesDrop(t *testing.T) {
+	h := newHarness(t, time.Minute, nil)
+	a, b := h.readyPair(t)
+	h.local.setOnline(b.ID, devPhone, "dev-laptop")
+	c := account(3, "carol")
+	h.store.addAccount(c.ID, c.Username)
+	h.store.friends[pairKey(b.ID, c.ID)] = true
+	h.local.setOnline(c.ID, "dev-c")
+	ctx := context.Background()
+
+	first, err := h.svc.Invite(ctx, a, InviteRequest{PeerID: b.ID, MediaType: MediaAudio})
+	if err != nil {
+		t.Fatalf("第一通发起失败: %v", err)
+	}
+	if _, err := h.svc.Signal(ctx, b, first.CallID, SignalRequest{
+		Action: ActionAccept, Seq: 1, DeviceKey: devPhone,
+	}); err != nil {
+		t.Fatalf("接听失败: %v", err)
+	}
+
+	// ① 电脑（已被判出局）断线：手机上那通还在进行 → 仍然忙。
+	h.local.setOnline(b.ID, devPhone)
+	_, err = h.svc.Invite(ctx, c, InviteRequest{PeerID: b.ID, MediaType: MediaAudio})
+	var ae *APIError
+	if !errors.As(err, &ae) || ae.Code != ErrCodePeerBusy {
+		t.Fatalf("手机占线时第二通应 peer_busy，实际 %v", err)
+	}
+
+	// ② 手机也断线：这个账号在本机一台设备都不剩 → 不是忙，是不在线。
+	h.local.goOffline(b.ID)
+	_, err = h.svc.Invite(ctx, c, InviteRequest{PeerID: b.ID, MediaType: MediaAudio})
+	if !errors.As(err, &ae) || ae.Code != ErrCodePeerOffline {
+		t.Fatalf("设备全掉线后应 peer_offline（不是 busy），实际 %v", err)
+	}
+}

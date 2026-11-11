@@ -587,3 +587,143 @@ func TestCrossNodePostBudget(t *testing.T) {
 		t.Fatalf("控制器应落 1 行，实际 %d", h.store.rowCount())
 	}
 }
+
+// ── seq：单点发号 + 重发号必须传到对端设备 ───────────────────
+
+// newCrossNodeCall 造一个「主叫在 n1、被叫设备在 n2」的已接通会话。
+func newCrossNodeCall(t *testing.T) (*harness, store0, string) {
+	t.Helper()
+	h := newHarness(t, time.Minute, func(c *config.Config) {
+		c.NodeID = 1
+		c.AvCrossNodeEnabled = true
+	})
+	a, b := h.readyPair(t)
+	h.local.goOffline(b.ID) // 被叫不在本机 → 必须走 n2
+	h.remote.peers[2] = "http://n2.example"
+	h.remote.ack = federation.CallSignalAck{
+		Result: federation.CallResultDelivered, Devices: []string{"dev-b"},
+	}
+	ctx := context.Background()
+	res, err := h.svc.Invite(ctx, a, InviteRequest{PeerID: b.ID, MediaType: MediaAudio})
+	if err != nil {
+		t.Fatalf("发起失败: %v", err)
+	}
+	// 被叫节点把 accept 转上来（带上它自己的上行 seq=1）。
+	ack := h.svc.Inbound(ctx, 2, federation.CallSignal{
+		Mode: "relay", CallID: res.CallID, Seq: 1, Action: ActionAccept,
+		FromAccount: b.ID, ToAccount: a.ID, MediaType: MediaAudio,
+		DeviceKey: "dev-b",
+		Frame:     ws.CallControlData{CallID: res.CallID, Seq: 1},
+		FrameType: ws.FrameCallAccept,
+	})
+	if ack.Result != federation.CallResultDelivered {
+		t.Fatalf("accept 未被接受: %q", ack.Result)
+	}
+	return h, store0{caller: a, callee: b}, res.CallID
+}
+
+// store0 只是把两个账号打包，避免每个用例再写一遍。
+type store0 struct {
+	caller, callee store.Account
+}
+
+// TestRelaySeqFromSingleCounter 断言**下行 seq 只有一个发号器（控制器）**。
+//
+// 被叫节点转上来的上行带着它自己的**上行**序号（7、8）—— 那是它给
+// 「客户端 → 服务端」这条链用的。若把它当**下行**序号用，客户端的
+// lastSeq 去重会随机丢帧（同一条 ICE 有时被当成新帧、有时被当成重复）。
+//
+// 所以下行 seq 必须从控制器的 NextSeq 连续发出：invite=1、accept=2、
+// 之后每一帧 +1，与上行给的数字无关。
+func TestRelaySeqFromSingleCounter(t *testing.T) {
+	h, ids, callID := newCrossNodeCall(t)
+	ctx := context.Background()
+
+	// 上行 seq 故意给一个与下行完全无关的起点（7、8）。
+	for i, upSeq := range []uint64{7, 8} {
+		ack := h.svc.Inbound(ctx, 2, federation.CallSignal{
+			Mode: "relay", CallID: callID, Seq: upSeq, Action: ActionICE,
+			FromAccount: ids.callee.ID, ToAccount: ids.caller.ID, MediaType: MediaAudio,
+			DeviceKey: "dev-b",
+			Frame: ws.CallICEData{
+				CallID: callID, Seq: upSeq,
+				Candidates: []ws.CallICECandidate{iceCand(i + 1)},
+			},
+			FrameType: ws.FrameCallICE,
+		})
+		if ack.Result != federation.CallResultDelivered {
+			t.Fatalf("第 %d 批候选未被接受: %q", i+1, ack.Result)
+		}
+	}
+
+	var got []ws.CallICEData
+	for _, fr := range h.local.framesOf(ids.caller.ID) {
+		if fr.Type != ws.FrameCallICE {
+			continue
+		}
+		d, ok := fr.Data.(ws.CallICEData)
+		if !ok {
+			t.Fatalf("call.ice 的 data 类型不对: %T", fr.Data)
+		}
+		got = append(got, d)
+	}
+	if len(got) != 2 {
+		t.Fatalf("主叫应收到 2 帧候选，实际 %d", len(got))
+	}
+	// accept 占掉了 2 号（invite=1），所以两批候选是 3、4。
+	if got[0].Seq != 3 || got[1].Seq != 4 {
+		t.Fatalf("下行 seq 应为 3、4（控制器单点递增），实际 %d、%d", got[0].Seq, got[1].Seq)
+	}
+	for _, d := range got {
+		if d.Seq == 7 || d.Seq == 8 {
+			t.Fatalf("下行 seq 用了上行的号（%d）—— 等于有两个发号器", d.Seq)
+		}
+	}
+}
+
+// TestRelaySeqPropagatedToPeerDevices 断言**重发后的 seq 会传到对端设备**。
+//
+// 条件一（单点发号）只保证编号本身正确；若对端节点用它自己那份上行 seq
+// 去推设备，同一个 call 里就会出现两套编号，客户端的去重表会一半新一半旧。
+// 所以：控制器推给主叫的那一帧，与它转发给对端节点的 S2S 请求，seq 必须同一个。
+func TestRelaySeqPropagatedToPeerDevices(t *testing.T) {
+	h, ids, callID := newCrossNodeCall(t)
+	ctx := context.Background()
+
+	for i, upSeq := range []uint64{5, 6} {
+		ack := h.svc.Inbound(ctx, 2, federation.CallSignal{
+			Mode: "relay", CallID: callID, Seq: upSeq, Action: ActionICE,
+			FromAccount: ids.callee.ID, ToAccount: ids.caller.ID, MediaType: MediaAudio,
+			DeviceKey: "dev-b",
+			Frame: ws.CallICEData{
+				CallID: callID, Seq: upSeq,
+				Candidates: []ws.CallICECandidate{iceCand(i + 1)},
+			},
+			FrameType: ws.FrameCallICE,
+		})
+		if ack.Result != federation.CallResultDelivered {
+			t.Fatalf("第 %d 批候选未被接受: %q", i+1, ack.Result)
+		}
+	}
+
+	var pushed []uint64
+	for _, fr := range h.local.framesOf(ids.caller.ID) {
+		if fr.Type != ws.FrameCallICE {
+			continue
+		}
+		if d, ok := fr.Data.(ws.CallICEData); ok {
+			pushed = append(pushed, d.Seq)
+		}
+	}
+	relayed := h.remote.sentOf(ActionICE)
+	if len(pushed) != len(relayed) || len(pushed) != 2 {
+		t.Fatalf("推给主叫 %d 帧、转发给对端 %d 次，两者都应等于 2", len(pushed), len(relayed))
+	}
+	for i := range pushed {
+		if relayed[i].Seq != pushed[i] {
+			t.Fatalf("第 %d 帧：推给主叫的 seq=%d，转给对端节点的 seq=%d —— "+
+				"对端设备会用另一个号推下去，客户端去重表会分叉",
+				i+1, pushed[i], relayed[i].Seq)
+		}
+	}
+}

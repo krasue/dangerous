@@ -213,15 +213,6 @@ type Session struct {
 	// uplink 是每个设备的**上行** seq 水位（REST 重试幂等）。
 	uplink map[string]uint64
 
-	// delivered 表示「invite 真的落到过至少一台设备上」。
-	//
-	// 🔴 它必须是一个**独立的布尔**，不能从 timer 推导：
-	// 对端节点（Driver=false）投递成功后**仍然没有定时器**（终态由控制器
-	// 下发），所以「timer == nil」在对端节点上同时覆盖「还没投递」和
-	// 「已经在响」两种状态 —— 拿它当「未送达」的判据，两头都会错。
-	// 这是同一个坑的第 10 次：用一个字段的某个值去表达另一件事的「没有」。
-	delivered bool
-
 	timer *time.Timer
 	// retiredAt 是立碑时刻（终态之后）。零值表示还没终结。
 	// 碑在 Registry 里留 tombstoneTTL，让重复的 hangup 能拿到幂等 200

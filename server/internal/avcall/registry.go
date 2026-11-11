@@ -136,10 +136,10 @@ func (r *Registry) ReserveFor(s *Session, callerDevices, calleeDevices []string)
 	}
 
 	s.State = StateRinging
-	// 占位刚建立 = 一定还没投递。显式清零而不是「反正新结构体是零值」：
-	// 复用 Session 对象（例如重放测试）时，上一轮的 delivered=true 会让
-	// Abort 闸判错方向。
-	s.delivered = false
+	// 🔴 这里**不许**碰 RingAt（哪怕是「顺手赋个 now()」）：它是 Abort 闸
+	// 判断「有没有投递过」的唯一依据，只许在 Delivered 里写。
+	// 一旦在这里赋了值，那道闸会**静默失效**（永远认为已投递）——
+	// 而所有单测照样绿，因为正常路径上两者本来就同步。
 	s.uplink = make(map[string]uint64)
 	s.CallerDevices = append([]string(nil), callerDevices...)
 	s.CalleeDevices = append([]string(nil), actual...)
@@ -189,8 +189,16 @@ func (r *Registry) engagedLocked(device string) (*Session, bool) {
 //   - 「timer==nil 就拒绝」则挡掉本方法存在的**唯一**合法场景：占位刚建好、
 //     还没投递，那一刻 timer 必然是 nil。
 //
-// 所以判据只能是「状态 + 是否投递过」这两个事实的组合，而「有没有投递过」
-// 由 Session.delivered 这个独立布尔表达（见其注释）。
+// 所以判据只能是「状态 + 是否投递过」这两个事实的合取，而「有没有投递过」
+// **只由一个字段表达**：`RingAt.IsZero()`。
+//
+//   - `Delivered` 的**两个分支**都会写 RingAt（控制器与对端节点都写），
+//     所以它对两种角色都成立；
+//   - `ReserveFor` 之后 RingAt 仍是零值（见那里的禁令：这里不许碰它）。
+//
+// 🔴 不要再加一个 `delivered bool`：它和 `RingAt.IsZero()` 是同一事实的
+// 两种表达，留着就是两个真相源 —— 闸的正确性会取决于「哪个先被写」，
+// 而这种 bug 在单测里 100% 绿（正常路径上两者永远同步，只在分支不一致时才分开）。
 //
 // Retire 之后再来一次 Abort 是一条**合法路径**（`timer.Stop(); timer=nil; Abort(id)`），
 // 它在闸下变成一个无害的空操作：不 panic、不产生第二行、不留死绑定。
@@ -204,8 +212,8 @@ func (r *Registry) Abort(callID string) bool {
 	if !ok {
 		return false
 	}
-	if s.State != StateRinging || s.delivered {
-		// 已投递（在响 / 已接通）或已终结：不许删。
+	if s.State != StateRinging || !s.RingAt.IsZero() {
+		// 已投递（在响）或已终结：不许删。
 		return false
 	}
 	if s.timer != nil {
@@ -259,9 +267,8 @@ func (r *Registry) Delivered(callID string, peerNode int16,
 		s.CalleeDevices = append([]string(nil), calleeDevices...)
 	}
 	s.PeerNode = peerNode
-	// 🔴 「已投递」是 Abort 闸的唯一判据（见 Abort 注释）。两条分支都要置：
-	// 对端节点投递成功后没有定时器，它那侧的会话同样不能被撤销。
-	s.delivered = true
+	// 注：RingAt 已经在上面两条分支里各写了一次 —— 它就是 Abort 闸判断
+	// 「已投递」的唯一依据（见 Abort 注释），两条分支都必须写。
 	return true
 }
 

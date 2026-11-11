@@ -196,8 +196,8 @@ func TestAbortRefusesDeliveredSessionOnPeerNode(t *testing.T) {
 	if snap.timer != nil {
 		t.Fatal("前置：对端节点不该有定时器（它没有 onTimeout 的所有权）")
 	}
-	if !snap.delivered {
-		t.Fatal("前置：Delivered 之后应标记为已投递")
+	if snap.RingAt.IsZero() {
+		t.Fatal("前置：Delivered 之后 RingAt 必须有值（闸的唯一判据）")
 	}
 
 	if h.reg.Abort(ids.callID) {
@@ -208,6 +208,57 @@ func TestAbortRefusesDeliveredSessionOnPeerNode(t *testing.T) {
 	}
 	if s := h.store.rowCount(); s != 0 {
 		t.Fatalf("撤销不是终结，不该落库，实际 %d 行", s)
+	}
+}
+
+// TestAbortAllowsUndeliveredPlaceholder 是闸的**放行**方向，同时守住
+// `RingAt.IsZero()` 成立的前提：`RingAt` 只许在 `Delivered` 里写。
+//
+// 两件事必须一起测，因为它们是同一个判据的两面：
+//   - 闸若写成「timer == nil 就拒绝」→ 这条用例红（占位刚建好，timer 必然 nil）；
+//   - 若有人在 `ReserveFor` 之后「顺手赋个 now()」→ 这条用例也红：
+//     RingAt 不再是零值，闸会把**所有**占位判成「已投递」，于是投递失败时
+//     再也撤不掉，那台设备上这个人从此一直忙。
+func TestAbortAllowsUndeliveredPlaceholder(t *testing.T) {
+	h := newHarness(t, time.Minute, nil)
+	a, b := h.readyPair(t)
+
+	callID := "call_placeholder"
+	if _, outcome := h.reg.ReserveFor(&Session{
+		CallID: callID, CallerID: a.ID, CalleeID: b.ID,
+		MediaType: MediaAudio, Driver: true, PeerNode: h.cfg.NodeID,
+		ClientCallID: "cc-1",
+	}, []string{"dev-a"}, []string{"dev-b"}); outcome != ReserveOK {
+		t.Fatalf("占位失败: %v", outcome)
+	}
+
+	snap, ok := h.reg.Get(callID)
+	if !ok {
+		t.Fatal("前置：占位应存在")
+	}
+	if !snap.RingAt.IsZero() {
+		t.Fatal("🔴 占位阶段 RingAt 必须是零值 —— 一旦有人在 ReserveFor 里赋个 now()，" +
+			"Abort 闸就静默失效（永远认为已投递），投递失败时再也撤不掉")
+	}
+
+	if !h.reg.Abort(callID) {
+		t.Fatal("未投递的占位必须可以撤销（这是 Abort 存在的唯一场景）")
+	}
+	if _, ok := h.reg.Get(callID); ok {
+		t.Fatal("撤销之后会话不该还在")
+	}
+	// 三条清理必须一起发生，少一条就是「死绑定」：
+	if n := h.reg.Count(); n != 0 {
+		t.Fatalf("活跃会话应为 0，实际 %d", n)
+	}
+	if _, busy := h.reg.Busy(b.ID); busy {
+		t.Fatal("撤销之后被叫仍被判为忙（忙标记没解绑）")
+	}
+	if _, busy := h.reg.Busy(a.ID); busy {
+		t.Fatal("撤销之后主叫仍被判为忙（忙标记没解绑）")
+	}
+	if old, ok := h.reg.ByClientCallID(a.ID, "cc-1"); ok {
+		t.Fatalf("client_call_id 索引仍指向已撤销的会话 %q（下次发起会拿到空 call_id）", old.CallID)
 	}
 }
 

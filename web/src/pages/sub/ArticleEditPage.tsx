@@ -91,6 +91,14 @@ export interface Block {
   items?: string[];
   /** table 的行，rows[0] 是表头。 */
   rows?: string[][];
+  /**
+   * table 的**原始分隔行**（如 `|:---|---:|`），原样保留。
+   *
+   * 对齐语法只存在于这一行里：不存它就只能回吐默认的 `| --- |`，
+   * 一篇带居中/右对齐的表格「打开一次点保存，对齐就没了」—— 对已有文章
+   * 是可见的排版变形，不能接受。新建表格时为 undefined，回吐默认值。
+   */
+  sep?: string;
   /** heading 的层级 1–6，默认 2（工具栏插入的就是 2）。 */
   level?: number;
   /** code 的围栏语言，可能是空串。 */
@@ -217,12 +225,14 @@ export function parseBlocks(md: string): Block[] {
 
     if (isTableStart(lines, i)) {
       const rows: string[][] = [splitTableRow(line)];
+      // 分隔行整行原文留着（见 Block.sep 的注释）：`|:---:|` 的对齐信息只在这。
+      const sep = lines[i + 1];
       i += 2;
       while (i < lines.length && lines[i].trim() && lines[i].indexOf('|') >= 0) {
         rows.push(splitTableRow(lines[i]));
         i += 1;
       }
-      out.push({ id: nextBlockId(), kind: 'table', text: '', rows });
+      out.push({ id: nextBlockId(), kind: 'table', text: '', rows, sep });
       continue;
     }
 
@@ -346,9 +356,19 @@ export function serializeBlock(b: Block): string {
       const rows = b.rows || [];
       if (rows.length === 0) return '';
       const out: string[] = [tableRowLine(rows[0])];
-      const sep: string[] = [];
-      for (let k = 0; k < rows[0].length; k++) sep.push('---');
-      out.push(tableRowLine(sep));
+      // 分隔行优先用原文（保住 `:---:` 对齐）；只有拿不到原文、或列数已经和
+      // 原文对不上（用户加了列）时才现生成左对齐的那一行。
+      let sepLine = '';
+      if (b.sep) {
+        const sepCells = splitTableRow(b.sep);
+        if (sepCells.length === rows[0].length) sepLine = b.sep;
+      }
+      if (!sepLine) {
+        const sep: string[] = [];
+        for (let k = 0; k < rows[0].length; k++) sep.push('---');
+        sepLine = tableRowLine(sep);
+      }
+      out.push(sepLine);
       for (let k = 1; k < rows.length; k++) out.push(tableRowLine(rows[k]));
       return out.join('\n');
     }
@@ -522,16 +542,42 @@ interface AutoTextareaProps {
   focus?: boolean;
 }
 
-/** 自动高度的 textarea：块内容多长，输入框就多高，不出现内部滚动条。 */
+/**
+ * 自动高度的 textarea：块内容多长，输入框就多高（超过卡片上限才出内部滚动条）。
+ *
+ * 高度**必须跟着宽度重算**：`.blk-input` 是 `overflow:hidden`，「多高」= 上一次
+ * 量出来的 scrollHeight。竖屏写一段长文再转横屏，折行变少、实际需要的行数变少
+ * 但量大时相反（变窄 → 行数变多），不重算就会把多出来的行直接裁掉、字看不见。
+ * 所以除了 value 变化，窗口 resize 与 orientationchange 也要重新量一次。
+ *
+ * 不用 ResizeObserver：它没进禁用清单，但项目对老内核（iOS 11 / X5）的取向是
+ * 不依赖观察者 API，resize + orientationchange 这两个事件足够覆盖转屏与拉窗口。
+ */
 function AutoTextarea({ value, onChange, placeholder, className, maxLength, onBlur, focus }: AutoTextareaProps) {
   const ref = useRef<HTMLTextAreaElement | null>(null);
 
-  useEffect(() => {
+  /** 重新按内容量一次高度。只读 ref，所以引用是稳定的，可以反复注册/注销。 */
+  const fit = useCallback(() => {
     const el = ref.current;
     if (!el) return;
     el.style.height = 'auto';
     el.style.height = String(el.scrollHeight) + 'px';
-  }, [value]);
+  }, []);
+
+  // 内容变化 → 重量。
+  useEffect(() => {
+    fit();
+  }, [value, fit]);
+
+  // 宽度变化 → 重量。装一次、卸一次，不随每次输入重装。
+  useEffect(() => {
+    window.addEventListener('resize', fit);
+    window.addEventListener('orientationchange', fit);
+    return () => {
+      window.removeEventListener('resize', fit);
+      window.removeEventListener('orientationchange', fit);
+    };
+  }, [fit]);
 
   useEffect(() => {
     if (!focus) return;
@@ -626,6 +672,7 @@ const BlockCard = memo(function BlockCard(props: BlockCardProps) {
                 type="button"
                 className="blk-li-del"
                 title="删除这一项"
+                aria-label="删除这一项"
                 onClick={() => props.onChange(b.id, { items: items.filter((_, j) => j !== k) })}
               >
                 ✕
@@ -1074,7 +1121,7 @@ export default function ArticleEditPage() {
 
   // 「块编辑 / 源码」切换：两种模式都放，随时能跳回去看一眼源文。
   const modeSeg = (
-    <div className="art-seg art-seg--sm">
+    <div className="art-seg">
       <button type="button" className={mode === 'block' ? 'is-on' : ''} onClick={toBlockMode}>
         块编辑
       </button>
@@ -1109,7 +1156,7 @@ export default function ArticleEditPage() {
 
       <div className="blk-title-row">
         <input
-          className="art-input art-input--title blk-title"
+          className="art-input art-input--title"
           placeholder="新建无标题文章"
           maxLength={MAX_TITLE}
           value={title}
@@ -1277,7 +1324,7 @@ export default function ArticleEditPage() {
       ) : (
         <div className="blk-page">
           <div className="blk-src-bar">
-            <div className="art-seg art-seg--sm">
+            <div className="art-seg">
               <button type="button" className={tab === 'write' ? 'is-on' : ''} onClick={() => setTab('write')}>
                 编辑
               </button>

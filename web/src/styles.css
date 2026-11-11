@@ -3187,9 +3187,12 @@ textarea.ui-input { height: auto; min-height: 84px; padding: 11px 12px; line-hei
   border: 1px solid var(--line);
   border-radius: 10px;
   overflow-x: auto;
+  overflow-y: hidden;
   white-space: nowrap;
   -webkit-overflow-scrolling: touch;
+  scrollbar-width: none; /* 桌面也不要在工具条下面留一条横向滚动条 */
 }
+.blk-tools-bar::-webkit-scrollbar { display: none; }
 .blk-tool {
   flex: 0 0 auto;
   display: inline-flex;
@@ -3264,10 +3267,12 @@ textarea.ui-input { height: auto; min-height: 84px; padding: 11px 12px; line-hei
 .blk-tag {
   font-size: 11px;
   letter-spacing: 0.04em;
-  color: var(--text-3);
+  /* 用 ui-chip 的绿而不是 --green：--green(#07c160) 在浅色底上只有 2.2:1，
+     11px 小字远达不到 AA；--ui-chip-green-fg 是项目里现成的深绿（≈4.5:1）。 */
+  color: var(--ui-chip-gray-fg);
   text-transform: none;
 }
-.blk--intro .blk-tag, .blk--heading .blk-tag { color: var(--green); }
+.blk--intro .blk-tag, .blk--heading .blk-tag { color: var(--ui-chip-green-fg); }
 .blk-tag--ghost { display: block; height: 16px; }
 
 /* 块操作：⋮ 常驻 44px 热区；桌面 hover 才显形，触屏常显 */
@@ -3320,8 +3325,10 @@ textarea.ui-input { height: auto; min-height: 84px; padding: 11px 12px; line-hei
 .blk-li-body > .md-body > :first-child { margin-top: 0; }
 .blk-render > .md-body > :last-child,
 .blk-li-body > .md-body > :last-child { margin-bottom: 0; }
-/* 导语卡片自己就是「引言框」，里面再来一条竖线会变成双重框 */
-.blk--intro .md-body blockquote { margin: 0; padding: 0; border-left: 0; color: var(--text-2); }
+/* 导语卡片自己就是「引言框」，里面再来一条竖线会变成双重框。
+   正文色用 --text 而不是 --text-2：#888 铺在 --panel-2(#f7f7f7) 上只有 3.31:1，
+   16px 正文要 4.5:1（浅色主题下不达 AA）。 */
+.blk--intro .md-body blockquote { margin: 0; padding: 0; border-left: 0; color: var(--text); }
 .blk-ph { display: block; color: var(--text-3); font-size: 15px; line-height: 1.7; }
 
 /* 编辑态：字号 ≥16px（iOS 上更小会触发聚焦缩放），行高与渲染态对齐 */
@@ -3339,7 +3346,11 @@ textarea.ui-input { height: auto; min-height: 84px; padding: 11px 12px; line-hei
   font-family: inherit;
   resize: none;
   outline: none;
-  overflow: hidden;
+  /* 高度由 JS 按 scrollHeight 给；再封一个上限，否则一块写两千字就能把卡片
+     拉到两千字高，⋮ 被顶到屏幕外。超限之后由内部滚动条接管。 */
+  max-height: 60vh;
+  overflow-x: hidden;
+  overflow-y: auto;
 }
 .blk-input::placeholder { color: var(--text-3); }
 .blk-input--code {
@@ -3417,7 +3428,7 @@ textarea.ui-input { height: auto; min-height: 84px; padding: 11px 12px; line-hei
 
 /* 章节分隔：绿色小字 + 细分隔线 */
 .blk-sep { display: flex; align-items: center; gap: 10px; margin: 16px 0 8px; }
-.blk-sep-label { flex: 0 0 auto; color: var(--green); font-size: 12px; letter-spacing: 0.06em; }
+.blk-sep-label { flex: 0 0 auto; color: var(--ui-chip-green-fg); font-size: 12px; letter-spacing: 0.06em; }
 .blk-sep-line { flex: 1 1 auto; height: 1px; background: var(--line); }
 
 /* 底部虚线按钮 */

@@ -1555,6 +1555,9 @@ select.profile-input { text-align-last: right; }
   --ui-chip-red-fg: #c62d24;
   --ui-chip-gray-bg: rgba(0, 0, 0, 0.055);
   --ui-chip-gray-fg: #6f6f6f;
+  /* 章节序号小字（编辑器里的「章节 01」）：--ui-chip-green-fg(#06894a) 铺在页面
+     --bg(#ededed) 上只有 3.83:1，12px 小字要 4.5:1 才够 AA。这一档单独深一点。 */
+  --blk-sep-fg: #056b3a;
   --ui-hero-a: #2a2e34;
   --ui-hero-b: #17191d;
   --ui-dot: #07c160;
@@ -1569,6 +1572,9 @@ select.profile-input { text-align-last: right; }
   --ui-chip-red-fg: #ff8b84;
   --ui-chip-gray-bg: rgba(255, 255, 255, 0.08);
   --ui-chip-gray-fg: rgba(255, 255, 255, 0.55);
+  /* 深色沿用 ui-chip 那一档绿：#056b3a 铺在 --bg(#111111) 上几乎不可读，
+     而 #4fd68a 在 #111111 上有 10.2:1 —— 别把浅色那一档抄过来。 */
+  --blk-sep-fg: #4fd68a;
   --ui-hero-a: #24272c;
   --ui-hero-b: #15171a;
 }
@@ -3428,7 +3434,7 @@ textarea.ui-input { height: auto; min-height: 84px; padding: 11px 12px; line-hei
 
 /* 章节分隔：绿色小字 + 细分隔线 */
 .blk-sep { display: flex; align-items: center; gap: 10px; margin: 16px 0 8px; }
-.blk-sep-label { flex: 0 0 auto; color: var(--ui-chip-green-fg); font-size: 12px; letter-spacing: 0.06em; }
+.blk-sep-label { flex: 0 0 auto; color: var(--blk-sep-fg); font-size: 12px; letter-spacing: 0.06em; }
 .blk-sep-line { flex: 1 1 auto; height: 1px; background: var(--line); }
 
 /* 底部虚线按钮 */

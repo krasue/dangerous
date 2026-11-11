@@ -314,7 +314,7 @@
 **内存结构**（`avcall.Registry`）：
 
 ```go
-type Entry struct {                 // 每个活跃会话一条
+type Session struct {               // 每个活跃会话一条（与代码同名）
     CallID    string
     CallerID  int64
     CalleeID  int64
@@ -906,7 +906,7 @@ idle ── preparing ────────────────── cal
 ```
 
 - **30s 严格早于 `invite`**：它到点时**一个信令都还没发**，所以「30s 超时」不可能被误解成"无人接听"。
-- **45s 严格晚于 `invite`**：从 `invite` 送达那一刻起算（内存 `Entry.RingAt`），**不是**从进 `preparing` 起算。
+- **45s 严格晚于 `invite`**：从 `invite` 送达那一刻起算（内存 `Session.RingAt`），**不是**从进 `preparing` 起算。
 - 因此**不存在**「主叫还在权限弹窗上、而 45s 已经在跑」的窗口 —— 这个窗口只在前置了 `invite` 的方案里才有，本方案结构上消除。
 
 **一条不可达路径（留给读代码的人，不要当流程实现）**：混合方案下**不存在**
@@ -1728,7 +1728,7 @@ sequenceDiagram
   N->>H: PushToAccount(B, call.invite{media_type})
   H-->>B: call.invite
   H-->>A: call.ringing
-  N->>N: AfterFunc(45s) 启动, 落 Entry{ringing}
+  N->>N: AfterFunc(45s) 启动, 落 Session{ringing}
   A->>A: acquireCamera({video:true})（仅 media_type=video；失败→camera_unavailable，不回改 invite）
   B->>B: 用户点“接听”后才申请：先 {audio,video}，失败退 {audio}
   B->>N: POST /calls/{id}/signal {accept, device_key}
@@ -1818,7 +1818,7 @@ sequenceDiagram
   N0-->>A: call.state{ended, missed, no_answer}
   N0->>N1: {mode:relay, state:ended}
   N1->>B: call.state{ended}（客户端若已死，丢掉也不影响正确性）
-  Note over N0,N1: 进程重启 → 定时器与 Entry 一起消失<br/>因为只在终结落库，库里没有孤儿行
+  Note over N0,N1: 进程重启 → 定时器与 Session 一起消失<br/>因为只在终结落库，库里没有孤儿行
 ```
 
 ### 6.4 语音消息发送（复用图片通道）

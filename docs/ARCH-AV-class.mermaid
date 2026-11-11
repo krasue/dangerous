@@ -11,17 +11,19 @@ classDiagram
 
   class Registry {
     -mu sync.RWMutex
-    -byCall map~string,Entry~
+    -byCall map~string,Session~
     -byAccount map~int64,string~
-    +Bind(e Entry) error
+    +Bind(s Session) error
     +Unbind(callID string)
-    +Get(callID string) Entry
+    +Get(callID string) Session
     +CASState(callID string, from string, to string) bool
     +IsBusy(accountID int64) bool
     +ActiveDevices(callID string) stringList
   }
 
-  class Entry {
+  %% 内存态会话：**代码里只有一个类型**（avcall.Session）。
+  %% 曾用名 Entry；已与 §2.3 内存结构、与代码统一。
+  class Session {
     +CallID string
     +CallerID int64
     +CalleeID int64
@@ -33,28 +35,11 @@ classDiagram
     +CallerDevices stringList
     +CalleeDevices stringList
     +PeerNode int16
-    +AnswerDevice string
+    +Driver bool
+    +ClientCallID string
+    -uplink map~string,uint64~
     -timer TimerPtr
-  }
-
-  class Session {
-    +CallID string
-    +CallerID int64
-    +CalleeID int64
-    +MediaType string
-    +State string
-    +Result string
-    +Reason string
-    +StartedAt timeTime
-    +ConnectedAt timeTime
-    +EndedAt timeTime
-    +DurationMS int
-    +RelayUsed bool
-    +RelayBytesIn int64
-    +RelayBytesOut int64
-    +NextSeq() uint64
-    +CanApply(action string) bool
-    +Finalize(result string, reason string) CallSessionRow
+    -retiredAt timeTime
   }
 
   class Service {
@@ -410,8 +395,8 @@ classDiagram
 
   Service --> Registry : 持有
   Service --> Session : 创建并迁移
-  Registry o-- Entry : 聚合
-  Session --> CallSessionRow : Finalize 产出
+  Registry o-- Session : 聚合
+  Service --> CallSessionRow : finalize 由 Session 快照派生本行并落库
   Service --> Deliverer : 依赖接口
   Service --> TurnIssuer : 生成凭证
   Service --> CallStore : 落库与查询

@@ -383,13 +383,34 @@ func (app *App) handleFederationMessage(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	if replica {
-		// 副本：本机一个收件人都没有。通知（WS 推送 / Web Push）走的是
-		// 「谁该收到」，空列表排一次只会白白过一遍过滤。
-		writeJSON(w, http.StatusOK, federation.PushAck{Created: true})
-		return
+	// 🔴 v0.37.2：**WS 推送名单与「谁住在这台机器」无关**。
+	//
+	// 旧代码这里有一句 `if replica { 直接 return }`，理由是「副本说明本机一个
+	// 收件人都没有，排一次通知只会白过一遍过滤」。那个理由只在「人都登录在自己
+	// 家节点」时成立。联邦的用法恰好相反：同一个人可以在任意一台登录。
+	//
+	// 真实故障（用户原话：「必须要刷新浏览器才能显示」）：
+	//   A 家 n0，在 n1 登录；B 家 n1，在 n0 登录（全异地）。
+	//   A 在 n1 发消息 → n1 本地推送，B 不在 n1，什么都推不到；
+	//   n1 把消息扇出到 n0 → n0 判定「B 的家节点是我？不，是我」……但发送者 A
+	//   的家节点不是 n0 —— 更常见的一支是 n0 判成**副本**（收件人不住本机）→
+	//   直接 return，一个 WS 帧都不发。于是 B 的浏览器端口开在 n0 上，
+	//   却什么也没收到，直到刷新走 /messages/history 才看见。
+	//
+	// 修正：不管是不是副本，都给**这条会话的参与方**推一次 WS 帧。
+	// `Hub.PushToAccount` 对没连在本机的账号是空操作，多给几个 id 不花什么钱；
+	// 而漏掉一个就是「必须刷新才显示」。
+	//
+	// Web Push（锁屏通知）仍然只在收件人的家节点发（webPush = !replica）：
+	// 两台都推会给同一个人弹两条一模一样的通知。
+	wsTargets := recipients
+	if in.ConversationType == "direct" {
+		// 私聊：接收方 + 发送者的其它设备。与本地发送路径（messages.go 的
+		// `recipients = []int64{pid, a.ID}`）保持同一口径，否则「同一个人开两个
+		// 浏览器」时，只有恰好连在收件人家节点上的那个会实时更新。
+		wsTargets = []int64{in.PeerID, in.SenderID}
 	}
-	app.notifyInboundMessage(r, in, createdAt, recipients)
+	app.notifyInboundMessage(r, in, createdAt, wsTargets, !replica)
 	writeJSON(w, http.StatusOK, federation.PushAck{Created: true})
 }
 
@@ -397,7 +418,11 @@ func (app *App) handleFederationMessage(w http.ResponseWriter, r *http.Request) 
 //
 // 跳过 WS 也不丢：消息已在库里，客户端下次上线时由补推（sync_batch）补齐 ——
 // 这正是「推送是尽力而为、数据库是权威」的分工。
-func (app *App) notifyInboundMessage(r *http.Request, in federation.PushMessage, createdAt time.Time, recipients []int64) {
+//
+// webPush 由调用方给：只有「收件人住在本机」的那一台才发锁屏通知，
+// 否则同一个人的手机会被两台服务器各推一条。
+func (app *App) notifyInboundMessage(r *http.Request, in federation.PushMessage,
+	createdAt time.Time, recipients []int64, webPush bool) {
 	row, err := app.Store.GetMessageByPublicID(r.Context(), in.MessageID)
 	if err != nil {
 		return
@@ -407,11 +432,11 @@ func (app *App) notifyInboundMessage(r *http.Request, in federation.PushMessage,
 		return
 	}
 	if app.Sync != nil {
-		// recipients 是**本机**该收到这条消息的账号（私聊一个、群聊是本机成员）。
-		// 不能用 in.PeerID —— 群消息里它是 0，等于谁都没通知。
+		// recipients 是**本机连着 WS 的**参与者（私聊两人、群聊本机成员表）。
+		// 不能用 in.PeerID 一个人顶 —— 群消息里它是 0，等于谁都没通知。
 		app.Sync.NotifyNewMessage(r.Context(), recipients, views[0])
 	}
-	if app.Push == nil {
+	if app.Push == nil || !webPush {
 		return
 	}
 	// 通知标题用发送者昵称：接收端只有它的公开视图（昵称 / 用户名），

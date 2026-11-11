@@ -59,6 +59,39 @@ const (
 	NoticeFriendRemoved = "friend_removed"
 )
 
+// ── v0.39.0：通话信令帧（11 个，全部为**服务端→客户端**）────────────
+//
+// 🔴 上行走 REST，不走 WS。两个理由，缺一个都不成立：
+//  1. `ws` 包的协议是单向推送（见文件头注释：发送一律走 REST）；
+//  2. 更重要的 —— 「幽灵呼叫 = 0」要求发起必须**同步**拿到裁决
+//     （对方在不在线 / 忙不忙），fire-and-forget 的 WS 上行给不了。
+//
+// 旧客户端对未知 type 走 `default: break`，所以新增这 11 个帧对
+// v0.38.x 前端是零影响 —— 它们只是被静默忽略。
+const (
+	// call.invite 被叫侧：全屏来电界面。data = CallInviteData。
+	FrameCallInvite = "call.invite"
+	// call.ringing 主叫侧：对端已开始振铃（文案从「正在呼叫」变「等待接听」）。
+	FrameCallRinging = "call.ringing"
+	// call.accept 主叫侧：被叫已接听 → 主叫建 PC、发 offer。
+	FrameCallAccept = "call.accept"
+	// call.reject 主叫侧：被叫拒接（与 busy 语义不同，不能合并）。
+	FrameCallReject = "call.reject"
+	// call.cancel 被叫侧：主叫取消。
+	FrameCallCancel = "call.cancel"
+	// call.busy 主叫侧：对端在通话中。
+	FrameCallBusy = "call.busy"
+	// call.offer / call.answer 双向 SDP 转发。
+	FrameCallOffer  = "call.offer"
+	FrameCallAnswer = "call.answer"
+	// call.ice 逐候选转发（trickle）。
+	FrameCallICE = "call.ice"
+	// call.hangup 对端挂断。
+	FrameCallHangup = "call.hangup"
+	// call.state 终态快照 / 状态纠偏（幂等权威）。
+	FrameCallState = "call.state"
+)
+
 // 帧级 / 握手级错误码（§8.1）。错误体形状沿用 httpapi.writeError：
 // {"error":{"code":"...","message":"..."}}。
 const (
@@ -191,4 +224,100 @@ type NoticeData struct {
 type ErrorData struct {
 	Code    string `json:"code"`
 	Message string `json:"message"`
+}
+
+// ── 通话帧 data（v0.39.0，字段名冻结：与 web/src/av/signal.ts 逐字对齐）──
+//
+// 关于 Seq 的两条规则（两个独立计数器，别混）：
+//   - **下行 seq** 由控制器（主叫节点）单点递增，每 call_id 一个；
+//     客户端记 lastSeq，`seq <= lastSeq` 整帧丢弃。用途：WS 重连/重复推送后
+//     不重复应用，也能识别乱序。
+//   - **上行 seq** 由发送方客户端按 (call_id, device) 各自递增，服务端记
+//     lastUplinkSeq 做 REST 重试幂等。
+//
+// 两套而不是一套，是因为上行来自两个独立设备并行写入：用单点计数器就要
+// 对每个候选做一次 CAS，「谁的 seq 有效」变成竞态问题。分开后各自单调、各管一事。
+
+// CallPeer 是来电界面上要显示的对方最小信息。
+//
+// 与 view.PublicUser 字段一致但**不复用**：ws 包不 import view（那是 httpapi
+// 的下游），复用会让 ws 反向依赖视图层。多一个 8 行结构体换掉一条 import 边。
+type CallPeer struct {
+	ID           int64   `json:"id"`
+	Username     string  `json:"username"`
+	Nickname     string  `json:"nickname"`
+	AvatarObject *string `json:"avatar_object"`
+}
+
+// CallInviteData 是 call.invite 的 data。
+//
+// 🔴 MediaType 是 **UX 提示（主叫意图），不是媒体事实**。真实媒体由 SDP / 轨道
+// 决定：`video` 轨真的到了才显示视频区。"邀请你视频通话"配一条只有音频的 SDP
+// **完全合法**（主叫在 calling 期间摄像头被拒就是这个情形）。
+// 任何一方都不得把它当能力事实用 —— 否则会出现「对端在等一条永远不来的视频轨」。
+//
+// 🔴 它**不携带** downgraded_from 之类的降级来源字段：发起时摄像头结果尚不可知，
+// 带了就是编造。摄像头降级属端侧事实，由客户端 UI 的一句说明承担。
+type CallInviteData struct {
+	CallID    string   `json:"call_id"`
+	Seq       uint64   `json:"seq"`
+	MediaType string   `json:"media_type"`
+	From      CallPeer `json:"from"`
+	// StartedAt 是 invite 送达时刻（= 服务端 Entry.RingAt），RFC3339 UTC。
+	// 客户端不用它算时长（时长由服务端算），只用于「已响铃多久」这类展示。
+	StartedAt string `json:"started_at"`
+	// RingTimeoutMS 让客户端知道服务端会在多久后自己终结这通电话，
+	// 免得界面停在一个永远不动的「呼叫中」。
+	RingTimeoutMS int `json:"ring_timeout_ms"`
+}
+
+// CallControlData 是「只有 call_id + seq」的那些帧的 data：
+// ringing / accept / reject / cancel / busy / hangup。
+//
+// Reason 只有 cancel（caller_cancel）与 hangup（peer_offline / network /
+// background / ""）会填，其余为空串。
+type CallControlData struct {
+	CallID string `json:"call_id"`
+	Seq    uint64 `json:"seq"`
+	Reason string `json:"reason,omitempty"`
+}
+
+// CallSDPData 是 call.offer / call.answer 的 data。
+type CallSDPData struct {
+	CallID string `json:"call_id"`
+	Seq    uint64 `json:"seq"`
+	SDP    string `json:"sdp"`
+}
+
+// CallICEData 是 call.ice 的 data（逐候选，一条一帧）。
+//
+// 三个字段名与浏览器 RTCIceCandidateInit 的三个键**故意一致**
+// （candidate / sdpMid / sdpMlineIndex），前端可以直接 spread 进
+// addIceCandidate，少一层映射就少一处拼错字段名的机会。
+type CallICEData struct {
+	CallID        string `json:"call_id"`
+	Seq           uint64 `json:"seq"`
+	Candidate     string `json:"candidate"`
+	SDPMid        string `json:"sdp_mid"`
+	SDPMlineIndex int    `json:"sdp_mline_index"`
+}
+
+// CallStateData 是 call.state 的 data：终态快照 / 状态纠偏。
+//
+// 🔴 它是**幂等权威**：客户端收到一条 seq 更大的 call.state{state:"ended"}
+// 时，无论本地状态机当前在哪，都必须收敛过去并 releaseMedia()。
+// 45s 定时器与服务端 hangup 是两条并发路径，客户端不能假设「只会收到一次」。
+type CallStateData struct {
+	CallID string `json:"call_id"`
+	Seq    uint64 `json:"seq"`
+	// State 取值 ringing | connected | ended（服务端只有三个状态）。
+	State string `json:"state"`
+	// Result / Reason 只在 state=ended 时有意义，其余为空串。
+	Result string `json:"result,omitempty"`
+	Reason string `json:"reason,omitempty"`
+	// DurationMS 由**服务端**计算（min(客户端 active_ms, ended_at-connected_at)），
+	// 永不采信客户端时钟。
+	DurationMS int    `json:"duration_ms"`
+	StartedAt  string `json:"started_at"`
+	EndedAt    string `json:"ended_at,omitempty"`
 }

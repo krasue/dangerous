@@ -24,6 +24,12 @@
 //     下发之前**。宁可让主叫收到 409，也不要让一个不会接的电话响起来。
 package avcall
 
+import "errors"
+
+// errNoRemoteDeliverer 表示跨节点投递器未装配（单机部署 / 未开跨节点开关）。
+// 它永远不会漏到用户面前：跨节点路径只在 AvCrossNodeEnabled 为真时才走。
+var errNoRemoteDeliverer = errors.New("avcall: 跨节点投递未装配")
+
 // REST 层对外错误码（§5.5）。字符串直接进响应体，改动即破坏客户端。
 const (
 	// ErrCodeInvalidCall 请求本身不合法：media 非法、peer_id 缺失、自己呼自己。
@@ -96,10 +102,23 @@ const (
 // 没有媒体（主叫的摄像头可能还没解析出来）。判断必然只能靠猜，而猜错的方向
 // 只有两个：把语音标成视频（落差）或把视频标成语音（**在不知情下被拍**）。
 // 只能接受前者，所以协议层不给后者留任何口子。
+//
+// 🔴 值就是 wire 上的 `audio` / `video`，**不是** `voice`。`voice` 在本项目里
+// 只属于 `messages.kind`（语音**消息**）；用 `voice` 表示语音**通话**会让
+// DB 的 CHECK、wire 的 JSON、Go 字段三处各说一套，而错配只会在真的挂断
+// 那一刻以 23514 暴露 —— 通话本身看起来完全正常。
 const (
-	MediaVoice = "voice"
+	MediaAudio = "audio"
 	MediaVideo = "video"
 )
+
+// ValidMedia 报告 media 是否是闭集里的值。
+//
+// 闭集校验放在这里而不是 handler：三处入口（REST 发起、S2S 入站、上行信令）
+// 都要判，各写一份必然漏一处，而漏掉的那一处会被一条手工构造的请求打通。
+func ValidMedia(m string) bool {
+	return m == MediaAudio || m == MediaVideo
+}
 
 // ResultForCancel 返回「主叫取消」对应到**被叫视角**的终态。
 //

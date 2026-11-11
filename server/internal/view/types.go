@@ -337,3 +337,58 @@ type ArticleView struct {
 	// CanComment 表示当前用户能不能在这篇下说话（只有已发布文章可以）。
 	CanComment bool `json:"can_comment"`
 }
+
+// ── 音视频（v0.39.0）─────────────────────────────────────────
+
+// CallSessionView 是一条通话记录（会话页的派生提示条，架构 §2.7）。
+//
+// 🔴 它**不是消息**：不进 messages 表、不累加未读、不走消息的送达/已读。
+// 前端把它按 started_at 与已加载消息按时间合并渲染成居中提示条。
+//
+// 不带 IP / 不带 relay 字节数 / 不带节点号：这些只属于管理侧的用量视图，
+// 普通用户的通话记录里出现它们除了增加泄露面没有任何用处。
+type CallSessionView struct {
+	CallID    string `json:"call_id"`
+	MediaType string `json:"media_type"`
+	Result    string `json:"result"`
+	Reason    string `json:"reason"`
+	// Mine 是 "caller" | "callee"：前端据此决定文案方向（「你打给」「打给你」）。
+	// 由服务端算，不让前端拿自己的 id 跟 caller_id 比 —— 那要求前端知道
+	// 「这条记录里哪个 id 是我」，而多设备/多账号切换时它经常是错的。
+	Mine       string `json:"mine"`
+	StartedAt  string `json:"started_at"`
+	EndedAt    string `json:"ended_at"`
+	DurationMS int    `json:"duration_ms"`
+	PeerID     int64  `json:"peer_id"`
+}
+
+// IceServerView 是下发给浏览器的 RTCIceServer 条目。
+// 字段名与 W3C 规范一致，前端可以直接 `pc = new RTCPeerConnection({iceServers})`。
+type IceServerView struct {
+	URLs       []string `json:"urls"`
+	Username   string   `json:"username,omitempty"`
+	Credential string   `json:"credential,omitempty"`
+}
+
+// AvConfigView 是 GET /api/v1/av/config 的响应体。
+//
+// 🔴 三个「开关」布尔（av / voice_call / video_call）是**功能开关**，
+// **不是**能力原因码。能力判定有 14 个 reasonCode，它回答的是「这台设备行不行」；
+// 这里是「站点开没开这个功能」。把它塞进 reasonCode 会污染「能力」语义，
+// 也会让灰度期用户在探测页看到一堆红码 —— 而他们的设备其实完全没问题。
+//
+// VoiceMsg 与 VoiceCall 分开下发的原因：语音消息是「文本链路 + blob」的延伸，
+// 风险远低于实时通话。出问题时能只关通话，别把已经能用的语音消息一起停掉。
+type AvConfigView struct {
+	Av            bool `json:"av"`
+	VoiceMsg      bool `json:"voice_msg"`
+	VoiceCall     bool `json:"voice_call"`
+	VideoCall     bool `json:"video_call"`
+	Relay         bool `json:"relay"`
+	CrossNode     bool `json:"cross_node"`
+	RingTimeoutMS int  `json:"ring_timeout_ms"`
+	IceTTL        int  `json:"ice_ttl"`
+	// IceServers 在 av=false 时是**空数组**（不是 null）：前端会直接把它传给
+	// RTCPeerConnection，null 与 [] 在 JS 里的行为不同，前端不该为此写判空。
+	IceServers []IceServerView `json:"ice_servers"`
+}

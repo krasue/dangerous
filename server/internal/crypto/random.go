@@ -142,6 +142,19 @@ func NewCommentID() (string, error) {
 	return fmt.Sprintf("cmt_%012x%s", time.Now().UnixMilli(), suffix), nil
 }
 
+// NewCallID 生成通话的对外 ID（v0.39.0）："call_" + unixMilli(hex 12) + 8B 随机 hex。
+//
+// 与消息 / blob 同一套形状，理由也一样：不自增、不暴露顺序、可按 ID 幂等去重。
+// 不用 uuid 类型 / uuid 字符串：全站 ID 都是「带前缀的 TEXT」，混进一种新格式
+// 只会让日志与排障多一次格式判断（PRD 里说的 "uuid" 指语义唯一，不是 PG 类型）。
+func NewCallID() (string, error) {
+	suffix, err := RandomHex(8)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("call_%012x%s", time.Now().UnixMilli(), suffix), nil
+}
+
 // NewArticleCommentID 生成公众号评论的对外 ID（v0.38.0）：
 // "acmt_" + unixMilli(hex 12) + 8B 随机 hex。
 //

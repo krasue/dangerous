@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/qclaw/dangerous/internal/avcall"
 	"github.com/qclaw/dangerous/internal/bot"
 	"github.com/qclaw/dangerous/internal/config"
 	"github.com/qclaw/dangerous/internal/crypto"
@@ -88,6 +89,13 @@ type App struct {
 	loginPullMu  sync.Mutex
 	loginPullAt  time.Time
 	loginPullBusy bool
+
+	// v0.39.0：通话编排。为 nil（AvEnabled=false / 无 DB）时 7 条通话接口
+	// 一律 503 av_disabled，其余功能完全不受影响。
+	//
+	// 用具体类型而不是接口：avcall 不依赖 httpapi，引用它不会成环；
+	// 而 nil 接口值的坑（存了 nil 指针但接口不等于 nil）不值得踩一次。
+	Calls *avcall.Service
 }
 
 // loginPullMinGap 是兜底拉取的最小间隔。
@@ -315,6 +323,21 @@ func NewRouter(app *App) http.Handler {
 	// v0.39.0 语音消息上传。下载**复用** GET /images/{blob_id} —— 不是省事，
 	// 而是刻意让语音与图片共用同一条密文/TTL/跨节点懒拉管线（架构 §2.5）。
 	mux.HandleFunc("POST /api/v1/voices", app.withAccount(app.handleUploadVoice))
+
+	// ── v0.39.0：1v1 通话 ──
+	// 一次拿齐「服务端开关 + 短期 TURN 凭证」。开关与凭证必须同时生效，
+	// 分两个接口会出现「开关说开了、凭证还是关着时的空表」。
+	mux.HandleFunc("GET /api/v1/av/config", app.withAccount(app.handleGetAVConfig))
+	// 发起与信令。上行走 REST 不走 WS：WS 是单向推送，而「幽灵呼叫 = 0」
+	// 要求发起必须**同步**拿到裁决（对方在不在线 / 忙不忙）。
+	mux.HandleFunc("POST /api/v1/calls", app.withAccount(app.handleCreateCall))
+	mux.HandleFunc("POST /api/v1/calls/{call_id}/signal", app.withAccount(app.handleCallSignal))
+	// 通话记录（会话页派生提示条的数据源，架构 §2.7）。
+	mux.HandleFunc("GET /api/v1/calls/sessions", app.withAccount(app.handleListCallSessions))
+	// 中继用量聚合。只读、仅 admin、不写审计、不做拦截（Q8）。
+	mux.HandleFunc("GET /api/v1/admin/calls/relay-usage", app.withAdmin(app.handleAdminRelayUsage))
+	// 跨节点信令。🔴 必须签名，且**永远回 200 + 裁决体**（见 handler 注释）。
+	mux.HandleFunc("POST /api/v1/federation/call/signal", app.handleFederationCallSignal)
 
 	// ── T03/C2–C6：管理后台 ──
 	mux.HandleFunc("GET /api/v1/admin/users", app.withApprover(app.handleAdminListUsers))

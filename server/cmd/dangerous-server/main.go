@@ -21,6 +21,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/qclaw/dangerous/internal/avcall"
 	"github.com/qclaw/dangerous/internal/bot"
 	"github.com/qclaw/dangerous/internal/config"
 	"github.com/qclaw/dangerous/internal/crypto"
@@ -331,6 +332,45 @@ func main() {
 	// （单机部署没有「别的机器」要复制）。
 	go app.RunReplicator(ctx)
 
+	// ── v0.39.0：1v1 通话 ─────────────────────────────────
+	// 🔴 AvEnabled 关闭时**整个子系统不装配**：app.Calls 保持 nil，
+	// 6 条通话接口一律 503 av_disabled，/av/config 返回全 false。
+	// 「代码随版本发到机器上」与「功能上线」是两件事，这个开关就是那条线。
+	if cfg.AvEnabled && db != nil {
+		if err := avcall.ValidateTurnURLs(cfg.TurnURLs); err != nil {
+			// 只 warn：地址写错只影响一部分网络环境下的中继（现象是
+			// 「4G 下打不通、wifi 正常」），不该让整个服务起不来。
+			slog.Warn("TURN 地址配置可疑", "err", err)
+		}
+		reg := avcall.NewRegistry(hub, cfg.AvRingTimeout())
+		var remote avcall.RemoteDeliverer
+		if cfg.AvCrossNodeEnabled && nodePriv != nil {
+			remote = avcall.NewFederatedDeliverer(
+				federation.NewClient(cfg.NodeID, nodePriv),
+				avPeerSource{db: db, cfg: cfg}, cfg.NodeID)
+		} else {
+			slog.Info("通话跨节点未启用：只能呼叫本节点的在线用户",
+				"cross_node", cfg.AvCrossNodeEnabled, "node_key", nodePriv != nil)
+		}
+		app.Calls = avcall.New(avcall.Deps{
+			Cfg:      cfg,
+			Store:    db,
+			Registry: reg,
+			Local:    avcall.NewLocalDeliverer(hub),
+			Remote:   remote,
+			Logger:   slog.Default(),
+		})
+		// 通话记录 TTL 清理（默认 30 天）。与 media.Cleaner 同一种「独立循环」形态：
+		// 它是按天的活，不该挂在请求路径上。
+		avcall.NewSweeper(db, cfg.CallSessionTTL(), slog.Default()).Start(ctx)
+		slog.Info("通话子系统已就绪",
+			"video", cfg.AvVideoEnabled,
+			"relay", cfg.TurnConfigured(),
+			"ring_timeout_ms", cfg.AvRingTimeout()/time.Millisecond)
+	} else {
+		slog.Info("通话子系统未启用", "enabled", cfg.AvEnabled, "database", db != nil)
+	}
+
 	srv := &http.Server{
 		Addr:              cfg.Addr,
 		Handler:           httpapi.NewRouter(app),
@@ -502,7 +542,8 @@ func setupFederation(ctx context.Context, cfg config.Config, db *store.Store) (e
 	return priv, nil
 }
 
-// seedAdmin 在尚无管理员时创建一个 active + is_admin + 首登改密 的账号。// 管理员 seed 不经过注册校验，手机号用占位值加密（正式账号可后续补录）。
+// seedAdmin 在尚无管理员时创建一个 active + is_admin + 首登改密 的账号。
+// 管理员 seed 不经过注册校验，手机号用占位值加密（正式账号可后续补录）。
 func seedAdmin(ctx context.Context, db *store.Store, phone *crypto.PhoneCipher, username, password string,
 	nodeID int16, realm string) error {
 	hash, err := crypto.HashPassword(password)
@@ -539,4 +580,46 @@ func seedAdmin(ctx context.Context, db *store.Store, phone *crypto.PhoneCipher, 
 		slog.Info("seeded initial admin", "username", username)
 	}
 	return nil
+}
+
+// avPeerSource 提供「从本机怎么走到某个节点」，供通话信令扇出使用。
+//
+// 🔴 与 fedsync 的出站派发**共用同一张覆盖表**（config.PeerAPI 优先，
+// 其次清单里的 API 地址）。分开维护两份地址必然出现「消息推得出去、
+// 呼叫打不通」，而两边都不报错 —— 一边看延迟、一边看 409，
+// 谁都想不到是地址不一致。
+type avPeerSource struct {
+	db  *store.Store
+	cfg config.Config
+}
+
+func (p avPeerSource) PeerAPIs(ctx context.Context) (map[int16]string, error) {
+	out := make(map[int16]string, len(p.cfg.PeerAPI))
+	for k, v := range p.cfg.PeerAPI {
+		if v != "" {
+			out[k] = v
+		}
+	}
+	if p.db == nil {
+		return out, nil
+	}
+	m, err := p.db.LoadLatestManifest(ctx)
+	if err != nil {
+		// 清单读不到时仍然返回**覆盖表**里的地址：分布式 NAT 环境下
+		// 覆盖表往往就是唯一可用的地址（清单里的 API 地址对内网不可达）。
+		return out, err
+	}
+	for _, n := range m.Nodes {
+		id, perr := federation.ParseNodeID(n.ID)
+		if perr != nil || n.Unreachable() {
+			continue
+		}
+		if _, ok := out[id]; ok {
+			continue // 覆盖表优先
+		}
+		if n.API != "" {
+			out[id] = n.API
+		}
+	}
+	return out, nil
 }

@@ -484,8 +484,35 @@ func (c *Client) SendNotice(ctx context.Context, apiBase, kind string) error {
 	return c.doWith(ctx, http.MethodPost, apiBase, "/api/v1/federation/notice", nil, body, nil)
 }
 
-// FetchArticleEvents 拉一段公众号互动事件（评论 / 点赞混排，v0.38.0）。
+// PostCallSignal 发一次跨节点通话信令（v0.39.0）。
 //
+// 与 SendNotice 同类：同一条签名通道、同一条 doWith，只是要读响应体。
+// 三处差异必须写清，因为它们决定了调用方怎么写：
+//   - **同步**：拿到 ack 才算送达。没拿到就是没送到，**不重试、不入队**。
+//     一个 45 秒后过期的 invite，重试只会让它在过期之后到达，
+//     然后被对端当成一通新的来电（一次呼叫两个终态）。
+//   - **永远 200**：对端用裁决体表达「我这台没有这个人」，
+//     所以这里不需要处理 4xx 分支（真出现 4xx 说明签名/部署有问题）。
+//   - **裁决闭集校验**：陌生 result 一律当 not_here 之外的失败 —— 绝不当成
+//     delivered，否则控制器会定案「已振铃」而对方根本没响。
+func (c *Client) PostCallSignal(ctx context.Context, apiBase string,
+	sig CallSignal) (CallSignalAck, error) {
+	body, err := json.Marshal(sig)
+	if err != nil {
+		return CallSignalAck{}, fmt.Errorf("s2s: 序列化通话信令: %w", err)
+	}
+	var ack CallSignalAck
+	if err := c.doWith(ctx, http.MethodPost, apiBase,
+		"/api/v1/federation/call/signal", nil, body, &ack); err != nil {
+		return CallSignalAck{}, err
+	}
+	if !KnownCallResult(ack.Result) {
+		return CallSignalAck{}, fmt.Errorf("s2s: 对端返回未知的通话裁决 %q", ack.Result)
+	}
+	return ack, nil
+}
+
+// FetchArticleEvents 拉一段公众号互动事件（评论 / 点赞混排，v0.38.0）。//
 // since=0 表示全量第一页；调用方一直拉到 more=false 为止。
 func (c *Client) FetchArticleEvents(ctx context.Context, apiBase string, since int64, limit int) (ArticleEventPage, error) {
 	var page ArticleEventPage

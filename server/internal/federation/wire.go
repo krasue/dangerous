@@ -438,3 +438,88 @@ type ArticleEventPage struct {
 	Comments []WireArticleComment `json:"comments"`
 	Likes    []WireArticleLike    `json:"likes"`
 }
+
+// ────────────── 通话信令（v0.39.0）──────────────
+//
+// 🔴 呼叫信令**不走 outbox**（架构 §2.2）：outbox 是「最终一定送达」的模型
+// （1 小时重试窗口、组内串行），而呼叫是「45 秒内有效」的模型。把 invite
+// 塞进 outbox 的后果是：① 拿不回同步裁决 → 无法判断是否真的响了 → 幽灵呼叫；
+// ② 一条 45s 就过期的事件允许在 1 小时内被重发 20 次 → 一次呼叫两个终态；
+// ③ 组内串行 + 25s 首次超时，会让电话的故障拖慢文字消息。
+//
+// 所以这里是**同步的、不落盘的、不重试的** S2S RPC，跑在既有签名通道上。
+
+// CallSignal 是 POST /api/v1/federation/call/signal 的请求体。
+//
+// Mode 的两个取值语义完全不同，接收端必须先看它：
+//   - "ring"：目标账号可能不在这台机器上 → `not_here` 是**正常答案**；
+//   - "relay"：通话已建立、目标被钉在这台机器上 → 找不到会话答 `unknown_call`。
+//
+// 这两个错误如果混用，跨节点呼叫会变成「有时响有时不响」，而两边日志都干净。
+type CallSignal struct {
+	Mode        string `json:"mode"`
+	CallID      string `json:"call_id"`
+	Seq         uint64 `json:"seq"`
+	Action      string `json:"action"`
+	FromAccount int64  `json:"from_account"`
+	ToAccount   int64  `json:"to_account"`
+	MediaType   string `json:"media_type"`
+	// Frame 是要原样下发的 call.* data（**不含 type**）。
+	// 用 any 而不是具体结构：这层的职责是搬运，解析它的知识属于 avcall。
+	Frame any `json:"frame,omitempty"`
+	// FrameType 只在「帧的 type 无法由 action 推出」时填 —— 目前唯一的情况是
+	// answered_elsewhere 那条状态帧（action 仍是 hangup，type 是 call.state）。
+	FrameType string `json:"frame_type,omitempty"`
+	// ExcludeDevices 支持「接听的那台不必再收到终态帧」。
+	ExcludeDevices []string `json:"exclude_devices,omitempty"`
+	// Session 只在终态帧上出现：对端节点据此落**自己那一行** call_sessions。
+	// 不带它的话，跨节点通话只有在主叫节点查得到记录，被叫那边永远空白。
+	Session *CallSessionSnapshot `json:"session,omitempty"`
+}
+
+// CallSessionSnapshot 是控制器算好的终态事实，供对端节点照抄落库。
+//
+// 🔴 时间与时长的**唯一计算方**是控制器（服务端），对端节点只抄不算。
+// 两边各算一次的话，同一通电话在两台机器上会有两个 duration_ms，
+// 而管理侧的 relay 用量聚合会因此对不上账。
+type CallSessionSnapshot struct {
+	Result        string    `json:"result"`
+	Reason        string    `json:"reason"`
+	StartedAt     time.Time `json:"started_at"`
+	EndedAt       time.Time `json:"ended_at"`
+	DurationMS    int       `json:"duration_ms"`
+	RelayUsed     bool      `json:"relay_used"`
+	RelayBytesIn  int64     `json:"relay_bytes_in"`
+	RelayBytesOut int64     `json:"relay_bytes_out"`
+}
+
+// CallSignalAck 是 S2S 通话信令的**永远 200** 的裁决体。
+//
+// 四种裁决：delivered / not_here / busy / unknown_call。
+// 不用 4xx 表达「我这台机器上没有这个人」：那会被 S2SError.Retryable() 归成
+// 一类，调用方还得解析 body 才知道原因（directoryPendingErr 的那个坑）。
+type CallSignalAck struct {
+	Result string `json:"result"`
+	// Devices 回执让控制器知道「振铃打到了哪几个设备」，
+	// 用于 accept 之后向其余设备推 answered_elsewhere。
+	Devices []string `json:"devices,omitempty"`
+}
+
+// S2S 通话裁决的闭集。
+const (
+	CallResultDelivered   = "delivered"
+	CallResultNotHere     = "not_here"
+	CallResultBusy        = "busy"
+	CallResultUnknownCall = "unknown_call"
+)
+
+// KnownCallResult 报告裁决值是否在闭集里（接收端防御：一个改坏的对端
+// 回了一个陌生值，不能被当成 delivered 继续走下去）。
+func KnownCallResult(r string) bool {
+	switch r {
+	case CallResultDelivered, CallResultNotHere, CallResultBusy, CallResultUnknownCall:
+		return true
+	default:
+		return false
+	}
+}

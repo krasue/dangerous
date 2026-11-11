@@ -127,17 +127,27 @@ CREATE TABLE IF NOT EXISTS call_sessions (
   call_id     TEXT PRIMARY KEY,
   caller_id   BIGINT      NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
   callee_id   BIGINT      NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
-  media       TEXT        NOT NULL,
+  -- 🔴 列名是 media_type、取值是 'audio' | 'video'，与 invite.media_type
+  --    **同名同值**（架构 §8 命名表）。这里出现过一次真实事故：初版把列写成
+  --    media、值写成 'voice'，而 wire 上发的是 'audio' —— 两者对不上时，
+  --    「迁移成功、接口 201、只在真的挂断那一刻 23514」，也就是通话记录
+  --    永远写不进去而通话本身看起来完全正常。
+  --    'voice' 这个词在本项目里**只属于 messages.kind**，不许出现在媒体类型上。
+  media_type  TEXT        NOT NULL,
   result      TEXT        NOT NULL,
   reason      TEXT        NOT NULL DEFAULT '',
   started_at  TIMESTAMPTZ NOT NULL,          -- invite 送达（振铃开始）
   ended_at    TIMESTAMPTZ NOT NULL,
   duration_ms INT         NOT NULL DEFAULT 0,
   relay_used  BOOLEAN     NOT NULL DEFAULT false,
+  -- 中继字节数（Q8「必须记录用量」的落点）。客户端 getStats() 的本端视角：
+  -- in = 收到，out = 发出。服务端不换算、不猜对端，拿不到就写 0。
+  relay_bytes_in  BIGINT  NOT NULL DEFAULT 0,
+  relay_bytes_out BIGINT  NOT NULL DEFAULT 0,
   -- 写入本行的节点号。纯排查用，**绝不参与路由/授权/推送判定**。
   recorded_by_node SMALLINT NOT NULL DEFAULT 0,
   created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
-  CONSTRAINT call_sessions_media_check  CHECK (media  IN ('voice','video')),
+  CONSTRAINT call_sessions_media_check  CHECK (media_type IN ('audio','video')),
   CONSTRAINT call_sessions_result_check CHECK (result IN
     ('ended','missed','rejected','failed','busy','canceled')),
   -- 树莓派没有 RTC，客户端时钟不可信；一条 ended_at < started_at 的行会让
@@ -150,8 +160,32 @@ CREATE TABLE IF NOT EXISTS call_sessions (
   -- missed / rejected / busy / canceled 一定是零时长 —— 这条约束挡的是
   -- 「客户端上报了错字段」这类脏数据，它不会在测试里出现，只会在半年后出现。
   CONSTRAINT call_sessions_duration_check
-    CHECK (duration_ms >= 0 AND (duration_ms = 0 OR result IN ('ended','failed')))
+    CHECK (duration_ms >= 0 AND (duration_ms = 0 OR result IN ('ended','failed'))),
+  -- 没走中继却有字节数 = 客户端上报串了字段。这类脏数据不会在测试里出现，
+  -- 只会在半年后的某次账单核对时出现。
+  CONSTRAINT call_sessions_relay_bytes_check
+    CHECK (relay_bytes_in >= 0 AND relay_bytes_out >= 0
+           AND (relay_used OR (relay_bytes_in = 0 AND relay_bytes_out = 0)))
 );
+
+-- ── E2. 约束归一化（**必须在 CREATE TABLE 之外再做一遍**）────────
+--
+-- 🔴 `CREATE TABLE IF NOT EXISTS` 在「表已经存在」时**什么也不做** ——
+-- 包括它内部写的那六条 CHECK。于是有一个只在真实运维里才会出现的坏状态：
+-- 表被建出来之后，任何人（或本迁移的早期版本）drop 掉其中一条约束，
+-- 重跑迁移都显示成功，而那条检查从此永远不存在，脏数据随便进。
+--
+-- 这不是假设：本迁移的初版把 media_type 写成了 ('voice','video')，
+-- 修好之后重跑时才发现「表已存在」把新定义整个跳过了 —— 也就是
+-- 「迁移成功、约束还是错的」。所以这两条**故意**用 DROP + ADD 重写。
+ALTER TABLE call_sessions DROP CONSTRAINT IF EXISTS call_sessions_media_check;
+ALTER TABLE call_sessions ADD  CONSTRAINT call_sessions_media_check
+  CHECK (media_type IN ('audio','video'));
+
+ALTER TABLE call_sessions DROP CONSTRAINT IF EXISTS call_sessions_relay_bytes_check;
+ALTER TABLE call_sessions ADD  CONSTRAINT call_sessions_relay_bytes_check
+  CHECK (relay_bytes_in >= 0 AND relay_bytes_out >= 0
+         AND (relay_used OR (relay_bytes_in = 0 AND relay_bytes_out = 0)));
 
 -- 派生提示条（§2.7）按 peer 反查「我参与的通话」。
 CREATE INDEX IF NOT EXISTS call_sessions_caller_idx
@@ -164,3 +198,51 @@ CREATE INDEX IF NOT EXISTS call_sessions_relay_idx
 -- 30 天 TTL 清理的扫描键。
 CREATE INDEX IF NOT EXISTS call_sessions_created_idx
   ON call_sessions (created_at);
+
+-- ── F. 自检：媒体类型与列名必须与 wire 上的 invite.media_type 同名同值 ──
+--
+-- 这一段存在的唯一理由：'voice' 这个错值不会让任何东西立刻报错 ——
+-- 建表成功、接口 201、通话能打通，只有**终结落库**那一刻 23514，
+-- 而那条路径是最少被手动走到的（要真挂断一次）。
+-- 与其让人在「挂了电话才发现没记录」时回来查，不如让迁移当场失败。
+--
+-- 🔴 除了「值对不对」，还逐条检查**六条约束在不在**：上面 E2 的教训是
+-- 「表已存在 → 内联约束被跳过」，而这类缺失在正常运行里完全无感。
+DO $$
+DECLARE
+  cname text;
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM information_schema.columns
+     WHERE table_schema = current_schema()
+       AND table_name = 'call_sessions' AND column_name = 'media_type'
+  ) THEN
+    RAISE EXCEPTION '0037: call_sessions.media_type 列不存在（是不是写成了 media？）';
+  END IF;
+
+  IF EXISTS (
+    SELECT 1 FROM pg_constraint
+     WHERE conrelid = 'call_sessions'::regclass AND contype = 'c'
+       AND conname = 'call_sessions_media_check'
+       AND pg_get_constraintdef(oid) LIKE '%voice%'
+  ) THEN
+    RAISE EXCEPTION '0037: call_sessions.media_type 的 CHECK 里出现了 voice（应为 audio|video）';
+  END IF;
+
+  FOREACH cname IN ARRAY ARRAY[
+    'call_sessions_media_check',
+    'call_sessions_result_check',
+    'call_sessions_span_check',
+    'call_sessions_self_check',
+    'call_sessions_node_check',
+    'call_sessions_duration_check',
+    'call_sessions_relay_bytes_check'
+  ] LOOP
+    IF NOT EXISTS (
+      SELECT 1 FROM pg_constraint
+       WHERE conrelid = 'call_sessions'::regclass AND contype = 'c' AND conname = cname
+    ) THEN
+      RAISE EXCEPTION '0037: call_sessions 缺少约束 %', cname;
+    END IF;
+  END LOOP;
+END $$;

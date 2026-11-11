@@ -142,6 +142,33 @@ type Config struct {
 	// 一轮同步之间的间隔。60 秒是「改动一分钟内可见」与「别把 cpolar 隧道
 	// 当自家内网用」之间的折中；Pi 上行实测 77.5 Mbit/s，一轮增量通常只有几 KB。
 	FedSyncInterval time.Duration
+
+	// ── v0.39.0 音视频（语音消息 / 1v1 语音与视频通话）───────────
+	//
+	// 四个开关**默认全关**。这不是保守，是让「部署完成」与「功能上线」分成
+	// 两个动作：代码随版本发到机器上，但没人点开之前，用户看到的行为与
+	// v0.38 逐字一致。关掉 AvEnabled 时整个子系统不装配，7 条接口一律 503。
+	//
+	// 分层开关而不是一个大开关：语音消息是「文本链路 + blob」的延伸，风险远低于
+	// 实时通话；视频又是语音之上的增量。出问题时能只关视频、只关中继，
+	// 而不是把已经能用的语音消息一起停掉。
+	AvEnabled          bool
+	AvVideoEnabled     bool
+	AvRelayEnabled     bool
+	AvCrossNodeEnabled bool
+	// TurnSecret 是 coturn `use-auth-secret` 的共享密钥。
+	// 🔴 它等于「可以无限量使用本站中继」，只存在于部署机环境变量（chmod 600），
+	// 绝不入库、绝不进日志、绝不出快照。为空时只下发 STUN，relay 视为不可用。
+	TurnSecret string
+	// TurnURLs 是逗号分隔的 TURN/STUN 地址（如 turn:example.com:3478?transport=udp）。
+	TurnURLs []string
+	// TurnTTLSeconds 是短期凭证有效期，钳 300..3600（PRD P0-10 ①）。
+	TurnTTLSeconds int
+	// AvRingTimeoutSeconds 是振铃超时（服务端定时器），钳 20..120，缺省 45。
+	// 🔴 它只由服务端计时，与客户端本地 30s「用户没给权限」计时器是两件事。
+	AvRingTimeoutSeconds int
+	// CallSessionTTLDays 是 call_sessions 的保留天数（1..365）。
+	CallSessionTTLDays int
 }
 
 // Load 从环境变量读取配置，缺省值适用于本机开发。
@@ -213,6 +240,17 @@ func Load() Config {
 		// 真正拦在 ValidateFederation —— 启动时必被调用。
 		PeerAPI:    mustParsePeerAPILenient(peerAPIRaw),
 		PeerAPIRaw: peerAPIRaw,
+
+		// v0.39.0 音视频。四个开关默认全关：见 Config 里对应字段的说明。
+		AvEnabled:            envBool("DANGEROUS_AV_ENABLED", false),
+		AvVideoEnabled:       envBool("DANGEROUS_AV_VIDEO_ENABLED", false),
+		AvRelayEnabled:       envBool("DANGEROUS_AV_RELAY_ENABLED", false),
+		AvCrossNodeEnabled:   envBool("DANGEROUS_AV_CROSS_NODE_ENABLED", false),
+		TurnSecret:           env("DANGEROUS_TURN_SECRET", ""),
+		TurnURLs:             envList("DANGEROUS_TURN_URLS"),
+		TurnTTLSeconds:       envInt("DANGEROUS_TURN_TTL_SECONDS", 3600, 300, 3600),
+		AvRingTimeoutSeconds: envInt("DANGEROUS_AV_RING_TIMEOUT_SECONDS", 45, 20, 120),
+		CallSessionTTLDays:   envInt("DANGEROUS_CALL_SESSION_TTL_DAYS", 30, 1, 365),
 	}
 }
 
@@ -353,6 +391,50 @@ func (c Config) WsTicketTTL() time.Duration {
 // ImageTTL 返回图片对象存活期。
 func (c Config) ImageTTL() time.Duration {
 	return time.Duration(c.ImageTTLDays) * 24 * time.Hour
+}
+
+// AvRingTimeout 返回振铃超时（服务端定时器）。
+//
+// 🔴 不要把它和客户端的 30s 合并成一个数：45s 的语义是「对方没接」，
+// 30s 的语义是「用户没给麦克风权限」。合成一个数以后，用户没点权限弹窗
+// 会被提示成「无人接听」—— 归因错了，用户会以为是对方的问题。
+func (c Config) AvRingTimeout() time.Duration {
+	sec := c.AvRingTimeoutSeconds
+	if sec <= 0 {
+		sec = 45
+	}
+	return time.Duration(sec) * time.Second
+}
+
+// TurnTTL 返回 TURN 短期凭证有效期（钳在 300..3600）。
+func (c Config) TurnTTL() time.Duration {
+	sec := c.TurnTTLSeconds
+	if sec < 300 {
+		sec = 300
+	}
+	if sec > 3600 {
+		sec = 3600
+	}
+	return time.Duration(sec) * time.Second
+}
+
+// CallSessionTTL 返回通话事件保留期。
+func (c Config) CallSessionTTL() time.Duration {
+	days := c.CallSessionTTLDays
+	if days <= 0 {
+		days = 30
+	}
+	return time.Duration(days) * 24 * time.Hour
+}
+
+// TurnConfigured 表示中继真的可用：开关打开 **且** 密钥与地址都配了。
+//
+// 只看开关是不够的：开关打开但密钥为空时，coturn 会拒绝每一个 allocation，
+// 客户端拿到一个「看起来能用、实际永远连不上」的 TURN 条目，
+// 于是表现为「wifi 下能通、4G 下打不通」—— 这类问题最难归因。
+// 所以凭据发不出来的情况必须对外表现为 relay=false、只发 STUN。
+func (c Config) TurnConfigured() bool {
+	return c.AvRelayEnabled && c.TurnSecret != "" && len(c.TurnURLs) > 0
 }
 
 // MomentImageTTL 返回朋友圈图片对象存活期（缺省 365 天）。

@@ -3,7 +3,6 @@ package avcall
 import (
 	"context"
 	"log/slog"
-	"sort"
 	"sync"
 	"time"
 
@@ -866,14 +865,4 @@ func (r *rateLimiter) allow(accountID int64, now time.Time) bool {
 	}
 	b.count++
 	return true
-}
-
-// SortedPeerNodes 返回排好序的节点号（仅用于日志与测试断言，避免 map 顺序抖动）。
-func SortedPeerNodes(m map[int16]string) []int16 {
-	out := make([]int16, 0, len(m))
-	for k := range m {
-		out = append(out, k)
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
-	return out
 }

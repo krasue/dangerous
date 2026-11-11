@@ -101,15 +101,28 @@ func TestRingTimeoutMissed(t *testing.T) {
 	}
 
 	// 主叫必须收到终态帧（否则界面停在「呼叫中」）。
+	//
+	// ⚠️ 必须轮询，不能收到落库行就立刻扫帧：finalize 的顺序是
+	// **① 落库 → ② 推帧**（故意的：落库失败的后果是「查不到」，推送失败的
+	// 后果是「界面停在通话中」，前者可发现）。而 fakeStore 是在
+	// InsertCallSession **内部**把行塞进 insertCh 的 —— 于是本用例从 channel
+	// 拿到行的那一刻，② 可能还没执行。单独跑时几乎必过（push 紧跟其后），
+	// 全量跑时被其他用例拖一下就会变成一条随机的红。
 	var got *ws.CallStateData
-	for _, fr := range h.local.framesOf(a.ID) {
-		if fr.Type != ws.FrameCallState {
-			continue
+	deadline := time.Now().Add(time.Second)
+	for {
+		for _, fr := range h.local.framesOf(a.ID) {
+			if fr.Type != ws.FrameCallState {
+				continue
+			}
+			if d, ok := fr.Data.(ws.CallStateData); ok {
+				got = &d
+			}
 		}
-		d, ok := fr.Data.(ws.CallStateData)
-		if ok {
-			got = &d
+		if got != nil || time.Now().After(deadline) {
+			break
 		}
+		time.Sleep(5 * time.Millisecond)
 	}
 	if got == nil {
 		t.Fatal("主叫没收到 call.state")

@@ -727,3 +727,127 @@ func TestRelaySeqPropagatedToPeerDevices(t *testing.T) {
 		}
 	}
 }
+
+// ── 对端节点：answers_elsewhere 只能由控制器发一次 ──────────────
+
+// TestRelayAnsweredElsewherePushedOnceWithDownlinkSeq 是对端节点「本地补推」的回归用例。
+//
+// QA 在三台设备上抓到的到达顺序（修之前）：
+//
+//	seq=1  call.invite
+//	seq=2  call.state ended/canceled/answered_elsewhere   ← 控制器 relay 下来，下行号，正确
+//	seq=1  call.state ended/canceled/answered_elsewhere   ← 对端节点自己补推，用了**上行**号
+//
+// 三个后果叠在一起：① 同一事件推两次；② seq=1 与 invite 撞号，客户端按
+// (call_id, seq) 去重会把 answered_elsewhere 当成重复帧**丢掉** → 那台设备
+// 继续显示「来电中」直到 45s；③ seq 从 2 倒退到 1，违反单调。
+//
+// ⚠️ 断言必须**按设备**统计：控制器侧 `call.accept` 与 `answered_elsewhere`
+// 共用同一个 seq（发给不同设备，同一个事件），按账号统计会误报。
+func TestRelayAnsweredElsewherePushedOnceWithDownlinkSeq(t *testing.T) {
+	h := newHarness(t, time.Minute, func(c *config.Config) {
+		c.NodeID = 2 // 我是对端节点（非控制器）
+		c.AvCrossNodeEnabled = true
+	})
+	h.remote.peers[1] = "http://n1.example"
+	h.remote.ack = federation.CallSignalAck{Result: federation.CallResultDelivered}
+
+	caller, callee := account(1, "alice"), account(2, "bob")
+	h.store.addAccount(caller.ID, caller.Username)
+	h.store.addAccount(callee.ID, callee.Username)
+	devs := []string{"dev-b", "dev-b2"}
+	h.local.setOnline(callee.ID, devs...)
+
+	const callID = "call_ae"
+	if _, outcome := h.reg.ReserveFor(&Session{
+		CallID: callID, CallerID: caller.ID, CalleeID: callee.ID,
+		MediaType: MediaAudio, Driver: false, PeerNode: 1,
+	}, nil, devs); outcome != ReserveOK {
+		t.Fatalf("占位失败: %v", outcome)
+	}
+	if !h.reg.Delivered(callID, 1, nil, devs, time.Now()) {
+		t.Fatal("投递登记失败")
+	}
+	// 还原设备上的到达顺序：invite 是控制器 ring 时推下去的（下行 seq=1）。
+	h.local.PushDevices(callee.ID, devs, ws.NewFrame(ws.FrameCallInvite,
+		ws.CallInviteData{CallID: callID, Seq: 1, MediaType: MediaAudio}))
+
+	ctx := context.Background()
+	// 被叫在 dev-b 上接听：forward 转给控制器，本机只做镜像。
+	if _, err := h.svc.Signal(ctx, callee, callID, SignalRequest{
+		Action: ActionAccept, Seq: 1, DeviceKey: "dev-b",
+	}); err != nil {
+		t.Fatalf("接听转发失败: %v", err)
+	}
+	// ① 对端节点**不许**自己补推 answered_elsewhere（那只能用上行 seq，撞号）。
+	if n := h.local.countOnDevice("dev-b2", ws.FrameCallState); n != 0 {
+		t.Fatalf("🔴 对端节点自己补推了 %d 条 answered_elsewhere（用了上行 seq，与 invite 撞号，"+
+			"客户端会按 (call_id,seq) 去重把它丢掉）", n)
+	}
+
+	// ② 控制器 relay 下来的那一帧（下行 seq=2）才是唯一正确来源。
+	ack := h.svc.Inbound(ctx, 1, federation.CallSignal{
+		Mode: "relay", CallID: callID, Seq: 2, Action: ActionHangup,
+		FromAccount: caller.ID, ToAccount: callee.ID, MediaType: MediaAudio,
+		Frame: ws.CallStateData{
+			CallID: callID, Seq: 2, State: StateEnded,
+			Result: ResultCanceled, Reason: ReasonAnsweredElsewhere,
+		},
+		FrameType:      ws.FrameCallState,
+		ExcludeDevices: []string{"dev-b"},
+	})
+	if ack.Result != federation.CallResultDelivered {
+		t.Fatalf("控制器下发的终态应被接受，实际 %q", ack.Result)
+	}
+
+	// ③ 逐设备断言：未接听的 dev-b2 收到**恰好 1 次**，且 seq 严格大于它的 invite。
+	type seqed struct {
+		typ  string
+		seq  uint64
+		ae   bool
+		what string
+	}
+	collect := func(dev string) []seqed {
+		var out []seqed
+		for _, fr := range h.local.deviceFrames(dev) {
+			switch d := fr.Data.(type) {
+			case ws.CallInviteData:
+				out = append(out, seqed{typ: fr.Type, seq: d.Seq, what: "invite"})
+			case ws.CallStateData:
+				out = append(out, seqed{typ: fr.Type, seq: d.Seq, what: d.Result + "/" + d.Reason,
+					ae: d.Reason == ReasonAnsweredElsewhere})
+			}
+		}
+		return out
+	}
+
+	frames := collect("dev-b2")
+	var aeSeen int
+	var inviteSeq uint64
+	for i, f := range frames {
+		if i > 0 && f.seq <= frames[i-1].seq {
+			t.Fatalf("dev-b2 收到的 seq 不严格递增：第 %d 帧 %s seq=%d，前一帧 seq=%d",
+				i+1, f.what, f.seq, frames[i-1].seq)
+		}
+		if f.typ == ws.FrameCallInvite {
+			inviteSeq = f.seq
+		}
+		if f.ae {
+			aeSeen++
+			if f.seq <= inviteSeq {
+				t.Fatalf("answered_elsewhere 的 seq=%d 不大于 invite 的 seq=%d —— "+
+					"客户端会把它当成重复帧丢掉，界面停在「来电中」", f.seq, inviteSeq)
+			}
+		}
+	}
+	if aeSeen != 1 {
+		t.Fatalf("未接听的那台设备应收到恰好 1 条 answered_elsewhere，实际 %d 条（帧序列 %v）",
+			aeSeen, frames)
+	}
+	// 接听的那台被 exclude，不该再收到 answered_elsewhere（否则界面刚接通就关闭）。
+	for _, f := range collect("dev-b") {
+		if f.ae {
+			t.Fatal("接听的设备不该收到 answered_elsewhere")
+		}
+	}
+}

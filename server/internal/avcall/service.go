@@ -653,7 +653,7 @@ func (s *Service) forward(ctx context.Context, account store.Account, sess Sessi
 	api, ok := peers[sess.PeerNode]
 	if !ok {
 		// 控制器不可达：不能把用户永远挂在「正在接听」里。
-		return s.failLocal(ctx, sess, req)
+		return s.failLocal(sess, req)
 	}
 	// 🔴 上行也**必须带 data**。这里曾经传的是 Frame:nil，后果是跨节点接通后
 	// call.offer / call.answer / call.ice 的 data 全是 null：状态机一路走到
@@ -669,18 +669,35 @@ func (s *Service) forward(ctx context.Context, account store.Account, sess Sessi
 		DeviceKey: req.DeviceKey,
 	})
 	if err != nil || ack.Result != federation.CallResultDelivered {
-		return s.failLocal(ctx, sess, req)
+		return s.failLocal(sess, req)
 	}
 	if req.Action == ActionAccept {
-		if snap, won := s.reg.Accept(sess.CallID, req.DeviceKey); won {
-			s.pushTo(snap.CalleeID, ws.FrameCallState, ws.CallStateData{
-				CallID: snap.CallID, Seq: req.Seq, State: StateEnded,
-				Result:    ResultCanceled,
-				Reason:    ReasonAnsweredElsewhere,
-				StartedAt: snap.RingAt.UTC().Format(time.RFC3339),
-				EndedAt:   s.now().UTC().Format(time.RFC3339),
-			}, []string{req.DeviceKey})
-		}
+		// 只做**本机镜像**：记下哪台设备接的、状态推进到 connected（其余设备的
+		// 占用也随之释放）。**不在这里推 answered_elsewhere** —— 这一帧由控制器发。
+		//
+		// 🔴 这里曾经有一段 `pushTo(snap.CalleeID, ..., Seq: req.Seq, answered_elsewhere)`，
+		// 三个后果叠在一起，而且 QA 在三台设备上原样抓到了到达顺序：
+		//
+		//	seq=1  call.invite
+		//	seq=2  call.state ended/canceled/answered_elsewhere   ← 控制器 relay 下来，正确
+		//	seq=1  call.state ended/canceled/answered_elsewhere   ← 这里补推的，用了上行号
+		//
+		// ① 同一事件推两次；② `req.Seq` 是**客户端的上行**序号，与 invite 撞号，
+		// 客户端按 (call_id, seq) 去重会**丢掉** answered_elsewhere → 那台设备
+		// 继续显示「来电中」直到 45s；③ seq 从 2 倒退到 1，违反单调。
+		//
+		// 为什么删掉是对的（不是「先别管」）：
+		//   - 控制器 `drive()` 的 ActionAccept 分支已经用 NextSeq 发出同一帧并
+		//     relay 到本节点，本节点 Inbound 的 relay 分支再推给本地设备，
+		//     那一帧的 seq 是**控制器发的下行号** —— 这才是唯一正确的号；
+		//   - 上行计数器是每 (call_id, device) 各一份、从 1 开始，所以撞号是
+		//     **必然**而不是偶然（§5.2：两个计数器不许混用）；
+		//   - 对端节点拿不到控制器的下行 seq（ack 不携带），任何「本地补一个号」
+		//     都是在猜。删掉是唯一不需要猜的解。
+		//
+		// 代价（已知、有界、可接受）：relay 失败时，那几台未接听的设备要多响到
+		// 45s 才收敛。比「静默丢帧、界面停在来电中」好。
+		s.reg.Accept(sess.CallID, req.DeviceKey)
 	}
 	state := sess.State
 	if req.Action == ActionAccept {
@@ -757,7 +774,15 @@ var errNilFrame = errors.New("avcall: 跨节点信令缺少 frame")
 // 而 transition 当时不认 ActionICEFailed（ringing 分支闭集里没有它）→
 // Finish 静默返 Won=false，不推终态、不 Retire、不落库，会话仍占着忙标记，
 // 但**客户端收到了 ended**：它据此停止一切上行，两端永久分叉。
-func (s *Service) failLocal(ctx context.Context, sess Session, req SignalRequest) (SignalResponse, error) {
+//
+// 不接调用方的 ctx：走到这里通常意味着刚刚耗掉了 perNodeBudget（2.5s），
+// 请求 ctx 剩下的时间不足以写完一行库；而**终结落库失败**比「多活 5s」严重得多
+// （库里查不到这通电话）。理由与 onRingTimeout 完全相同 —— 终结动作不该
+// 继承一个「随时会到期」的 ctx。
+func (s *Service) failLocal(sess Session, req SignalRequest) (SignalResponse, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
 	snap, out := s.reg.Finish(sess.CallID, ActionICEFailed, ReasonPeerOffline)
 	if snap.State == "" {
 		// 会话已经不在登记表里（墓碑过期 / 进程重启 / 本来就不是这通）：
@@ -917,11 +942,28 @@ func (s *Service) Inbound(ctx context.Context, node int16, req federation.CallSi
 		case ReserveBusy:
 			return federation.CallSignalAck{Result: federation.CallResultBusy}
 		case ReserveDuplicateCallID:
-			// 重复投递（同一 call_id 又来一次）：**已经登记过**，只把帧再推
-			// 一遍即可，占位与忙标记都不动 —— 那是同一通电话，不是第二通。
-			// 这里原来是个空块（注释写着「幂等」，块里一个字都没有），
-			// 于是紧接着的那句无条件 Abort 会删掉前一次合法建立的会话。
-			actual = devices
+			// 同一 call_id 在本节点**已有会话** —— 但它有两种状态，必须分开处理，
+			// 判据就是 delivered（X34 第二处）。原来这里写的是 `actual = devices`
+			// （推给**全部**在线设备，含已被别的通话占用的 → 双响），并且不管
+			// 状态一律往下走到「一帧发不出就 notHere」。
+			old, ok := s.reg.Get(req.CallID)
+			if !ok {
+				// ReserveFor 说会话在、Get 说不在：登记表与手上这份不一致，
+				// 那是另一个 bug，不在这里兜（兜了就会把真实故障变成静默降级）。
+				return notHere
+			}
+			if old.delivered {
+				// 已经投递过：那些设备早就收到过 invite。**幂等** ——
+				// 不重推、不 Abort。回 notHere 会让控制器误判「对端离线」→
+				// 走 failLocal 把一通**正在响**的电话终结掉。
+				return federation.CallSignalAck{
+					Result: federation.CallResultDelivered, Devices: old.CalleeDevices,
+				}
+			}
+			// 上次建了占位但没投出去：只重推**它当时占用过的**那几台，
+			// 不是 devices（那会推给已被别的通话占用的设备 → 双响）。
+			// 仍然一帧都发不出去才 notHere —— 那时「没人收到」是事实。
+			actual = old.CalleeDevices
 		}
 		sent := s.local.PushDevices(req.ToAccount,
 			actual, ws.NewFrame(ws.FrameCallInvite, req.Frame))

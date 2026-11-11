@@ -192,7 +192,12 @@ type Session struct {
 	State     string
 	// Seq 是**下行**帧序号，只有 Driver=true 的一方递增（单点递增，见 §5.2）。
 	Seq uint64
-	// RingAt 是 invite 送达时刻（= started_at）。零值表示尚未送达。
+	// RingAt 是 invite 送达时刻（= started_at / duration_ms 的起点 / 界面上的
+	// 「来电于 xx:xx」）。它一个人扛着这三件业务事实。
+	//
+	// 🔴 它**不参与**「有没有投递过」的判定 —— 那是 delivered 的职责。
+	// 只许在 Delivered 里写：构造期顺手赋 `now()` 会把 started_at 挪到构造时刻，
+	// 于是通话时长和界面显示同时错，而且错得看不出来（差的是 0～2.5s 的扇出耗时）。
 	RingAt time.Time
 	// ConnectedAt 零值表示未接通。duration 的计算只依赖它。
 	ConnectedAt time.Time
@@ -212,6 +217,23 @@ type Session struct {
 
 	// uplink 是每个设备的**上行** seq 水位（REST 重试幂等）。
 	uplink map[string]uint64
+
+	// delivered 表示「invite 真的落到过至少一台设备上」。
+	//
+	// 🔴 它是「有没有投递过」的**唯一**判据（Registry.Abort 的闸）。
+	// 为什么不能拿别的字段兼职：
+	//   - `timer != nil`：对端节点（Driver=false）**永远不起定时器**（终态由
+	//     控制器下发），它投递成功后 timer 仍是 nil —— 拿它当闸等于在对端节点
+	//     上没装闸；反过来「nil 就拒绝」又挡掉闸存在的唯一合法场景（占位刚建好）；
+	//   - `RingAt.IsZero()`：RingAt 是**业务时间戳**（`started_at` / duration 起点 /
+	//     界面上的「来电于 xx:xx」），把它的零值降级成标志位，等于让一个字段
+	//     身兼两职 —— 改它的业务语义就会静默改变撤销行为。
+	//     「有没有发生过某件事」必须由那件事**自己写的事实字段**表达（§8 判定纪律）。
+	//
+	// 🔴 只许在 `ReserveFor`（置 false）与 `Delivered`（置 true，两个分支都置）
+	// 两处写。别的地方写它就是第三个真相源，闸的正确性会取决于哪个先被写 ——
+	// 而这种 bug 在单测里 100% 绿（正常路径上它们永远同步）。
+	delivered bool
 
 	timer *time.Timer
 	// retiredAt 是立碑时刻（终态之后）。零值表示还没终结。

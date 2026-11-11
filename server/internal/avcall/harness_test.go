@@ -152,8 +152,16 @@ func (f *fakeLocal) countOf(accountID int64, typ string) int {
 }
 
 type fakeStore struct {
-	mu       sync.Mutex
-	friends  map[[2]int64]bool
+	mu      sync.Mutex
+	friends map[[2]int64]bool
+	// status 是账号状态维度（active / pending / disabled），键是账号 ID。
+	//
+	// 🔴 它**故意不放在 PublicAccount 上**：生产的 publicAccountColumns
+	// （store/accounts_ext.go:37）只选 id/username/nickname/avatar/kind，
+	// 状态是在 SQL 的 WHERE 里被 accountActiveFilter 过滤掉的，从来不出现在
+	// 返回值里。把状态挂到返回结构上，等于替生产多造一个它没有的字段，
+	// 之后所有基于它的断言都是在自己编的形状上做判断。
+	status   map[int64]string
 	shared   map[[2]int64]bool
 	accounts map[int64]store.PublicAccount
 	rows     []store.CallSessionRow
@@ -165,6 +173,7 @@ func newFakeStore() *fakeStore {
 	return &fakeStore{
 		friends:  map[[2]int64]bool{},
 		shared:   map[[2]int64]bool{},
+		status:   map[int64]string{},
 		accounts: map[int64]store.PublicAccount{},
 		insertCh: make(chan store.CallSessionRow, 8),
 	}
@@ -178,7 +187,27 @@ func pairKey(a, b int64) [2]int64 {
 }
 
 func (s *fakeStore) addAccount(id int64, username string) {
-	s.accounts[id] = store.PublicAccount{ID: id, Username: username, Nickname: username, AccountKind: "human"}
+	s.addAccountWithStatus(id, username, "active")
+}
+
+// addAccountWithStatus 建一个带状态的账号。
+//
+// 状态只影响「能不能被查到」，不影响它是否存在 —— 这正是生产的行为：
+// 待审 / 停用账号在库里是一行真实数据，但 publicAccountColumns +
+// accountActiveFilter 让它们对 GetPublicAccountByID 返回 ErrNotFound。
+func (s *fakeStore) addAccountWithStatus(id int64, username, status string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.accounts[id] = store.PublicAccount{
+		ID: id, Username: username, Nickname: username, AccountKind: "human"}
+	s.status[id] = status
+}
+
+// setStatus 改一个已存在账号的状态（用它把 readyPair 造好的被叫改成待审）。
+func (s *fakeStore) setStatus(id int64, status string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.status[id] = status
 }
 
 func (s *fakeStore) AreFriends(_ context.Context, a, b int64) (bool, error) {
@@ -198,6 +227,11 @@ func (s *fakeStore) GetPublicAccountByID(_ context.Context, id int64) (store.Pub
 	defer s.mu.Unlock()
 	acc, ok := s.accounts[id]
 	if !ok {
+		return store.PublicAccount{}, store.ErrNotFound
+	}
+	// 与生产同形：非 active 的账号**存在但查不到**（accountActiveFilter）。
+	// 空状态按 active 处理，免得每条老用例都要显式补状态。
+	if st := s.status[id]; st != "" && st != "active" {
 		return store.PublicAccount{}, store.ErrNotFound
 	}
 	return acc, nil

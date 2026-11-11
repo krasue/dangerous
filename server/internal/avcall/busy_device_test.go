@@ -70,6 +70,28 @@ func TestConcurrentInviteNoDoubleRing(t *testing.T) {
 	if h.reg.Count() != 1 {
 		t.Fatalf("应只留下 1 个活跃会话，实际 %d", h.reg.Count())
 	}
+
+	// 占位原子性（X32 的第二件事，与「忙自愈」不可互相替代）：
+	// 忙标记里**不许**有「指向不存在的会话」或「被第二个请求覆盖」的残留绑定。
+	// 有残留的后果不是多一条记录，而是第一通电话的 Finish 按 callID 反查不到
+	// 自己的绑定 → 那台设备永远显示「通话中」，直到进程重启。
+	h.reg.mu.Lock()
+	owners := map[string]int{}
+	var stale []string
+	for dev, callID := range h.reg.busyDevices {
+		if _, ok := h.reg.byCall[callID]; !ok {
+			stale = append(stale, dev+"->"+callID)
+			continue
+		}
+		owners[callID]++
+	}
+	h.reg.mu.Unlock()
+	if len(stale) > 0 {
+		t.Fatalf("忙标记指向不存在的会话（残留覆盖）: %v", stale)
+	}
+	if len(owners) != 1 {
+		t.Fatalf("忙标记应只属于一通电话，实际分散在 %d 通上: %v", len(owners), owners)
+	}
 }
 
 // ── 设备级忙：占着的只是那一台，不是这个账号 ────────────────────
@@ -181,12 +203,19 @@ func TestDeviceKeyFormatRejected(t *testing.T) {
 
 // ── 墓碑过期：410 是契约，不是 bug ───────────────────────────
 
-// TestTombstoneExpiryReturns410 断言墓碑过期后同一个 call_id 的 hangup 返回 410，
-// 且**不产生第二行** call_sessions。
+// TestTombstonePurgedByNextReserveReturns410 断言：**碑过期之后的第一次新呼叫**
+// 会把它清掉，此后同一个 call_id 的 hangup 返回 410，且**不产生第二行**。
+//
+// ⚠️ 名字里的 "ByNextReserve" 不是赘字：清理只在 `ReserveFor` 的 `purgeLocked`
+// 里跑（懒清理，不给每个会话多开 goroutine）。所以「过期 → 410」中间必须
+// 夹一次新呼叫；**没有新呼叫时碑会一直留着，hangup 仍然是幂等 200**。
+// QA 用纯时间旅行验证过（过期 10 分钟、中间不发起任何呼叫 → 200）。
+// 那是已知残留、判定为无害（200 vs 410，零数据损害、行数恒为 1），
+// 但用例名不能比它验证的事实更宽 —— 否则下一个人会以为 410 是无条件的。
 //
 // 这条用例的价值不在今天：它挡住的是「半年后线上看到一次 410，以为是 bug，
 // 去改墓碑逻辑」这种改动。契约写在这里、断言也在这里。
-func TestTombstoneExpiryReturns410(t *testing.T) {
+func TestTombstonePurgedByNextReserveReturns410(t *testing.T) {
 	h := newHarness(t, time.Minute, nil)
 	a, b := h.readyPair(t)
 	ctx := context.Background()

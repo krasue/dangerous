@@ -196,8 +196,8 @@ func TestAbortRefusesDeliveredSessionOnPeerNode(t *testing.T) {
 	if snap.timer != nil {
 		t.Fatal("前置：对端节点不该有定时器（它没有 onTimeout 的所有权）")
 	}
-	if snap.RingAt.IsZero() {
-		t.Fatal("前置：Delivered 之后 RingAt 必须有值（闸的唯一判据）")
+	if !snap.delivered {
+		t.Fatal("前置：Delivered 之后 delivered 必须为真（闸的唯一判据）")
 	}
 
 	if h.reg.Abort(ids.callID) {
@@ -211,14 +211,14 @@ func TestAbortRefusesDeliveredSessionOnPeerNode(t *testing.T) {
 	}
 }
 
-// TestAbortAllowsUndeliveredPlaceholder 是闸的**放行**方向，同时守住
-// `RingAt.IsZero()` 成立的前提：`RingAt` 只许在 `Delivered` 里写。
+// TestAbortAllowsUndeliveredPlaceholder 是闸的**放行**方向。
 //
-// 两件事必须一起测，因为它们是同一个判据的两面：
-//   - 闸若写成「timer == nil 就拒绝」→ 这条用例红（占位刚建好，timer 必然 nil）；
-//   - 若有人在 `ReserveFor` 之后「顺手赋个 now()」→ 这条用例也红：
-//     RingAt 不再是零值，闸会把**所有**占位判成「已投递」，于是投递失败时
-//     再也撤不掉，那台设备上这个人从此一直忙。
+// 三种错法都会让这条变红：
+//   - 闸写成「timer == nil 就拒绝」→ 红（占位刚建好，timer 必然 nil）；
+//   - 闸写成「RingAt.IsZero() → 已投递」之外的东西，或有人为了「省事」把
+//     判据换回时间戳 → 红（顺带断言了 RingAt 在占位阶段必须仍是零值：
+//     它是业务字段，构造期赋值就等于把 started_at 挪到构造时刻）；
+//   - 撤销时漏清忙标记 / 幂等索引 → 红（见末尾三条）。
 func TestAbortAllowsUndeliveredPlaceholder(t *testing.T) {
 	h := newHarness(t, time.Minute, nil)
 	a, b := h.readyPair(t)
@@ -236,9 +236,12 @@ func TestAbortAllowsUndeliveredPlaceholder(t *testing.T) {
 	if !ok {
 		t.Fatal("前置：占位应存在")
 	}
+	if snap.delivered {
+		t.Fatal("占位阶段 delivered 必须是 false（只许 ReserveFor 置 false / Delivered 置 true）")
+	}
 	if !snap.RingAt.IsZero() {
-		t.Fatal("🔴 占位阶段 RingAt 必须是零值 —— 一旦有人在 ReserveFor 里赋个 now()，" +
-			"Abort 闸就静默失效（永远认为已投递），投递失败时再也撤不掉")
+		t.Fatal("🔴 占位阶段 RingAt 必须是零值 —— 它在 ReserveFor 里被赋值的话，" +
+			"started_at 与通话时长都会错到「看不出来」的程度（差的是扇出耗时）")
 	}
 
 	if !h.reg.Abort(callID) {
@@ -309,14 +312,17 @@ func TestAbortAfterRetireDoesNotPanic(t *testing.T) {
 	}
 }
 
-// TestDuplicateRingDoesNotDeleteExistingSession 是 X30 ①③ 的回归用例。
+// TestDuplicateRingDoesNotDeleteExistingSession 是 X30 ①③ + X34 第二处的回归用例。
 //
 // 场景：同一个 call_id 的 ring 投递了两次（今天触发不了 —— PostCallSignal
 // 同步不重试；但**只要有人给 fanoutRing 加一次重试**，这条路立刻变成
-// 「一通电话被抹掉」）。第二次投递时那台设备刚好断线，一帧都推不出去。
+// 「一通电话被抹掉」）。
 //
-// 正确行为：第二次回 not_here（这一次确实没送到），但**不许**撤销
-// 第一次合法建立的会话 —— 那个会话的 45s 定时器是主叫唯一的解法。
+// 正确的三件事（按 `delivered` 分格，不是「一律 notHere」）：
+//  1. 回 `delivered` + 该会话已占用的设备 —— 那些设备**早就收到过** invite，
+//     回 notHere 会让控制器误判「对端离线」→ failLocal 把正在响的电话终结掉；
+//  2. **不重推**（幂等）：那台设备仍然只有 1 条 invite；
+//  3. **不 Abort**：会话与它的 45s 定时器都还在。
 func TestDuplicateRingDoesNotDeleteExistingSession(t *testing.T) {
 	h := newHarness(t, time.Minute, func(c *config.Config) {
 		c.NodeID = 2
@@ -342,24 +348,22 @@ func TestDuplicateRingDoesNotDeleteExistingSession(t *testing.T) {
 	if ack := ring(); ack.Result != federation.CallResultDelivered {
 		t.Fatalf("第一次投递应 delivered，实际 %q", ack.Result)
 	}
-	if snap, ok := h.reg.Get(callID); !ok || snap.State != StateRinging {
-		t.Fatalf("前置：第一次投递后应是 ringing 会话")
+	if snap, ok := h.reg.Get(callID); !ok || snap.State != StateRinging || !snap.delivered {
+		t.Fatalf("前置：第一次投递后应是已投递的 ringing 会话")
 	}
 
-	// 设备在「读到在线表之后」断线：帧一字节都写不出去。
-	h.local.setDropPushes(true)
 	ack := ring()
-	if ack.Result != federation.CallResultNotHere {
-		t.Fatalf("这次真的没送到，应回 not_here，实际 %q", ack.Result)
+	if ack.Result != federation.CallResultDelivered {
+		t.Fatalf("已投递过的重复投递必须回 delivered（notHere 会让控制器把正在响的电话判死），实际 %q", ack.Result)
+	}
+	if len(ack.Devices) != 1 || ack.Devices[0] != "dev-b" {
+		t.Fatalf("应回该会话已占用的设备 [dev-b]，实际 %v", ack.Devices)
+	}
+	if n := h.local.countOnDevice("dev-b", ws.FrameCallInvite); n != 1 {
+		t.Fatalf("重复投递不许重推：dev-b 应只有 1 条 invite，实际 %d 条", n)
 	}
 	if _, ok := h.reg.Get(callID); !ok {
 		t.Fatal("🔴 重复投递把前一次合法建立的会话删掉了（主叫会永远停在「正在呼叫」）")
-	}
-
-	// 恢复之后同一通电话仍可继续投递 —— 证明会话是活的，不是只剩个壳。
-	h.local.setDropPushes(false)
-	if ack := ring(); ack.Result != federation.CallResultDelivered {
-		t.Fatalf("会话已被删或状态不对，第三次投递回 %q", ack.Result)
 	}
 }
 

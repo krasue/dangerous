@@ -214,6 +214,19 @@ func (s *Service) Invite(ctx context.Context, caller store.Account, req InviteRe
 		}
 	}
 
+	// 限流在授权**之前**（#11：已知顺序问题，P3 不修，只在此留档）。
+	//
+	// 代价：一次注定 403 的发起（peer 不存在 / 非好友 / 同群不成立）也会消耗
+	// 主叫自己的配额。极端情形是「点了 6 个查不到的账号，第 7 次打给真朋友
+	// 拿到 rate_limited」—— 提示说「发起太频繁」，与真实原因无关。
+	//
+	// 为什么仍然保留这个顺序：调换之后，最贵的那条路径（GetPublicAccountByID
+	// 一次，加 canCall 的「好友 ∪ 同群」两次查询）就落在限流**之后**，
+	// 于是限流不再保护任何东西 —— 一个不存在的 peer_id 就能免费换来两跳 SQL。
+	// 限流存在的意义正是挡住它，所以先花一次内存判断，再花数据库。
+	//
+	// 真要修，正确解法不是调换顺序，而是「授权失败不计数」（allow 之后 refund），
+	// 这需要 rateLimiter 提供回滚能力；代价大于收益，记账在此。
 	if !s.rate.allow(caller.ID, s.now()) {
 		return InviteResponse{}, apiErr(ErrCodeRateLimited, "发起太频繁，请稍后再试")
 	}

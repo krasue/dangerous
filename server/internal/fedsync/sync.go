@@ -62,7 +62,12 @@ type PeerResult struct {
 	// Moments 是本轮写入的朋友圈事件数（动态 + 评论 + 点赞，v0.35.0）。
 	Moments      int    `json:"moments"`
 	MomentsError string `json:"moments_error,omitempty"`
-	Error        string `json:"error,omitempty"`
+	// ArticleEvents 是本轮写入的公众号互动事件数（评论 + 点赞，v0.38.0）。
+	// 与 Articles（正文篇数）分开计数：一个是文章，一个是别人对文章的回应，
+	// 混在一起既看不出进度，也说不清「同步没同步」。
+	ArticleEvents      int    `json:"article_events"`
+	ArticleEventsError string `json:"article_events_error,omitempty"`
+	Error              string `json:"error,omitempty"`
 }
 
 // Options 是构造同步器所需的依赖。
@@ -79,6 +84,16 @@ type Options struct {
 	// 与 Cipher 一般是同一个对象；分成两个字段是为了让"只读不写"的测试替身
 	// 不必实现 Seal。为 nil 时文章同步跳过（绝不落明文）。
 	Sealer msgSealer
+	// OnContentApplied 在「本轮真的写进了对端的内容」之后被调用（v0.38.0）。
+	//
+	// 用途只有一个：让本机连着的浏览器**不刷新**就看到别人的评论和点赞。
+	// 🔴 这是 v0.37.2 那条教训的另一半 —— 推送与存储是两条判据：
+	// 拉取只解决「数据在我库里」，如果不额外通知前端，用户仍然只看得到
+	// 打开页面那一刻的快照，于是「还是要刷新」。所以落库之后必须再敲一下。
+	//
+	// kind 是 "moments" / "articles"。调用发生在同步协程里，
+	// 实现方必须自己保证非阻塞（推送是内存操作，本来就快）。
+	OnContentApplied func(kind string, count int)
 }
 
 // msgSealer 是本包对"加密"的最小依赖：只需要 Seal 与 KeyVersion。
@@ -103,6 +118,8 @@ type Syncer struct {
 	// 容量 1 + 非阻塞写：连点一百下也只排队一次，不会把请求线程堵住。
 	nudge    chan struct{}
 	dirNudge chan struct{}
+	// onContent 是「本机刚落进了对端内容」的回调（v0.38.0），见 Options 注释。
+	onContent func(kind string, count int)
 }
 
 // New 构造同步器。priv 长度不对时返回 nil，调用方按「未启用」处理。
@@ -119,16 +136,17 @@ func New(o Options) *Syncer {
 		interval = 60 * time.Second
 	}
 	return &Syncer{
-		store:    o.Store,
-		cfg:      o.Config,
-		client:   federation.NewClient(o.Config.NodeID, o.Priv),
-		log:      log,
-		interval: interval,
-		cipher:   o.Cipher,
-		sealer:   o.Sealer,
-		runner:   newRunner(),
-		nudge:    make(chan struct{}, 1),
-		dirNudge: make(chan struct{}, 1),
+		store:     o.Store,
+		cfg:       o.Config,
+		client:    federation.NewClient(o.Config.NodeID, o.Priv),
+		log:       log,
+		interval:  interval,
+		cipher:    o.Cipher,
+		sealer:    o.Sealer,
+		runner:    newRunner(),
+		nudge:     make(chan struct{}, 1),
+		dirNudge:  make(chan struct{}, 1),
+		onContent: o.OnContentApplied,
 	}
 }
 
@@ -559,7 +577,42 @@ func (s *Syncer) syncPeer(ctx context.Context, nodeID int16, n federation.NodeEn
 	} else {
 		res.Moments = mc
 	}
+	if res.Moments > 0 {
+		// 本机刚落了别人的动态 / 评论 / 点赞 → 让连着的浏览器不刷新就看到。
+		s.notifyContent("moments", res.Moments)
+	}
+
+	// 公众号互动（评论 / 点赞）放在文章正文之后（v0.38.0）：
+	// 两条游标独立推进，但评论的外键挂在 articles 上，所以同一轮里
+	// 正文必须先拉 —— 否则新文章的评论会撞 ErrArticleParentMissing，
+	// 表现为「评论总是晚一轮才出现」。
+	if ac, aerr2 := s.syncArticleEvents(ctx, nodeID, n); aerr2 != nil {
+		s.log.Warn("联邦：公众号互动同步失败", "node", n.ID, "err", aerr2)
+		res.ArticleEventsError = aerr2.Error()
+	} else {
+		res.ArticleEvents = ac
+	}
+	if res.ArticleEvents > 0 {
+		s.notifyContent("articles", res.ArticleEvents)
+	}
 	return res
+}
+
+// notifyContent 是回调的薄封装，顺手吞掉 panic。
+//
+// 同步协程是这个进程里最不该死的地方：一次 UI 通知的 bug 不该让整轮同步
+// 挂掉，更不该连带把后面的渠道全跳过。回调方（httpapi）本身只是往 Hub
+// 里塞一个帧，但「只是」这种判断历来是错的那一半。
+func (s *Syncer) notifyContent(kind string, count int) {
+	if s.onContent == nil {
+		return
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			s.log.Warn("联邦：内容变更通知回调 panic，已忽略", "kind", kind, "panic", r)
+		}
+	}()
+	s.onContent(kind, count)
 }
 
 // collectDeclared 返回对端这一页声明过的全部 id。

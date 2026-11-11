@@ -150,6 +150,11 @@ func NewRouter(app *App) http.Handler {
 	// 与文章一样是「签名通过就返回明文」，只对清单内的节点开放。
 	mux.HandleFunc("GET /api/v1/federation/moments", app.handleFederationMoments)
 
+	// v0.38.0：公众号互动（评论 / 点赞）单开一条通道。
+	// 与 /federation/articles（正文）分开：正文一篇几十万字、互动一条几十字节，
+	// 混在一条游标里会让「有人评论了」把整篇正文重拉一遍。
+	mux.HandleFunc("GET /api/v1/federation/article-events", app.handleFederationArticleEvents)
+
 	// v0.36.0：轻推。对端注册/审批完一个人，敲这里让我们**立刻**去拉目录，
 	// 而不是等 60 秒的 ticker。🔴 必须验签：不验签的话谁都能让我们对着所有
 	// 节点发起出站请求，是个免费的放大器。
@@ -291,6 +296,13 @@ func NewRouter(app *App) http.Handler {
 	mux.HandleFunc("DELETE /api/v1/articles/{id}", app.withAccount(app.handleDeleteArticle))
 	// 下架 / 恢复：只有 admin（handler 内判角色，approver 会收到明确的 403）。
 	mux.HandleFunc("POST /api/v1/articles/{id}/takedown", app.withAccount(app.handleTakedownArticle))
+	// v0.38.0：评论与点赞。评论的删除路径带 comment_id，必须单独注册，
+	// 否则 {id} 通配会把 {id}/{comment_id} 整段吃掉。
+	mux.HandleFunc("POST /api/v1/articles/{id}/like", app.withAccount(app.handleToggleArticleLike))
+	mux.HandleFunc("GET /api/v1/articles/{id}/comments", app.withAccount(app.handleListArticleComments))
+	mux.HandleFunc("POST /api/v1/articles/{id}/comments", app.withAccount(app.handleAddArticleComment))
+	mux.HandleFunc("DELETE /api/v1/articles/{id}/comments/{comment_id}",
+		app.withAccount(app.handleDeleteArticleComment))
 
 	// ── T02/B8：头像 / 图片（multipart，绕开 decodeJSON 1 MiB）──
 	mux.HandleFunc("POST /api/v1/me/avatar", app.withAccount(app.handleUploadAvatar))

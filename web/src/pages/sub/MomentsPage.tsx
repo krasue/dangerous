@@ -379,6 +379,19 @@ export default function MomentsPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [authorId]);
 
+  // v0.38.0：后端（本机或对端节点）往朋友圈写了东西 → 不刷新重拉。
+  //
+  // 🔴 依赖数组里只放版本号，不放 load：load 的依赖含 cursor，
+  // 翻页时它会换身份，effect 跟着重跑就会「刚加载更多就整页重置」。
+  // 所以走 ref 拿最新的 load，effect 只认版本号。
+  const loadRef = useRef(load);
+  loadRef.current = load;
+  const momentsVersion = rt.contentVersion.moments;
+  useEffect(() => {
+    if (momentsVersion === 0) return; // 首屏由上面的 authorId effect 负责
+    void loadRef.current(true);
+  }, [momentsVersion]);
+
   // 进页面即清掉「发现」上的朋友圈红点。
   useEffect(() => {
     rt.clearMomentBadge();

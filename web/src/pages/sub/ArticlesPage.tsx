@@ -8,9 +8,10 @@
 //     用户永远看不到页脚，也更容易在弱网下反复触发。
 //
 // 取图统一走 ImageMessage（带 Bearer），不把 token 写进 URL。
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from '../../api';
 import { ImageMessage } from '../../components/ImageMessage';
+import { useRealtime } from '../../realtime';
 import type { ArticleFeed, ArticleView } from '../../types';
 import SubPage, { useSubNav } from '../SubPage';
 
@@ -65,6 +66,17 @@ export default function ArticlesPage() {
   useEffect(() => {
     void load('', false);
   }, [load]);
+
+  // v0.38.0：别人（本机另一台设备 / 对端节点）发了新文章或改了状态 →
+  // 列表就地刷新，不用退出重进。只是重拉第一页，代价很小。
+  const rt = useRealtime();
+  const loadRef = useRef(load);
+  loadRef.current = load;
+  const articlesVersion = rt.contentVersion.articles;
+  useEffect(() => {
+    if (articlesVersion === 0) return; // 首屏由上面的 load effect 负责
+    void loadRef.current('', false);
+  }, [articlesVersion]);
 
   return (
     <SubPage

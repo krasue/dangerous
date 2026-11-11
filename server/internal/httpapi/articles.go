@@ -264,6 +264,9 @@ func (app *App) handleDeleteArticle(w http.ResponseWriter, r *http.Request, a st
 		writeError(w, http.StatusNotFound, "not_found", "文章不存在")
 		return
 	}
+	// 软删也涨 fed_seq，对端要靠轻推才知道「这篇没了」。
+	app.notifyContentPeers("articles")
+	app.pushContentChanged("articles")
 	writeJSON(w, http.StatusOK, map[string]any{"article_id": id, "deleted": true})
 }
 
@@ -307,6 +310,10 @@ func (app *App) handleTakedownArticle(w http.ResponseWriter, r *http.Request, a 
 	}
 	_ = app.Store.InsertAudit(r.Context(), a.ID, nil, action, "",
 		fmt.Sprintf("article=%s status=%s", id, status))
+	// 下架/恢复同样是内容状态变更：对端要立刻改状态，否则别的机器上
+	// 这篇文章还挂着，读者点进去看到的是「已下架」——两台机器不一致。
+	app.notifyContentPeers("articles")
+	app.pushContentChanged("articles")
 	writeJSON(w, http.StatusOK, map[string]any{"article_id": id, "status": status})
 }
 
@@ -522,6 +529,19 @@ func (app *App) buildArticleViews(ctx context.Context, rows []store.ArticleRow, 
 	if err != nil {
 		return nil, err
 	}
+	// 点赞与评论计数（v0.38.0）。两个都是**本地库的合并结果**：
+	// 各节点复制过来的行已经在库里，所以这个数天然就是全网合计。
+	//
+	// 查询失败**不阻断列表**：计数是装饰性的，为了它让整页 500 不值当。
+	// 前端拿到 0 只会少显示一个数字，而文章本身照常可读。
+	likeState, lerr := app.Store.GetArticleLikeState(ctx, ids, viewer.ID)
+	if lerr != nil {
+		likeState.Count, likeState.Mine = map[string]int64{}, map[string]bool{}
+	}
+	commentCounts, cerr2 := app.Store.CountArticleComments(ctx, ids)
+	if cerr2 != nil {
+		commentCounts = map[string]int64{}
+	}
 	isAdmin := viewer.Role == "admin"
 	for _, r := range rows {
 		title, err := app.openArticleField(r.ID, "title", r.TitleCipher)
@@ -542,7 +562,13 @@ func (app *App) buildArticleViews(ctx context.Context, rows []store.ArticleRow, 
 			// 管理员能下架，但下架自己的文章没有意义（作者本来就能删）——
 			// 不排掉的话管理页会在自己的文章上显示一个点了没反应的按钮。
 			CanTakedown: isAdmin && r.AuthorID != viewer.ID,
+			LikeCount:   likeState.Count[r.ID],
+			Liked:       likeState.Mine[r.ID],
+			// 🔴 CanComment 只看「已发布且未删」：草稿是没人看得见的私货，
+			// 下架是管理员已经否掉的内容 —— 两种都不该继续长出新评论。
+			CanComment: r.Status == store.ArticlePublished && r.DeletedAt == nil,
 		}
+		av.CommentCount = commentCounts[r.ID]
 		if p, ok := users[r.AuthorID]; ok {
 			u := viewPublicAccount(p)
 			av.Author = &u
@@ -613,6 +639,10 @@ func canReadArticle(r store.ArticleRow, a store.Account) bool {
 // 等于给每个在线设备多发一份密文之外的明文，而这正是本项目一直在避免的。
 // 收不到通知也不影响使用（列表页进入时本来就会拉一次），所以这里是尽力而为。
 func (app *App) notifyArticlePublished(ctx context.Context, id string, authorID int64, published bool) {
+	// v0.38.0：无论发布与否都要请对端来拉一次 —— 新建草稿、改正文、撤回发布
+	// 都涨 fed_seq。少了这一句，对端只能等 60 秒的 ticker，
+	// 而「在这台改完、那台还是旧稿」比「没同步」更让人怀疑系统。
+	app.notifyContentPeers("articles")
 	if !published || app.Hub == nil {
 		return
 	}

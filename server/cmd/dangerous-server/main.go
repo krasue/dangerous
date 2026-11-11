@@ -291,6 +291,14 @@ func main() {
 			// v0.33.0：文章同步要把对端明文用本机 KEK 重新加密落库。
 			opts.Sealer = msgCipher
 		}
+		// v0.38.0：本轮真写进了对端的朋友圈/公众号互动之后，让本机连着的
+		// 浏览器**不刷新**就看到。这不是可有可无的装饰 —— 缺了它，数据在库里、
+		// 屏幕上是旧的，用户看到的现象就是「还是要刷新」，而日志一切正常。
+		// 回调只往 WS Hub 塞一个信号帧（不带内容，内容走带权限判定的拉渠道）。
+		opts.OnContentApplied = func(kind string, count int) {
+			slog.Debug("联邦：本机落入了对端内容，通知在线客户端", "kind", kind, "count", count)
+			app.PushContentChanged(kind)
+		}
 		syncer := fedsync.New(opts)
 		if syncer == nil {
 			slog.Warn("联邦目录同步未启用（节点密钥未加载）")

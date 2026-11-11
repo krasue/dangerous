@@ -423,6 +423,23 @@ export interface ArticleView {
   mine: boolean;
   can_edit: boolean;
   can_takedown: boolean;
+  /** v0.38.0：点赞数与「我赞过没」。计数是**全网合并后**的（各节点副本已在库里）。 */
+  like_count: number;
+  liked: boolean;
+  comment_count: number;
+  /** 只有已发布且未删的文章能评论：草稿/下架的评论区会变成「无主评论」。 */
+  can_comment: boolean;
+}
+
+/** 公众号评论（v0.38.0）。can_delete 由后端判定：评论作者、文章作者、管理员。 */
+export interface ArticleCommentView {
+  comment_id: string;
+  article_id: string;
+  author: PublicUser | null;
+  text: string;
+  created_at: string;
+  mine: boolean;
+  can_delete: boolean;
 }
 
 /** GET /articles 响应。next 为空表示没有下一页。 */

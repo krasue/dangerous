@@ -2791,6 +2791,125 @@ textarea.ui-input { height: auto; min-height: 84px; padding: 11px 12px; line-hei
   color: var(--text-3);
 }
 
+/* ── 公众号互动（v0.38.0）：点赞 / 评论 ──
+   位置放在正文末尾、来源之前，与微信图文消息的「阅读原文 + 点赞在看」同一区。 */
+.art-actions {
+  display: flex;
+  align-items: center;
+  gap: 22px;
+  margin-top: 18px;
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+}
+.art-action {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border: 0;
+  background: transparent;
+  color: var(--text-3);
+  font-size: 14px;
+  line-height: 1;
+  border-radius: 999px;
+  cursor: pointer;
+  /* 微信的点赞是「图标 + 数字」，字重不加粗，只有选中态变色 */
+  -webkit-tap-highlight-color: transparent;
+}
+.art-action:active { background: var(--panel-2); }
+.art-action[data-on='true'] { color: var(--red); }
+/* 🔴 SVG 呈现属性不吃 CSS 变量（v0.17.0 的教训）：颜色一律走 style/fill 由组件给，
+   这里只保证图形随字号缩放。 */
+.art-action svg { width: 18px; height: 18px; display: block; }
+
+.art-comments {
+  margin-top: 16px;
+  background: var(--panel);
+  border-radius: 10px;
+  padding: 4px 0 0;
+}
+.art-comments-head {
+  padding: 12px 16px 8px;
+  font-size: 13px;
+  color: var(--text-3);
+}
+.art-comment {
+  display: flex;
+  gap: 10px;
+  padding: 10px 16px;
+  border-top: 1px solid var(--line);
+}
+.art-comment:first-of-type { border-top: 0; }
+.art-comment-main { flex: 1 1 auto; min-width: 0; }
+.art-comment-name {
+  font-size: 13px;
+  color: var(--link);
+  margin-bottom: 3px;
+  word-break: break-word;
+}
+.art-comment-text {
+  font-size: 15px;
+  line-height: 1.5;
+  color: var(--text);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.art-comment-meta {
+  font-size: 12px;
+  color: var(--text-3);
+  margin-top: 4px;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.art-comment-del {
+  border: 0;
+  background: transparent;
+  color: var(--text-3);
+  font-size: 12px;
+  padding: 0;
+  cursor: pointer;
+}
+.art-comment-del:active { color: var(--red); }
+.art-comments-empty {
+  padding: 14px 16px 18px;
+  font-size: 14px;
+  color: var(--text-3);
+  text-align: center;
+}
+
+.art-comment-bar {
+  display: flex;
+  gap: 8px;
+  margin-top: 12px;
+}
+.art-comment-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  /* 🔴 16px 是硬约束：小于 16px 时 iOS Safari 会在聚焦时整页放大，
+     而放大后页面再也缩不回去（微信浏览器的老毛病）。 */
+  font-size: 16px;
+  line-height: 1.45;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel);
+  color: var(--text);
+  resize: none;
+  font-family: inherit;
+}
+.art-comment-send {
+  flex: 0 0 auto;
+  padding: 0 16px;
+  border: 0;
+  border-radius: 8px;
+  background: var(--green);
+  color: #fff;
+  font-size: 15px;
+  cursor: pointer;
+}
+.art-comment-send:disabled { opacity: 0.5; cursor: default; }
+
 /* ── Markdown 正文排版 ──
    17px / 1.75 行高、段距 1.1em 是微信图文消息读起来最舒服的一档。 */
 .md-body {

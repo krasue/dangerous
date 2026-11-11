@@ -267,6 +267,22 @@ type MomentCommentView struct {
 	Mine      bool        `json:"mine"`
 }
 
+// ArticleCommentView 是公众号评论的下发视图（v0.38.0）。
+// 与 MomentCommentView 同构，但独立成型：两边的 Mine 判据来源不同
+// （朋友圈靠 moment 作者，公众号靠 can_edit / 管理员），共用会逼出分支。
+type ArticleCommentView struct {
+	CommentID string      `json:"comment_id"`
+	ArticleID string      `json:"article_id"`
+	Author    *PublicUser `json:"author"`
+	Text      string      `json:"text"`
+	CreatedAt string      `json:"created_at"`
+	// Mine 表示「这条是我写的」—— 前端据此显示删除入口。
+	Mine bool `json:"mine"`
+	// CanDelete 是「我能不能删这条」：评论作者、文章作者、站点管理员。
+	// 判定只该有一处（后端），前端不要自己推角色。
+	CanDelete bool `json:"can_delete"`
+}
+
 // MomentView 是朋友圈动态的统一下发视图（REST / WS 共用）。
 // images 是 blob_id 列表（不是访问地址），前端按 /images/{blob_id} 带 Bearer 取图。
 type MomentView struct {
@@ -288,22 +304,32 @@ type MomentView struct {
 // 加起来能有几 MB，而列表只需要标题、摘要、封面。
 // images / cover_blob 都是 blob_id，前端按 /images/{blob_id} 带 Bearer 取图。
 type ArticleView struct {
-	ArticleID  string      `json:"article_id"`
-	Author     *PublicUser `json:"author"`
-	Title      string      `json:"title"`
-	Summary    string      `json:"summary"`
-	Body       string      `json:"body,omitempty"`
-	CoverBlob  string      `json:"cover_blob"`
-	Images     []string    `json:"images"`
-	Status     string      `json:"status"`
-	WordCount  int         `json:"word_count"`
-	ViewCount  int64       `json:"view_count"`
-	PublishedAt string     `json:"published_at"`
-	CreatedAt  string      `json:"created_at"`
-	UpdatedAt  string      `json:"updated_at"`
-	Mine       bool        `json:"mine"`
+	ArticleID   string      `json:"article_id"`
+	Author      *PublicUser `json:"author"`
+	Title       string      `json:"title"`
+	Summary     string      `json:"summary"`
+	Body        string      `json:"body,omitempty"`
+	CoverBlob   string      `json:"cover_blob"`
+	Images      []string    `json:"images"`
+	Status      string      `json:"status"`
+	WordCount   int         `json:"word_count"`
+	ViewCount   int64       `json:"view_count"`
+	PublishedAt string      `json:"published_at"`
+	CreatedAt   string      `json:"created_at"`
+	UpdatedAt   string      `json:"updated_at"`
+	Mine        bool        `json:"mine"`
 	// CanEdit 只有作者本人为真；CanTakedown 只有管理员为真。
 	// 前端靠这两个布尔决定显示哪些按钮，不再自己推角色 —— 角色判定只该有一处。
 	CanEdit     bool `json:"can_edit"`
 	CanTakedown bool `json:"can_takedown"`
+	// LikeCount / CommentCount / Liked（v0.38.0）。
+	//
+	// 🔴 点赞数是**全网合并后**的计数：本机只统计库里这一份，而库里已经
+	// 包含了各节点复制过来的行。所以它天然等于「所有服务器加起来」，
+	// 不需要跨节点再求和一次 —— 那样反而会重复计数。
+	LikeCount    int64 `json:"like_count"`
+	CommentCount int64 `json:"comment_count"`
+	Liked        bool  `json:"liked"`
+	// CanComment 表示当前用户能不能在这篇下说话（只有已发布文章可以）。
+	CanComment bool `json:"can_comment"`
 }

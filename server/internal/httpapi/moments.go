@@ -117,6 +117,9 @@ func (app *App) handleCreateMoment(w http.ResponseWriter, r *http.Request, a sto
 				})
 			}
 		}
+		// v0.38.0：让别的节点**现在**就来拉这一条，而不是等 60 秒。
+		// 用户的原话是「所有都要感觉像一个服务器」—— 60 秒的轮询不是。
+		app.notifyContentPeers("moments")
 	}
 	writeJSON(w, http.StatusCreated, mv)
 }
@@ -171,6 +174,8 @@ func (app *App) handleDeleteMoment(w http.ResponseWriter, r *http.Request, a sto
 		writeError(w, http.StatusInternalServerError, "internal", "服务端错误")
 		return
 	}
+	// 软删也是一次 fed_seq 变更，对端要靠轻推才知道「这条没了」。
+	app.notifyContentPeers("moments")
 	writeJSON(w, http.StatusOK, map[string]any{"deleted": true})
 }
 
@@ -200,6 +205,8 @@ func (app *App) handleToggleMomentLike(w http.ResponseWriter, r *http.Request, a
 			"moment_id": momentID, "from_id": a.ID, "nickname": a.Nickname,
 		})
 	}
+	// 赞与取消赞都要同步：取消是墓碑行，对端靠它把界面上的红心收回去。
+	app.notifyContentPeers("moments")
 	writeJSON(w, http.StatusOK, map[string]any{"liked": liked})
 }
 
@@ -271,6 +278,7 @@ func (app *App) handleAddMomentComment(w http.ResponseWriter, r *http.Request, a
 			"moment_id": momentID, "from_id": a.ID, "nickname": a.Nickname,
 		})
 	}
+	app.notifyContentPeers("moments")
 	authorView := publicUserFromAccount(a)
 	writeJSON(w, http.StatusCreated, view.MomentCommentView{
 		CommentID: row.CommentID, Author: &authorView, Text: textToSeal,
@@ -300,6 +308,7 @@ func (app *App) handleDeleteMomentComment(w http.ResponseWriter, r *http.Request
 		writeError(w, http.StatusInternalServerError, "internal", "服务端错误")
 		return
 	}
+	app.notifyContentPeers("moments")
 	writeJSON(w, http.StatusOK, map[string]any{"deleted": true})
 }
 

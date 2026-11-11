@@ -133,11 +133,39 @@ func (s *Syncer) PeerNodeIDs(ctx context.Context) []int16 {
 	return out
 }
 
-// broadcastDirectoryNotice 并行给所有对端发一次轻推。
+// broadcastDirectoryNotice 并行给所有对端发一次目录轻推。
+func (s *Syncer) broadcastDirectoryNotice(ctx context.Context) {
+	s.broadcastNotice(ctx, federation.NoticeDirectory)
+}
+
+// BroadcastNotice 请所有对端**现在**去拉一次（v0.38.0）。
+//
+// 调用方是 HTTP 处理路径（发评论、点赞、发文章），所以这里必须**立刻返回**：
+// 起一个 goroutine，用 context.Background（不能继承请求的 ctx —— handler
+// 一返回它就取消了，通知会全部半路夭折），整体给一个短超时。
+//
+// 失败只 warn：通知丢了最多退回 60 秒的轮询延迟，正确性分毫不动。
+// 这条性质是它敢 fire-and-forget 的依据，也是它和「推数据」的根本区别。
+func (s *Syncer) BroadcastNotice(kind string) {
+	if s == nil {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), noticeBroadcastTimeout)
+		defer cancel()
+		s.broadcastNotice(ctx, kind)
+	}()
+}
+
+// noticeBroadcastTimeout 是一次广播的整体上限。对端有多台时它们是并行的，
+// 所以这个值不是「台数 × 3 秒」，而是「最慢那台能有多慢」。
+const noticeBroadcastTimeout = 5 * time.Second
+
+// broadcastNotice 并行给所有对端发一次指定种类的轻推。
 //
 // 并行而不是串行：一台对端挂了不该让另一台也等 3 秒 —— 否则「两台都低延迟」
 // 在单台故障时就退化成「两台都慢」。
-func (s *Syncer) broadcastDirectoryNotice(ctx context.Context) {
+func (s *Syncer) broadcastNotice(ctx context.Context, kind string) {
 	m, err := s.store.LoadLatestManifest(ctx)
 	if err != nil {
 		// 没有清单 = 还没组网（或清单没发布）。不是错误，只是没人可以通知。
@@ -153,12 +181,12 @@ func (s *Syncer) broadcastDirectoryNotice(ctx context.Context) {
 		go func() {
 			cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), dirNoticeTimeout)
 			defer cancel()
-			if err := s.client.SendNotice(cctx, t.entry.API, federation.NoticeDirectory); err != nil {
+			if err := s.client.SendNotice(cctx, t.entry.API, kind); err != nil {
 				// 只 warn 不重试：通知是尽力而为，对端下一轮自会来拉。
 				// 这里如果也做重试队列，就等于为了一个「省 60 秒」的优化
 				// 再造一套可靠性机制。
-				s.log.Warn("联邦：目录轻推未送达（对端会在下一轮拉取时补上）",
-					"node", t.entry.ID, "err", err)
+				s.log.Warn("联邦：轻推未送达（对端会在下一轮拉取时补上）",
+					"node", t.entry.ID, "kind", kind, "err", err)
 			}
 		}()
 	}

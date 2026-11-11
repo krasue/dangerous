@@ -393,3 +393,44 @@ type MomentPage struct {
 	Comments []WireMomentComment `json:"comments"`
 	Likes    []WireMomentLike    `json:"likes"`
 }
+
+// ────────────── 公众号互动（v0.38.0）──────────────
+//
+// 与朋友圈的三件套同构，但少了「动态」那一类：文章正文走自己的
+// article_cursor（/federation/articles），这里只运评论与点赞。
+// 分成两条通道是**有意的** —— 正文一篇几十万字，互动一条几十字节，
+// 混在一个游标里会让「有人评论了」把整篇正文重拉一遍。
+
+// WireArticleComment 是一条公众号评论。
+type WireArticleComment struct {
+	ID        string     `json:"id"`
+	ArticleID string     `json:"article_id"`
+	AuthorID  *int64     `json:"author_id,omitempty"`
+	HomeNode  int16      `json:"home_node"`
+	Text      string     `json:"text"`
+	HitCount  int        `json:"hit_count"`
+	CreatedAt time.Time  `json:"created_at"`
+	DeletedAt *time.Time `json:"deleted_at,omitempty"`
+	FedSeq    int64      `json:"fed_seq"`
+}
+
+// WireArticleLike 是一个赞。Removed=true 表示这是「取消赞」的墓碑。
+type WireArticleLike struct {
+	ArticleID string    `json:"article_id"`
+	AccountID int64     `json:"account_id"`
+	HomeNode  int16     `json:"home_node"`
+	Removed   bool      `json:"removed"`
+	CreatedAt time.Time `json:"created_at"`
+	FedSeq    int64     `json:"fed_seq"`
+}
+
+// ArticleEventPage 是 GET /api/v1/federation/article-events 的响应体。
+type ArticleEventPage struct {
+	Node     string               `json:"node"`
+	Realm    string               `json:"realm"`
+	Digest   string               `json:"digest"`
+	Cursor   int64                `json:"cursor"`
+	More     bool                 `json:"more"`
+	Comments []WireArticleComment `json:"comments"`
+	Likes    []WireArticleLike    `json:"likes"`
+}

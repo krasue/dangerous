@@ -449,10 +449,17 @@ func DecodeAccounts(raws []json.RawMessage, dst any) error {
 	return json.Unmarshal(b, dst)
 }
 
-// 通知的种类（v0.36.0）。目前只有「目录变了」，留成字符串而不是 bool，
-// 是为了将来加「清单变了」「某某上线了」时不用改端点。
+// 通知的种类（v0.36.0 / v0.38.0 扩展）。留成字符串而不是 bool，
+// 是为了加新种类时不用改端点 —— 老节点收到不认识的 kind 只回 200 忽略。
 const (
+	// NoticeDirectory：账号目录变了（注册 / 审批 / 封禁）。对端立刻拉目录。
 	NoticeDirectory = "directory"
+	// NoticeMoments：朋友圈有新动态 / 评论 / 点赞（v0.38.0）。
+	// 🔴 用户的原话是「连朋友圈评论……都要同步」。改造前朋友圈互动确实会同步，
+	// 但要等 60 秒一轮的 ticker —— 那不是「像一个服务器」，是「一会儿就同步」。
+	NoticeMoments = "moments"
+	// NoticeArticles：公众号有新文章 / 评论 / 点赞（v0.38.0）。
+	NoticeArticles = "articles"
 )
 
 // Notice 是节点间的「轻推」：不含数据，只是请对端**现在**去拉一次。
@@ -463,16 +470,34 @@ type Notice struct {
 	Kind string `json:"kind"`
 }
 
-// SendNotice 请对端立刻做一件事（目前只支持「拉目录」）。
+// SendNotice 请对端立刻去拉一次（kind 决定拉哪个渠道）。
 //
 // 语义是尽力而为：对端不在、超时、返回错误都只是「退回原来的轮询延迟」，
 // 调用方不该因为它的失败而回滚任何东西 —— 所以这里不重试、不入队。
+// 这条「丢一个字节都不影响正确性」的性质，是它能 fire-and-forget 的全部底气：
+// 数据仍只走拉渠道，游标、对账、自愈那套一个字都不用改。
 func (c *Client) SendNotice(ctx context.Context, apiBase, kind string) error {
 	body, err := json.Marshal(Notice{Kind: kind})
 	if err != nil {
 		return fmt.Errorf("s2s: 序列化通知: %w", err)
 	}
 	return c.doWith(ctx, http.MethodPost, apiBase, "/api/v1/federation/notice", nil, body, nil)
+}
+
+// FetchArticleEvents 拉一段公众号互动事件（评论 / 点赞混排，v0.38.0）。
+//
+// since=0 表示全量第一页；调用方一直拉到 more=false 为止。
+func (c *Client) FetchArticleEvents(ctx context.Context, apiBase string, since int64, limit int) (ArticleEventPage, error) {
+	var page ArticleEventPage
+	q := url.Values{}
+	q.Set("since", fmt.Sprintf("%d", since))
+	if limit > 0 {
+		q.Set("limit", fmt.Sprintf("%d", limit))
+	}
+	if err := c.do(ctx, apiBase, "/api/v1/federation/article-events", q, &page); err != nil {
+		return ArticleEventPage{}, err
+	}
+	return page, nil
 }
 
 // FetchRooms 拉一段房间目录（v0.28.0）。

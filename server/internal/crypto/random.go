@@ -141,3 +141,18 @@ func NewCommentID() (string, error) {
 	}
 	return fmt.Sprintf("cmt_%012x%s", time.Now().UnixMilli(), suffix), nil
 }
+
+// NewArticleCommentID 生成公众号评论的对外 ID（v0.38.0）：
+// "acmt_" + unixMilli(hex 12) + 8B 随机 hex。
+//
+// 🔴 前缀**必须**与朋友圈评论的 `cmt_` 分开。两个领域的接收端各自只校验
+// 自己那一个前缀，混用会让「把一条朋友圈评论塞进 article_comments」这种
+// 越权写入直接通过格式校验，只剩外键那一道闸 —— 而外键只保证「有这篇文章」，
+// 不保证「这条评论该由你发」。
+func NewArticleCommentID() (string, error) {
+	suffix, err := RandomHex(8)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("acmt_%012x%s", time.Now().UnixMilli(), suffix), nil
+}

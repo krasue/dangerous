@@ -73,6 +73,15 @@ export interface RealtimeContextValue {
   momentBadge: number;
   /** 清空朋友圈红点（进入朋友圈页时调用）。 */
   clearMomentBadge: () => void;
+  /**
+   * 内容版本号（v0.38.0）：朋友圈 / 公众号后端一变就 +1，页面据此重新拉一次。
+   *
+   * 🔴 为什么不直接把内容塞进帧里：内容要按收件人过滤（草稿只有作者能看、
+   * 朋友圈只有好友能看），而服务端推的是全体在线设备。所以推送只发**信号**，
+   * 数据永远走带权限判定的拉接口。这也是「不刷新就能看到」的正确做法：
+   * 帧到达 → 页面重拉 → 新内容出现，全程不刷新。
+   */
+  contentVersion: { moments: number; articles: number };
   /** 重新拉取上面两个待处理计数（好友申请 / 群邀请处理完或被通知后调用）。 */
   refreshPending: () => Promise<void>;
   activeKey: string | null;
@@ -165,6 +174,9 @@ export default function RealtimeProvider({ children }: { children: ReactNode }) 
   // ——朋友圈没有「已读」语义，数错反而让人以为漏看了。
   const [momentBadge, setMomentBadge] = useState(0);
   const clearMomentBadge = useCallback(() => setMomentBadge(0), []);
+  // 内容版本号：后端（本机或对端节点）改了朋友圈/公众号内容时 +1。
+  // 页面把这两个数放进 useEffect 依赖里，就会「不刷新重拉」。
+  const [contentVersion, setContentVersion] = useState({ moments: 0, articles: 0 });
 
   // 待处理计数：好友申请 / 群邀请各自算 pending 条数。
   // 这两个数是 Tab 角标的唯一来源——不要在别处再拉一遍，否则两处会不同步。
@@ -459,6 +471,16 @@ export default function RealtimeProvider({ children }: { children: ReactNode }) 
         if (d.event === 'moment_new') setMomentBadge((n) => (n > 99 ? n : n + 1));
         break;
       }
+      // v0.38.0：内容变了 → 版本号 +1，页面自己去重拉。
+      // 三个帧走同一套处理：谁改的不重要（本机发的、对端同步过来的都会发），
+      // 重要的是「屏幕别停在旧快照上」。
+      case 'moments_changed':
+        setContentVersion((v) => ({ ...v, moments: v.moments + 1 }));
+        break;
+      case 'articles_changed':
+      case 'article_new':
+        setContentVersion((v) => ({ ...v, articles: v.articles + 1 }));
+        break;
       case 'error':
         // 非致命帧级错误：不关连接，忽略（可在此记日志）。
         break;
@@ -639,6 +661,7 @@ export default function RealtimeProvider({ children }: { children: ReactNode }) 
     pendingRoomInvites,
     momentBadge,
     clearMomentBadge,
+    contentVersion,
     refreshPending,
     activeKey,
     openChat,

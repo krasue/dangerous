@@ -182,6 +182,16 @@ func ArticleAAD(articleID, field string) []byte {
 	return []byte("article:" + articleID + ":" + field)
 }
 
+// ArticleCommentAAD 生成公众号评论密文的上下文绑定串：artcomment:<comment_id>（v0.38.0）。
+//
+// 🔴 命名空间**不能**复用 MomentCommentAAD 的 `comment:`。两者都是评论，
+// 但归属两个不同的功能域：共用命名空间意味着一条朋友圈评论的密文可以
+// 被塞进 article_comments 并被正常解开 —— AAD 的全部价值就是让这种搬运
+// 在解密时失败，而不是靠上层代码记得去比前缀。
+func ArticleCommentAAD(commentID string) []byte {
+	return []byte("artcomment:" + commentID)
+}
+
 // BotCredentialAAD 生成机器人凭据密文的上下文绑定串：
 // botcred:<bot_id>:<slot>:<field>（v0.19.0 / D9）。
 //

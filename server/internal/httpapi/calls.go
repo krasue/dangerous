@@ -36,6 +36,11 @@ func statusFor(code string) int {
 		return http.StatusConflict
 	case avcall.ErrCodeCallStateInvalid:
 		return http.StatusConflict
+	case avcall.ErrCodeDeviceNotFound:
+		// 409 而不是 400：请求本身是合法的（格式、参与方都对），
+		// 只是与「这台设备此刻不在线」这个当前状态冲突 —— 客户端要做的
+		// 动作是重新读一次自己的设备状态再重试，而不是修正参数。
+		return http.StatusConflict
 	case avcall.ErrCodeCallNotFound:
 		// 410 而不是 404：会话曾经存在、现在没了。客户端据此清理本地通话界面，
 		// 而 404 会被当成「接口写错了」进入全局错误提示。

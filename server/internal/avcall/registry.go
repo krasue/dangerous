@@ -14,20 +14,29 @@ type DeviceLister interface {
 	OnlineDevices(accountID int64) []string
 }
 
-// Registry 是本节点内存里的活跃会话表 + 账号忙标记（架构 §2.4）。
+// Registry 是本节点内存里的活跃会话表 + **设备级**忙标记（架构 §2.4）。
 //
 // 🔴 两张索引，各自回答一个问题：
 //   - byCall：这次信令属于哪一通电话（信令必带 call_id，走它）；
-//   - byAccount：这个人现在忙不忙（发起前检查，没有 call_id 可查）。
+//   - busyDevices：这台**设备**现在被哪通电话占着（发起前检查，没有 call_id 可查）。
 //
-// 忙标记的有效性判据是「该会话关联的设备仍在 Hub 的在线表里」，而不是
-// 「entry 还在」。这样设备崩了、浏览器关了，忙标记会**自愈** ——
-// 不需要监听 WS 关闭事件（那要改 ws 包），也不会出现「用户明明没在通话却
-// 一直提示对方忙，直到进程重启」这种只能等重启的故障。
+// 忙标记记在**设备**上而不是账号上，是因为账号级的判定必然自相矛盾：
+// 同一个人的手机在 n1 通话中、电脑在 n2 空闲，账号级判定会说「忙」，
+// 而事实是「这台电脑可以响」。设备级判定在两个拓扑下给同一个答案。
+//
+// 代价（已知且接受）：同一个人的两台设备可以各接一通电话。服务端跨节点
+// 根本做不到可靠阻断（busy 表是节点本地的，n2 永远不知道 n1 上那台在通话），
+// 所以判定交给知道真相的那一端：客户端本地正在通话时收到 call.invite 应当
+// 自动 reject，而不是弹来电界面。
+//
+// 有效性的判据是「占用它的会话仍在 byCall 里且没终结」，终结（Finish / Retire /
+// Abort）会在同一把锁内释放 —— 不需要监听 WS 关闭事件，也不会出现
+// 「用户明明没在通话却一直提示对方忙，直到进程重启」。
 type Registry struct {
-	mu        sync.Mutex
-	byCall    map[string]*Session
-	byAccount map[int64]string // accountID -> callID
+	mu     sync.Mutex
+	byCall map[string]*Session
+	// busyDevices: deviceKey -> callID。设备级占用，这是「谁能同时响」的唯一真相。
+	busyDevices map[string]string
 	// byClientCall 是主叫侧的幂等索引：同一 client_call_id 重复 POST 返回既有 call_id。
 	// 键是 "callerID|clientCallID" —— 不同账号用同一个 client_call_id 是两件事。
 	byClientCall map[string]string
@@ -36,6 +45,9 @@ type Registry struct {
 	ringTimeout time.Duration
 	onTimeout   func(callID string)
 	now         func() time.Time
+	// tombstone 是终态会话在内存里滞留多久。默认 tombstoneTTL，
+	// 单测把它调到毫秒级来断言「过期之后同一 call_id 的 hangup 返回 410」。
+	tombstone time.Duration
 }
 
 // NewRegistry 构造登记表。ringTimeout 是服务端振铃超时（45s，与客户端 30s 无关）。
@@ -45,11 +57,12 @@ func NewRegistry(hub DeviceLister, ringTimeout time.Duration) *Registry {
 	}
 	return &Registry{
 		byCall:       make(map[string]*Session),
-		byAccount:    make(map[int64]string),
+		busyDevices:  make(map[string]string),
 		byClientCall: make(map[string]string),
 		hub:          hub,
 		ringTimeout:  ringTimeout,
 		now:          time.Now,
+		tombstone:    tombstoneTTL,
 	}
 }
 
@@ -71,47 +84,91 @@ func clientCallKey(callerID int64, clientCallID string) string {
 	return itoa64(callerID) + "|" + clientCallID
 }
 
-// Reserve 占位登记一通新会话。
+// ReserveOutcome 是占位的结果。
+type ReserveOutcome int
+
+const (
+	// ReserveOK 占位成功（actual 是真正可投递的设备）。
+	ReserveOK ReserveOutcome = iota
+	// ReserveDuplicateCallID 该 call_id 已存在（crypto/rand 坏了，或重复投递）。
+	ReserveDuplicateCallID
+	// ReserveBusy 被叫的**全部**在线设备都已被占用。
+	ReserveBusy
+)
+
+// ReserveFor 在**同一把锁内**完成「算出被叫哪些设备可用 + 占用它们」。
 //
-// 返回 false 表示 call_id 已存在（几乎不可能，除非 crypto/rand 坏了）。
-// 会话以 State=ringing、RingAt 零值（未送达）的状态进入，**定时器尚未启动** ——
-// 45s 从 invite 送达那一刻起算，不是从这一刻。
+// 🔴 为什么必须合成一个方法（v0.39.0 修的双响缺陷）：
+// 原来是 `Busy(peerID)` 与 `Reserve(sess)` **两次独立加锁**，中间还夹着
+// `crypto.NewCallID()`。于是两个不同主叫**同时**呼同一个人时，可以都通过忙检查、
+// 都 Reserve 成功（Reserve 只查 byCall 重名），被叫**双响**，
+// 而且忙标记被第二个覆盖，第一通电话的标记再也清不掉。
+// 「先检查后执行」在单线程里成立，在并发里不成立 —— 只有同一临界区才成立。
 //
-// 占位先于投递的理由：远端扇出最长要 2.5s，被叫的 accept 可能在这之后立刻到。
-// 若等投递成功再登记，那个窗口里的 accept 会拿到 410 call_not_found，
-// 表现为「对方明明接了，主叫还在响」。
-func (r *Registry) Reserve(s *Session) bool {
+// 参数 callerDevices 用来占用主叫自己的设备（self_busy 的判据），
+// calleeDevices 是被叫在本节点的在线设备（投递候选）。
+//
+// 返回的 actual **就是**接下来要投递的设备清单：占用与投递必须是同一份，
+// 否则会出现「占了 d1 却往 d1+d2 投」这类两处判定各说一套的不一致。
+func (r *Registry) ReserveFor(s *Session, callerDevices, calleeDevices []string) ([]string, ReserveOutcome) {
 	if s == nil || s.CallID == "" {
-		return false
+		return nil, ReserveDuplicateCallID
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.purgeLocked()
 	if _, ok := r.byCall[s.CallID]; ok {
-		return false
+		return nil, ReserveDuplicateCallID
 	}
+
+	actual := make([]string, 0, len(calleeDevices))
+	for _, dev := range calleeDevices {
+		if _, busy := r.engagedLocked(dev); busy {
+			continue
+		}
+		actual = append(actual, dev)
+	}
+	// 「有在线设备、但全被占着」= 忙。注意不能反过来判成「没设备」：
+	// 那会让主叫收到 peer_offline（「他不在线」），而事实是「他在通话中」，
+	// 两句提示指向完全不同的下一步动作。
+	if len(calleeDevices) > 0 && len(actual) == 0 {
+		return nil, ReserveBusy
+	}
+
 	s.State = StateRinging
 	s.uplink = make(map[string]uint64)
+	s.CallerDevices = append([]string(nil), callerDevices...)
+	s.CalleeDevices = append([]string(nil), actual...)
 	r.byCall[s.CallID] = s
-	if s.Driver {
-		// 忙标记在占位时就立起来：两个请求同时呼同一个人时，第二个必须立刻
-		// 看到忙，而不是等第一个投递完成。晚立 1ms 就是一个「双响」窗口。
-		if s.CallerID > 0 {
-			r.byAccount[s.CallerID] = s.CallID
-		}
-		if s.CalleeID > 0 {
-			r.byAccount[s.CalleeID] = s.CallID
-		}
-	} else if s.CalleeID > 0 {
-		// 对端节点（非控制器）只绑**被叫**：它唯一能判定的是「我这儿这个人
-		// 正在被呼叫」。绑主叫是错的 —— 主叫住不住在这台机器上本节点并不知道，
-		// 绑了会让「主叫刚好也在这台登录」时把他的下一通电话误判成 self_busy。
-		r.byAccount[s.CalleeID] = s.CallID
+	for _, dev := range actual {
+		r.busyDevices[dev] = s.CallID
+	}
+	for _, dev := range callerDevices {
+		r.busyDevices[dev] = s.CallID
 	}
 	if k := clientCallKey(s.CallerID, s.ClientCallID); k != "" {
 		r.byClientCall[k] = s.CallID
 	}
-	return true
+	return actual, ReserveOK
+}
+
+// engagedLocked 返回占用该设备的会话；占用已失效时顺手解开（自愈）。
+// 调用方必须已持有写锁。
+func (r *Registry) engagedLocked(device string) (*Session, bool) {
+	if device == "" {
+		return nil, false
+	}
+	callID, ok := r.busyDevices[device]
+	if !ok {
+		return nil, false
+	}
+	s, ok := r.byCall[callID]
+	if !ok || s.State == StateEnded {
+		// 占用的会话已经不见了 / 已终结：这是陈旧绑定，当场解开。
+		delete(r.busyDevices, device)
+		return nil, false
+	}
+	return s, true
 }
 
 // Abort 撤销一次未送达的占位（投递失败时用）。
@@ -228,6 +285,10 @@ func (r *Registry) NextSeq(callID string) uint64 {
 // 收敛 CalleeDevices 到**这一台**是本函数的副作用之一：其余设备已经收到
 // answered_elsewhere，继续给它们推 offer/ICE 会让一台被判定出局的设备
 // 也去建 PC，出现「手机上还在响，笔记本已经接通」的幽灵通话。
+//
+// 同时**释放其余设备的占用**：那些设备被判出局后就是空闲的，
+// 不释放的话「同一个人的电脑」在这一通电话结束前都收不到别的来电 ——
+// 而用户根本没有在看那台电脑。
 func (r *Registry) Accept(callID, deviceKey string) (Session, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -245,7 +306,14 @@ func (r *Registry) Accept(callID, deviceKey string) (Session, bool) {
 		s.timer.Stop()
 		s.timer = nil
 	}
-	if s.Driver && deviceKey != "" {
+	if deviceKey != "" {
+		var losers []string
+		for _, dev := range s.CalleeDevices {
+			if dev != deviceKey {
+				losers = append(losers, dev)
+			}
+		}
+		r.releaseDevicesLocked(s.CallID, losers)
 		s.CalleeDevices = []string{deviceKey}
 	}
 	return s.clone(), true
@@ -316,6 +384,14 @@ func (r *Registry) Retire(callID string) {
 // 5 分钟的依据：客户端的 REST 重试窗口是秒级，双端挂断的竞态是毫秒级，
 // WS 重连后的状态纠偏是十几秒级。5 分钟足够覆盖全部三类，而又短到
 // 不会让内存里堆出「今天所有通话」。
+//
+// 🔴 过期之后的行为**是明确的契约**：同一个 call_id 再来一次 hangup 会拿到
+// 410 call_not_found（不是 200），因为会话对象已经从内存里清掉了。
+// 这是预期的，不是 bug —— 依据是客户端的重试窗口是秒级，不可能等到 5 分钟。
+// **客户端必须遵守的对偶义务**：收到该 call_id 的任一 call.state{state:"ended"}
+// 之后就要停止重试，否则它会在 5 分钟后开始收到 410，并把它当成「服务端出错」。
+// 单测 TestTombstoneExpiryReturns410 把这条行为钉死，免得半年后有人看到一次
+// 410 就去改墓碑逻辑。
 const tombstoneTTL = 5 * time.Minute
 
 // purgeLocked 清掉过期的碑；调用方必须已持有写锁。
@@ -325,7 +401,7 @@ func (r *Registry) purgeLocked() {
 		if s.State != StateEnded || s.retiredAt.IsZero() {
 			continue
 		}
-		if now.Sub(s.retiredAt) < tombstoneTTL {
+		if now.Sub(s.retiredAt) < r.tombstone {
 			continue
 		}
 		if k := clientCallKey(s.CallerID, s.ClientCallID); k != "" {
@@ -360,52 +436,27 @@ func (r *Registry) UplinkSeen(callID, deviceKey string, seq uint64) bool {
 	return true
 }
 
-// Busy 返回占用该账号的会话（如果确实还在进行）。
+// Busy 报告该账号在本节点上**是否有任一在线设备被占用**。
 //
-// 「确实还在」的判据分两种，缺一不可：
-//   - connected：通话中，与设备死活无关（媒体流在跑，设备断了也还占着这条线
-//     几秒钟，等 ICE 失败兜底）；
-//   - ringing：**必须**至少一台关联设备仍在线，否则判定为陈旧绑定并当场解开。
-//     这就是「忙标记自愈」的全部实现 —— 没有后台扫描、没有定时任务。
+// 用途只剩一个：self_busy（「你正在通话中」）。被叫忙不忙不能用它判 ——
+// 那是设备级的事，必须由 ReserveFor 在同一临界区里算（见其注释）。
+//
+// 只认「当前在线的设备」：设备崩了、浏览器关了，它就不在候选里，
+// 也只可能被 ReserveFor 判成「不忙」。这就是忙标记的自愈，不需要后台扫描。
 func (r *Registry) Busy(accountID int64) (Session, bool) {
+	if accountID <= 0 {
+		return Session{}, false
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	callID, ok := r.byAccount[accountID]
-	if !ok {
+	if r.hub == nil {
 		return Session{}, false
 	}
-	s, ok := r.byCall[callID]
-	if !ok {
-		delete(r.byAccount, accountID)
-		return Session{}, false
-	}
-	if s.State == StateConnected {
-		return s.clone(), true
-	}
-	if s.State == StateEnded {
-		delete(r.byAccount, accountID)
-		return Session{}, false
-	}
-	// 尚未投递完成（RingAt 零值）：投递最长 2.5s，这段时间里忙是**确定**的 ——
-	// 没有设备列表可查，但通话已经在占位了。判成不忙会让同一个目标在 2.5s
-	// 窗口内被两个呼叫同时占住，而两个控制器各自都觉得自己是唯一的那一个。
-	if s.Driver && s.RingAt.IsZero() {
-		return s.clone(), true
-	}
-	// ringing：用 Hub 的在线表当活性权威。
-	online := map[string]struct{}{}
-	if r.hub != nil {
-		for _, d := range r.hub.OnlineDevices(accountID) {
-			online[d] = struct{}{}
-		}
-	}
-	for _, d := range s.devicesOf(accountID) {
-		if _, ok := online[d]; ok {
+	for _, dev := range r.hub.OnlineDevices(accountID) {
+		if s, ok := r.engagedLocked(dev); ok {
 			return s.clone(), true
 		}
 	}
-	// 关联设备全不在了 → 陈旧绑定，自愈。
-	delete(r.byAccount, accountID)
 	return Session{}, false
 }
 
@@ -422,19 +473,27 @@ func (r *Registry) Count() int {
 	return n
 }
 
-// unbindLocked 清理忙标记；调用方必须已持有写锁。
+// unbindLocked 释放这通电话占用的全部设备；调用方必须已持有写锁。
 //
-// 只解绑**指向自己**的那条：竞态下 byAccount[x] 可能已经被下一通电话覆盖，
-// 无条件 delete 会把新通话的忙标记抹掉（表现为「两个人都能同时呼他」）。
+// 按 callID 反查而不是按账号：一个账号可能同时占着多通电话的不同设备
+// （服务端不阻断这种情形），按账号清会误伤另一通。
 func (r *Registry) unbindLocked(s *Session) {
-	if s == nil {
+	if s == nil || s.CallID == "" {
 		return
 	}
-	if cur, ok := r.byAccount[s.CallerID]; ok && cur == s.CallID {
-		delete(r.byAccount, s.CallerID)
+	for dev, callID := range r.busyDevices {
+		if callID == s.CallID {
+			delete(r.busyDevices, dev)
+		}
 	}
-	if cur, ok := r.byAccount[s.CalleeID]; ok && cur == s.CallID {
-		delete(r.byAccount, s.CalleeID)
+}
+
+// releaseDevicesLocked 释放这通电话占用的**指定**设备（接听后判出局的那些）。
+func (r *Registry) releaseDevicesLocked(callID string, devices []string) {
+	for _, dev := range devices {
+		if cur, ok := r.busyDevices[dev]; ok && cur == callID {
+			delete(r.busyDevices, dev)
+		}
 	}
 }
 

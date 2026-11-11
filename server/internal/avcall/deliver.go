@@ -17,6 +17,12 @@ type Deliverer interface {
 	// Push 推给账号全部在线设备，返回成功写入的 device_key 列表。
 	// exclude 里的设备跳过（「接听的那台不必再收到终态帧」）。
 	Push(accountID int64, f ws.Frame, exclude []string) []string
+	// PushDevices 只推给**指定的**设备，返回成功写入的 device_key 列表。
+	//
+	// 与 Push 分开而不是用「exclude 取补集」表达，是因为「补集」要先把在线表
+	// 再读一遍 —— 而那份列表随时会变，两次读之间的差异会变成「占用了 d1
+	// 却把 invite 也推给了 d2」。占用和投递必须是同一份名单。
+	PushDevices(accountID int64, devices []string, f ws.Frame) []string
 	// Online 返回账号当前的在线 device_key 列表（可能为空）。
 	Online(accountID int64) []string
 }
@@ -47,6 +53,24 @@ func (d *LocalDeliverer) Push(accountID int64, f ws.Frame, exclude []string) []s
 		if _, ok := skip[dev]; ok {
 			continue
 		}
+		if err := d.hub.PushToDevice(dev, f); err == nil {
+			sent = append(sent, dev)
+		}
+	}
+	return sent
+}
+
+// PushDevices 只推给指定设备。
+//
+// 不校验「这些设备现在还在线」：名单来自 ReserveFor 的返回值，那一刻它们都在线，
+// 而这里逐个 PushToDevice 时若设备刚好断线，PushToDevice 返回 ErrDeviceOffline，
+// 该设备就不会出现在 sent 里 —— 调用方据此判断「有没有真的送到」。
+func (d *LocalDeliverer) PushDevices(accountID int64, devices []string, f ws.Frame) []string {
+	if d == nil || d.hub == nil || accountID <= 0 {
+		return nil
+	}
+	var sent []string
+	for _, dev := range devices {
 		if err := d.hub.PushToDevice(dev, f); err == nil {
 			sent = append(sent, dev)
 		}

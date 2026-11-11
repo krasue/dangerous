@@ -22,10 +22,11 @@ import (
 //   - fakeRemote 是**跨节点裁决**用的 —— 它要能分别回 delivered / busy / 不可达。
 
 type fakeLocal struct {
-	mu     sync.Mutex
-	online map[int64][]string
-	frames map[int64][]ws.Frame
-	total  int
+	mu       sync.Mutex
+	online   map[int64][]string
+	frames   map[int64][]ws.Frame
+	byDevice map[string][]ws.Frame
+	total    int
 }
 
 func newFakeLocal() *fakeLocal {
@@ -58,11 +59,50 @@ func (f *fakeLocal) Push(accountID int64, fr ws.Frame, exclude []string) []strin
 		}
 		sent = append(sent, dev)
 	}
-	if len(sent) > 0 {
-		f.frames[accountID] = append(f.frames[accountID], fr)
-		f.total += len(sent)
-	}
+	f.recordLocked(accountID, sent, fr)
 	return sent
+}
+
+// PushDevices 只推给指定设备（avcall 的「占用与投递同一份名单」靠它）。
+func (f *fakeLocal) PushDevices(accountID int64, devices []string, fr ws.Frame) []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	sent := append([]string(nil), devices...)
+	f.recordLocked(accountID, sent, fr)
+	return sent
+}
+
+// recordLocked 记账：按账号记一份（countOf 用），按设备记一份（断言「哪台收到」）。
+func (f *fakeLocal) recordLocked(accountID int64, sent []string, fr ws.Frame) {
+	if len(sent) == 0 {
+		return
+	}
+	f.frames[accountID] = append(f.frames[accountID], fr)
+	f.total += len(sent)
+	if f.byDevice == nil {
+		f.byDevice = map[string][]ws.Frame{}
+	}
+	for _, dev := range sent {
+		f.byDevice[dev] = append(f.byDevice[dev], fr)
+	}
+}
+
+// deviceFrames 返回某台设备收到的帧（副本）。
+func (f *fakeLocal) deviceFrames(dev string) []ws.Frame {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]ws.Frame(nil), f.byDevice[dev]...)
+}
+
+// countOnDevice 统计某台设备收到某类帧的条数。
+func (f *fakeLocal) countOnDevice(dev, typ string) int {
+	n := 0
+	for _, fr := range f.deviceFrames(dev) {
+		if fr.Type == typ {
+			n++
+		}
+	}
+	return n
 }
 
 func (f *fakeLocal) Online(accountID int64) []string {

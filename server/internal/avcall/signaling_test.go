@@ -211,7 +211,7 @@ func TestCrossNodeDeliveredBeatsBusy(t *testing.T) {
 	h.remote.peers[0] = "http://n0.example"
 	h.remote.peers[2] = "http://n2.example"
 	h.remote.ackFor["http://n0.example"] = federation.CallSignalAck{
-		Result: federation.CallResultBusy, Busy: true,
+		Result: federation.CallResultBusy,
 	}
 	h.remote.ackFor["http://n2.example"] = federation.CallSignalAck{
 		Result: federation.CallResultDelivered, Devices: []string{"dev-b"},
@@ -243,7 +243,7 @@ func TestCrossNodeAllBusy(t *testing.T) {
 	a, b := h.readyPair(t)
 	h.local.goOffline(b.ID)
 	h.remote.peers[0] = "http://n0.example"
-	h.remote.ack = federation.CallSignalAck{Result: federation.CallResultBusy, Busy: true}
+	h.remote.ack = federation.CallSignalAck{Result: federation.CallResultBusy}
 
 	_, err := h.svc.Invite(context.Background(), a, InviteRequest{PeerID: b.ID, MediaType: MediaAudio})
 	var ae *APIError
@@ -356,11 +356,11 @@ func newPeerNodeHarness(t *testing.T) (*harness, peerIDs) {
 	h.store.addAccount(callee.ID, callee.Username)
 	h.local.setOnline(callee.ID, "dev-b")
 	const callID = "call_peer_side"
-	if !h.reg.Reserve(&Session{
+	if _, outcome := h.reg.ReserveFor(&Session{
 		CallID: callID, CallerID: caller.ID, CalleeID: callee.ID,
 		MediaType: MediaAudio, Driver: false, PeerNode: 1,
-	}) {
-		t.Fatal("占位失败")
+	}, nil, []string{"dev-b"}); outcome != ReserveOK {
+		t.Fatalf("占位失败: %v", outcome)
 	}
 	h.reg.Delivered(callID, 1, nil, []string{"dev-b"}, time.Now())
 	return h, peerIDs{callID: callID, caller: caller, callee: callee}

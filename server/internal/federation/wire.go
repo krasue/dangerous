@@ -509,40 +509,16 @@ type CallSessionSnapshot struct {
 // 不用 4xx 表达「我这台机器上没有这个人」：那会被 S2SError.Retryable() 归成
 // 一类，调用方还得解析 body 才知道原因（directoryPendingErr 的那个坑）。
 //
-// 🔴 `Result` 与 `Busy` 是**两个正交的问题**，不要合并：
-//   - Result 回答「这台机器有没有替你把这一帧送出去」；
-//   - Busy   回答「这个账号在这台机器上是不是正忙」。
-//
-// 分开的理由在多节点扇出时才显出来：同一个人可能在节点 B 上正忙、同时在
-// 节点 C 上有一台在线设备。此时 B 回 `busy`、C 回 `delivered`，控制器按
-// 「delivered 优先」定案 —— 它能这么算，是因为每个回执里**同时**有这两个维度。
-// 若把 busy 塞进 Result 当成第五种裁决，控制器就只能做字符串匹配，
-// 而「B 说 busy、C 说 delivered」会变成一个需要特判的组合。
-//
-// 派生规则（写死，见 BusyMatchesResult）：
-//
-//	result == "busy"  ⟺  (result != "delivered" && busy == true)
+// 🔴 关于「要不要再加一个正交的 busy:bool」：**不加**（v0.39.0 定案）。
+// busy 永远只在 delivered=false 时出现，而 delivered 一旦为真就压过一切
+// （定案优先级第一档）—— 没有任何消费方需要区分「真忙」与「不在我这」。
+// 加一个没人消费的字段，只会让后来的人以为「两节点都回 busy 才叫忙」，
+// 写出一条从没被验证过的分支。
 type CallSignalAck struct {
 	Result string `json:"result"`
-	// Busy 只表达「这台机器上这个人正在通话中」这一件事，**不含**任何
-	// 「所以我把你的请求丢了」的推论 —— 推论由控制器按上面的优先级做。
-	Busy bool `json:"busy,omitempty"`
 	// Devices 回执让控制器知道「振铃打到了哪几个设备」，
 	// 用于 accept 之后向其余设备推 answered_elsewhere。
 	Devices []string `json:"devices,omitempty"`
-}
-
-// BusyMatchesResult 校验裁决体自身是否自洽。
-//
-// 存在的意义：Result 与 Busy 由被叫节点的不同代码路径各自填写，一个改到
-// 一半的部署（或一个手写的测试桩）很容易产出「result=busy 但 busy=false」。
-// 那会让控制器在扇出时少算一个忙节点，于是定案成 peer_offline ——
-// 用户看到「对方不在线」，而事实是「对方在通话中」，两句话指向两个完全
-// 不同的下一步动作（稍后再拨 vs 换个方式联系）。
-//
-// 接收端（Client.PostCallSignal）在把它交给调用方之前必须过这一关。
-func (a CallSignalAck) BusyMatchesResult() bool {
-	return (a.Result == CallResultBusy) == (a.Result != CallResultDelivered && a.Busy)
 }
 
 // S2S 通话裁决的闭集。

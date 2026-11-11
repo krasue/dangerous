@@ -54,6 +54,14 @@ const (
 	ErrCodeCallStateInvalid = "call_state_invalid"
 	// ErrCodeNotCallParty 调用者不是这通电话的两方之一。
 	ErrCodeNotCallParty = "not_call_party"
+	// ErrCodeDeviceNotFound 接听时带的 device_key 不是该账号当前的在线设备。
+	//
+	// 🔴 它挡的是一个**静默**故障：device_key 与 WS 的 device_id 若落在不同值域，
+	// CalleeDevices 会收敛到一台不存在的设备，之后所有 offer/ICE 的
+	// PushToDevice 都返回 ErrDeviceOffline 并被吞掉。用户看到「接通了但没声音」，
+	// 而两端状态机、界面、日志全都正常。
+	// 把设备存在性**当场**校验掉，这个故障就变成一个调用方立刻能看见的 409。
+	ErrCodeDeviceNotFound = "device_not_found"
 	// ErrCodeAVDisabled 总开关关闭。
 	ErrCodeAVDisabled = "av_disabled"
 	// ErrCodeAVVideoDisabled 视频子开关关闭（语音仍可用）。

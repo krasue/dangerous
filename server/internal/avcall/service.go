@@ -235,14 +235,14 @@ func (s *Service) Invite(ctx context.Context, caller store.Account, req InviteRe
 		return InviteResponse{}, apiErr(ErrCodeNotCallable, "对方不是你的好友，也不在同一个群")
 	}
 
-	// 自己忙 / 对方忙。对端的忙只查本机内存 —— 远端那部分由扇出裁决，
-	// 这里不能去问（问了就要在鉴权前发字节，顺序又反了）。
+	// 自己忙。判据是「你在本节点的任一在线设备正被一通电话占着」——
+	// 这是账号级的（一个人不该同时发起两通），与被叫的设备级判定不同。
 	if _, busy := s.reg.Busy(caller.ID); busy {
 		return InviteResponse{}, apiErr(ErrCodeSelfBusy, "你正在通话中")
 	}
-	if _, busy := s.reg.Busy(req.PeerID); busy {
-		return InviteResponse{}, apiErr(ErrCodePeerBusy, "对方正在通话中")
-	}
+	// 🔴 被叫忙**不在这里判**。账号级的「忙」在两个拓扑下会给两个答案
+	// （手机在通话、电脑空闲 → 应该响），只有设备级判定才对，而它必须和
+	// 「占位」在同一个临界区（见 Registry.ReserveFor）。这里先只算本地在线设备。
 
 	callID, err := crypto.NewCallID()
 	if err != nil {
@@ -253,11 +253,23 @@ func (s *Service) Invite(ctx context.Context, caller store.Account, req InviteRe
 		MediaType: req.MediaType, Driver: true, PeerNode: s.cfg.NodeID,
 		ClientCallID: req.ClientCallID,
 	}
-	if !s.reg.Reserve(sess) {
+
+	callerDevices := s.local.Online(caller.ID)
+	onlineCallee := s.local.Online(req.PeerID)
+
+	// 🔴 占位与忙判定在**同一次加锁**里完成（ReserveFor）。分成两步的话，
+	// 两个不同主叫同时呼同一个人会都通过忙检查 → 被叫双响。
+	actual, outcome := s.reg.ReserveFor(sess, callerDevices, onlineCallee)
+	switch outcome {
+	case ReserveDuplicateCallID:
 		return InviteResponse{}, apiErr(ErrCodeInvalidCall, "通话标识冲突，请重试")
+	case ReserveBusy:
+		return InviteResponse{}, apiErr(ErrCodePeerBusy, "对方正在通话中")
 	}
+
 	// pushAt 只用于 invite 帧里的 started_at（给被叫界面显示「来电于 xx:xx」），
 	// **不是** 45s 的起算点 —— 起算点在下面 Delivered 之前取（D3）。
+	// NextSeq 必须在占位之后调：它按 call_id 从登记表里取会话。
 	pushAt := s.now()
 	seq := s.reg.NextSeq(callID)
 	invite := ws.NewFrame(ws.FrameCallInvite, ws.CallInviteData{
@@ -271,10 +283,11 @@ func (s *Service) Invite(ctx context.Context, caller store.Account, req InviteRe
 	})
 
 	peerNode := s.cfg.NodeID
-	calleeDevices := s.local.Online(req.PeerID)
-	if len(calleeDevices) > 0 {
-		// 同节点：直接推，不需要任何 S2S。
-		sent := s.local.Push(req.PeerID, invite, nil)
+	calleeDevices := actual
+	if len(actual) > 0 {
+		// 同节点：只推给**占到的**那几台。推给全部在线设备会让一台已经在
+		// 另一通电话里的设备也响起来 —— 那既是骚扰，也让用户以为可以接。
+		sent := s.local.PushDevices(req.PeerID, actual, invite)
 		if len(sent) == 0 {
 			// 在线表说有，但一帧都写不出去（连接刚好断了）。
 			// 这时**没有**任何 invite 到达对方 → 按 peer_offline 处理，
@@ -416,10 +429,7 @@ func (s *Service) fanoutRing(ctx context.Context, sess *Session, invite ws.Frame
 			case federation.CallResultDelivered:
 				ch <- result{node: node, devices: ack.Devices, ok: len(ack.Devices) > 0}
 			case federation.CallResultBusy:
-				// Busy 与 Result 是正交的，这里两者都看：只有 busy=true 的回执
-				// 才算「这个人在这台机器上确实在通话」。BusyMatchesResult 已经在
-				// PostCallSignal 里挡掉了不自洽的回执，这里是防御性二次判断。
-				ch <- result{node: node, busy: ack.Busy}
+				ch <- result{node: node, busy: true}
 			default:
 				ch <- result{node: node}
 			}
@@ -477,6 +487,20 @@ func (s *Service) Signal(ctx context.Context, account store.Account, callID stri
 	// 用户看到的是「手机上接了，笔记本也在接，两边都没声音」。
 	if req.Action == ActionAccept && req.DeviceKey == "" {
 		return SignalResponse{}, apiErr(ErrCodeInvalidCall, "接听必须带 device_key")
+	}
+	// device_key 与 WS 的 device_id 必须是同一值域（Hub 的 byDevice 键）。
+	// 格式不对时当场拒掉：放过去的话后续 PushToDevice 会返回 ErrDeviceOffline，
+	// 而那个错误在 deliver.go 里被静默吞掉 —— 表现是「接通了但没声音」。
+	if req.DeviceKey != "" && !ws.ValidDeviceID(req.DeviceKey) {
+		return SignalResponse{}, apiErr(ErrCodeInvalidCall, "device_key 格式不合法")
+	}
+	// 🔴 只校验格式是不够的：格式对但**不存在的**设备才是最常见的情形
+	// （前端换了 key 生成方式、两个页面用了不同的键）。那种情况下
+	// CalleeDevices 会收敛到一台不存在的设备，之后所有 offer/ICE 都推不到 ——
+	// 电话接通、两端状态机都 connected、界面停在「正在连接」，日志干干净净。
+	// 所以这里把「静默无媒体」变成一个当场可见的 409。
+	if req.Action == ActionAccept && !deviceOnline(s.local, account.ID, req.DeviceKey) {
+		return SignalResponse{}, apiErr(ErrCodeDeviceNotFound, "该设备当前不在线，请重新接听")
 	}
 	// ice 必须带**非空数组**。空数组与「没带字段」在这里是同一件事：
 	// 放过去的话会转发出一个 candidates:[] 的帧，对端 addIceCandidate 无从下手，
@@ -850,33 +874,38 @@ func (s *Service) Inbound(ctx context.Context, node int16, req federation.CallSi
 		if req.Action != ActionInvite {
 			return notHere
 		}
-		if _, busy := s.reg.Busy(req.ToAccount); busy {
-			// 🔴 busy 是**正交**字段，必须与 result 同时给（见 CallSignalAck）。
-			return federation.CallSignalAck{
-				Result: federation.CallResultBusy, Busy: true,
-			}
-		}
+		// 顺序与主叫节点完全一致：先算在线设备 → **同一次加锁内**判忙+占位 →
+		// 只推给占到的设备。把 Busy 单独查一次再 Online 是错的：
+		// 两次读之间设备表会变，而且账号级的「忙」会把「这台电脑空闲」判成忙。
 		devices := s.local.Online(req.ToAccount)
 		if len(devices) == 0 {
 			// 正常答案，不是错误。
 			return notHere
 		}
-		// 先占位再投递：与主叫节点同一套顺序，避免 accept 打在空洞上。
+		// ⚠️ callerDevices 传 nil：主叫住不住在这台机器上，本节点并不知道。
+		// 绑了会让「主叫刚好也在这台登录」时把他的下一通电话误判成 self_busy。
 		sess := &Session{
 			CallID: req.CallID, CallerID: req.FromAccount, CalleeID: req.ToAccount,
 			MediaType: req.MediaType, Driver: false, PeerNode: node,
-			RingAt: s.now().UTC(),
 		}
-		if !s.reg.Reserve(sess) {
-			// 已经登记过（重复投递）：只把帧再推一遍即可，幂等。
+		actual, outcome := s.reg.ReserveFor(sess, nil, devices)
+		switch outcome {
+		case ReserveBusy:
+			return federation.CallSignalAck{Result: federation.CallResultBusy}
+		case ReserveDuplicateCallID:
+			// 重复投递（同一 call_id 又来一次）：已经登记过，把帧再推一遍即可，
+			// 幂等。此时不能占位也不能算忙 —— 那是**同一通**电话。
+			actual = devices
 		}
-		sent := s.local.Push(req.ToAccount,
-			ws.NewFrame(ws.FrameCallInvite, req.Frame), nil)
+		sent := s.local.PushDevices(req.ToAccount,
+			actual, ws.NewFrame(ws.FrameCallInvite, req.Frame))
 		if len(sent) == 0 {
 			s.reg.Abort(req.CallID)
 			return notHere
 		}
-		s.reg.Delivered(req.CallID, node, nil, sent, sess.RingAt)
+		// 对端节点的 RingAt 只用于它自己的界面显示：终态与时长由控制器算，
+		// 本机不落库、不起定时器，所以用本机时钟没有正确性问题（D3 只约束控制器）。
+		s.reg.Delivered(req.CallID, node, nil, sent, s.now())
 		return federation.CallSignalAck{Result: federation.CallResultDelivered, Devices: sent}
 
 	case "relay":
@@ -1035,6 +1064,25 @@ func (s *Service) pushTo(accountID int64, frameType string, data any, exclude []
 		return
 	}
 	s.local.Push(accountID, ws.NewFrame(frameType, data), exclude)
+}
+
+// deviceOnline 报告该设备是不是这个账号**此刻**的在线设备之一。
+//
+// 判据必须落在「本机的在线表」上，而不是「device_key 看起来像个 UUID」：
+//
+//	设备的身份只有一个来源 —— WS 握手时的 device_id。通话信令里的
+//	device_key 是另一个字段、另一条传输路径，两者之间没有任何类型或
+//	运行时约束。这个函数就是那条缺失的约束。
+func deviceOnline(local Deliverer, accountID int64, deviceKey string) bool {
+	if local == nil || accountID <= 0 || deviceKey == "" {
+		return false
+	}
+	for _, dev := range local.Online(accountID) {
+		if dev == deviceKey {
+			return true
+		}
+	}
+	return false
 }
 
 // inviteData 把 invite 帧还原成 map，供跨节点原样转发。

@@ -18,6 +18,16 @@ import (
 // 拒绝空白、路径分隔符与控制字符，避免日志注入与非法索引键。
 var deviceIDPattern = regexp.MustCompile(`^[A-Za-z0-9._-]{1,128}$`)
 
+// ValidDeviceID 报告一个 device_key 是否**可能是**本 Hub 里存在的设备键。
+//
+// 🔴 导出它是因为 avcall 必须用**同一条**判据校验 `signal{action:"accept",
+// device_key}`：Hub 的 byDevice 里存的就是 WS 握手时的 device_id，
+// 而通话信令里的 device_key 是另一个字段。两者一旦是不同值域，
+// 后续 offer/ICE 的 PushToDevice 会返回 ErrDeviceOffline 并被静默吞掉 ——
+// 现象是「接通了但没声音」，两端状态机、日志、界面全都正常。
+// 这条正则只管字符集，**存在性**必须另有校验（见 avcall 的 device_not_found）。
+func ValidDeviceID(s string) bool { return deviceIDPattern.MatchString(s) }
+
 // EventHandler 是 T02/T03 注入的业务钩子（设备 upsert、上线补推、ACK、
 // sync_request）。T01 骨架不注入时，仅完成握手 / hello / ping / pong。
 // 该接口为冻结契约：后两批实现它，无需改动 ws 包。

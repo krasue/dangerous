@@ -136,11 +136,8 @@ func (r *Registry) ReserveFor(s *Session, callerDevices, calleeDevices []string)
 	}
 
 	s.State = StateRinging
-	// 占位刚建立 = 一定还没投递（`delivered` 只许在这两处置位，见 Session 注释）。
-	s.delivered = false
-	// 🔴 这里**不许**碰 RingAt：它是业务时间戳（started_at / duration 起点），
-	// 只许在 Delivered 里写。在构造期赋 now() 会让通话时长和界面显示同时错，
-	// 而错的是 0～2.5s 的扇出耗时 —— 在一通 3 分钟的电话里根本不显眼。
+	// 🔴 这里**不许**碰 RingAt（哪怕是「顺手赋个 now()」）：它是 Abort 闸
+	// 判断「有没有投递过」的唯一依据，占位期必须保持零值（X30 ④）。
 	s.uplink = make(map[string]uint64)
 	s.CallerDevices = append([]string(nil), callerDevices...)
 	s.CalleeDevices = append([]string(nil), actual...)
@@ -191,15 +188,23 @@ func (r *Registry) engagedLocked(device string) (*Session, bool) {
 //     还没投递，那一刻 timer 必然是 nil。
 //
 // 所以判据只能是「状态 + 是否投递过」这两个事实的合取，而「有没有投递过」
-// **只由一个字段表达**：`Session.delivered`。
+// **只由一个字段表达**：`RingAt.IsZero()`。
 //
-//   - 它在 `ReserveFor` 里置 false、在 `Delivered` 的**两个分支**里置 true
-//     —— 对控制器和对端节点都成立（对端节点没有定时器，只有它有这个事实）；
-//   - 时间戳（`RingAt`）不得兼职当标志位：它的语义是 `started_at`，
-//     改它的业务口径就会静默改变撤销行为。
+//   - `Delivered` 的**两个分支**都会写 RingAt（控制器与对端节点都写），
+//     所以它对两种角色都成立；
+//   - `ReserveFor` 之后 RingAt 仍是零值（见那里的禁令：这里不许碰它）。
 //
-// 🔴 不要再引入第二个表达同一事实的字段（例如同时看 `RingAt.IsZero()`）：
-// 那就是两个真相源，闸的正确性取决于「哪个先被写」，而单测 100% 绿。
+// 🔴 不要再加一个冗余布尔去缓存这个事实（例如 `delivered`）：它与 `RingAt.IsZero()` 是**同一事实**的
+// 冗余缓存，留着就要在 `Delivered` 里同时写两个字段、并维护一条「两者必须同步」
+// 的不变量 —— 这正是我们删掉 `CallSignalAck.Busy` 的理由（与 result 同源推导）。
+// 「零值也是合法值，不能当哨兵」那条（X29）在这里**不适用**：`0001-01-01`
+// 不是合法的送达时刻，它没有「零值也合法」的性质。
+//
+// Retire 之后再来一次 Abort 是一条**合法路径**（`timer.Stop(); timer=nil; Abort(id)`），
+// 它在闸下变成一个无害的空操作：不 panic、不产生第二行、不留死绑定。
+//
+// 返回值：true = 真的撤销了占位。调用方据此决定要不要记日志 ——
+// 「被闸挡掉」必须可见，否则又变成一次静默无操作。
 func (r *Registry) Abort(callID string) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -207,10 +212,10 @@ func (r *Registry) Abort(callID string) bool {
 	if !ok {
 		return false
 	}
-	// `s.timer != nil` 是冗余的第二道锁（delivered 为假时它必然是 nil），
-	// 留着是因为它拦的是另一类误写：将来若有人让「未投递就起表」，
+	// `s.timer != nil` 是冗余的第二道锁（RingAt 为零时它必然是 nil）：
+	// 留着是因为它拦的是另一类误写 —— 将来若有人让「未投递就起表」，
 	// 这道锁会立刻把撤销挡住，而不是让闸悄悄放行。
-	if s.State != StateRinging || s.delivered || s.timer != nil {
+	if s.State != StateRinging || !s.RingAt.IsZero() || s.timer != nil {
 		// 已投递（在响）或已终结：不许删。
 		return false
 	}
@@ -265,9 +270,9 @@ func (r *Registry) Delivered(callID string, peerNode int16,
 		s.CalleeDevices = append([]string(nil), calleeDevices...)
 	}
 	s.PeerNode = peerNode
-	// 🔴 「已投递」是 Abort 闸的唯一判据，**两条分支都必须置**：
-	// 对端节点投递成功后没有定时器，它那侧的会话同样不能被撤销。
-	s.delivered = true
+	// 注：RingAt 已经在上面两条分支里各写了一次 —— 它就是 Abort 闸判断
+	// 「已投递」的唯一依据（见 Abort 注释），**两条分支都必须写**：
+	// 对端节点投递成功后没有定时器，但它的会话同样不能被撤销。
 	return true
 }
 
@@ -410,6 +415,18 @@ func (r *Registry) Retire(callID string) {
 	defer r.mu.Unlock()
 	s, ok := r.byCall[callID]
 	if !ok {
+		return
+	}
+	r.retireLocked(s)
+}
+
+// retireLocked 是「立碑」的实际动作；调用方必须已持有写锁。
+//
+// 抽出来是为了让**孤儿回收**与 `Retire` 共用同一套语义（停表 → 置 ended →
+// 记 retiredAt → 解绑忙标记）。回收里**不能**直接调 `Retire` —— 它会再取一次锁，
+// 而我们已经在临界区里了（Go 的 sync.Mutex 不可重入，重入即死锁）。
+func (r *Registry) retireLocked(s *Session) {
+	if s == nil || s.CallID == "" {
 		return
 	}
 	if s.timer != nil {

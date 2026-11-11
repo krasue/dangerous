@@ -952,7 +952,7 @@ func (s *Service) Inbound(ctx context.Context, node int16, req federation.CallSi
 				// 那是另一个 bug，不在这里兜（兜了就会把真实故障变成静默降级）。
 				return notHere
 			}
-			if old.delivered {
+			if !old.RingAt.IsZero() {
 				// 已经投递过：那些设备早就收到过 invite。**幂等** ——
 				// 不重推、不 Abort。回 notHere 会让控制器误判「对端离线」→
 				// 走 failLocal 把一通**正在响**的电话终结掉。

@@ -196,8 +196,8 @@ func TestAbortRefusesDeliveredSessionOnPeerNode(t *testing.T) {
 	if snap.timer != nil {
 		t.Fatal("前置：对端节点不该有定时器（它没有 onTimeout 的所有权）")
 	}
-	if !snap.delivered {
-		t.Fatal("前置：Delivered 之后 delivered 必须为真（闸的唯一判据）")
+	if snap.RingAt.IsZero() {
+		t.Fatal("前置：Delivered 之后 RingAt 必须有值（闸的唯一判据）")
 	}
 
 	if h.reg.Abort(ids.callID) {
@@ -214,10 +214,10 @@ func TestAbortRefusesDeliveredSessionOnPeerNode(t *testing.T) {
 // TestAbortAllowsUndeliveredPlaceholder 是闸的**放行**方向。
 //
 // 三种错法都会让这条变红：
-//   - 闸写成「timer == nil 就拒绝」→ 红（占位刚建好，timer 必然 nil）；
-//   - 闸写成「RingAt.IsZero() → 已投递」之外的东西，或有人为了「省事」把
-//     判据换回时间戳 → 红（顺带断言了 RingAt 在占位阶段必须仍是零值：
-//     它是业务字段，构造期赋值就等于把 started_at 挪到构造时刻）；
+//   - 闸写成「`timer == nil` 就拒绝」→ 红（占位刚建好，timer 必然 nil）；
+//   - 有人在 `ReserveFor` 里「顺手赋个 now()」→ 红（`RingAt` 不再是零值，
+//     闸会把**所有**占位判成「已投递」，投递失败时再也撤不掉，
+//     那台设备上这个人从此一直忙）；
 //   - 撤销时漏清忙标记 / 幂等索引 → 红（见末尾三条）。
 func TestAbortAllowsUndeliveredPlaceholder(t *testing.T) {
 	h := newHarness(t, time.Minute, nil)
@@ -235,9 +235,6 @@ func TestAbortAllowsUndeliveredPlaceholder(t *testing.T) {
 	snap, ok := h.reg.Get(callID)
 	if !ok {
 		t.Fatal("前置：占位应存在")
-	}
-	if snap.delivered {
-		t.Fatal("占位阶段 delivered 必须是 false（只许 ReserveFor 置 false / Delivered 置 true）")
 	}
 	if !snap.RingAt.IsZero() {
 		t.Fatal("🔴 占位阶段 RingAt 必须是零值 —— 它在 ReserveFor 里被赋值的话，" +
@@ -348,7 +345,7 @@ func TestDuplicateRingDoesNotDeleteExistingSession(t *testing.T) {
 	if ack := ring(); ack.Result != federation.CallResultDelivered {
 		t.Fatalf("第一次投递应 delivered，实际 %q", ack.Result)
 	}
-	if snap, ok := h.reg.Get(callID); !ok || snap.State != StateRinging || !snap.delivered {
+	if snap, ok := h.reg.Get(callID); !ok || snap.State != StateRinging || snap.RingAt.IsZero() {
 		t.Fatalf("前置：第一次投递后应是已投递的 ringing 会话")
 	}
 

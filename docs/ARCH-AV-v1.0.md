@@ -1680,7 +1680,7 @@ return busy                                           // devices 非空但全占
 
 | 当前 | 动作 | 下一 | 副作用 |
 |---|---|---|---|
-| `ringing` | `accept`（被叫，首设备） | `connected` | `ConnectedAt=now()`；取消 45s 定时器；向其余被叫设备推 `answered_elsewhere`；`byAccount` 标记双方忙 |
+| `ringing` | `accept`（被叫，首设备） | `connected` | `ConnectedAt=now()`；取消 45s 定时器；向其余被叫设备推 `answered_elsewhere`；占用索引按**设备键**记双方（不是账号，见 §2.3） |
 | `ringing` | `accept`（第二台设备，CAS 失败） | — | 只回 200 + 当前 `state`，不改状态；该设备收到 `answered_elsewhere` |
 | `ringing` | `reject{reason:'busy'}`（被叫本地已在通话） | `ended(busy)` | 落库 `result=busy`（**不是 `rejected`**，统计上是两件事）；**终态帧** `call.state{state:'ended', result:'busy'}` 给主叫（**没有 `call.busy` 这条帧**，见 §5.2 生产者表） | 
 | `ringing` | `reject`（其它 / 无 reason） | `ended(rejected)` | 落库；清忙标记；下行 `call.state` |
@@ -1739,7 +1739,7 @@ sequenceDiagram
   A->>A: acquireMic() = getUserMedia({audio:true})（点击的同步链路里）
   Note over A: 麦克风失败/取消/30s 超时 → releaseMedia() → idle<br/>不发 invite（幽灵呼叫 = 0 的结构性保证点）
   A->>N: POST /calls {peer_id:B, media_type}
-  N->>N: 鉴权(好友∪同群) → 忙检查(byAccount)
+  N->>N: 鉴权(好友∪同群) → 忙检查(逐设备)
   N->>H: PushToAccount(B, call.invite{media_type})
   H-->>B: call.invite
   H-->>A: call.ringing

@@ -246,27 +246,29 @@ func NewRouter(app *App) http.Handler {
 	mux.HandleFunc("POST /api/v1/push/test", app.withAccount(app.handlePushTest))
 
 	// ── T02/B7：聊天群 / 邀请 / 成员 / 解散 ──
-	mux.HandleFunc("POST /api/v1/rooms", app.withAccount(app.handleCreateRoom))
+	// v0.38.4：凡「改了群」的入口一律走 withRoomNudge —— 成功后请全网立刻来拉一轮。
+	// 否则镜像节点要等 60 秒 ticker，而这段时间它在自己的前置检查里还不认你是成员。
+	mux.HandleFunc("POST /api/v1/rooms", app.withRoomNudge(app.handleCreateRoom))
 	mux.HandleFunc("GET /api/v1/rooms", app.withAccount(app.handleListRooms))
 	mux.HandleFunc("GET /api/v1/rooms/{id}", app.withAccount(app.handleGetRoom))
 	// v0.9.0：改群名（房主 / 站点管理员）。此前建房打错字只能解散重建。
-	mux.HandleFunc("PATCH /api/v1/rooms/{id}", app.withAccount(app.handlePatchRoom))
-	mux.HandleFunc("POST /api/v1/rooms/{id}/invitations", app.withAccount(app.handleInviteRoom))
+	mux.HandleFunc("PATCH /api/v1/rooms/{id}", app.withRoomNudge(app.handlePatchRoom))
+	mux.HandleFunc("POST /api/v1/rooms/{id}/invitations", app.withRoomNudge(app.handleInviteRoom))
 	// v0.9.1：邀请候选人搜索（昵称模糊 / 账号前缀 / 手机号精确，好友优先）。
 	mux.HandleFunc("POST /api/v1/rooms/{id}/invite-search", app.withAccount(app.handleRoomInviteSearch))
 	mux.HandleFunc("GET /api/v1/room-invitations", app.withAccount(app.handleListRoomInvitations))
-	mux.HandleFunc("POST /api/v1/room-invitations/{id}/accept", app.withAccount(app.handleAcceptRoomInvitation))
-	mux.HandleFunc("POST /api/v1/room-invitations/{id}/reject", app.withAccount(app.handleRejectRoomInvitation))
-	mux.HandleFunc("POST /api/v1/rooms/{id}/leave", app.withAccount(app.handleLeaveRoom))
-	mux.HandleFunc("DELETE /api/v1/rooms/{id}/members/{account_id}", app.withAccount(app.handleRemoveRoomMember))
+	mux.HandleFunc("POST /api/v1/room-invitations/{id}/accept", app.withRoomNudge(app.handleAcceptRoomInvitation))
+	mux.HandleFunc("POST /api/v1/room-invitations/{id}/reject", app.withRoomNudge(app.handleRejectRoomInvitation))
+	mux.HandleFunc("POST /api/v1/rooms/{id}/leave", app.withRoomNudge(app.handleLeaveRoom))
+	mux.HandleFunc("DELETE /api/v1/rooms/{id}/members/{account_id}", app.withRoomNudge(app.handleRemoveRoomMember))
 	// v0.20.0：群成员轻量搜索（前端 @ 选择器用）。限流 + 强制分页，绝不吐全量成员。
 	mux.HandleFunc("GET /api/v1/rooms/{id}/members", app.withAccount(app.handleSearchRoomMembers))
 	// v0.13.0：群管理员设置 / 取消（仅群主）。role 只接受 admin / member。
-	mux.HandleFunc("POST /api/v1/rooms/{id}/members/{account_id}/role", app.withAccount(app.handleSetRoomMemberRole))
-	mux.HandleFunc("POST /api/v1/rooms/{id}/transfer", app.withAccount(app.handleTransferRoom))
-	mux.HandleFunc("POST /api/v1/rooms/{id}/dissolve", app.withAccount(app.handleDissolveRoom))
+	mux.HandleFunc("POST /api/v1/rooms/{id}/members/{account_id}/role", app.withRoomNudge(app.handleSetRoomMemberRole))
+	mux.HandleFunc("POST /api/v1/rooms/{id}/transfer", app.withRoomNudge(app.handleTransferRoom))
+	mux.HandleFunc("POST /api/v1/rooms/{id}/dissolve", app.withRoomNudge(app.handleDissolveRoom))
 	// v0.9.0：群头像（群主可改，登录可见）。
-	mux.HandleFunc("POST /api/v1/rooms/{id}/avatar", app.withAccount(app.handleUploadRoomAvatar))
+	mux.HandleFunc("POST /api/v1/rooms/{id}/avatar", app.withRoomNudge(app.handleUploadRoomAvatar))
 	mux.HandleFunc("GET /api/v1/room-avatars/{object_key}", app.withAccount(app.handleGetRoomAvatar))
 
 	// ── v0.10.0：朋友圈 ──

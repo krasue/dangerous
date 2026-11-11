@@ -174,6 +174,10 @@ func (app *App) handleFederationRoomInvite(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	app.notifyRoomInvitees(ctx, in.RoomID, in.InviterID, in.InviteeIDs, skipped)
+	// v0.38.4：邀请是转发过来做的，发起的那台机器手里还停留在「没有这条邀请」的
+	// 快照上。只推界面提示不够 —— 被邀请人如果也登录在镜像节点，他要读的是**本机**
+	// 的邀请列表，而那份数据靠拉取。所以落库之后必须请全网来拉一轮。
+	app.nudgeRoomPeers()
 	writeJSON(w, http.StatusOK, federation.RoomInviteAck{Created: created, Skipped: skipped})
 }
 
@@ -260,6 +264,9 @@ func (app *App) handleFederationRoomInviteHandle(w http.ResponseWriter, r *http.
 			writeError(w, http.StatusConflict, "already_handled", "邀请已处理")
 			return
 		}
+		// 拒绝也改了状态：镜像上的「待处理」要跟着消失，否则用户会反复看到一个
+		// 已经处理过的红点，点进去又没有这条邀请。
+		app.nudgeRoomPeers()
 		writeJSON(w, http.StatusOK, map[string]string{"status": "rejected"})
 		return
 	}
@@ -279,6 +286,9 @@ func (app *App) handleFederationRoomInviteHandle(w http.ResponseWriter, r *http.
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status": "accepted", "joined_at": store.TimeString(joinedAt),
 	})
+	// 成员表变了：镜像节点要立刻知道，否则它会在自己的前置检查里继续认为
+	// 「这个人还不是成员」，下一次邀请又会被本地挡掉。
+	app.nudgeRoomPeers()
 }
 
 // handleFederationRoomInviteNotify 替对端给本机的在线用户点亮一条邀请通知。

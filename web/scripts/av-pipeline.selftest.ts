@@ -286,7 +286,11 @@ function config(over: Partial<AvConfig> = {}): AvConfig {
 // ── 用例组 3：可重跑（这是本设计最容易被写成"一次跑完"的地方）──
 
 {
-  // 同一份输入跑两次 → 输出逐字段相等（纯函数）。
+  // 同一份输入跑两次 → 输出逐字段相等。
+  // 注意措辞：这叫**幂等**，不叫纯函数 —— `runPipeline` 在 ③ 步读
+  // `navigator.userAgent`，严格意义上不是纯的。它能重跑，靠的是「UA 在
+  // 同一会话内是常量」，不是靠「函数不读外部状态」。这条差别写在
+  // pipeline.ts 的函数 docblock 里，别在这里用「纯函数」把例外抹掉。
   const f = facts();
   const a = runPipeline(f, config());
   const b = runPipeline(f, config());
@@ -295,7 +299,7 @@ function config(over: Partial<AvConfig> = {}): AvConfig {
   // 不得修改入参（否则"重跑"会读到被上一次污染的 facts）。
   const before = JSON.stringify(f);
   runPipeline(f, config());
-  eq('10.2 纯函数：不修改入参 facts', JSON.stringify(f), before);
+  eq('10.2 不修改入参 facts', JSON.stringify(f), before);
 }
 
 {

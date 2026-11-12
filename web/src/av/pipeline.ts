@@ -311,7 +311,12 @@ export interface PipelineUi {
 }
 
 /**
- * 跑完整条流水线。纯函数：同一份输入永远得到同一份输出。
+ * 跑完整条流水线。
+ *
+ * 纯度：**除 ③ 步的 `navigator.userAgent` 外**（`applyWechat` 里读它），
+ * 同一份输入永远得到同一份输出。那一个例外的影响为零（UA 在会话内是常量），
+ * 但它确实存在 —— 所以这里不写「纯函数」三个字，写了就是假声明。
+ * 要真变成纯函数，得把 UA 提进 `Facts`（改签名，今天不做）。
  */
 export function runPipeline(facts: Facts, config: AvConfig, ui?: PipelineUi): AvCapabilitySet {
   // ② 单维度定码（三个维度各自独立，互不推导）。

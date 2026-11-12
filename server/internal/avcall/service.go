@@ -589,19 +589,18 @@ func (s *Service) drive(ctx context.Context, actorID int64, sess Session,
 		s.pushTo(snap.CallerID, ws.FrameCallAccept,
 			ws.CallControlData{CallID: snap.CallID, Seq: seq}, nil)
 		// 其余被叫设备：判出局，别再让它们去建 PC。
-		s.pushTo(snap.CalleeID, ws.FrameCallState, ws.CallStateData{
+		// toldAt 只取一次时钟：同一帧里的 started_at / ended_at 若来自两次
+		// s.now()，理论上可以出现 started_at > ended_at 的一微秒。
+		toldAt := s.now().UTC()
+		losers := ws.CallStateData{
 			CallID: snap.CallID, Seq: seq, State: StateEnded,
 			Result: ResultCanceled, Reason: ReasonAnsweredElsewhere,
-			StartedAt: snap.RingAt.UTC().Format(time.RFC3339),
-			EndedAt:   s.now().UTC().Format(time.RFC3339),
-		}, []string{req.DeviceKey})
+			StartedAt: ringStartedAt(snap.RingAt, toldAt).Format(time.RFC3339),
+			EndedAt:   toldAt.Format(time.RFC3339),
+		}
+		s.pushTo(snap.CalleeID, ws.FrameCallState, losers, []string{req.DeviceKey})
 		// 跨节点：让对端节点把同一件事告诉它那边的其余设备。
-		s.relayToPeer(ctx, snap, seq, ActionHangup, ws.FrameCallState, ws.CallStateData{
-			CallID: snap.CallID, Seq: seq, State: StateEnded,
-			Result: ResultCanceled, Reason: ReasonAnsweredElsewhere,
-			StartedAt: snap.RingAt.UTC().Format(time.RFC3339),
-			EndedAt:   s.now().UTC().Format(time.RFC3339),
-		}, []string{req.DeviceKey}, nil)
+		s.relayToPeer(ctx, snap, seq, ActionHangup, ws.FrameCallState, losers, []string{req.DeviceKey}, nil)
 		return SignalResponse{Seq: seq, State: snap.State}, nil
 
 	case ActionOffer, ActionAnswer, ActionICE:
@@ -820,12 +819,42 @@ func (s *Service) failLocal(sess Session, req SignalRequest) (SignalResponse, er
 
 // ── 终结 ──────────────────────────────────────────────────────
 
+// ringStartedAt 返回「这通电话从哪一刻开始响」，并守住 `started_at` 的零值。
+//
+// 抽成函数而不是在每处写三行 if：这个值有**四个**出口（终态帧 / 落库行 /
+// 跨节点快照 / 接听后推给被判出局的设备），一处漏兜就是一处 `0001-01-01`。
+// 逐个 copy 早期确实是逐个 copy 的 —— 那正是漏三处的原因。
+//
+// fallback 传「这次终结/这次告知发生的时刻」：`RingAt` 为零值意味着占位刚建、
+// 投递还没落地就被终结了，真实振铃时长是 0，`started_at == ended_at` 是事实。
+func ringStartedAt(ringAt, fallback time.Time) time.Time {
+	if ringAt.IsZero() {
+		return fallback.UTC()
+	}
+	return ringAt.UTC()
+}
+
 // finalize 是**落库 + 推终态**的唯一入口。
 //
 // 只有状态迁移的赢家会走到这里（Finish 的 out.Won），所以「重复 hangup
 // 只落一行、只推一次终态帧」不是靠调用方小心，而是结构性的。
 func (s *Service) finalize(ctx context.Context, snap Session, out Outcome, req SignalRequest) {
 	endedAt := s.now().UTC()
+	// 🔴 started_at 的零值兜底（X40）：`RingAt` 只由 `Delivered` 写，而终结
+	// 完全可能发生在 `Delivered` 之前 —— 被叫抢在「invite 已推出、Delivered
+	// 还没调」之间响应，或者投递失败走 `failLocal`，这时 `RingAt` 还是零值。
+	//
+	// 零值直接落下去会写成 `0001-01-01T00:00:00Z`，而**没有任何一层会拦**：
+	//   - 列是 `NOT NULL` —— 零值 time.Time 不是 NULL，照写；
+	//   - `call_sessions_span_check`（ended_at >= started_at）—— 公元 1 年
+	//     当然早于今天，也是真的；
+	//   - Go 侧没有任何断言检查它（见 TestFinalizePlaceholderStartedAtIsSane
+	//     的三条断言，那之前这个字段在全库测试里零断言）。
+	// 于是一路绿灯落库并推给两端，客户端拿到一个荒诞的通话开始时间。
+	//
+	// 兜底取 `endedAt`：这通电话的真实振铃时长就是 0（占位刚建就终结），
+	// 让 started_at == ended_at 是**事实上的确**；比「编一个 now-45s」诚实。
+	startedAt := ringStartedAt(snap.RingAt, endedAt)
 	duration := 0
 	if out.Result == ResultEnded && !snap.ConnectedAt.IsZero() {
 		actual := int(endedAt.Sub(snap.ConnectedAt) / time.Millisecond)
@@ -854,7 +883,7 @@ func (s *Service) finalize(ctx context.Context, snap Session, out Outcome, req S
 	data := ws.CallStateData{
 		CallID: snap.CallID, Seq: s.reg.NextSeq(snap.CallID), State: StateEnded,
 		Result: out.Result, Reason: out.Reason, DurationMS: duration,
-		StartedAt: snap.RingAt.UTC().Format(time.RFC3339),
+		StartedAt: startedAt.Format(time.RFC3339),
 		EndedAt:   endedAt.Format(time.RFC3339),
 	}
 
@@ -863,7 +892,7 @@ func (s *Service) finalize(ctx context.Context, snap Session, out Outcome, req S
 	row := store.CallSessionRow{
 		CallID: snap.CallID, CallerID: snap.CallerID, CalleeID: snap.CalleeID,
 		MediaType: snap.MediaType, Result: out.Result, Reason: out.Reason,
-		StartedAt: snap.RingAt, EndedAt: endedAt, DurationMS: duration,
+		StartedAt: startedAt, EndedAt: endedAt, DurationMS: duration,
 		RelayUsed: relayUsed, RelayBytesIn: req.RelayBytesIn, RelayBytesOut: req.RelayBytesOut,
 		RecordedByNode: s.cfg.NodeID,
 	}
@@ -879,7 +908,9 @@ func (s *Service) finalize(ctx context.Context, snap Session, out Outcome, req S
 	// ③ 跨节点：对端节点要把它那边的设备也收敛，并落它自己那一行。
 	s.relayToPeer(ctx, snap, data.Seq, ActionHangup, ws.FrameCallState, data, nil, &federation.CallSessionSnapshot{
 		Result: out.Result, Reason: out.Reason,
-		StartedAt: snap.RingAt, EndedAt: endedAt, DurationMS: duration,
+		// 这里同样用 startedAt 而不是 snap.RingAt：对端节点会把这份快照落成
+		// 它自己那一行，喂裸零值等于把同一个 bug 复制到另一台机器上。
+		StartedAt: startedAt, EndedAt: endedAt, DurationMS: duration,
 		RelayUsed: relayUsed, RelayBytesIn: req.RelayBytesIn, RelayBytesOut: req.RelayBytesOut,
 	})
 

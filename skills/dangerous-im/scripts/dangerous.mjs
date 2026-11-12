@@ -432,7 +432,15 @@ function precheckImageFiles(paths) {
         hint: '请检查路径；相对路径以当前工作目录为基准。'
           + '如果你给的路径本身含逗号（例如 "a,b.png"），这条报错里的短名字就是逗号被当成分隔符'
           + '切出来的碎片。请改用重复写法，每个值都逐字使用、不再按逗号切：'
-          + '--image "a,b.png" --image other.png（--blob 同理）。',
+          + '--image "a,b.png" --image other.png（--blob 同理）。'
+          // 只有一张含逗号图时「重复写法」用不了（没有第二张可并列）：先给正解，再点名那个
+          // 看似可行实则错误的绕法 —— 顺序刻意如此，先说不许什么会让人以为没有出路。
+          // 「写两次」那半句是实测过的，不是推测：两次上传都真的发出，image_count=2。
+          + '如果你只有这一张图、没有第二张可以并列，最省事的是把文件名里的逗号去掉'
+          + '（例如改成 a-b.png），或者建一个不含逗号的软链再用它：'
+          + 'ln -s "a,b.png" safe.png，然后 --image safe.png。'
+          + '不要用 --image "a,b.png" --image "a,b.png" 绕过：那确实不会切碎，但会把同一张图'
+          + '上传两遍（image_count 变成 2，等于白上传一次）。',
       });
     }
     if (!st.isFile()) die('不是文件：' + f, { code: 'invalid_image' });

@@ -875,6 +875,44 @@ select.profile-input { text-align-last: right; }
   border-radius: 8px; background: var(--green); color: #fff;
 }
 .chat-send:disabled { opacity: 0.5; cursor: default; }
+/* v0.41.0 「按住 说话」长条：语音态**替代**输入框，占同一个弹性位（flex:1）。
+   宽度不是拍脑袋的 —— 375px 下的账（与 `.chat-input` 的 gap:8px、左右 padding
+   max(10px, safe-area) 对齐）：
+     切换键 40 + gap 8 + 长条 X + gap 8 + 表情 40 + gap 8 + (+ 号 40) + padding 20
+     = 164 + X = 375  →  X = 211px
+   有文字时最右一格换成「发送」（约 62px），此时长条不存在（语音态没有发送键），
+   所以这一排任何时刻都只有 3 个固定件 + 1 个弹性件，不会溢出。
+   （旧版是「图片 / 语音 / 表情 / 发送」四个固定件挤在同一排，靠
+   `.chat-input-text { min-width:0 }` 才没把发送键顶出屏幕，见 :866 的注释。） */
+.chat-hold-btn {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 40px;
+  min-height: 40px;
+  display: flex; align-items: center; justify-content: center;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--panel);
+  color: var(--text);
+  /* ≥16px：与输入框一致。低于 16px 时 iOS 会放大整页，这一条是硬约束。 */
+  font-size: 16px;
+  font-weight: 500;
+  /* 🔴 必须：按住后上滑是**手势**，不能被解释成页面滚动（否则手指一动就
+     pointercancel，上滑取消永远进不去）。 */
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+  -webkit-tap-highlight-color: transparent;
+}
+/* 录音中：底色压深一档，明确「现在在录」。 */
+.chat-hold-btn--rec { background: var(--panel-2); }
+/* 上滑到取消区：红底白字，和松手即发的后果做出区分。 */
+.chat-hold-btn--cancel {
+  background: var(--red);
+  border-color: var(--red);
+  color: #ffffff;
+}
 .mute-banner { flex: 0 0 auto; padding: 8px 12px; font-size: 13px; color: #fff; background: var(--red); text-align: center; }
 
 /* ── 图片消息气泡 / 查看器 ──────────────────────────── */
@@ -2069,6 +2107,53 @@ textarea.ui-input { height: auto; min-height: 84px; padding: 11px 12px; line-hei
   font-size: 24px; line-height: 1; border-radius: 8px;
 }
 .emoji-btn:active { background: var(--panel-2); }
+
+/* ── 「+」面板（与表情面板抢同一块空间，两者互斥） ───────────────
+ * 形态照微信：4 列网格，每格是 56×56 圆角方形图标饼 + 下方 11px 小字。
+ * 只有 4 个真有功能的格子（相册 / 拍摄 / 语音通话 / 视频通话），
+ * 微信那八格里的位置 / 红包 / 转账 / 语音输入 / 收藏本产品没有，摆了就是骗点击。
+ *
+ * 宽度：375px 屏上 `.plus-panel` 的内宽 = 375 - 2×8(padding) = 359px
+ * （只有 `border-top`，横向没有 border）；减去 3 个 4px gap 后 4 列各 86.75px，
+ * 56px 的图标饼居中后每列还剩约 30px 余量，不会挤。
+ * （实测：Chrome 里 4 列各 86.3px / grid 357px —— 差的 2px 是外层探针容器的边框。）
+ * 禁 `inset` 简写、不用 `aspect-ratio`（本项目下限 iOS 11，Safari 15 才有）。
+ */
+.plus-panel {
+  flex: 0 0 auto;
+  border-top: 1px solid var(--line);
+  background: var(--panel);
+  padding: 14px 8px 12px;
+}
+.plus-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 4px;
+}
+.plus-cell {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 0;
+  border-radius: 10px;
+  color: var(--text-2);
+  -webkit-tap-highlight-color: transparent;
+}
+.plus-cell:active { background: var(--panel-2); }
+/* 能力不可用：灰着，但**仍然可点** —— 点了要把原因说出来。 */
+.plus-cell--off { opacity: 0.45; }
+.plus-cell:disabled { opacity: 0.35; cursor: default; }
+.plus-cell-icon {
+  width: 56px;
+  height: 56px;
+  display: grid;
+  place-items: center;
+  border-radius: 12px;
+  background: var(--panel-2);
+  color: var(--text);
+}
+.plus-cell-label { font-size: 11px; line-height: 1.2; color: var(--text-2); }
 
 /* ── 聊天页顶部群公告条 ───────────────────────────────────────── */
 .room-announce {
@@ -3677,43 +3762,18 @@ textarea.ui-input { height: auto; min-height: 84px; padding: 11px 12px; line-hei
 }
 .av-rec-bar.will-cancel .av-rec-hold { background: var(--red); }
 
-/* ── 通话入口（会话头部右侧，`.sub-right` 插槽）────────────────
- *
- * 为什么在这里而不是输入框那一排：那一排已经挤了「图片 / 语音 / 表情」三个
- * 40px 图标 + 发送键，375px 上是靠 `.chat-input-text { min-width: 0 }`
- * 才不溢出的（见 :866 的实测注释）。再加两个图标必然把发送键顶出屏幕。
- *
- * 尺寸 32×32 而不是 44：`.sub-navbar` 高度是 `--topbar-h`（52px 上下），
- * 44 会顶满整条导航栏，和返回箭头抢视觉重量；32 是 `.sub-action` 的同高，
- * 两处按钮看起来是一套的。触屏下限（44px）由 `.sub-right` 的 gap 与
- * 导航栏自身高度兜住 —— 这是导航栏内的次级入口，不是主操作。
- *
- * 禁 `inset` 简写、禁 `100vh`（同 CallOverlay 那两条铁律）。
- * 图标一律 `stroke="currentColor"`（在 JSX 里），这里不写死 fill 颜色 ——
- * 写死了深色模式切换时会变成一个洗不掉的黑块。
+/* ── v0.41.0：`.call-entry` 三条规则已删除 ────────────────────
+ * 通话入口挪进了输入栏的「+」面板（`.plus-panel` 里的语音通话 / 视频通话格），
+ * 导航栏右侧不再有这两个图标，规则留着就是死代码。
  */
-.call-entry {
-  width: 32px;
-  height: 32px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  color: var(--text-2);
-  border-radius: 6px;
-  -webkit-tap-highlight-color: transparent;
-}
-.call-entry:active { background: var(--panel-2); }
-/* 通话进行中：`disabled` 会走到这一条（真 disabled，点了没有意义）。
-   能力不可用时是 `aria-disabled` + `--off`，仍然可点 —— 点了要把原因说出来。 */
-.call-entry:disabled { opacity: 0.35; }
-.call-entry--off { opacity: 0.45; }
-/* `.sub-title` 是**绝对定位居中**的（left:50% + translateX(-50%)），它的宽度
-   不受右槽里的兄弟节点约束 —— 也就是说「右侧有一排按钮」这件事，标题自己不知道。
+/* `.sub-title` 是**绝对定位居中**的（left:50% + translateX(-50%)），
+   它的宽度不受兄弟节点约束 —— 超长昵称会直接顶出屏幕两侧。
    群聊标题早就有这个问题，用 inline 的 maxWidth:56vw 挡过一次；私聊标题此前
-   右侧是空的，所以没人看见。加了两个通话入口之后，长昵称会**压到按钮下面**。
-   52vw 的取值：375px 上是 195px，居中后右边界约 285px，而右侧两个 32px 按钮
-   + 4px gap 从 299px 起 —— 留 14px 余量。只作用在聊天页这一个标题上，
-   不改 `.sub-title` 本身（别的二级页标题短，且有的没有右槽）。 */
+   因为右侧有一排通话入口、并且昵称普遍较短，没人看见。
+   v0.41.0 右侧的通话入口已挪进「+」面板，但截断**仍然需要**：它挡的是
+   「标题自己比视口宽」，与右槽有没有按钮无关。
+   52vw 的取值：375px 上是 195px，居中后两侧各留约 90px 给返回箭头与右槽。
+   只作用在聊天页这一个标题上，不改 `.sub-title` 本身。 */
 .sub-title--trunc {
   display: inline-block;
   max-width: 52vw;
@@ -3776,7 +3836,13 @@ textarea.ui-input { height: auto; min-height: 84px; padding: 11px 12px; line-hei
 .call-name { font-size: 19px; font-weight: 600; }
 .call-status { font-size: 14px; color: rgba(255, 255, 255, 0.7); }
 .call-note { font-size: 12px; color: rgba(255, 255, 255, 0.55); }
+/* 画面区。`position: relative` 是**必需**的：远端画面（`.call-video`）铺满它、
+   本地小窗（`.call-preview`）绝对定位到它右下角，两者都以它为定位包含块。
+   `overflow: hidden` 让 10px 圆角真的裁到画面上（否则 `<video>` 的直角会从
+   圆角里透出来）。`display:grid + place-items:center` 保留：只放提示文案。 */
 .call-stage {
+  position: relative;
+  overflow: hidden;
   flex: 1 1 auto;
   min-height: 120px;
   margin: 8px 16px;
@@ -3784,7 +3850,54 @@ textarea.ui-input { height: auto; min-height: 84px; padding: 11px 12px; line-hei
   background: rgba(255, 255, 255, 0.06);
   display: grid; place-items: center;
 }
-.call-stage-hint { font-size: 13px; color: rgba(255, 255, 255, 0.35); }
+/* 远端画面：铺满整块 stage。
+   `object-fit: contain` 而不是 cover —— contain 不裁切，cover 会把竖屏对方的脸
+   切掉一半（画面对齐比“填满”重要）。剩下的留白由 `background: #000` 兜住，
+   与微信视频通话的黑底一致。
+   绝对定位而非 flex 填充：这样它不参与 `.call-stage` 的 grid 布局，
+   提示文案（`.call-stage-hint`）仍然能被居中。 */
+.call-video {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  display: block;
+  width: 100%;
+  height: 100%;
+  background: #000;
+  object-fit: contain;
+}
+/* 本地小窗：右下角悬浮，镜像（自拍视角下「我的右手」在画面右边才是对的）。
+   🔴 **禁 `aspect-ratio`**：Safari 15 才支持，本项目下限 iOS 11+，
+   所以用固定 `height: 144px` 表达尺寸。
+   `max-height` 兜住矮屏 / 桌面悬浮窗（1024+ 的 stage 只有 90px 高）：
+   没有它，144px 的小窗会被 `overflow: hidden` 从中间裁掉一截。 */
+.call-preview {
+  position: absolute;
+  right: 12px;
+  bottom: 12px;
+  width: 30%;
+  max-width: 108px;
+  height: 144px;
+  max-height: calc(100% - 24px);
+  border-radius: 8px;
+  background: #000;
+  object-fit: cover;
+  -webkit-transform: scaleX(-1);
+  transform: scaleX(-1);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35);
+  z-index: 1;
+}
+/* 提示文案（“正在接通对方画面…”这种）。必须 `position: relative` + `z-index`：
+   它会和 `.call-video` **同时存在**（有 audio 轨但还没有 video 轨时，远端
+   `<video>` 已经渲染出来、底色是黑的），不抬起来就会被那块黑盖住。 */
+.call-stage-hint {
+  position: relative;
+  z-index: 1;
+  font-size: 13px;
+  color: rgba(255, 255, 255, 0.35);
+}
 .call-actions {
   flex: 0 0 auto;
   /* 语音通话没有 `.call-stage`（视频画面区），只靠 flex 会把按钮留在屏幕上半截，

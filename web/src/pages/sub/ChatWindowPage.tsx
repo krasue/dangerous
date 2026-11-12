@@ -30,11 +30,12 @@ import { uploadVoice } from '../../av/recorder';
 import type { VoiceClip, VoiceRecordError } from '../../av/recorder';
 import { voicePlayer } from '../../av/player';
 import { useAvCapability } from '../../av/useAvCapability';
-// v0.40.0 通话入口：能力判定与语音消息共用 `av`（同一份输出），
-// 通话状态与动作走 `useCall()`（CallProvider 已挂在 MainLayout 里）。
+// v0.41.0 微信式输入栏：按住说话 + 「+」面板。
+// 通话状态与动作仍走 `useCall()`（CallProvider 已挂在 MainLayout 里）。
+import { HoldToTalk } from '../../av/HoldToTalk';
+import { PlusPanel } from '../../av/PlusPanel';
 import { useCall } from '../../av/CallProvider';
 import type { MediaType } from '../../av/callMachine';
-import type { AvCapability } from '../../av/pipeline';
 import type {
   MentionView,
   MessageView,
@@ -77,8 +78,16 @@ interface PendingVoice {
   failed: boolean;
 }
 
-/** 录制被取消的三种来源，与 `VoiceRecorderBar` 的 `onCancelled` 逐字一致。 */
-type VoiceCancelReason = 'gesture' | 'background' | 'error';
+/**
+ * 录制被取消的来源。
+ *
+ * `gesture` / `background` / `error` 三种与 `VoiceRecorderBar` 的 `onCancelled`
+ * 逐字一致（那个组件只会发这三种）；`short` 是 v0.41.0「按住说话」独有的：
+ * 手指只点了一下（<1s），录制侧直接丢弃，不产生上传。
+ * 参数类型是**更宽**的联合，所以同一个处理函数仍然能喂给 `VoiceRecorderBar`
+ * （形参逆变：收得更宽的函数可以顶替收得更窄的）。
+ */
+type VoiceCancelReason = 'gesture' | 'background' | 'error' | 'short';
 
 /**
  * 录音失败码 → 用户读的一句话。
@@ -404,66 +413,6 @@ function MessageItem({
   );
 }
 
-/**
- * 会话头部的通话入口（语音 / 视频）。
- *
- * 位置：`SubPage` 的 `right` 插槽（导航栏右侧），**不放输入框那一排** ——
- * 那一排已经有「图片 / 语音 / 表情」三个 40px 图标 + 发送键，375px 上
- * 是靠 `.chat-input-text { min-width: 0 }` 才不溢出的（styles.css:866 那条注释
- * 记着实测数据）。再往里塞两个图标，发送键会重新被挤出屏幕。
- *
- * 可用性判据**只**问 `useAvCapability()`（与「发送语音消息」入口、探测页
- * 是同一份输出，见 ARCH-AV §2.8.4 第 3 条）：
- *   · `hidden` → 整个不渲染（非安全上下文 / 内核不支持 / 服务端关了开关）；
- *   · `kind === 'no'` → 渲染但灰着，**仍然可点**：点了把 `cap.text` 说清楚。
- *     静默禁用会让用户以为是自己手机坏了，然后反复点。
- *   · `kind === 'retry'`（device_busy）/ `degrade`（摄像头被拒）→ 照常可点。
- */
-function CallEntry(props: {
-  mediaType: MediaType;
-  cap: AvCapability;
-  /** 通话进行中 → 禁用，避免叠第二通（状态机对非 idle 的 `local/prepare` 是空操作）。 */
-  busy: boolean;
-  onStart: (mediaType: MediaType) => void;
-  onHint: (msg: string) => void;
-}) {
-  const { mediaType, cap, busy, onStart, onHint } = props;
-  if (cap.hidden) return null;
-  const isVideo = mediaType === 'video';
-  const label = isVideo ? '视频通话' : '语音通话';
-  const off = cap.kind === 'no';
-  return (
-    <button
-      type="button"
-      className={`call-entry${off ? ' call-entry--off' : ''}`}
-      aria-label={off ? cap.text || `${label}不可用` : label}
-      aria-disabled={off || busy}
-      title={off ? cap.text || `${label}不可用` : busy ? '通话进行中' : label}
-      // `busy` 用真 disabled（通话进行中点了也没有意义）；
-      // `off` 只上 aria-disabled —— 它必须可点，否则原因说不出来。
-      disabled={busy}
-      onClick={() => {
-        if (off) {
-          onHint(cap.text || `${label}不可用`);
-          return;
-        }
-        onStart(mediaType);
-      }}
-    >
-      {isVideo ? (
-        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-          <rect x="2.5" y="6" width="12" height="12" rx="2.5" />
-          <path d="M14.5 11l7-3.5v9L14.5 13" />
-        </svg>
-      ) : (
-        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-          <path d="M6.6 3.8h3l1.5 4-2 1.3a11.5 11.5 0 0 0 5.8 5.8l1.3-2 4 1.5v3a2 2 0 0 1-2.2 2A17.5 17.5 0 0 1 4.6 6a2 2 0 0 1 2-2.2z" />
-        </svg>
-      )}
-    </button>
-  );
-}
-
 export default function ChatWindowPage() {
   const nav = useSubNav();
   const rt = useRealtime();
@@ -490,6 +439,11 @@ export default function ChatWindowPage() {
   const [loadingMore, setLoadingMore] = useState(false);
   const [sendFailed, setSendFailed] = useState(false);
   const [emojiOpen, setEmojiOpen] = useState(false);
+  // v0.41.0 微信式输入栏：
+  //   · `voiceMode` —— 输入框与「按住 说话」二选一（切换键决定，**不清空草稿**）；
+  //   · `plusOpen`  —— 「+」面板，与表情面板**互斥**（微信里两者抢同一块空间）。
+  const [voiceMode, setVoiceMode] = useState(false);
+  const [plusOpen, setPlusOpen] = useState(false);
   const [recentEmoji, setRecentEmoji] = useState<string[]>(() => loadRecentEmoji());
   const [hint, setHint] = useState('');
   const [announceOpen, setAnnounceOpen] = useState(false);
@@ -507,6 +461,9 @@ export default function ChatWindowPage() {
   // 重试必须复用同一个 client_msg_id，否则服务端幂等键失效 → 重复消息。
   const pendingIdRef = useRef<string | null>(null);
   const fileRef = useRef<HTMLInputElement | null>(null);
+  // 「拍摄」用独立 input：`capture="environment"` 才会直接起相机，
+  // 和相册选图（`fileRef`）是两个不同的用户意图，不能共用同一个 input。
+  const cameraRef = useRef<HTMLInputElement | null>(null);
   const textRef = useRef<HTMLInputElement | null>(null);
   const bodyRef = useRef<HTMLDivElement | null>(null);
   // 滚动锚点：向前插入历史前记录 scrollHeight，插入后按增量补偿 scrollTop。
@@ -819,7 +776,7 @@ export default function ChatWindowPage() {
     window.setTimeout(() => setHint((h) => (h === msg ? '' : h)), 1600);
   }
 
-  // ── 通话入口（v0.40.0）─────────────────────────────────────
+  // ── 通话入口（v0.40.0，v0.41.0 挪进「+」面板）─────────────────
   //
   // 只在**私聊**出现：群聊暂不支持（服务端的 invite 是 1v1 语义，
   // 拿 room_id 去当 peer_id 会发起一通打不通的电话）。
@@ -828,6 +785,8 @@ export default function ChatWindowPage() {
   // 是进页面那一刻的 URL 快照；会话项还没回来时（冷启动直链）再退回 params。
   const callPeerId = conv?.peer?.id ?? peerId;
   const callInProgress = call.state.phase !== 'idle';
+  // 不做通话的会话（群聊 / 对端还没解析出来）传 `null` 给面板 → 那两格不渲染。
+  const callsAvailable = !isRoom && callPeerId != null;
 
   function startCall(mediaType: MediaType): void {
     if (call.state.phase !== 'idle' || callPeerId == null) return;
@@ -842,39 +801,33 @@ export default function ChatWindowPage() {
     });
   }
 
-  const callButtons =
-    !isRoom && callPeerId != null ? (
-      <>
-        <CallEntry
-          mediaType="audio"
-          cap={av.voiceCall}
-          busy={callInProgress}
-          onStart={startCall}
-          onHint={showHint}
-        />
-        <CallEntry
-          mediaType="video"
-          cap={av.videoCall}
-          busy={callInProgress}
-          onStart={startCall}
-          onHint={showHint}
-        />
-      </>
-    ) : null;
+  // ── 输入栏的两个派生值（v0.41.0）─────────────────────────────
+  // `holdMode`：语音态**且**语音能力没有被整体隐藏。`voiceCap.hidden` 中途变 true
+  //   时切换键就不渲染了，若还按 voiceMode 渲染长条，用户会卡在一个再也退不出去
+  //   的「按住 说话」上（输入框没了、切换键也没了）。所以两个条件都要。
+  // `canSendText`：有实际内容才渲染发送键 —— 微信空输入框上**没有**发送键，
+  //   这里也不是「disabled 一个灰键」，而是根本不渲染。
+  const holdMode = voiceMode && !voiceCap.hidden;
+  const canSendText = !holdMode && text.trim().length > 0;
 
   /** 把表情插到光标处，而不是一律追加到末尾 —— 在句子中间补一个笑脸是常事。 */
   function insertEmoji(emoji: string) {
+    // v0.41.0：语音态输入框没渲染（`textRef.current === null`）。表情只能先追加
+    // 到草稿上，同时切回键盘 —— 否则用户点了一个表情，屏幕上什么都不会发生。
+    if (holdMode) setVoiceMode(false);
     const el = textRef.current;
     const start = el && el.selectionStart != null ? el.selectionStart : text.length;
     const end = el && el.selectionEnd != null ? el.selectionEnd : text.length;
     updateText(text.slice(0, start) + emoji + text.slice(end));
     // 等 React 把新值刷进 input 之后再摆光标，否则 setSelectionRange 会被覆盖。
     window.setTimeout(() => {
-      if (!el) return;
-      el.focus();
+      // 重新取一次：上面可能刚从语音态切回文本态，那一刻 `el` 还是 null。
+      const target = el ?? textRef.current;
+      if (!target) return;
+      target.focus();
       const pos = start + emoji.length;
       try {
-        el.setSelectionRange(pos, pos);
+        target.setSelectionRange(pos, pos);
       } catch {
         /* 老内核不支持：光标留在末尾，不影响继续输入 */
       }
@@ -1057,6 +1010,9 @@ export default function ChatWindowPage() {
       // gesture = 用户自己上滑取消的，不用提示（他刚刚就是要取消）。
       if (why === 'background') showHint('录音已取消：录音时切到其它应用会中断麦克风');
       else if (why === 'error') showHint('录音失败，请重试');
+      // v0.41.0：`short` 只有「按住说话」会发（误触点一下）。不提示的话用户
+      // 会觉得「我明明按了，什么都没发生」；微信在这一步说的是同一句话。
+      else if (why === 'short') showHint('说话时间太短');
     },
     failed: (code) => {
       setRecording(false);
@@ -1072,7 +1028,14 @@ export default function ChatWindowPage() {
     [],
   );
 
-  async function onPickImage(file: File | undefined) {
+  /**
+   * 选到图片后的统一入口（v0.41.0 起被「相册」与「拍摄」两格共用）。
+   *
+   * `input` 是触发它的那个 `<input type="file">` —— 处理完必须把它的 `value`
+   * 清空，否则**同一张图连选两次不会触发 change**（值没变）。两个 input 各有
+   * 自己的 ref，所以由调用方把自己那个传进来，不能一股脑清 `fileRef`。
+   */
+  async function onPickImage(file: File | undefined, input: HTMLInputElement | null = null) {
     if (!file || uploading) return;
     setUploading(true);
     setError('');
@@ -1089,7 +1052,8 @@ export default function ChatWindowPage() {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setUploading(false);
-      if (fileRef.current) fileRef.current.value = '';
+      const el = input ?? fileRef.current;
+      if (el) el.value = '';
     }
   }
 
@@ -1121,14 +1085,16 @@ export default function ChatWindowPage() {
             {title}
           </button>
         ) : (
-          // 私聊标题要截断：右侧新加了两个通话入口，而 `.sub-title` 是绝对定位居中的，
-          // 长昵称会压到按钮下面（见 styles.css 里 `.sub-title--trunc` 的说明）。
+          // 私聊标题要截断：`.sub-title` 是绝对定位居中的、本身 `nowrap`，
+          // 一个超长昵称会直接顶出屏幕两侧（群聊标题早就用 inline maxWidth 挡过，
+          // 私聊此前因为标题短没人看见）。v0.41.0 起右侧的通话入口挪走了，
+          // 但截断仍然需要 —— 它挡的是「标题自己比视口宽」，与右槽无关。
           <span className="sub-title--trunc">{title}</span>
         )
       }
       onBack={nav.pop}
-      // 语音 / 视频入口在导航栏右侧。群聊与「还没解析出对端」时不渲染（null）。
-      right={callButtons}
+      // v0.41.0：导航栏右侧**不再放通话入口** —— 语音 / 视频通话挪进了
+      // 输入栏的「+」面板（微信就是这样）。`right` 这一整块随之去掉。
       flush
     >
       {(error || sendFailed) && (
@@ -1335,6 +1301,22 @@ export default function ChatWindowPage() {
           </div>
         )}
 
+        {/* 「+」面板（v0.41.0）：与表情面板**抢同一块空间**，所以两者互斥
+            （开关在各自的按钮里互相 setXxx(false)）。面板本身只认能力输出，
+            不自己判 MediaRecorder / permissions。
+            拍摄用独立 input：`capture="environment"` 才会直接起相机。 */}
+        {plusOpen && (
+          <PlusPanel
+            onPickAlbum={() => fileRef.current?.click()}
+            onTakePhoto={() => cameraRef.current?.click()}
+            voiceCall={callsAvailable ? av.voiceCall : null}
+            videoCall={callsAvailable ? av.videoCall : null}
+            callBusy={callInProgress}
+            onCall={startCall}
+            onHint={showHint}
+          />
+        )}
+
         {/* v0.20.0 输入区容器：@ 选择器与引用条都以它为定位锚点。
             不用 portal / position:fixed —— 聊天页在 SubPage 里滚动，
             fixed 定位会在键盘弹出时错位。 */}
@@ -1395,56 +1377,97 @@ export default function ChatWindowPage() {
               </button>
             </div>
           )}
+          {/* v0.41.0 微信式三段式输入栏：
+                [切换键] [输入框 或 按住 说话] [表情] [发送 / +]
+              · 最右一格是**二选一**：输入框空着时是「+」，有文字时换成绿色「发送」。
+                这是微信的行为（8.0.43 官方更新说明：「一旦输入文字后，+ 就会被
+                替换成发送按钮」），不是我们自己发明的规则 —— 两者共存的话，
+                375px 上要挤 5 个固定件，输入框只剩 141px，比微信难用得多。
+              · 语音态**不清空** `text`：切换键长得很小，误触是常事，回来时草稿必须还在。
+              · 语音态没有发送键（输入框根本没渲染）→ 最右一格恒为「+」，即使草稿
+                里还有文字（那是切回键盘才发的东西）。 */}
           <div className="chat-input">
-            <button
-              type="button"
-              className="chat-input-icon"
-              aria-label="发送图片"
-              onClick={() => fileRef.current?.click()}
-              disabled={uploading}
-            >
-              <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-                <rect x="3" y="4" width="18" height="16" rx="2" />
-                <circle cx="9" cy="10" r="2" />
-                <path d="M21 16l-5-5L5 20" />
-              </svg>
-            </button>
-            {/* v0.39.0 语音消息入口。能不能用**只**问 `voiceCap`（useAvCapability）：
+            {/* ① 语音 / 键盘切换键。能不能用**只**问 `voiceCap`（useAvCapability）：
                   · hidden  → 整个不渲染（非安全上下文 / 内核不支持 / 服务端关了开关）；
-                  · kind==='no' → 渲染但灰着，点一下把 `AvCapability.text` 说清楚 ——
-                    静默失效会让用户以为是自己手机坏了、反复点。
-                  · kind==='retry'（device_busy）→ 照常可点，真的录失败会在
-                    onError 里给出「稍后重试」；提前禁掉等于替用户决定他占用没占用。 */}
+                  · kind==='no' → 渲染但灰着，**仍然可点**，点一下把 `AvCapability.text`
+                    说清楚 —— 静默失效会让用户以为是自己手机坏了、反复点；
+                  · kind==='retry'（device_busy）→ 照常可切，真录失败会在 onError 里
+                    给出「稍后重试」；提前禁掉等于替用户决定他占用没占用。 */}
             {!voiceCap.hidden && (
               <button
                 type="button"
                 className={`chat-input-icon${voiceCap.kind === 'no' ? ' chat-input-icon--off' : ''}`}
-                aria-label={voiceCap.kind === 'no' ? voiceCap.text || '语音消息不可用' : '发送语音消息'}
+                aria-label={
+                  voiceCap.kind === 'no'
+                    ? voiceCap.text || '语音消息不可用'
+                    : holdMode
+                      ? '切换到键盘'
+                      : '切换到按住说话'
+                }
                 aria-disabled={voiceCap.kind === 'no'}
-                title={voiceCap.kind === 'no' ? voiceCap.text : '发送语音消息'}
+                aria-pressed={holdMode}
+                title={voiceCap.kind === 'no' ? voiceCap.text : holdMode ? '切换到键盘' : '按住说话'}
                 onClick={() => {
                   if (voiceCap.kind === 'no') {
                     showHint(voiceCap.text || '当前设备无法录音');
                     return;
                   }
-                  // 录制浮层会盖住整个屏幕，先收掉表情面板，免得回来时它还在。
+                  setVoiceMode((v) => !v);
+                  // 两个面板都占输入框上方那块地方，切态时一起收掉。
                   setEmojiOpen(false);
-                  setRecording(true);
+                  setPlusOpen(false);
                 }}
               >
-                <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-                  <rect x="9" y="2.5" width="6" height="11" rx="3" />
-                  <path d="M5.5 11a6.5 6.5 0 0 0 13 0" />
-                  <path d="M12 17.5V21" />
-                </svg>
+                {holdMode ? (
+                  // 键盘：语音态点它回到打字
+                  <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                    <rect x="2.5" y="6" width="19" height="12" rx="2.5" />
+                    <path d="M6.5 10h.01M9.5 10h.01M12.5 10h.01M15.5 10h.01M18 10h.01M7.5 13h.01M10.5 13h.01M13.5 13h.01M16.5 13h.01" />
+                    <path d="M8.5 16h7" />
+                  </svg>
+                ) : (
+                  // 声波：文本态点它进入「按住 说话」
+                  <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                    <circle cx="12" cy="12" r="2.1" fill="currentColor" stroke="none" />
+                    <path d="M8.2 8.2a5.4 5.4 0 0 0 0 7.6" />
+                    <path d="M15.8 8.2a5.4 5.4 0 0 1 0 7.6" />
+                    <path d="M5.6 5.6a9 9 0 0 0 0 12.8" />
+                    <path d="M18.4 5.6a9 9 0 0 1 0 12.8" />
+                  </svg>
+                )}
               </button>
             )}
+            {/* ② 输入框 或 「按住 说话」，二选一（微信就是这样切换的） */}
+            {holdMode ? (
+              // 录音三态（按住 / 松手发送 / 上滑取消）与 60s 上限都在组件里，
+              // 三个回调复用录制浮层那一份稳定引用（`voiceRecorderCbs`）——
+              // 上传、失败文案、切后台提示只有一套实现。
+              <HoldToTalk
+                onRecorded={voiceRecorderCbs.onRecorded}
+                onCancelled={voiceRecorderCbs.onCancelled}
+                onError={voiceRecorderCbs.onError}
+              />
+            ) : (
+              <input
+                className="chat-input-text"
+                ref={textRef}
+                value={text}
+                onChange={onTextChange}
+                onKeyDown={onInputKeyDown}
+                placeholder={uploading ? '图片上传中…' : (isRoom ? '发送消息，@机器人用户名 提问' : '发送消息')}
+                disabled={busy || uploading}
+              />
+            )}
+            {/* ③ 表情。与「+」面板互斥：开一个就关另一个（微信里两者抢同一块空间）。 */}
             <button
               type="button"
               className="chat-input-icon"
               aria-label={emojiOpen ? '收起表情' : '表情'}
               aria-expanded={emojiOpen}
-              onClick={() => setEmojiOpen((v) => !v)}
+              onClick={() => {
+                setEmojiOpen((v) => !v);
+                setPlusOpen(false);
+              }}
             >
               <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
                 <circle cx="12" cy="12" r="9" />
@@ -1452,29 +1475,48 @@ export default function ChatWindowPage() {
                 <path d="M9 9.5h.01M15 9.5h.01" />
               </svg>
             </button>
-            <input
-              className="chat-input-text"
-              ref={textRef}
-              value={text}
-              onChange={onTextChange}
-              onKeyDown={onInputKeyDown}
-              placeholder={uploading ? '图片上传中…' : (isRoom ? '发送消息，@机器人用户名 提问' : '发送消息')}
-              disabled={busy || uploading}
-            />
-            <button
-              type="button"
-              className="chat-send"
-              onClick={() => void sendText()}
-              disabled={busy || uploading || !text.trim()}
-            >
-              发送
-            </button>
+            {/* ④ 有文字 → 绿色「发送」；没文字 → 「+」。见本节开头第 1 条。 */}
+            {canSendText ? (
+              <button
+                type="button"
+                className="chat-send"
+                onClick={() => void sendText()}
+                disabled={busy || uploading}
+              >
+                发送
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="chat-input-icon"
+                aria-label={plusOpen ? '收起更多功能' : '更多功能'}
+                aria-expanded={plusOpen}
+                onClick={() => {
+                  setPlusOpen((v) => !v);
+                  setEmojiOpen(false);
+                }}
+              >
+                <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                  <path d="M12 5v14M5 12h14" />
+                </svg>
+              </button>
+            )}
+            {/* 相册（走系统相册 / 文件选择器） */}
             <input
               ref={fileRef}
               type="file"
               accept="image/*"
               hidden
-              onChange={(e) => void onPickImage(e.target.files?.[0])}
+              onChange={(e) => void onPickImage(e.target.files?.[0], e.currentTarget)}
+            />
+            {/* 拍摄：`capture="environment"` 让移动端直接起后置相机（不进相册） */}
+            <input
+              ref={cameraRef}
+              type="file"
+              accept="image/*"
+              capture="environment"
+              hidden
+              onChange={(e) => void onPickImage(e.target.files?.[0], e.currentTarget)}
             />
           </div>
         </div>

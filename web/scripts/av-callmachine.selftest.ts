@@ -33,7 +33,7 @@ function eq(name: string, actual: unknown, expected: unknown): void {
 
 // ── 铺源码到临时目录（Node ESM 要求显式扩展名）──────────────
 const SRC = new URL('../src/av/', import.meta.url);
-const FILES = ['wechat.ts', 'media.ts', 'probe.ts', 'pipeline.ts', 'signal.ts', 'callMachine.ts'] as const;
+const FILES = ['wechat.ts', 'media.ts', 'probe.ts', 'pipeline.ts', 'signal.ts', 'callMachine.ts', 'callFrames.ts', 'frameToAction.ts'] as const;
 
 const staged = mkdtempSync(join(tmpdir(), 'av-cm-'));
 process.on('exit', () => {
@@ -48,6 +48,9 @@ const cm = (await import(pathToFileURL(join(staged, 'callMachine.ts')).href)) as
   '../src/av/callMachine.ts'
 );
 const { reduce, isTerminal, timersFor, terminalText, IDLE, shouldApplyDownSeq } = cm;
+const { actionForFrame } = (await import(pathToFileURL(join(staged, 'frameToAction.ts')).href)) as unknown as typeof import(
+  '../src/av/frameToAction.ts'
+);
 type CallSnapshot = import('../src/av/callMachine.ts').CallSnapshot;
 type CallAction = import('../src/av/callMachine.ts').CallAction;
 
@@ -379,6 +382,34 @@ const CALLER_START: CallAction[] = [
   eq('14.4 failed 是终态', isTerminal('failed'), true);
   eq('14.5 connected 不是终态', isTerminal('connected'), false);
   eq('14.6 idle 不是终态', isTerminal('idle'), false);
+}
+
+// ── 15. 帧 → 动作的映射（frameToAction.ts）──────────────────
+//
+// 这张表最容易犯的错是「看起来对」：`call.offer` 与 `call.answer` 都落到
+// `frame/sdp`，接反了不会有类型错误，现象是「接通了但对方没声音」。
+{
+  eq('15.1 invite', actionForFrame({ type: 'call.invite', data: {} })?.type, 'frame/invite');
+  eq('15.2 ringing', actionForFrame({ type: 'call.ringing', data: {} })?.type, 'frame/ringing');
+  eq('15.3 accept', actionForFrame({ type: 'call.accept', data: {} })?.type, 'frame/accept');
+  eq('15.4 offer → sdp', actionForFrame({ type: 'call.offer', data: {} })?.type, 'frame/sdp');
+  eq('15.5 answer → sdp', actionForFrame({ type: 'call.answer', data: {} })?.type, 'frame/sdp');
+  eq('15.6 ice', actionForFrame({ type: 'call.ice', data: {} })?.type, 'frame/ice');
+  eq('15.7 state', actionForFrame({ type: 'call.state', data: {} })?.type, 'frame/state');
+
+  // 非 call 帧一律 null —— 通用广播会把**所有**帧都送过来（消息 / 通知 / 同步批），
+  // 适配层必须自己筛掉，而不是指望传输层按前缀过滤。
+  eq('15.8 message 帧 → null', actionForFrame({ type: 'message', data: {} }), null);
+  eq('15.9 notice 帧 → null', actionForFrame({ type: 'notice', data: {} }), null);
+
+  // 🔴 call.hangup 有常量声明但**全仓库没有生产者**（拒接/挂断一律是
+  // call.state{state:'ended'}）。若适配层认了它，就有了第二个终态来源。
+  eq('15.10 call.hangup → null（没有生产者的帧不许被认）', actionForFrame({ type: 'call.hangup', data: {} }), null);
+
+  // 载荷原样透传：不许在适配层重建对象（那会悄悄丢掉没列出的字段）。
+  const inviteData = { call_id: 'c1', seq: 1, media_type: 'audio', from: { id: 7, username: 'a', nickname: 'A' }, started_at: '', ring_timeout_ms: 45000 };
+  const inviteAction = actionForFrame({ type: 'call.invite', data: inviteData });
+  check('15.11 载荷是同一个对象（原样透传）', inviteAction?.type === 'frame/invite' && inviteAction.data === inviteData, '载荷被重建了');
 }
 
 // ── 结果 ────────────────────────────────────────────────────

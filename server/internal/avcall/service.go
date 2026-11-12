@@ -821,12 +821,23 @@ func (s *Service) failLocal(sess Session, req SignalRequest) (SignalResponse, er
 
 // ringStartedAt 返回「这通电话从哪一刻开始响」，并守住 `started_at` 的零值。
 //
-// 抽成函数而不是在每处写三行 if：这个值有**四个**出口（终态帧 / 落库行 /
-// 跨节点快照 / 接听后推给被判出局的设备），一处漏兜就是一处 `0001-01-01`。
-// 逐个 copy 早期确实是逐个 copy 的 —— 那正是漏三处的原因。
+// 抽成函数而不是在每处写三行 if：这个值有**四个**出口，一处漏兜就是一处
+// `0001-01-01`。逐个 copy 早期确实是逐个 copy 的 —— 那正是漏三处的原因。
 //
-// fallback 传「这次终结/这次告知发生的时刻」：`RingAt` 为零值意味着占位刚建、
-// 投递还没落地就被终结了，真实振铃时长是 0，`started_at == ended_at` 是事实。
+// 四个调用点（改这个函数之前先看这四条各自被什么守着）：
+//  1. `finalize` 的终态帧 `data.StartedAt` —— 用例：断言 1；
+//  2. `finalize` 落库行 `row.StartedAt` —— 用例：断言 2；
+//  3. `finalize` 的跨节点快照 `CallSessionSnapshot.StartedAt` —— 用例：断言 4。
+//     🔴 这个出口最难查：对端节点会把快照落成**它自己那一行**，两台机器都
+//     躺着 `0001-01-01`，而发起方那台是好的 —— 从正常机器出发复现不了。
+//  4. 接听后推给「被判出局」设备的 ended 帧 —— 用例：断言 5。这个出口
+//     顺带解决了另一件事：同一帧里 `started_at` 与 `ended_at` 原先取自
+//     **两次** `s.now()`，时钟回跳（NTP / 手工改时间）时会写出
+//     `started_at > ended_at`，而 `call_sessions_span_check` 会拒绝落库。
+//
+// fallback 传「这次终结 / 这次告知发生的时刻」：`RingAt` 为零值意味着占位
+// 刚建、投递还没落地就被终结了，真实振铃时长是 0，`started_at == ended_at`
+// 是事实。
 func ringStartedAt(ringAt, fallback time.Time) time.Time {
 	if ringAt.IsZero() {
 		return fallback.UTC()
@@ -849,7 +860,7 @@ func (s *Service) finalize(ctx context.Context, snap Session, out Outcome, req S
 	//   - `call_sessions_span_check`（ended_at >= started_at）—— 公元 1 年
 	//     当然早于今天，也是真的；
 	//   - Go 侧没有任何断言检查它（见 TestFinalizePlaceholderStartedAtIsSane
-	//     的三条断言，那之前这个字段在全库测试里零断言）。
+	//     的五条断言，那之前这个字段在全库测试里零断言）。
 	// 于是一路绿灯落库并推给两端，客户端拿到一个荒诞的通话开始时间。
 	//
 	// 兜底取 `endedAt`：这通电话的真实振铃时长就是 0（占位刚建就终结），

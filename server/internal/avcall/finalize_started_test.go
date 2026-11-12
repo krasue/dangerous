@@ -2,9 +2,12 @@ package avcall
 
 import (
 	"context"
+	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/qclaw/dangerous/internal/federation"
 	"github.com/qclaw/dangerous/internal/ws"
 )
 
@@ -21,9 +24,11 @@ import (
 //   - Go 侧：这个字段在本次改动之前**全库零断言**（`grep '"StartedAt"' *_test.go`
 //     一条都没有）。所以「它一直是错的」这件事没人看得见。
 //
-// 三条断言分别守：推给客户端的帧、落库的行、以及「已投递的会话不许被兜底改写」。
-// 第三条是兜底写错方向时唯一的哨兵 —— 把兜底写成无条件 `started_at = ended_at`，
-// 前两条照样绿（它们只看非零与相等），只有第三条会红。
+// 五条断言分别守：推给客户端的终态帧、落库的行、跨节点快照、
+// `answered_elsewhere` 帧（两个时间字段取自同一次读钟）、以及
+// 「已投递的会话不许被兜底改写」。最后那条是兜底写错方向时唯一的哨兵 ——
+// 把兜底写成无条件 `started_at = ended_at`，前两条照样绿（它们只看非零与
+// 相等），只有它会在 `started_at != ended_at` 的事实上红。
 
 // endStateFrameOf 从某账号收到的帧里挑出**最后一条** state=ended 的 call.state。
 //
@@ -158,6 +163,127 @@ func TestFinalizePlaceholderStartedAtIsSane(t *testing.T) {
 		if state.StartedAt != base.Format(time.RFC3339) {
 			t.Fatalf("帧里的 started_at 应为 %q，实际 %q",
 				base.Format(time.RFC3339), state.StartedAt)
+		}
+	})
+
+	// ── 断言 4：跨节点快照那个出口 ──────────────────────────────
+	//
+	// `ringStartedAt` 有**四个**出口，前两个（终态帧、落库行）在上面两条里。
+	// 这一个的坏法形状最难查：对端节点会把快照落成**它自己那一行**，裸零值
+	// 进去之后两台机器的数据库里都躺着 0001-01-01，而发起方那台是好的 ——
+	// 排查者从正常的机器出发，永远复现不了。
+	t.Run("跨节点快照的started_at也必须兜底", func(t *testing.T) {
+		h := newHarness(t, time.Minute, nil) // NodeID=1
+		h.remote.peers[0] = "http://n0.example"
+		a, b := h.readyPair(t)
+		const callID = "call-placeholder-relay"
+
+		// PeerNode=0（n0 是合法节点号，不是哨兵）→ relayToPeer 会真的发出去。
+		if _, oc := h.reg.ReserveFor(&Session{
+			CallID: callID, CallerID: a.ID, CalleeID: b.ID,
+			MediaType: MediaAudio, Driver: true, PeerNode: 0,
+		}, []string{"dev-a"}, []string{"dev-b"}); oc != ReserveOK {
+			t.Fatalf("占位失败: %v", oc)
+		}
+
+		if _, err := h.svc.Signal(ctx, a, callID, SignalRequest{
+			Action: ActionHangup, Seq: 1, DeviceKey: "dev-a",
+		}); err != nil {
+			t.Fatalf("挂断失败: %v", err)
+		}
+
+		var snap *federation.CallSessionSnapshot
+		for _, s := range h.remote.sentOf(ActionHangup) {
+			if s.Session != nil && s.CallID == callID {
+				snap = s.Session
+			}
+		}
+		if snap == nil {
+			t.Fatal("跨节点终态没带上 session 快照 —— 对端节点不会落它自己那一行")
+		}
+		if snap.StartedAt.IsZero() {
+			t.Fatalf("快照里的 started_at 是零值 —— 对端节点会把它写成 0001-01-01，" +
+				"而发起方这一行是好的，排查者从正常机器出发永远复现不了")
+		}
+		if !snap.StartedAt.Equal(snap.EndedAt) {
+			t.Fatalf("占位期终结的快照：started_at 应等于 ended_at，实际 %s / %s",
+				snap.StartedAt.Format(time.RFC3339), snap.EndedAt.Format(time.RFC3339))
+		}
+		// 线上真实形状：快照是 JSON 过去的，零值 time.Time 序列化成 0001-01-01。
+		raw, err := json.Marshal(snap)
+		if err != nil {
+			t.Fatalf("快照序列化失败: %v", err)
+		}
+		if strings.Contains(string(raw), "0001-01-01") {
+			t.Fatalf("快照 JSON 里出现 0001-01-01：%s", string(raw))
+		}
+	})
+
+	// ── 断言 5：answered_elsewhere 那两个值来自**同一次**时钟 ────
+	//
+	// 这一条与零值兜底是两件不同的事：就算 RingAt 有值，原来同一帧里的
+	// `started_at` 与 `ended_at` 也来自两次 `s.now()` —— 理论上可以出现
+	// `started_at > ended_at`，而 `call_sessions_span_check` 会拒绝落库。
+	// 这里用**占位**（RingAt 零值）跑，等于同时把「兜底取的是同一个时刻」
+	// 也一起钉住了。
+	t.Run("answered_elsewhere的started_at不许晚于ended_at", func(t *testing.T) {
+		h := newHarness(t, time.Minute, nil)
+		a, b := h.readyPair(t)
+		h.local.setOnline(b.ID, "dev-b1", "dev-b2")
+		const callID = "call-placeholder-elsewhere"
+
+		// 🔴 时钟每次读**往回拨** 1 秒。这不是为了刁难实现，而是这条断言的
+		// 唯一观测手段：单调递增的时钟上，两次 `s.now()` 也几乎总是
+		// started_at <= ended_at，那个隐患永远测不出来。真实的同类故障是
+		// NTP 回跳 / 手工改系统时间（树莓派没 RTC 时更常见）。
+		// 一次读取 → 两个字段相等；两次读取 → 第二次更早 → 断言红。
+		base := time.Date(2026, 11, 20, 11, 0, 0, 0, time.UTC)
+		reads := 0
+		h.svc.now = func() time.Time {
+			reads++
+			return base.Add(-time.Duration(reads) * time.Second)
+		}
+
+		if _, oc := h.reg.ReserveFor(&Session{
+			CallID: callID, CallerID: a.ID, CalleeID: b.ID,
+			MediaType: MediaAudio, Driver: true, PeerNode: h.cfg.NodeID,
+		}, []string{"dev-a"}, []string{"dev-b1", "dev-b2"}); oc != ReserveOK {
+			t.Fatalf("占位失败: %v", oc)
+		}
+		// 故意不调 Delivered：这就是「invite 已推出、回执还没到」那个窗口。
+		if _, err := h.svc.Signal(ctx, b, callID, SignalRequest{
+			Action: ActionAccept, Seq: 1, DeviceKey: "dev-b1",
+		}); err != nil {
+			t.Fatalf("接听失败: %v", err)
+		}
+
+		var losers *ws.CallStateData
+		for _, fr := range h.local.framesOf(b.ID) {
+			if fr.Type != ws.FrameCallState {
+				continue
+			}
+			if d, ok := fr.Data.(ws.CallStateData); ok && d.Reason == ReasonAnsweredElsewhere {
+				dd := d
+				losers = &dd
+			}
+		}
+		if losers == nil {
+			t.Fatal("其余设备没收到 answered_elsewhere（它们会一直响）")
+		}
+		started, err := time.Parse(time.RFC3339, losers.StartedAt)
+		if err != nil {
+			t.Fatalf("started_at 不是合法 RFC3339：%q", losers.StartedAt)
+		}
+		ended, err := time.Parse(time.RFC3339, losers.EndedAt)
+		if err != nil {
+			t.Fatalf("ended_at 不是合法 RFC3339：%q", losers.EndedAt)
+		}
+		if started.Year() == 1 {
+			t.Fatalf("answered_elsewhere 的 started_at 是零值时间 %q", losers.StartedAt)
+		}
+		if started.After(ended) {
+			t.Fatalf("started_at(%s) 晚于 ended_at(%s) —— 两个值取自两次 s.now()，"+
+				"span_check 会因此拒绝落库", losers.StartedAt, losers.EndedAt)
 		}
 	})
 }

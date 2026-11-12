@@ -2,6 +2,136 @@
 
 > 格式：每个发布版本一节，倒序。版本号真源在 `VERSION`；打 tag 前必须先更新本文件。
 
+## v0.41.0 — 2026-11-13
+
+**性质：特性版。通话从「能接通」走到「能听见、能看见」；输入栏按微信重排。**
+
+v0.40.1 发出去之后，用户问的原话是「语音视频加进去了吗，为什么界面没有这个
+选项」——选项是有的，但真点下去只有一句「能接通但没声音」。原因是
+`CallProvider` 里 `acquireMedia` / `releaseMedia` 一直是空桩：`PeerSession`
+建了、SDP 换了、`call_sessions` 表也落了行，**但从来没有往 PC 上挂过一条轨道**。
+状态机是完整的，媒体层是空的。所以那一版所有「接通了」的绿都是真的，所有
+「有声音」的期待都是假的。
+
+### 一、媒体层接通（feat(av) 728ef7c）
+
+38 处调用点从桩换成 `webrtc.ts` / `media.ts` 的真实现，并顺手补掉三处会让
+「接通了但没声音」静默复发的结构性问题：
+
+**1. 早到的 ICE 比早到的 offer 更致命。**
+
+主叫发完 offer 立刻 gather，被叫还在振铃时几十条候选就到了，那一刻 `peerRef`
+是 `null`。老代码直接丢——丢掉的后果不是「完全连不上」，而是「只剩最后几条
+候选」，于是**同网段靠 host 候选能通**、跨网段必然失败。「同网段测不出来」
+是最容易骗过验收的形态。现在 ICE 与 offer 一样进缓冲，接听时按序重放。
+
+**2. 被叫 offer 时序有两条路径。**
+
+`call.offer` 可能在 `ringing` 期就到（用户还没点接听）。此前只有
+「先接听、后收 offer」一条路被照顾到。抽成纯函数：
+
+```ts
+calleePlan(phase, hasPendingOffer): 'not_accepted' | 'wait_offer' | 'answer_now'
+```
+
+**3. `acquireMic` / `acquireCamera` 在流到手时把 `session.released` 翻回 `false`。**
+
+授权框开着十几秒、这期间用户挂断 → `released` 已是 `true` → 流到手后又被翻
+回去 → 这路流再没人 `stop` → **「没人通话，摄像头指示灯长亮」**。改成到手时
+再判一次 `released`，直接 `stopStream` 并抛错，**绝不翻标记**。改在库里而不是
+调用点：任何未来调用方忘了复查，都不会静默复活。
+
+另有两处之前只在文档里写过的保证，这一版落成代码：
+
+- `stillWantsMedia(role)` + `dropMedia(session, why)`：麦克风拿不到时**一个
+  信令都不发**，对方一秒都不响。幽灵呼叫是结构性保证，不是补偿逻辑。
+- **中继事实必须先 `stats()` 再释放媒体。** 顺序反了 → PC 已关 →
+  `getStats()` 拒绝 → `relay_used` 恒 `false`，而界面看起来只是「没走中继」。
+  成本可见性失效时，它的失败形状和「真的没走中继」一模一样。
+
+`callEffects` 补两处定时器：`connected → armTimer(15000,'ice_timeout')`、
+`active → armTimer(15000,'media_watchdog')`；`timer/ice-timeout` 那格补上
+`ice_failed` 上行——此前它是**唯一没有生产者的上行动作**。
+
+`CallOverlay` 接 `attachRemote` / `attachLocal`。视频用 `playsInline`（iOS
+Safari 缺了会强制全屏接管）+ `object-fit: contain`（`cover` 会切掉对方半张
+脸）。语音态另挂一条 `<audio>`，**故意不给类名、不加 `display:none`**——
+部分 Safari 对 `display:none` 的 media 元素不出声。
+
+### 二、输入栏按微信重排（feat(ui) 1147696）
+
+用户贴了三张微信截图，要求「做的一模一样」。
+
+```
+[语音/键盘切换]  [输入框 ←→ 按住 说话]  [表情]  [发送 ／ +]
+```
+
+聊天页导航栏上的通话入口删掉（`CallEntry` 组件 + `.call-entry*` 三条 CSS），
+搬进「+」面板。
+
+**发送与「+」是互相替换、不是并存**——有文字时右端出绿色「发送」、吃掉「+」，
+清空后「+」回来。依据是微信 8.0.43「使用独立的发送按钮」的官方说明。
+
+新增 `HoldToTalk.tsx`（415 行）：
+
+| 姿态 | 文案 | 说明 |
+|---|---|---|
+| idle | 按住 说话 | |
+| rec | 松手 发送 · 0:03 | |
+| cancel | 松开 取消（红） | 上滑 60px 进入 |
+
+- `pointerdown` 里**直接**调 `getUserMedia` —— 必须挂在用户手势的同步栈上，
+  晚一步 Safari 就不认。
+- `touch-action: none`；双事件族：iOS 11/12 既没有 `PointerEvent` 也没有
+  `touch-action`，退回 `touch`，`touchmove` 挂 `window` 且 `passive:false`。
+- `VoiceCancelReason` 扩成 `'gesture' | 'background' | 'error' | 'short'`，
+  **1 秒门槛**防误触发出 0.1 秒杂音；`releaseIntent` 兜住「按下立刻松手」。
+- `data-phase="idle|rec|cancel"` 给 QA 断言。
+
+新增 `PlusPanel.tsx`（191 行）：4 列网格，**只放真有的四格**——相册 / 拍摄 /
+语音通话 / 视频通话。红包、转账、位置这些一律不做假按钮。
+
+样式补上此前**一条规则都没有**的 `.call-video` / `.call-preview`（远端全屏、
+本地小窗右下 30%/108px + `scaleX(-1)` 镜像）。另修两处只有真跑才看得见的：
+
+- `.call-stage-hint` 缺 `position:relative; z-index:1` → 远端有 audio 轨但还
+  没 video 轨时，黑底 `<video>` 会盖住提示文案，表现为**「视频通话接通那一
+  刻屏幕上什么都没有」**。
+- `.call-preview` 缺 `max-height: calc(100% - 24px)` → 桌面 1024+ 的 stage
+  只有 90px 高，固定 144px 会被刚加的 `overflow:hidden` 裁掉。
+
+375px 宽度账是拿真实 `styles.css` 做独立探针页、`getBoundingClientRect()`
+**实测**的：文本态空输入框 211px、有文字 189px、语音态 211px。
+
+### 三、测试
+
+`test:av` 404 条断言全通过（pipeline 79 / callMachine 144 / ice 31 /
+voice 22 / logic-qa 128）+ 覆盖闸 13 项自检 13/13。
+自测新增第 17 节 19 条；改了两条既有：`16.4` 期望加 `armTimer`、`16.15`
+从「kind 序列为空」收窄成「没有信令」（更强）。
+
+`tsc --noEmit` exit 0，`npm run build` 通过，产物里
+`按住 / 松手 / 松开 / 语音通话 / 视频通话 / call-video / call-preview /
+plus-panel / chat-hold-btn` 全部命中。
+
+### 四、这一版仍然只有真机能证的事
+
+- `getUserMedia` 真弹权限框、用户真点允许
+- SDP 真协商、ICE 真打通（尤其跨网段走 TURN）
+- 声音真的从对方手机里出来
+- `<audio>` 自动播放策略（远端元素没 `muted`，能否不经二次点击就播）
+  —— **最不放心的一条**
+- 中继字节真的不是恒 0
+- 挂断后麦克风/摄像头指示灯真的灭了
+- 「按一下立刻松手 → 指示灯不常亮」（对应上面 `acquireMic` 那条）
+
+### 五、已知遗留
+
+- `VoiceRecorderBar.tsx` 现在**没有任何入口**（右端麦克风按钮已被切换键取代，
+  `setRecording(true)` 的调用点已删）→ 休眠代码。按「那条路径保留」原样留着。
+- 自测覆盖闸里 `player.ts` / `recorder.ts` 仍是已知缺口（446 行，仅被 `.tsx`
+  引用，逻辑没有一行被验证过），`finding` 记录在案。
+
 ## v0.40.1 — 2026-11-12
 
 **性质：补丁版。只改部署自检脚本，不动业务代码。** 按铁律第 4 条「测试脚本

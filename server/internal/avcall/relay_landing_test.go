@@ -35,8 +35,12 @@ import (
 //  2. 落库**幂等**：多一次 relay 不会多一行。
 //
 // 而它**没有**证明的：Warn 之后「该不该做点什么」。答案是「不做」——
-// 结构上不可达的路径上，加一段没人能证明对错的拦截逻辑是信仰不是工程。
+// 生产路径上不可达的路径里，加一段没人能证明对错的拦截逻辑是信仰不是工程。
 // 这条 Warn 的全部价值是把「带快照的 relay 不是一次」从不可观测变成可观测。
+//
+// ⚠️ 注意措辞：这里是「**生产路径上**不可达」，不是「不可达」。两者差一个
+// 删除许可 —— 写「不可达」的人等于告诉后来者这段永远不会执行、可以清掉，
+// 而本文件的 ③ 段正是它会被执行的反证。
 func TestRelayLandingWritesPeerRowAndWarnsOnDuplicate(t *testing.T) {
 	h := newHarness(t, time.Minute, func(c *config.Config) { c.AvCrossNodeEnabled = true })
 	a, b := h.readyPair(t)
@@ -64,9 +68,13 @@ func TestRelayLandingWritesPeerRowAndWarnsOnDuplicate(t *testing.T) {
 
 	startedAt := time.Date(2026, 3, 1, 10, 0, 0, 0, time.UTC)
 	endedAt := startedAt.Add(42 * time.Second)
+	// 终态 relay 的形状要和生产一致：`finalize` 调 relayToPeer 时 action 是
+	// hangup，但**显式带 FrameType=call.state**（action 与帧 type 不是一一对应）。
+	// 不写 FrameType 的话这里会变成 call.hangup —— 一个生产上不存在的形状。
 	relayReq := func(seq uint64) federation.CallSignal {
 		return federation.CallSignal{
 			Mode: "relay", Action: ActionHangup, CallID: callID,
+			FrameType:   ws.FrameCallState,
 			FromAccount: a.ID, ToAccount: b.ID, MediaType: MediaAudio, Seq: seq,
 			Frame: ws.CallStateData{
 				CallID: callID, Seq: seq, State: StateEnded,
@@ -119,5 +127,15 @@ func TestRelayLandingWritesPeerRowAndWarnsOnDuplicate(t *testing.T) {
 	}
 	if !strings.Contains(out, "level=WARN") {
 		t.Fatalf("这条告警必须是 WARN 级（写成 Info/Debug 会被默认级别吞掉）：\n%s", out)
+	}
+
+	// 计量事实，不用形容词。「重复 relay 也推了帧」这种写法谁都能通过；
+	// 写成数字才能抓到「推帧被挪到落库之后」或「第二次被顺手跳过」这类改动。
+	// （1 条 invite + 2 次 relay 各 1 条 call.state。）
+	if got := h.local.countOnDevice("dev-b", ws.FrameCallInvite); got != 1 {
+		t.Fatalf("dev-b 应收到 1 条 invite，实际 %d 条", got)
+	}
+	if got := h.local.countOnDevice("dev-b", ws.FrameCallState); got != 2 {
+		t.Fatalf("dev-b 应收到 2 条 call.state（两次 relay 各一条），实际 %d 条", got)
 	}
 }

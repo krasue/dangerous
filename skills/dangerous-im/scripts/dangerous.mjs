@@ -1560,8 +1560,19 @@ async function cmdImageSave(flags, pos) {
   const resolvedReal = realpathLoose(resolved);
   // 前缀比对必须带上 path.sep：否则 /a/bc 会被误判成在 /a/b 里（少一个分隔符就是越权）。
   if (resolvedReal !== cwdReal && !resolvedReal.startsWith(cwdReal + path.sep)) {
-    die('输出路径必须在当前工作目录内：' + resolved + '（当前目录 ' + cwd + '）', {
-      hint: '用相对路径（如 tmp/图1.jpg）而不是绝对路径；先 cd 到想保存的目录再跑。',
+    // message 里保留 cwd（process.cwd() 的真实路径）—— 那正是刚才比对用的那个值，
+    // 换成别的写法就等于在报错里撒谎。但用户在 shell 里看到的可能是软链别名
+    // （/tmp/rp/link），两者字面不同会让人以为 CLI 认错了目录，所以指向同一目录时
+    // 补半句等价说明。只在「确实等价」时补，其余情形一个字不加。
+    const shellCwd = process.env.PWD || '';
+    const sameAsShell = shellCwd !== '' && shellCwd !== cwd && realpathLoose(shellCwd) === cwdReal;
+    const where = sameAsShell ? cwd + '，即你 shell 里的 ' + shellCwd : cwd;
+    die('输出路径必须在当前工作目录内：' + resolved + '（当前目录 ' + where + '）', {
+      // 撞这条护栏的三种情形里，后两种（../ 逃出、cwd 内的软链指向外面）用户本来
+      // 用的就是相对路径。只说「用相对路径而不是绝对路径」对它们等于误导，
+      // 所以文案按「不许越出 cwd」写，并给出能直接照做的两步。
+      hint: '路径不能越出当前工作目录（`../` 与指向外面的符号链接同样算越界）。'
+        + '先 cd 到目标目录再跑，或写到当前目录的子目录里（如 tmp/图1.jpg，父目录会自动创建）。',
     });
   }
   let exists = false;

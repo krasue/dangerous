@@ -863,7 +863,13 @@ select.profile-input { text-align-last: right; }
 }
 .chat-input-icon:active { background: var(--panel-2); }
 .chat-input-icon:disabled { opacity: 0.5; }
-.chat-input-text { flex: 1; min-height: 40px; height: 40px; background: var(--panel); border: 1px solid var(--line); }
+/* `min-width:0` 是 flex 里的必需项，不是修饰：flex 项默认 min-width:auto
+   （= 输入框的固有宽度，Chrome 实测约 173px），于是它**不肯再缩**。
+   v0.39.0 加了语音入口（第三个 40px 图标 + 8px 间距 = 多出 48px）之后，
+   375px 宽（iPhone SE / 多数安卓）上实测：输入框 173px、发送按钮右边界
+   398 > 375 —— 发送被挤出屏幕外 23px。补这一行后输入框缩到 139px、右边界
+   364，不再溢出。以后每往这一行加图标，都要回来跑一遍这个宽度。 */
+.chat-input-text { flex: 1; min-width: 0; min-height: 40px; height: 40px; background: var(--panel); border: 1px solid var(--line); }
 .chat-send {
   flex: 0 0 auto; padding: 0 16px; min-height: 40px; font-size: 15px;
   border-radius: 8px; background: var(--green); color: #fff;

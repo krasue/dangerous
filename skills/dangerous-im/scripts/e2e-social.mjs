@@ -431,7 +431,7 @@ const HOME_ANON = writeHome(fs.mkdtempSync(path.join(WORK, 'home-anon-')));
 function run(args, opts = {}) {
   return new Promise((resolve) => {
     const child = spawn(process.execPath, [CLI, ...args], {
-      cwd: WORK,
+      cwd: opts.cwd || WORK,
       env: {
         ...process.env,
         // 完全隔离：绝不碰真实的 ~/.config/dangerous-ai/
@@ -951,6 +951,36 @@ const tests = [
       const r3 = await cliFail(['image-save', 'blob_m_1', '../escape.png']);
       matches(r3.json.error.message, /工作目录/, '../ 穿越到 cwd 之外必须被拒');
       expect(!fs.existsSync(path.join(WORK, '..', 'escape.png')), '被拒时不该写出任何文件');
+    },
+  },
+  {
+    name: 'image-save 的软链归一化：目标用软链别名、cwd 本身是软链，都必须通过',
+    fn: async () => {
+      // 这条守的是 74ae876 修掉的另一类问题（比 /var↔/private/var 更普遍）：
+      // 同一个目录可以有很多种写法（软链别名、符号链接目录）。只做字符串前缀比对，
+      // 「明明在 cwd 内」的路径会被判越界，而且报错还会说「必须在当前工作目录内」——
+      // 错误信息本身在撒谎。归一化两侧才成立。
+      const realDir = path.join(WORK, 'sl-real');
+      const linkDir = path.join(WORK, 'sl-link');
+      fs.mkdirSync(realDir, { recursive: true });
+      try { fs.rmSync(linkDir, { force: true }); } catch { /* 首次不存在 */ }
+      fs.symlinkSync(realDir, linkDir, 'dir');
+      try {
+        // 情形 A：cwd 是真实目录，目标路径用「软链别名拼出的绝对路径」写 —— 同一个目录的另一种拼法。
+        const viaLink = path.join(linkDir, 'via-link.png');
+        const a = await cliOk(['image-save', 'blob_m_1', viaLink], { cwd: realDir });
+        eq(a.json.ok, true, '目标路径用软链别名拼写时应通过（不做归一化就会误拒）');
+        expect(fs.existsSync(path.join(realDir, 'via-link.png')), '文件应落在软链指向的真实目录里');
+        eq(a.json.path, viaLink, '输出的 path 必须是调用方那条路径（path.resolve 结果），不能是解开软链后的路径');
+
+        // 情形 B：cwd 本身就是软链，用相对路径。
+        const b = await cliOk(['image-save', 'blob_m_1', 'inside.png'], { cwd: linkDir });
+        eq(b.json.ok, true, 'cwd 是软链时相对路径必须通过');
+        expect(fs.existsSync(path.join(realDir, 'inside.png')), '相对路径应写进软链指向的真实目录');
+      } finally {
+        fs.rmSync(realDir, { recursive: true, force: true });
+        try { fs.rmSync(linkDir, { force: true }); } catch { /* 已清理 */ }
+      }
     },
   },
 ];

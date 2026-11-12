@@ -30,6 +30,7 @@ import SiteFilingPage from './sub/admin/SiteFilingPage';
 import FederationNodesPage from './sub/admin/FederationNodesPage';
 import RealtimeProvider, { useRealtime } from '../realtime';
 import { CallProvider } from '../av/CallProvider';
+import { CallOverlay } from '../av/CallOverlay';
 import { useWideLayout } from '../useViewport';
 import { PullToRefresh } from '../components/PullToRefresh';
 import type { SubPageKey, SubPageStackItem, SubNav } from './SubPage';
@@ -488,6 +489,10 @@ export default function MainLayout() {
           subscribeFrames 分流 call.* 帧，反过来（realtime 依赖 av）会成环。 */}
       <CallProvider>
         <MainShell />
+        {/* 通话界面与外壳**同级**，不放进 MainShell 内部：它自己 portal 到 body，
+            放在这里等于「无论当前在哪个 Tab / 二级页，来电都盖在最上层」，
+            也不需要每个页面各自记得挂一次。idle 时它不渲染任何节点。 */}
+        <CallOverlay />
       </CallProvider>
     </RealtimeProvider>
   );

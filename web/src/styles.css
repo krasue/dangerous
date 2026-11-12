@@ -3676,3 +3676,150 @@ textarea.ui-input { height: auto; min-height: 84px; padding: 11px 12px; line-hei
   touch-action: none; /* 允许上滑手势，不触发页面滚动 */
 }
 .av-rec-bar.will-cancel .av-rec-hold { background: var(--red); }
+
+/* ── 通话界面（CallOverlay，portal 到 document.body）────────────────
+ *
+ * 这一笔只有界面：三个控件点了只改本地状态（按下态看得见），远端听不到声音。
+ *
+ * z-index 2000：`styles.css` 里现有最大是 100（`.toast`），其次 90
+ * （`.sheet-mask`）、80（`.dialog-mask`）。来电不能被 toast 或动作面板盖住。
+ *
+ * 三端形态是**同一份 DOM**，只靠媒体查询改变：
+ *   手机（默认）  全屏深色
+ *   平板 768+    遮罩 + 居中卡片
+ *   桌面 1024+    悬浮窗，贴右上角；这一层必须 pointer-events:none，
+ *                否则通话中整页都点不动（卡片自己再 :auto 收回来）。
+ * 断点只复用既有值：768 来自既有 `@media (min-width:768px)`，
+ * 1024 来自 `useViewport.ts` 的 `useWideLayout()`，不新造第三个数字。
+ */
+.call-layer {
+  position: fixed;
+  top: 0; right: 0; bottom: 0; left: 0;   /* 禁 inset 简写，见本节开头铁律 1 */
+  z-index: 2000;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: #1b1c1f;
+}
+.call-card {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+}
+.call-head {
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  /* 覆盖状态栏高度：全屏通话页与微信一致，不躲开 --safe-top */
+  padding: calc(28px + var(--safe-top, 0px)) 20px 12px;
+  text-align: center;
+  color: #fff;
+}
+.call-avatar {
+  width: 84px; height: 84px;
+  border-radius: 50%;
+  display: grid; place-items: center;
+  background: rgba(255, 255, 255, 0.14);
+  color: #fff;
+  font-size: 34px; font-weight: 600;
+}
+.call-name { font-size: 19px; font-weight: 600; }
+.call-status { font-size: 14px; color: rgba(255, 255, 255, 0.7); }
+.call-note { font-size: 12px; color: rgba(255, 255, 255, 0.55); }
+.call-stage {
+  flex: 1 1 auto;
+  min-height: 120px;
+  margin: 8px 16px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.06);
+  display: grid; place-items: center;
+}
+.call-stage-hint { font-size: 13px; color: rgba(255, 255, 255, 0.35); }
+.call-actions {
+  flex: 0 0 auto;
+  /* 语音通话没有 `.call-stage`（视频画面区），只靠 flex 会把按钮留在屏幕上半截，
+     下面空出一大块黑；`margin-top:auto` 把按钮行压到底。视频通话里 stage 是
+     flex:1，本来就已经到底，这一行对它无影响（实测：手机 375×667 上按钮行
+     bottom 从 309 → 639）。 */
+  margin-top: auto;
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  gap: 28px;
+  padding: 18px 20px calc(28px + env(safe-area-inset-bottom));
+}
+.call-btn {
+  display: flex; flex-direction: column; align-items: center; gap: 6px;
+  background: transparent; border: 0; padding: 0;
+  color: #fff;
+  -webkit-tap-highlight-color: transparent;
+}
+/* 触屏最小点击区：58px 圆 + 12px 标签，足够 44px 的通行下限 */
+.call-btn-icon {
+  width: 58px; height: 58px;
+  border-radius: 50%;
+  display: grid; place-items: center;
+  background: rgba(255, 255, 255, 0.16);
+  color: #fff;
+}
+.call-btn--green .call-btn-icon { background: var(--green); }
+.call-btn--red .call-btn-icon { background: #e5484d; }
+.call-btn--ghost.is-on .call-btn-icon { background: rgba(255, 255, 255, 0.34); }
+.call-btn-label { font-size: 12px; color: rgba(255, 255, 255, 0.85); }
+.call-close {
+  align-self: center;
+  margin-top: 8px;
+  padding: 10px 24px;
+  min-height: 44px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.3);
+  background: transparent;
+  color: #fff;
+  font-size: 15px;
+}
+
+/* 平板：遮罩 + 居中卡片。卡片限高，横屏时不至于顶到屏幕外。 */
+@media (min-width: 768px) and (max-width: 1023px) {
+  .call-layer { background: rgba(0, 0, 0, 0.45); padding: 24px; }
+  .call-card {
+    width: 380px; height: auto; max-height: 100%;
+    border-radius: 16px;
+    background: #1b1c1f;
+    overflow: hidden;
+    box-shadow: 0 18px 48px rgba(0, 0, 0, 0.35);
+  }
+  .call-head { padding: 26px 18px 10px; }
+  .call-avatar { width: 72px; height: 72px; font-size: 28px; }
+}
+
+/* 桌面：右上角悬浮窗。透明层不许吃点击。 */
+@media (min-width: 1024px) {
+  .call-layer {
+    background: transparent;
+    align-items: flex-start;
+    justify-content: flex-end;
+    padding: 16px;
+    pointer-events: none;
+  }
+  .call-card {
+    pointer-events: auto;
+    width: 320px; height: auto;
+    border-radius: 12px;
+    background: #1b1c1f;
+    overflow: hidden;
+    box-shadow: 0 12px 36px rgba(0, 0, 0, 0.34);
+  }
+  .call-head { padding: 18px 14px 8px; gap: 4px; }
+  .call-avatar { width: 56px; height: 56px; font-size: 22px; }
+  .call-name { font-size: 15px; }
+  .call-status { font-size: 12px; }
+  .call-stage { min-height: 90px; margin: 6px 10px; }
+  .call-actions { gap: 16px; padding: 10px 12px 14px; }
+  .call-btn-icon { width: 44px; height: 44px; }
+  .call-btn-label { font-size: 11px; }
+  .call-close { margin-top: 4px; padding: 8px 18px; min-height: 36px; font-size: 13px; }
+}

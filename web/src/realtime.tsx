@@ -101,6 +101,21 @@ export interface RealtimeContextValue {
   upsertRoomConversation: (room: RoomView) => void;
   notice: string | null;
   dismissNotice: () => void;
+  /**
+   * 订阅**全部**下行帧（通用广播），返回退订函数。
+   *
+   * 🔴 这是 AV 层拿到 `call.*` 帧的唯一入口。`connectWs` 只接受一个 `onFrame`，
+   * 而 WS ticket 是 30s TTL + 单次消费 —— 所以任何消费方都**不许自己再连一条
+   * WS**（第二张 ticket 拿不到，且两条连接会让 seq 水位互相打架）。帧必须从
+   * 这里分流。
+   *
+   * 🔴 为什么是通用广播，不是 `subscribeCallFrames`（按前缀过滤）：
+   * 前缀过滤是「知道得更多才能做得更少」—— 它要求传输层懂 AV 的帧命名约定，
+   * 于是帧类型改个前缀、加个子类型，就得改传输层。通用广播只把「这条我要不要」
+   * 交给听众自己决定。**一个只知道「有帧来了」的传输层，比一个知道「哪些是
+   * AV 帧」的传输层更难出错。**
+   */
+  subscribeFrames: (fn: (frame: WsFrame) => void) => () => void;
 }
 
 const EMPTY: MessageView[] = [];
@@ -159,6 +174,9 @@ export default function RealtimeProvider({ children }: { children: ReactNode }) 
   const wsRef = useRef<WsHandle | null>(null);
   const deviceIdRef = useRef<number | null>(null);
   const frameRef = useRef<(f: WsFrame) => void>(() => {});
+  // 帧订阅者集合（通用广播）。用 ref 而不是 state：订阅/退订不该触发重渲染，
+  // 而且 `onFrame` 是在 connectWs 的回调里跑的，拿不到最新闭包 —— 只有 ref 可靠。
+  const frameSubsRef = useRef<Set<(frame: WsFrame) => void>>(new Set());
   const stateRef = useRef<(s: WsState) => void>(() => {});
   const refreshPendingRef = useRef<() => Promise<void>>(async () => {});
 
@@ -487,7 +505,30 @@ export default function RealtimeProvider({ children }: { children: ReactNode }) 
       default:
         break;
     }
+
+    // 通用广播：交给订阅方自己决定要不要这条帧（见 subscribeFrames 的注释）。
+    //
+    // 🔴 顺序是「先主链路、后订阅者」：消息 / 未读这条路径的正确性排在前面，
+    // 它必须先跑完。
+    // 🔴 每个订阅者单独 try/catch：这个函数在 onFrame 里，异常冒出去会连带丢掉
+    // 同一条帧对主链路的处理 —— 一次 AV 层的小错会被放大成「消息不刷新」。
+    // 静默的代价是异常在这里消失；可接受，因为 AV 层有自己的终态与文案，它的
+    // 错误不该由传输层替它处理，传输层只负责不让它扩散。
+    for (const fn of frameSubsRef.current) {
+      try {
+        fn(frame);
+      } catch {
+        // 见上：只隔离，不处理。
+      }
+    }
   }
+
+  const subscribeFrames = useCallback((fn: (frame: WsFrame) => void) => {
+    frameSubsRef.current.add(fn);
+    return () => {
+      frameSubsRef.current.delete(fn);
+    };
+  }, []);
 
   frameRef.current = onFrame;
   stateRef.current = setConnection;
@@ -676,6 +717,7 @@ export default function RealtimeProvider({ children }: { children: ReactNode }) 
     upsertRoomConversation,
     notice,
     dismissNotice,
+    subscribeFrames,
   };
 
   return <RealtimeContext.Provider value={value}>{children}</RealtimeContext.Provider>;

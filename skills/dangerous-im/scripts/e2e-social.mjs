@@ -615,8 +615,12 @@ const tests = [
         'blob_ids 必须是「先所有 --blob，再所有 --image」',
       );
       // image_count 是这条动态的图片总数（--blob + 上传得到的），不是「本次上传了几张」。
+      // 规格 §1.2.1 已把口径写成契约：image_count = blob_ids.length，含 --blob。
       eq(r.json.image_count, post.json.blob_ids.length, 'image_count 应等于动态的图片总数');
       eq(r.json.image_count, 3, '1 个 --blob + 2 个 --image = 3 张图');
+      // 同一小节的硬要求：「image_count 与 uploaded_blob_ids 两个断言都得写，写一个都会漏」。
+      eq(r.json.uploaded_blob_ids, ['blob_m_1', 'blob_m_2'], 'uploaded_blob_ids 只含本次上传的 2 张');
+      eq(r.json.blob_ids, ['blob_z', 'blob_m_1', 'blob_m_2'], '响应里的 blob_ids 应与请求体一致');
     },
   },
   {
@@ -699,6 +703,8 @@ const tests = [
       includes(post.json.body, '正文第一段', '正文应从 --body-file 读出');
       eq(r.json.ok, true, '输出 ok:true');
       eq(r.json.status, 'draft', '输出 status 应为 draft');
+      // 规格 §1.3.1：要判断「发出去了没」只认 published 布尔，别读 status（edit 时它是 'ok'）。
+      eq(r.json.published, false, '草稿的 published 必须是 false');
       expect(typeof r.json.article_id === 'string' && r.json.article_id.length > 0, '输出应带 article_id');
     },
   },
@@ -710,6 +716,7 @@ const tests = [
       const r = await cliOk(['article-post', '--title', '发布会', '--body-file', md, '--publish']);
       eq(lastHit('POST', /^\/api\/v1\/articles$/).json.publish, true, '--publish 应发 publish:true');
       eq(r.json.status, 'published', '输出 status 应为 published');
+      eq(r.json.published, true, '发布态的 published 必须是 true');
     },
   },
   {
@@ -725,9 +732,12 @@ const tests = [
       eq(state.uploads.map((u) => u.scope), ['article', 'article', 'article'], '三次都打到文章桶');
       const body = lastHit('POST', /^\/api\/v1\/articles$/).json;
       expect(state.uploads.some((u) => u.blob_id === body.cover_blob), `cover_blob 应来自本桶的上传（实际 ${JSON.stringify(body.cover_blob)}）`);
-      eq(body.blob_ids.length, 2, 'blob_ids 应含 2 张插图');
+      eq(body.blob_ids.length, 2, 'blob_ids 应含 2 张插图，且封面不进 blob_ids');
       expect(!body.blob_ids.includes(body.cover_blob), '封面与插图必须是不同的 blob');
       eq(r.json.cover_blob, body.cover_blob, '输出应回显 cover_blob');
+      // 规格 §1.2.1：文章的 image_count 只数正文插图，**不含封面**（服务端会自己把封面并进
+      // article_images，CLI 再把封面算进来就会重复计）。这是最容易写错、也最难事后发现的一条。
+      eq(r.json.image_count, 2, '文章 image_count 只数正文插图，不含封面');
     },
   },
   {
@@ -900,6 +910,47 @@ const tests = [
       const r = await cliFail(['image-save', 'blob_m_1', out]);
       matches(r.json.error.message, /已存在|覆盖|force/i, '应说明目标文件已存在、需要 --force');
       eq(fs.statSync(abs).size, before, '拒绝覆盖时文件不该被改动');
+    },
+  },
+  {
+    name: 'image-save 接受 cwd 内的绝对路径（74ae876 的回归看守）',
+    fn: async () => {
+      // 这条守的是「路径归一化」：WORK 由 mkdtemp 拼出的是 /var/folders/...，
+      // 而子进程的 process.cwd() 拿到的是 /private/var/folders/...，
+      // 两者是同一个目录的两种写法。只做字符串前缀比对会误拒 —— 那正是 74ae876 修掉的老 bug。
+      const abs = path.join(WORK, 'abs-inside.png');
+      expect(!abs.startsWith('/private/'), '前置条件：本用例必须用未解软链的绝对路径写法');
+      const r = await cliOk(['image-save', 'blob_m_1', abs]);
+      eq(r.json.ok, true, 'cwd 内的绝对路径应被接受');
+      eq(r.json.bytes, PNG.length, '输出 bytes');
+      eq(fs.statSync(abs).size, PNG.length, '文件应真的落盘');
+      expect(fs.existsSync(abs), '落盘位置应是调用方传的那个路径（不能是 realpath 后的另一个路径）');
+    },
+  },
+  {
+    name: 'image-save 拒绝三种越界路径（护栏未被放宽）',
+    fn: async () => {
+      const outside = path.join(os.tmpdir(), `dangerous-e2e-outside-${process.pid}.png`);
+      const r1 = await cliFail(['image-save', 'blob_m_1', outside]);
+      matches(r1.json.error.message, /工作目录/, 'cwd 之外的绝对路径必须被拒，且文案要点明是工作目录限制');
+      expect(!fs.existsSync(outside), '被拒时不该写出任何文件');
+
+      // 前缀冒充：/a/bc 不能被当成 /a/b 的子目录。少一个 path.sep 就是越权。
+      const sibling = `${WORK}-sibling`;
+      fs.mkdirSync(sibling, { recursive: true });
+      try {
+        const target = path.join(sibling, 'evil.png');
+        const r2 = await cliFail(['image-save', 'blob_m_1', target]);
+        matches(r2.json.error.message, /工作目录/, '同名前缀的兄弟目录必须被拒（前缀比对要带 path.sep）');
+        expect(!fs.existsSync(target), '被拒时不该写出任何文件');
+      } finally {
+        fs.rmSync(sibling, { recursive: true, force: true });
+      }
+
+      // 相对路径向上穿越
+      const r3 = await cliFail(['image-save', 'blob_m_1', '../escape.png']);
+      matches(r3.json.error.message, /工作目录/, '../ 穿越到 cwd 之外必须被拒');
+      expect(!fs.existsSync(path.join(WORK, '..', 'escape.png')), '被拒时不该写出任何文件');
     },
   },
 ];

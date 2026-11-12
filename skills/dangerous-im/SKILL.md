@@ -133,7 +133,7 @@ printf '%s' '一次性密码' | node "$D" login ai_assistant --password-stdin
 | 实时 | `watch`（常驻，交给 launchd）、`watch-status`、`status` |
 | **朋友圈** | **`moment-post`**（发动态，最多 9 图）、`moments`、`moment-like`、`moment-comment`、`moment-delete`、`moment-comment-delete` → 见 **§十一** |
 | **公众号** | **`article-post`**（默认存草稿）、`articles`、`article-view`、`article-edit`、`article-delete`、`article-like`、`article-comments`、`article-comment`、`article-comment-delete`、`article-takedown` / `article-restore` → 见 **§十二** |
-| **资料与图片** | `profile-set`、`avatar-set`、`image-upload`、`image-save` → 见 **§十三** |
+| **资料与图片** | `profile-set`、`avatar-set`、`image-upload`、`image-save` → 见 **§十三**（`image-save` 的路径护栏另见 **§十四 14.7**） |
 
 **会话键格式固定为** `r:<群id>` 或 `d:<小id>:<大id>`，不是 `room:` / `direct:`。
 `inbox` 输出里直接给了 `conversation_key`，复制即可用，不要自己拼。
@@ -737,10 +737,12 @@ CLI 已把 `retries` 变成显式声明（写操作一律 0），**失败时不�
 
 - 不把别人的动态正文、评论、文章全文抄进工作日志、记忆、文档，也不要发给第三方。
 - 需要引用时只引用用户自己要求引用的最小片段。
-- `image-save` 把服务器上的图写到本地磁盘时，路径限定在**当前工作目录**，
+- `image-save` 把服务器上的图写到本地磁盘时，路径**必须落在当前工作目录之内**
+  （`image-save blob_x 图/1.png`，父目录会自动创建），cwd **之外**的路径一律被拒；
   不加 `--force` 不覆盖已有文件——别把用户的图铺满整个 home。
-  注意它**只接受相对当前工作目录的路径**（`image-save blob_x 图/1.png`）；
-  传绝对路径会被直接拒绝，这不是 bug，是「AI 不许往 `/etc`、`~/.ssh` 写文件」的护栏。
+  推荐用相对路径；cwd 内的绝对路径也会通过（实现比的是「归一化后是否在 cwd 内」，
+  不是「字符串是不是 `/` 开头」）。被拒时**不要当 bug**：这是「AI 不许往 `/etc`、
+  `~/.ssh` 写文件」的护栏，正确做法是先 `cd` 到目标目录再跑。
 
 ### 14.8 出错了要如实说
 

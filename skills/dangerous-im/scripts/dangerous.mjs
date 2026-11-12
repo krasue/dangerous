@@ -87,6 +87,14 @@ function die(message, extra = {}) {
 
 function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
 
+/**
+ * 「重试一定失败」的错误码：服务器配置问题，不是瞬时抖动。
+ * 依据 server/internal/httpapi/views.go:254-260（msg_kek_missing）
+ * 与 articles.go:644（msg_cipher_unavailable）。
+ * 遇到它们再重试 4 次只是白等约 5 秒，还会让人误以为「再试一次就好了」。
+ */
+const NO_RETRY_CODES = new Set(['msg_kek_missing', 'msg_cipher_unavailable']);
+
 /** 调 /api/v1/*；opts.raw=true 时直接拼路径（用于 /api/healthz）。 */
 async function api(method, p, body, opts = {}) {
   const cfg = config();
@@ -122,7 +130,8 @@ async function api(method, p, body, opts = {}) {
         new Error(data?.error?.message || ('HTTP ' + res.status)),
         { status: res.status, code: data?.error?.code, data },
       );
-      if (res.status >= 500 && attempt < attempts) {
+      // msg_kek_missing / msg_cipher_unavailable 是配置问题：重试必失败（见 NO_RETRY_CODES）。
+      if (res.status >= 500 && attempt < attempts && !NO_RETRY_CODES.has(err.code)) {
         lastErr = err;
         await sleep(500 * (attempt + 1));
         continue;
@@ -137,18 +146,32 @@ async function api(method, p, body, opts = {}) {
   die((lastErr && lastErr.message) || '请求失败', { code: lastErr?.code, url });
 }
 
+/**
+ * 解析 argv。
+ *
+ * v0.42.0：新增 `multi` 映射（k → 按出现顺序的全部字符串值），用来支持
+ * 「九宫格多图」这种可重复参数。**`flags` 的旧语义一字未改**（最后出现者胜），
+ * 所以 20 条既有命令的行为逐字不变 —— 这是唯一能保证零回归的做法。
+ *
+ * 既有陷阱（改这里之前请先读）：
+ *  - 值以 `--` 开头时一律判为布尔真值。Markdown 正文里 `---` 分隔线很常见，
+ *    所以长正文必须走 `--body-file` / `--body-stdin`，`--body` 只用于短样例。
+ *  - 单横线开头的文件名（`-a.jpg`）会被当成位置参数。
+ */
 function parseArgs(list) {
   const flags = {};
   const pos = [];
+  const multi = {}; // 新增：可重复参数的保序全量值
   for (let i = 0; i < list.length; i++) {
     const a = list[i];
     if (a.startsWith('--')) {
       const k = a.slice(2);
-      if (i + 1 < list.length && !list[i + 1].startsWith('--')) flags[k] = list[++i];
-      else flags[k] = true;
+      const v = (i + 1 < list.length && !list[i + 1].startsWith('--')) ? list[++i] : true;
+      flags[k] = v;                       // 旧语义：最后出现者胜，一字未改
+      if (v !== true) (multi[k] || (multi[k] = [])).push(v);
     } else pos.push(a);
   }
-  return { flags, pos };
+  return { flags, pos, multi };
 }
 
 async function readAllStdin() {
@@ -162,6 +185,379 @@ async function passwordOf(flags) {
   if (flags['password-stdin']) return readAllStdin();
   if (process.env.DANGEROUS_AI_PASSWORD) return process.env.DANGEROUS_AI_PASSWORD;
   return '';
+}
+
+// ── 社交能力的基础设施（朋友圈 / 公众号 / 图片） ────────────────────────
+//
+// 这一层的唯一目的是把三件容易各写一套的事集中到一处：
+//  ① 服务端硬上限 → BLOB_LIMITS（并在联网之前预检）；
+//  ② 业务错误码 → 中文文案 + 可重试性 → ERROR_MAP / dieSocial；
+//  ③ 非幂等写的重试次数 → 调用处显式传 retries，绝不靠默认值。
+
+/**
+ * 与服务端逐字对齐的上限，改服务端必须同步改这里：
+ *   server/internal/httpapi/moments.go:23   maxMomentImages = 9
+ *   server/internal/httpapi/articles.go:37  maxArticleImages = 30
+ *   server/internal/httpapi/media.go:31,47  单图 10MB（MaxImageSourceBytes）
+ *   server/internal/httpapi/app.go:549      请求体硬上限 1MiB（decodeJSON）
+ *
+ * 只预检「张数」与「单图字节数」，**不预检文本长度**：
+ * 图先上传后建对象，服务端拒绝时孤儿 blob 已经落盘了，所以要本地拦；
+ * 文本超长只是一次白跑的往返，服务端文案本来就很清楚，本地拦反而
+ * 引入「CLI 与服务端上限打架」的风险。（图预检保钱，文预检只省事。）
+ */
+const BLOB_LIMITS = { moment: 9, article: 30, bytes: 10 << 20 };
+
+/**
+ * 四个 multipart 上传端点。字段名统一是 `file`（media.go:39 读 r.FormFile("file")，
+ * 与前端 upload.ts 同一约定），写成 image 会直接 400「缺少图片文件」。
+ * 归属键不同：朋友圈 m:<author_id>、文章 a:<author_id> —— 两套桶不能混用，
+ * 混用返回 403 blob_not_owned（articles.go:506-508）。
+ */
+const UPLOAD_PATHS = {
+  moment: '/moments/images',
+  article: '/articles/images',
+  avatar: '/me/avatar', // 明文 JPEG 管线，不经过 requireMsgCipher（media.go:57-61）
+};
+
+/** retries:0 的写操作失败时给的「先去看一眼」提示（doc §4.3）。 */
+const NO_IDEMPOTENCY_HINT =
+  '可能是网络抖动。重发前先 moments / articles 看一眼是不是已经发出去了'
+  + '——这类接口没有幂等键，重复提交会真的发出两条。';
+
+/**
+ * 服务端业务错误码 → 中文文案（doc §4.1）。retryable 是「网络层再试一次有没有意义」，
+ * 不是「用户能不能再点一次」。
+ */
+const ERROR_MAP = {
+  // 朋友圈
+  empty_moment: { text: '朋友圈既没文字也没图片，写点什么或选一张图吧', retryable: false },
+  moment_too_long: { text: '朋友圈正文最多 2000 字', retryable: false },
+  too_many_images: {
+    text: '一条朋友圈最多 9 张图 / 一篇文章最多 30 张图（服务端也已预检，正常不会被撞到）',
+    retryable: false,
+  },
+  invalid_image: {
+    text: '图片不存在或已过期：只能引用你自己刚刚上传的 blob_id', retryable: false,
+  },
+  payload_too_large: { text: '图片超过 10MB，请先压缩或换一张', retryable: false },
+  unsupported_image_format: {
+    text: '图片格式不支持，请换成 JPG／PNG／GIF／WebP', retryable: false,
+  },
+  muted: {
+    text: '你已被禁言，暂时无法发布内容（到期时间见 mute_until）', retryable: false,
+  },
+  forbidden: { text: '无权操作：这条内容不是你发的', retryable: false },
+  unauthorized: { text: '未登录或 token 已过期，请重新 login', retryable: false },
+  not_admin: { text: '只有管理员能下架/恢复文章（当前账号不是管理员）', retryable: false },
+  // 文章
+  article_title_invalid: { text: '标题需要 1–100 字', retryable: false },
+  article_body_empty: { text: '正文不能为空', retryable: false },
+  article_too_long: { text: '正文最多 10 万字', retryable: false },
+  article_summary_too_long: { text: '摘要最多 200 字', retryable: false },
+  article_not_author: { text: '只有作者本人能改/删这篇文章', retryable: false },
+  article_not_home: {
+    text: '这篇文章归属别的服务器，请到那台机器上修改', retryable: false,
+  },
+  article_not_open: { text: '草稿或被下架的文章不接受新评论', retryable: false },
+  bad_blob: { text: '图片不存在、已过期或标识非法，请重新上传', retryable: false },
+  blob_not_owned: {
+    text: '只能引用自己上传的文章图片；朋友圈图与文章图是两套桶，不能混用',
+    retryable: false,
+  },
+  // 通用
+  invalid_comment: {
+    text: '评论不能为空 / 朋友圈评论最多 500 字、文章评论最多 300 字', retryable: false,
+  },
+  moment_not_found: { text: '动态不存在，或者你没有权限看（服务端刻意不区分）', retryable: false },
+  comment_not_found: { text: '评论不存在，或者你没有权限看', retryable: false },
+  not_found: {
+    text: '不存在，或者你没有权限看（草稿/下架/别人的内容统一 404，不是 bug）',
+    retryable: false,
+  },
+  msg_kek_missing: {
+    text: '服务器的消息加密密钥没配置好，这个功能暂时不可用——找管理员，重试没用',
+    retryable: false,
+  },
+  msg_cipher_unavailable: {
+    text: '服务器的消息加密服务不可用，找管理员，重试没用', retryable: false,
+  },
+  db_unavailable: { text: '服务器数据库暂时不可用，请稍后重试', retryable: true },
+  rate_limited: { text: '操作太频繁，放慢一点', retryable: true },
+  bad_request: {
+    text: '请求体格式错误（长正文被 1MB 请求体上限截断时也会落到这里）', retryable: false,
+  },
+  // 资料与图片
+  invalid_nickname: { text: '昵称最多 32 个字符', retryable: false },
+  sensitive_word: { text: '昵称包含敏感词，请更换', retryable: false },
+  invalid_gender: { text: '性别只能是 0 / 1 / 2 或 null', retryable: false },
+  no_change: { text: '没有需要更新的字段', retryable: false },
+  invalid_key: { text: '键不合法', retryable: false },
+  image_expired: { text: '图片已过期或源节点已清理，取不回来了', retryable: false },
+  blob_forbidden: { text: '无权查看该图片', retryable: false },
+  blob_fetch_failed: { text: '图片暂时取不到，请稍后再试', retryable: true },
+  internal: { text: '服务端错误', retryable: true },
+};
+
+/** 把 Error 翻成给人看的一句中文；未收录的码原样透出服务端 message，不吞信息。 */
+function describeError(e) {
+  if (e.code === 'network_error') {
+    return (e.message || '网络请求失败') + '（检查服务器地址是否可达：status / configure）';
+  }
+  const mapped = ERROR_MAP[e.code];
+  if (mapped) return mapped.text;
+  return e.message || '请求失败';
+}
+
+/**
+ * 新命令的统一失败出口。
+ *
+ * @param {Error} e 来自 api() / postMultipart() / getBinary() 的错误。
+ * @param {object} extra 附加字段（hint / uploaded_blob_ids / uploaded_blobs…）。
+ * @param {object} opts `{retries}` —— 传 0 表示这是没有幂等键的写操作，
+ *   失败体里要额外说明「重发前先去看一眼」，避免用户盲目重发发出两条。
+ */
+function dieSocial(e, extra = {}, opts = {}) {
+  const mapped = ERROR_MAP[e.code] || null;
+  const payload = { ...extra };
+  if (e.code) payload.code = e.code;
+  if (e.status) payload.status = e.status;
+  // 禁言错误体里带到期时间（moments.go:522），对用户有用，透出来。
+  const muteUntil = e.data && e.data.error && e.data.error.mute_until;
+  if (muteUntil) payload.mute_until = muteUntil;
+
+  const transportish = !e.status || e.code === 'network_error' || e.status >= 500;
+  if (opts.retries === 0 && transportish) {
+    // 没有幂等键的写操作：明确关掉「重试」这个念头，并给出可执行的下一步。
+    payload.retryable = false;
+    payload.hint = payload.hint || NO_IDEMPOTENCY_HINT;
+  } else if (mapped) {
+    payload.retryable = mapped.retryable;
+  }
+  die(describeError(e), payload);
+}
+
+/**
+ * 纯转发：一次 HTTP 就完事，成功时原样 passthrough 服务端 JSON（不额外包 ok），
+ * 失败时走中文映射 + die。与既有 friends / rooms / history 的输出一致。
+ */
+async function pass(method, p, body, opts = {}) {
+  try {
+    return await api(method, p, body, { ...opts, throwOnError: true });
+  } catch (e) {
+    dieSocial(e, opts.extra || {}, opts);
+    return undefined; // die() 已 exit；保留 return 便于静态分析
+  }
+}
+
+/**
+ * 取「可重复」参数：优先 multi（保序），回落到逗号分隔的单值。
+ * 同时把「写了 --image 但没给值」从静默布尔降级变成明确报错。
+ */
+function listFlag(flags, multi, key) {
+  if (flags[key] === true) {
+    die(`--${key} 缺少值（--${key} 后面要紧跟一个值；路径含空格请整体加引号）`);
+  }
+  const raw = (multi[key] && multi[key].length)
+    ? multi[key]
+    : (typeof flags[key] === 'string' ? [flags[key]] : []);
+  return raw
+    .flatMap((s) => String(s).split(','))
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+/** 位置参数校验：缺失时打印用法并退出。 */
+function needArg(pos, i, usage) {
+  const v = pos[i];
+  if (v === undefined || v === '') die('用法：' + usage);
+  return String(v);
+}
+
+/** 保序去重（服务端也会去重，这里只是避免「重复的 blob_id 被算成两张图」而误拒）。 */
+function uniq(list) {
+  const seen = new Set();
+  const out = [];
+  for (const v of list) {
+    if (seen.has(v)) continue;
+    seen.add(v);
+    out.push(v);
+  }
+  return out;
+}
+
+/** 张数预检：必须在发第一个 HTTP 请求之前做完（否则服务端拒绝时孤儿 blob 已落地）。 */
+function precheckImageCount(scope, count) {
+  const max = BLOB_LIMITS[scope] === undefined ? BLOB_LIMITS.moment : BLOB_LIMITS[scope];
+  if (count > max) {
+    const who = scope === 'article' ? '一篇文章' : '一条朋友圈';
+    die(`${who}最多 ${max} 张图（你给了 ${count} 张）`, {
+      code: 'too_many_images',
+      hint: '这一步在本地就拦住：服务端拒绝发生在图已上传之后，会白留孤儿 blob。',
+    });
+  }
+}
+
+/** 文件可读性与单图字节预检（同样在联网之前）。 */
+function precheckImageFiles(paths) {
+  for (const f of paths) {
+    let st;
+    try {
+      st = fs.statSync(f);
+    } catch {
+      die('图片不存在或不可读：' + f, {
+        code: 'invalid_image',
+        hint: '请检查路径；相对路径以当前工作目录为基准。',
+      });
+    }
+    if (!st.isFile()) die('不是文件：' + f, { code: 'invalid_image' });
+    if (st.size === 0) die('文件是空的：' + f, { code: 'invalid_image' });
+    if (st.size > BLOB_LIMITS.bytes) {
+      die(`图片超过 10MB：${f}（${(st.size / 1048576).toFixed(1)}MB）`, {
+        code: 'payload_too_large',
+        hint: '服务端单图上限同为 10MB（media.go:31,47），请先压缩或换一张。',
+      });
+    }
+  }
+}
+
+/**
+ * 读正文：位置参数 > --text > --text-stdin（与既有 reply 一致）。
+ * from 是位置参数正文的起始下标（如 moment-comment 的正文从 pos[1] 起）。
+ */
+async function textOf(flags, pos, from) {
+  let text = pos.slice(from).join(' ');
+  if (typeof flags.text === 'string') text = flags.text;
+  if (flags['text-stdin']) text = await readAllStdin();
+  return text.trim();
+}
+
+/**
+ * multipart 上传一张图（四个上传端点共用一条管线）。
+ *
+ * 两条硬规则：
+ *  ① 字段名是 `file` 不是 `image`（media.go:39 `r.FormFile("file")`）。
+ *  ② **绝不手写 Content-Type**：boundary 由 fetch 自己生成，手写会把 boundary
+ *     写死，服务端 ParseMultipartForm 必失败。
+ *
+ * 重试 1 次（共 2 次）：服务端按 SHA256 去重（moments.go:342 / articles.go:364
+ * probe 命中直接返回原 blob_id），所以重试安全；但一次重试=再传一遍 10MB，
+ * 用默认的 4 次太贵。
+ */
+async function postMultipart(endpoint, filePath) {
+  const cfg = config();
+  const base = cfg.base.replace(/\/+$/, '');
+  const url = base + '/api/v1' + endpoint;
+  const headerBase = { Accept: 'application/json' };
+  const t = token();
+  if (t) headerBase.Authorization = 'Bearer ' + t;
+
+  const attempts = 1;
+  let lastErr = null;
+  for (let attempt = 0; attempt <= attempts; attempt++) {
+    let res;
+    try {
+      const buf = fs.readFileSync(filePath);
+      const fd = new FormData();
+      fd.append('file', new Blob([buf]), path.basename(filePath));
+      res = await fetch(url, { method: 'POST', headers: headerBase, body: fd });
+    } catch (e) {
+      // 读盘失败与网络失败都会落到这里；两者的 code 不同才不至于误判。
+      const isRead = e && (e.code === 'ENOENT' || e.code === 'EACCES' || e.code === 'EISDIR');
+      lastErr = Object.assign(
+        new Error(isRead ? ('读不到图片文件：' + filePath) : ('网络请求失败：' + e.message)),
+        { code: isRead ? 'invalid_image' : 'network_error', url },
+      );
+      if (!isRead && attempt < attempts) { await sleep(500 * (attempt + 1)); continue; }
+      break;
+    }
+    const text = await res.text();
+    let data;
+    try {
+      data = text ? JSON.parse(text) : {};
+    } catch {
+      data = { raw: text.slice(0, 500) };
+    }
+    if (!res.ok) {
+      const err = Object.assign(
+        new Error((data && data.error && data.error.message) || ('HTTP ' + res.status)),
+        { status: res.status, code: data && data.error && data.error.code, data },
+      );
+      if (res.status >= 500 && attempt < attempts && !NO_RETRY_CODES.has(err.code)) {
+        lastErr = err;
+        await sleep(500 * (attempt + 1));
+        continue;
+      }
+      throw err;
+    }
+    return data;
+  }
+  throw lastErr || new Error('图片上传失败');
+}
+
+/** 上传一张图并归一化成可复用的中间产物（失败后可用 --blob 直接引用）。 */
+async function uploadBlob(scope, filePath) {
+  const endpoint = UPLOAD_PATHS[scope];
+  if (!endpoint) die('未知的图片用途：' + scope + '（应为 moment / article / avatar）');
+  const data = await postMultipart(endpoint, filePath);
+  return {
+    path: filePath,
+    blob_id: data.blob_id === undefined ? null : data.blob_id,
+    deduplicated: !!data.deduplicated,
+    width: Number.isFinite(data.width) ? data.width : null,
+    height: Number.isFinite(data.height) ? data.height : null,
+    byte_size: Number.isFinite(data.byte_size) ? data.byte_size : null,
+  };
+}
+
+/**
+ * 取二进制（图片下载）。服务端写 Content-Type: image/*，body 是解密后的原图字节。
+ * 只读接口，沿用默认 4 次重试。
+ */
+async function getBinary(p) {
+  const cfg = config();
+  const base = cfg.base.replace(/\/+$/, '');
+  const url = base + '/api/v1' + p;
+  const headers = { Accept: '*/*' };
+  const t = token();
+  if (t) headers.Authorization = 'Bearer ' + t;
+
+  const attempts = 4;
+  let lastErr = null;
+  for (let attempt = 0; attempt <= attempts; attempt++) {
+    let res;
+    try {
+      res = await fetch(url, { headers });
+    } catch (e) {
+      lastErr = Object.assign(new Error('网络请求失败：' + e.message), { code: 'network_error', url });
+      if (attempt < attempts) { await sleep(500 * (attempt + 1)); continue; }
+      break;
+    }
+    if (!res.ok) {
+      const text = await res.text();
+      let data;
+      try {
+        data = text ? JSON.parse(text) : {};
+      } catch {
+        data = { raw: text.slice(0, 500) };
+      }
+      const err = Object.assign(
+        new Error((data && data.error && data.error.message) || ('HTTP ' + res.status)),
+        { status: res.status, code: data && data.error && data.error.code, data },
+      );
+      if (res.status >= 500 && attempt < attempts && !NO_RETRY_CODES.has(err.code)) {
+        lastErr = err;
+        await sleep(500 * (attempt + 1));
+        continue;
+      }
+      throw err;
+    }
+    const buf = Buffer.from(await res.arrayBuffer());
+    const rawType = String(res.headers.get('content-type') || '');
+    const mime = (rawType.split(';')[0] || '').trim() || 'application/octet-stream';
+    return { buf, mime };
+  }
+  throw lastErr || new Error('请求失败');
 }
 
 // ── 会话键 ──────────────────────────────────────────────────────────────
@@ -609,6 +1005,557 @@ async function cmdSend(flags, pos) {
   out(await api('POST', '/messages', body));
 }
 
+// ── 朋友圈 ──────────────────────────────────────────────────────────────
+//
+// 6 条命令，全部对齐 server/internal/httpapi/moments.go。
+// ⚠️ 刻意**不做** moment-comments：朋友圈评论没有独立 GET 接口，
+// 评论是嵌在 MomentView.comments 里随 moments 一起下发的（view/types.go:290-303），
+// 单独做一条就是假接口。看评论就 moments。
+
+/**
+ * moment-post：上传图片 → 创建动态。
+ *
+ * 顺序上唯一需要解释的点（用户会以为能靠交叉顺序拼九宫格）：
+ * **blob_ids = [先 --blob 按出现顺序, 再 --image 上传后的 id 按出现顺序]**。
+ * 原因：--image 必须先上传才拿得到 blob_id，天然排在后面。
+ * 即 `--image a --blob x --image b` → `[x, a, b]`。
+ */
+async function cmdMomentPost(flags, pos, multi) {
+  const text = await textOf(flags, pos, 0);
+  const imagePaths = listFlag(flags, multi, 'image');
+  const blobIds = uniq(listFlag(flags, multi, 'blob'));
+  // 主理人拍板 Q2：跟 App 一致默认好友可见，--private 才显式降级成仅自己。
+  const visibility = flags.private ? 'private' : 'friends';
+  const totalImages = blobIds.length + imagePaths.length;
+
+  // 预检（张数 / 文件存在 / 单图 10MB）必须在联网之前完成。
+  precheckImageCount('moment', totalImages);
+  precheckImageFiles(imagePaths);
+
+  if (!text && totalImages === 0) {
+    // 主理人拍板 Q1：绝不内置「帮你写一段文案」的分支 —— 发布不可撤，
+    // 幻觉发出去收不回来。只告诉用户可以从哪三种方式给正文。
+    die('朋友圈既没文字也没图片，写点什么或选一张图吧', {
+      code: 'empty_moment',
+      hint: '三种给正文的写法：位置参数 `moment-post "文案"`、`--text 文案`、'
+        + '`--text-stdin`（从标准输入读，适合长文）；也可以只发图不写字。',
+    });
+  }
+
+  const uploaded = [];
+  let phase = 'upload';
+  try {
+    for (const f of imagePaths) {
+      uploaded.push(await uploadBlob('moment', f));
+    }
+    phase = 'create';
+    const finalBlobIds = [...blobIds, ...uploaded.map((u) => u.blob_id)];
+    // POST /moments 没有幂等键：重试一次就可能发出两条一模一样的动态，故 retries:0。
+    const moment = await api('POST', '/moments',
+      { text, blob_ids: finalBlobIds, visibility },
+      { retries: 0, throwOnError: true });
+    out({
+      ok: true,
+      visibility,
+      image_count: finalBlobIds.length,
+      blob_ids: finalBlobIds,
+      uploaded_blobs: uploaded,
+      uploaded_blob_ids: uploaded.map((u) => u.blob_id),
+      moment,
+    });
+  } catch (e) {
+    const ids = uploaded.map((u) => u.blob_id);
+    const hints = [];
+    if (ids.length) {
+      hints.push('图片已上传成功（服务端保留 365 天）。重试时用 '
+        + ids.map((i) => '--blob ' + i).join(' ') + ' 引用，不必重传。');
+    }
+    if (phase === 'upload') {
+      hints.push(`第 ${uploaded.length + 1} 张图上传失败，本次没有发出任何动态。`);
+    }
+    dieSocial(e, {
+      uploaded_blobs: uploaded,
+      uploaded_blob_ids: ids,
+      ...(hints.length ? { hint: hints.join('') } : {}),
+    }, { retries: phase === 'create' ? 0 : 1 });
+  }
+}
+
+/** moments：时间线（缺省自己+好友；--author 看某人主页）。 */
+async function cmdMoments(flags, pos) {
+  const q = new URLSearchParams();
+  if (flags.author !== undefined) {
+    if (flags.author === true) die('--author 需要账号 id（数字），例如 --author 12');
+    const authorId = Number(flags.author);
+    if (!Number.isInteger(authorId) || authorId <= 0) {
+      die('--author 需要账号 id（数字），例如 --author 12');
+    }
+    q.set('author_id', String(authorId));
+  }
+  // 服务端把 limit 限制在 1–50，>50 或 <=0 一律压回 20（moments.go:143-146）。
+  q.set('limit', String(Math.min(Math.max(Number(flags.limit) || 20, 1), 50)));
+  if (flags.cursor !== undefined) {
+    if (flags.cursor === true) die('--cursor 需要上一页返回的 next_cursor（数字，原样回传）');
+    q.set('before', String(flags.cursor));
+  }
+  out(await pass('GET', '/moments?' + q.toString()));
+}
+
+/** moment-like：切换语义（再调一次就是取消），所以绝不能自动重试。 */
+async function cmdMomentLike(flags, pos) {
+  const id = needArg(pos, 0, 'moment-like <动态id>');
+  // moments.go:182-211 是 Toggle：重试一次 = 反向操作一次（用户以为点了，实际没点）。
+  out(await pass('POST', `/moments/${encodeURIComponent(id)}/like`, {}, { retries: 0 }));
+}
+
+/** moment-comment：发评论（1–500 字，服务端校验）。 */
+async function cmdMomentComment(flags, pos) {
+  const id = needArg(pos, 0, 'moment-comment <动态id> <文本>');
+  const text = await textOf(flags, pos, 1);
+  if (!text) {
+    die('评论不能为空', {
+      code: 'invalid_comment',
+      hint: '三种写法：`moment-comment <动态id> 说得好`、`--text ...`、`--text-stdin`。',
+    });
+  }
+  // 评论没有幂等键：重试一次就会多一条一模一样的评论。
+  out(await pass('POST', `/moments/${encodeURIComponent(id)}/comments`, { text }, { retries: 0 }));
+}
+
+/** moment-delete：软删，幂等，沿用默认重试。 */
+async function cmdMomentDelete(flags, pos) {
+  const id = needArg(pos, 0, 'moment-delete <动态id>');
+  out(await pass('DELETE', `/moments/${encodeURIComponent(id)}`));
+}
+
+/** moment-comment-delete：删评论（评论作者 / 动态作者 / 管理员）。 */
+async function cmdMomentCommentDelete(flags, pos) {
+  const id = needArg(pos, 0, 'moment-comment-delete <动态id> <评论id>');
+  const commentId = needArg(pos, 1, 'moment-comment-delete <动态id> <评论id>');
+  out(await pass('DELETE',
+    `/moments/${encodeURIComponent(id)}/comments/${encodeURIComponent(commentId)}`));
+}
+
+// ── 公众号 / 站内文章 ────────────────────────────────────────────────────
+//
+// 11 条命令，全部对齐 server/internal/httpapi/articles.go 与 article_events.go。
+// 两条最容易踩的：
+//  ① takedown / restore 是**两条独立命令**，body 分别是 {"action":"takedown"} /
+//     {"action":"restore"}。合成一条带 flag 的命令 = 一次打错就误下架（v0.38.5 事故）。
+//  ② 只有管理员能 takedown，普通用户必撞 403 not_admin。
+
+/**
+ * 读正文：--body / --body-file / --body-stdin 恰好给一个。
+ *
+ * 为什么长文必须走文件或 stdin：parseArgs 对「值以 -- 开头」判为布尔真值，
+ * 而 Markdown 里 `---` 分隔线满天飞。--body 只适合短样例。
+ */
+async function articleBodyOf(flags) {
+  const given = ['body', 'body-file', 'body-stdin'].filter((k) => flags[k] !== undefined);
+  if (given.length === 0) {
+    // 主理人拍板 Q1：绝不内置「自动生成正文」的分支。
+    die('缺少正文：请用 --body-file 文章.md（推荐，长文/含 Markdown 分隔线时必须用这个）'
+      + '，或 --body-stdin 从标准输入读；--body 只适合短样例。', {
+      code: 'article_body_empty',
+      hint: '--body 的值若以 -- 开头（例如 Markdown 的 --- 分隔线）会被参数解析器当成布尔开关，'
+        + '正文会静默丢失，所以长文一律走 --body-file / --body-stdin。',
+    });
+  }
+  if (given.length > 1) {
+    die('正文来源只能给一个：--body / --body-file / --body-stdin（本次给了 '
+      + given.map((k) => '--' + k).join(' / ') + '）');
+  }
+  if (flags['body-stdin']) {
+    const s = await readAllStdin();
+    if (!s.trim()) die('--body-stdin 从标准输入读到的是空内容', { code: 'article_body_empty' });
+    return s;
+  }
+  if (flags['body-file'] !== undefined) {
+    if (flags['body-file'] === true) die('--body-file 需要文件路径');
+    const f = String(flags['body-file']);
+    let s;
+    try {
+      s = fs.readFileSync(f, 'utf8');
+    } catch (e) {
+      die('读不到正文文件：' + f + '（' + e.message + '）', { code: 'article_body_empty' });
+    }
+    if (!s.trim()) die('正文文件是空的：' + f, { code: 'article_body_empty' });
+    return s;
+  }
+  if (flags.body === true) die('--body 缺少内容（长文请用 --body-file）');
+  // 正文不 TrimSpace：Markdown 的缩进与空行是有意义的（articles.go:424）。
+  return String(flags.body);
+}
+
+/**
+ * article-post / article-edit 共用的编排：
+ * 校验 → 上传（先封面，再插图）→ 建文章 / 整体覆盖。
+ *
+ * articleId 为空 = 新建（POST），非空 = 改（PATCH，服务端是整体覆盖不是 patch）。
+ */
+async function articleSaveCore(flags, pos, multi, articleId) {
+  const editing = !!articleId;
+
+  if (flags.title === undefined || flags.title === true || !String(flags.title).trim()) {
+    die('缺少标题：--title <标题>（1–100 字）', { code: 'article_title_invalid' });
+  }
+  const title = String(flags.title).trim();
+  const body = await articleBodyOf(flags);
+  const summary = typeof flags.summary === 'string' ? flags.summary : '';
+  const imagePaths = listFlag(flags, multi, 'image');
+  const blobIds = uniq(listFlag(flags, multi, 'blob'));
+
+  // 封面二选一：--cover（本地文件，先上传）或 --cover-blob（已上传的 blob_id）。
+  if (flags.cover !== undefined && flags['cover-blob'] !== undefined) {
+    die('封面只能选一种写法：--cover <本地图片> 或 --cover-blob <已上传的 blob_id>');
+  }
+  let coverPath = '';
+  if (flags.cover !== undefined) {
+    if (flags.cover === true) die('--cover 需要图片路径');
+    coverPath = String(flags.cover);
+  }
+  let coverBlobGiven = '';
+  if (flags['cover-blob'] !== undefined) {
+    if (flags['cover-blob'] === true) die('--cover-blob 需要 blob_id');
+    coverBlobGiven = String(flags['cover-blob']);
+  }
+
+  // 张数要算上封面：服务端把封面也并进 article_images（articles.go:466-470），
+  // 30 张的上限是对「插图 + 封面」去重后的并集生效的。
+  // 所以：本地这一侧也要去重，且「同一个 blob 既当封面又当插图」只算一张。
+  const coverCount = coverPath
+    ? 1
+    : (coverBlobGiven && !blobIds.includes(coverBlobGiven) ? 1 : 0);
+  precheckImageCount('article', blobIds.length + imagePaths.length + coverCount);
+  precheckImageFiles([...(coverPath ? [coverPath] : []), ...imagePaths]);
+
+  // 发布与否：主理人拍板 Q3 —— 不加 --publish 就存草稿（发布不可撤，草稿可改可删）。
+  const publish = !!flags.publish;
+
+  // 1 MiB 请求体硬上限（app.go:549）里唯一真正的约束是**字节数**：
+  // 10 万汉字 ≈ 300KB 安全，但大量 emoji（4 字节/字）与需 JSON 转义的字符
+  // （" 与 \ 各占 2 字节）能顶到 1MiB，那时会收到看不懂的 bad_request。
+  // 这里在上传之前先用占位 blob_ids 估一遍（blob_id 总量只有几百字节，可忽略）。
+  const probeBytes = Buffer.byteLength(JSON.stringify({
+    title,
+    summary,
+    body,
+    cover_blob: coverBlobGiven,
+    publish,
+    blob_ids: [...blobIds, ...(coverPath ? ['blob_PROBE_FOR_SIZE_ONLY'] : [])],
+  }));
+  if (probeBytes > 900 * 1024) {
+    die('正文太大：序列化后超过 900KB（服务端请求体硬上限 1MB，含 JSON 转义）。'
+      + '请拆分或先存草稿。', {
+      code: 'article_too_long',
+      hint: '本次没有上传任何图片、也没有提交文章。',
+      serialized_bytes: probeBytes,
+    });
+  }
+
+  const uploaded = [];
+  let phase = 'upload';
+  try {
+    let coverUpload = null;
+    if (coverPath) {
+      coverUpload = await uploadBlob('article', coverPath);
+      uploaded.push(coverUpload);
+    }
+    const imageUploads = [];
+    for (const f of imagePaths) {
+      const up = await uploadBlob('article', f);
+      uploaded.push(up);
+      imageUploads.push(up);
+    }
+    phase = 'create';
+    const coverBlob = coverUpload ? coverUpload.blob_id : coverBlobGiven;
+    // 与朋友圈同一条顺序规则：先 --blob，再 --image（上传后才有的 id）。
+    // 封面不进 blob_ids：服务端会自己把 cover 并进 article_images（articles.go:466-470）。
+    const finalBlobIds = [...blobIds, ...imageUploads.map((u) => u.blob_id)];
+    const payload = {
+      title, summary, body, cover_blob: coverBlob, publish, blob_ids: finalBlobIds,
+    };
+    // 草稿：POST /articles 无幂等键 → retries:0；编辑：PATCH 是整体覆盖、幂等 → 默认 4 次。
+    const res = editing
+      ? await api('PATCH', `/articles/${encodeURIComponent(articleId)}`, payload,
+        { retries: 4, throwOnError: true })
+      : await api('POST', '/articles', payload, { retries: 0, throwOnError: true });
+
+    out({
+      ok: true,
+      mode: editing ? 'edit' : 'create',
+      article_id: (res && res.article_id) || articleId,
+      // create 时是 draft|published；edit 时服务端固定回 ok（articles.go:238）。
+      status: res && res.status,
+      published: editing ? publish : (res && res.status) === 'published',
+      publish_requested: publish,
+      cover_blob: coverBlob || null,
+      image_count: finalBlobIds.length,
+      blob_ids: finalBlobIds,
+      uploaded_blobs: uploaded,
+      uploaded_blob_ids: uploaded.map((u) => u.blob_id),
+      word_count_hint: { runes: [...body].length, limit: 100000 },
+      next_step: publish
+        ? '已发布。确认内容用 article-view <页面里显示的 article_id>。'
+        : '已存草稿（只有你自己看得到）。确认后加 --publish 再发一次，或用 article-edit 修改。',
+    });
+  } catch (e) {
+    const ids = uploaded.map((u) => u.blob_id);
+    const hints = [];
+    if (ids.length) {
+      hints.push('图片已上传成功。重试时用 ' + ids.map((i) => '--blob ' + i).join(' ')
+        + ' 引用，不必重传。');
+    }
+    if (phase === 'upload') {
+      hints.push(`第 ${uploaded.length + 1} 张图上传失败，本次没有建/改任何文章。`);
+    }
+    dieSocial(e, {
+      uploaded_blobs: uploaded,
+      uploaded_blob_ids: ids,
+      ...(hints.length ? { hint: hints.join('') } : {}),
+    }, { retries: phase === 'create' ? (editing ? 4 : 0) : 1 });
+  }
+}
+
+/** article-post：新建（默认存草稿）。 */
+async function cmdArticlePost(flags, pos, multi) {
+  await articleSaveCore(flags, pos, multi, '');
+}
+
+/** article-edit：改已有文章（服务端整体覆盖，不是增量 patch）。 */
+async function cmdArticleEdit(flags, pos, multi) {
+  const id = needArg(pos, 0, 'article-edit <文章id> --title <标题> --body-file 文章.md');
+  await articleSaveCore(flags, pos, multi, id);
+}
+
+/** articles：列表（--mine 含草稿与被下架）。 */
+async function cmdArticles(flags, pos) {
+  const q = new URLSearchParams();
+  if (flags.mine) q.set('mine', '1');
+  q.set('limit', String(Math.min(Math.max(Number(flags.limit) || 20, 1), 50)));
+  if (flags.before !== undefined) {
+    if (flags.before === true) {
+      die('--before 需要上一页返回的 next 游标（原样回传，别自己拼）');
+    }
+    q.set('before', String(flags.before));
+  }
+  out(await pass('GET', '/articles?' + q.toString()));
+}
+
+/** article-view：单篇详情。注意已发布态会 +1 浏览数（articles.go:111-113）。 */
+async function cmdArticleView(flags, pos) {
+  const id = needArg(pos, 0, 'article-view <文章id>');
+  out(await pass('GET', `/articles/${encodeURIComponent(id)}`));
+}
+
+/** article-delete：软删，作者或管理员。 */
+async function cmdArticleDelete(flags, pos) {
+  const id = needArg(pos, 0, 'article-delete <文章id>');
+  out(await pass('DELETE', `/articles/${encodeURIComponent(id)}`));
+}
+
+/** article-like：切换语义，绝不能自动重试。 */
+async function cmdArticleLike(flags, pos) {
+  const id = needArg(pos, 0, 'article-like <文章id>');
+  out(await pass('POST', `/articles/${encodeURIComponent(id)}/like`, {}, { retries: 0 }));
+}
+
+/**
+ * article-comments：评论列表（一页 200 条）。
+ * before 与 before_id 要一起传才能严格续读（同时间戳的联邦批量写入会被切在页边界）。
+ */
+async function cmdArticleComments(flags, pos) {
+  const id = needArg(pos, 0, 'article-comments <文章id> [--before <RFC3339Nano>] [--before-id <评论id>]');
+  const q = new URLSearchParams();
+  if (flags.before !== undefined) {
+    if (flags.before === true) die('--before 需要上一页最早一条的 created_at（RFC3339Nano）');
+    q.set('before', String(flags.before));
+  }
+  if (flags['before-id'] !== undefined) {
+    if (flags['before-id'] === true) die('--before-id 需要评论 id');
+    q.set('before_id', String(flags['before-id']));
+  }
+  const qs = q.toString();
+  out(await pass('GET', `/articles/${encodeURIComponent(id)}/comments${qs ? '?' + qs : ''}`));
+}
+
+/** article-comment：发评论（1–300 字）。草稿/下架文章会被 article_not_open 拒。 */
+async function cmdArticleComment(flags, pos) {
+  const id = needArg(pos, 0, 'article-comment <文章id> <文本>');
+  const text = await textOf(flags, pos, 1);
+  if (!text) {
+    die('评论不能为空', {
+      code: 'invalid_comment',
+      hint: '三种写法：`article-comment <文章id> 写得真好`、`--text ...`、`--text-stdin`。',
+    });
+  }
+  out(await pass('POST', `/articles/${encodeURIComponent(id)}/comments`, { text },
+    { retries: 0 }));
+}
+
+/** article-comment-delete：删评论（评论作者 / 文章作者 / 管理员）。 */
+async function cmdArticleCommentDelete(flags, pos) {
+  const id = needArg(pos, 0, 'article-comment-delete <文章id> <评论id>');
+  const commentId = needArg(pos, 1, 'article-comment-delete <文章id> <评论id>');
+  out(await pass('DELETE',
+    `/articles/${encodeURIComponent(id)}/comments/${encodeURIComponent(commentId)}`));
+}
+
+/**
+ * 下架 / 恢复的公共实现。
+ *
+ * 🔴 body 必须带 action：服务端 v0.38.5 踩过「解析失败 → in.Action 为零值 →
+ * 默认执行下架」的事故（articles.go:298-307 有七行注释在讲这次事故）。
+ * 所以这里两条命令各自写死自己的 action，绝不空 body、也不合成一条带 flag 的命令：
+ * 多一行 table 换一个不可逆事故，划算。
+ */
+async function articleSetStatus(id, action) {
+  // 状态机本身幂等，但这是管理动作：失败要让人看见，不要偷偷重试。
+  out(await pass('POST', `/articles/${encodeURIComponent(id)}/takedown`, { action },
+    { retries: 0 }));
+}
+
+/** article-takedown：仅管理员（普通用户必撞 403 not_admin）。 */
+async function cmdArticleTakedown(flags, pos) {
+  const id = needArg(pos, 0, 'article-takedown <文章id>（仅管理员）');
+  await articleSetStatus(id, 'takedown');
+}
+
+/** article-restore：仅管理员。 */
+async function cmdArticleRestore(flags, pos) {
+  const id = needArg(pos, 0, 'article-restore <文章id>（仅管理员）');
+  await articleSetStatus(id, 'restore');
+}
+
+// ── 个人资料与图片工具 ──────────────────────────────────────────────────
+
+/**
+ * profile-set：改昵称 / 性别。
+ *
+ * 请求体只带实际给出的键（服务端用 json.RawMessage 区分「没给」与「给了 null」，
+ * 见 profile.go:33-40）。--clear-gender 显式发 {"gender":null}。
+ */
+async function cmdProfileSet(flags, pos) {
+  const body = {};
+  if (flags.nickname !== undefined) {
+    if (flags.nickname === true) die('--nickname 需要昵称文本');
+    body.nickname = String(flags.nickname);
+  }
+  if (flags['clear-gender']) {
+    body.gender = null;
+  } else if (flags.gender !== undefined) {
+    if (flags.gender === true) die('--gender 需要 0 / 1 / 2（0=未设置 1=男 2=女）');
+    const g = Number(flags.gender);
+    if (!Number.isInteger(g) || g < 0 || g > 2) {
+      die('--gender 只能是 0 / 1 / 2（或用 --clear-gender 清空）', { code: 'invalid_gender' });
+    }
+    body.gender = g;
+  }
+  if (Object.keys(body).length === 0) {
+    die('至少给一个字段：--nickname <昵称> / --gender 0|1|2 / --clear-gender', {
+      code: 'no_change',
+      hint: '服务端不接受空请求体（profile.go:79-81 → no_change）。',
+    });
+  }
+  out(await pass('PATCH', '/me/profile', body));
+}
+
+/**
+ * avatar-set：换头像（单张，≤10MB）。
+ * 头像走明文 JPEG 管线（media.go:57-61），连「服务器没配加密密钥」都不影响它，
+ * 是这批命令里最稳的一条。
+ */
+async function cmdAvatarSet(flags, pos, multi) {
+  const paths = listFlag(flags, multi, 'image');
+  if (paths.length === 0) die('用法：avatar-set --image 头像.jpg');
+  if (paths.length > 1) die('头像只能一张（本次给了 ' + paths.length + ' 张）');
+  precheckImageFiles(paths);
+  try {
+    const data = await postMultipart(UPLOAD_PATHS.avatar, paths[0]);
+    // 服务端回 {avatar_object,width:256,height:256}（media.go:129-131），没有 blob_id。
+    out({
+      ok: true,
+      path: paths[0],
+      avatar_object: data.avatar_object === undefined ? null : data.avatar_object,
+      width: data.width === undefined ? null : data.width,
+      height: data.height === undefined ? null : data.height,
+    });
+  } catch (e) {
+    dieSocial(e, { path: paths[0] }, { retries: 1 });
+  }
+}
+
+/**
+ * image-upload：只传图、不建对象，拿到 blob_id 后可在别的命令里用 --blob 引用。
+ * ⚠️ scope 决定归属桶：moment 的 blob 不能用在文章里，反之亦然（403 blob_not_owned）。
+ */
+async function cmdImageUpload(flags, pos, multi) {
+  let scope = typeof flags.scope === 'string' ? flags.scope : 'moment';
+  if (scope !== 'moment' && scope !== 'article') {
+    die('--scope 只能是 moment 或 article（朋友圈图与文章图是两套桶，不能混用）');
+  }
+  const paths = listFlag(flags, multi, 'image');
+  if (paths.length === 0) die('用法：image-upload --scope moment|article --image 图1 [--image 图2]');
+  precheckImageCount(scope, paths.length);
+  precheckImageFiles(paths);
+
+  const blobs = [];
+  try {
+    for (const f of paths) blobs.push(await uploadBlob(scope, f));
+  } catch (e) {
+    dieSocial(e, {
+      scope,
+      blobs,
+      blob_ids: blobs.map((b) => b.blob_id),
+      hint: `第 ${blobs.length + 1} 张图上传失败（共 ${paths.length} 张）；`
+        + '已成功的见 blobs，可继续用 --blob 引用。',
+    }, { retries: 1 });
+  }
+  out({ ok: true, scope, blob_ids: blobs.map((b) => b.blob_id), blobs });
+}
+
+/**
+ * image-save：把服务器上的图落到本地。
+ *
+ * 存在的唯一理由：MomentView.images 里是 blob_id 而不是 URL（view/types.go:291），
+ * 所以 CLI 光打印 blob_id，AI 看不到图。要真的「看朋友圈」，得能落盘再读。
+ *
+ * 主理人拍板 Q4：输出路径**必须落在当前工作目录内**（防 AI 往 /etc、~/.ssh 写），
+ * 且目标已存在时不给 --force 就不覆盖。
+ */
+async function cmdImageSave(flags, pos) {
+  const blobId = needArg(pos, 0, 'image-save <blob_id> <本地路径> [--force]');
+  const outPath = needArg(pos, 1, 'image-save <blob_id> <本地路径> [--force]');
+  const cwd = process.cwd();
+  const resolved = path.resolve(cwd, outPath);
+  if (resolved !== cwd && !resolved.startsWith(cwd + path.sep)) {
+    die('输出路径必须在当前工作目录内：' + resolved + '（当前目录 ' + cwd + '）', {
+      hint: '用相对路径（如 tmp/图1.jpg）而不是绝对路径；先 cd 到想保存的目录再跑。',
+    });
+  }
+  let exists = false;
+  try {
+    const st = fs.statSync(resolved);
+    exists = true;
+    if (st.isDirectory()) die('目标路径是个目录：' + resolved + '，请给它一个文件名');
+  } catch {
+    exists = false;
+  }
+  if (exists && !flags.force) {
+    die('目标文件已存在：' + resolved, {
+      hint: '加 --force 覆盖，或换一个文件名。',
+    });
+  }
+  try {
+    const { buf, mime } = await getBinary('/images/' + encodeURIComponent(blobId));
+    fs.mkdirSync(path.dirname(resolved), { recursive: true });
+    fs.writeFileSync(resolved, buf);
+    out({ ok: true, blob_id: blobId, path: resolved, bytes: buf.length, mime });
+  } catch (e) {
+    dieSocial(e, { blob_id: blobId, path: resolved }, { retries: 4 });
+  }
+}
+
 // ── WS 常驻守护 ─────────────────────────────────────────────────────────
 
 function watchLog(s) {
@@ -787,12 +1734,36 @@ function cmdHelp() {
       'send --peer <id> <文本> / send --room <id> <文本>',
       'mark-read <会话键> [0]      ← 0=标到当前最新（API 不暴露数字消息 id）',
     ],
+    朋友圈: [
+      'moment-post [文本] [--image 图1 --image 图2] [--blob blob_x] [--private]  ← 发动态，最多 9 图',
+      'moments [--author <账号id>] [--limit 20] [--cursor <next_cursor>]',
+      'moment-like <动态id>            ← 再点一次就是取消',
+      'moment-comment <动态id> <文本>',
+      'moment-delete <动态id> | moment-comment-delete <动态id> <评论id>',
+    ],
+    公众号: [
+      'article-post --title <标题> --body-file 文章.md [--summary 摘要] [--cover 封面.jpg] [--image 插图.jpg] [--publish]',
+      '                           ← 不加 --publish 就存草稿；最多 30 图；正文支持 Markdown',
+      'articles [--mine] [--limit 20] [--before <游标>]  |  article-view <文章id>',
+      'article-edit <文章id>（参数同 article-post，整体覆盖）| article-delete <文章id>',
+      'article-like <文章id>  |  article-comments <文章id>  |  article-comment <文章id> <文本>',
+      'article-comment-delete <文章id> <评论id>  |  article-takedown / article-restore <文章id>（仅管理员）',
+    ],
+    资料与图片: [
+      'profile-set --nickname <昵称> [--gender 0|1|2] [--clear-gender]  |  avatar-set --image 头像.jpg',
+      'image-upload --scope moment|article --image 图1 [--image 图2]   ← 先传图拿 blob_id',
+      'image-save <blob_id> <本地路径> [--force]   ← 把动态/文章里的图存到本地看',
+    ],
     实时守护: ['watch（常驻，交给 launchd 托管）', 'watch-status'],
     约定: [
       '密码只走 --password-stdin 或 DANGEROUS_AI_PASSWORD，绝不落盘、绝不打印。',
       '--profile <名> 或 DANGEROUS_AI_PROFILE=<名>：多空间独立身份（独立 token/spool/守护）。',
       '会话键格式 r:<群id> / d:<小id>:<大id>。',
       '所有输出均为 JSON；失败时 {ok:false,error:{...}} 且退出码 1。',
+      '未登录也能执行 help：本命令不联网，不需要 token。',
+      '朋友圈图片与文章图片是两套桶，blob_id 不能混用（混用报 403 blob_not_owned）。',
+      '--image / --blob 可以重复写，也可以逗号分隔；顺序固定为「先 --blob 后 --image」。',
+      '长正文必须用 --body-file / --body-stdin：值以 -- 开头会被当成布尔开关（Markdown 的 --- 就是）。',
     ],
   });
 }
@@ -805,7 +1776,9 @@ function cmdHelp() {
 const argv = process.argv.slice(2);
 if (argv[0] === '--profile') argv.splice(0, 2);
 const cmd = argv[0] || 'help';
-const { flags, pos } = parseArgs(argv.slice(1));
+// multi 是 v0.42.0 新增的「可重复参数」保序映射；既有命令签名仍是 (flags, pos)，
+// 多收一个参数不报错，所以 20 条既有命令的行为逐字不变。
+const { flags, pos, multi } = parseArgs(argv.slice(1));
 
 const table = {
   configure: cmdConfigure,
@@ -832,6 +1805,30 @@ const table = {
   'mark-read': cmdMarkRead,
   reply: cmdReply,
   send: cmdSend,
+  // ── 朋友圈（6 条）──
+  'moment-post': cmdMomentPost,
+  moments: cmdMoments,
+  'moment-like': cmdMomentLike,
+  'moment-comment': cmdMomentComment,
+  'moment-delete': cmdMomentDelete,
+  'moment-comment-delete': cmdMomentCommentDelete,
+  // ── 公众号 / 站内文章（11 条）──
+  'article-post': cmdArticlePost,
+  articles: cmdArticles,
+  'article-view': cmdArticleView,
+  'article-edit': cmdArticleEdit,
+  'article-delete': cmdArticleDelete,
+  'article-like': cmdArticleLike,
+  'article-comments': cmdArticleComments,
+  'article-comment': cmdArticleComment,
+  'article-comment-delete': cmdArticleCommentDelete,
+  'article-takedown': cmdArticleTakedown,
+  'article-restore': cmdArticleRestore,
+  // ── 个人资料与图片工具（4 条）──
+  'profile-set': cmdProfileSet,
+  'avatar-set': cmdAvatarSet,
+  'image-upload': cmdImageUpload,
+  'image-save': cmdImageSave,
   watch: cmdWatch,
   'watch-status': cmdWatchStatus,
   help: cmdHelp,
@@ -841,7 +1838,7 @@ const table = {
   const fn = table[cmd];
   if (!fn) die('未知命令：' + cmd + '（执行 help 查看全部命令）');
   try {
-    await fn(flags, pos);
+    await fn(flags, pos, multi);
   } catch (e) {
     die(e.message || String(e), { code: e.code, status: e.status });
   }

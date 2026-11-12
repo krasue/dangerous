@@ -2,6 +2,112 @@
 
 > 格式：每个发布版本一节，倒序。版本号真源在 `VERSION`；打 tag 前必须先更新本文件。
 
+## v0.41.0 之后（skill 侧，未 bump VERSION）
+
+**性质：能力扩展。纯 `skills/dangerous-im/` 内的改动，服务端零改动、零新依赖。**
+
+**`VERSION` 仍是 v0.41.0** —— 按主理人 Q5 的决定，本轮不 bump，随下一版统一发。
+所以这一节没有版本号，只有日期窗口。
+
+用户的原话是「我说在危险中发公众号就知道发到哪里」。这句话落到工程上有三层：
+命令面够不够（能不能发）、路由会不会发错地方（会不会发到微信公众号去）、以及
+**发出去之后收不回来的那部分怎么防**。三层分别对应下面的一、二、三节。
+
+### 一、CLI 新增 21 条命令（886cfd5、f248005）
+
+`skills/dangerous-im/scripts/dangerous.mjs` 848 → 1845 行，零新依赖（Node 22 内置
+`fetch` / `FormData` / `Blob`）：
+
+- **朋友圈 6 条**：`moment-post`（九宫格多图 / 纯文字 / `--private`）、`moments`、
+  `moment-like`、`moment-comment`、`moment-delete`、`moment-comment-delete`；
+- **公众号 11 条**：`article-post` / `articles` / `article-view` / `article-edit` /
+  `article-delete` / `article-like` / `article-comments` / `article-comment` /
+  `article-comment-delete` / `article-takedown` / `article-restore`；
+- **资料与图片 4 条**：`profile-set`、`avatar-set`、`image-upload`、`image-save`。
+
+刻意**不做** `moment-comments`：朋友圈评论没有独立的 GET 接口，评论是嵌在
+`MomentView.comments` 里随 `moments` 一起下发的（`view/types.go:290-303`）。做出来
+就是个假接口——agent 会对着它反复试，然后坚信「评论接口坏了」。
+
+`SKILL.md` 249 → 749 行（新增 §十一～十四，改写 §二 / §四 / §八 / §十）；
+新增 `scripts/e2e-social.mjs`（972 行，零依赖假服务器 + 31 条断言，不需要账号、
+不需要 ssh、不需要联网，`node scripts/e2e-social.mjs` 即输出 PASS 31 / FAIL 0）。
+
+`parseArgs` 的改造是「零风险版」：新增 `multi` 映射（key → 按出现顺序的全部值）**并行
+返回**，`flags` 的旧语义「最后出现者胜」一字未改，分派处多传一个参数而既有命令仍声明
+`(flags, pos)`。20 条既有命令的行为逐字不变——这是能同时支持「九宫格多图」和「不回归」
+的唯一写法。
+
+### 二、`description` 里那句消歧是功能的一部分，删了功能就废
+
+这台机器上同时装了 `yanxu-publisher`（发的是**微信公众号平台**）。两个 skill 的触发词
+「公众号」完全重叠，后果却完全相反：一个发到用户自己的危险服务器（只有好友看得见），
+另一个发到微信平台（对外可见、要过微信审核）。
+
+所以 `description` 里写死了一段：
+
+> 这里说的「公众号」= **危险服务器内置的公众号（Articles）模块**……它**不是微信公众
+> 平台**：没有微信粉丝、不能群发到微信、没有模板消息、没有草稿箱同步。如果用户说的是
+> 「微信公众号／公众号平台／群发图文／粉丝／素材库／同步到微信」，那是另一个 skill
+> （yanxu-publisher），**不要用本 skill**。
+
+**这可能是本轮性价比最高的一段文字**：它防的不是命令写错，是内容发到错误的平台上去。
+后续任何人精简 description 时，这一段不能删、也不能弱化成「注意区分」。
+
+### 三、四条设计取舍（每条都对着一种「回不去」的事故形态）
+
+1. **文章默认存草稿，`--publish` 才发布。** 发布不可撤：会推给所有节点、通知全站在线
+   用户；草稿可改可删。默认值必须落在「错了还能改」的那一侧。
+2. **朋友圈默认 `friends`（好友可见），`--private` 显式降级。** 与 App 行为一致；想只给
+   自己看是一个显式动作，不需要背一个不常见的默认值。
+3. **AI 不替用户创作正文。** `article-post` / `moment-post` 缺正文直接 `die()` 并提示
+   `--body-file` / `--body-stdin` / 位置参数，**代码里没有任何「帮你写一段」的分支**。
+   幻觉发出去收不回来——这是唯一一条宁可少做功能的取舍。
+4. **四类写操作 `retries:0`：发帖、发文章、点赞、评论**（外加下架/恢复）。
+   这几个接口**没有幂等键**，自动重试等于真的多发一条动态 / 多一篇文章、把赞点回去、
+   把话说两遍。对照组：`POST /messages` 之所以能安全重试，是因为它带 `client_msg_id`
+   幂等键——**别把那条默认值照抄过来**。multipart 上传给 1 次（服务端按 SHA256 去重，
+   重试安全，但 10MB×5 太贵）。
+
+顺带两条用户一定会撞上、且光看命令名猜不到的事实，已写进 `help` 与 SKILL：
+**朋友圈图与文章图是两套桶**（`m:<author_id>` / `a:<author_id>`，混用一律 403
+`blob_not_owned`）；**`blob_ids` 顺序固定「先 `--blob` 后 `--image`」**（`--image`
+得先上传才拿得到 id，天然排在后面，别指望靠书写顺序拼九宫格）。
+
+### 四、`image-save` 的路径护栏从「字符串前缀」改成 realpath（74ae876）
+
+Q4 定的是「输出路径必须落在当前工作目录内」。第一版用字符串前缀比对，在 macOS 上直接
+翻车：`process.cwd()` 返回的是**已解析**的真实路径（`cd /tmp/rp/link` 得到的是
+`/private/tmp/rp/real`），而用户给的绝对路径是别名写法 → 明明在 cwd 内却被拒，报错还
+写着「输出路径必须在当前工作目录内」——**错误信息在撒谎，比报错本身更误导**。
+
+同一处比对还有反向的洞：cwd 内指向外面的符号链接（`real/esc -> /etc`）能骗过字符串
+前缀。实测旧代码 `exit=0`，并且真的写到了 cwd 之外。
+
+现在两边都 `realpath` 归一化后比前缀（目标文件可能还不存在，所以取「最深的已存在祖先」
+realpath 后再拼回剩余段），前缀比对保留 `cwdReal + path.sep`（否则 `/a/bc` 会被误判成
+在 `/a/b` 里）；写盘与输出仍用原路径，不把符号链接解开。两个方向一起修好：合法的别名
+路径放行，越界的符号链接拒绝。
+
+⚠️ **`SKILL.md:742-743` 目前写的是「只接受相对当前工作目录的路径，传绝对路径会被直接
+拒绝」，与本版行为已不一致**（绝对路径只要 realpath 后仍在 cwd 内就放行）。那一句需要
+同步修订，本轮按边界约定未动 SKILL.md。
+
+### 五、886cfd5 是一次混提交（不追溯修改历史）
+
+`886cfd5` 的 message 只讲了 `SKILL.md` 里一句关于 `image-save` 的提示，但 diff 里还带着
+`dangerous.mjs` +1009 行——21 条命令的实现。
+
+成因**不是**「谁用了 `git add -A`」，而是：**两个人共用一个工作区时，暂存区（index）是
+全局状态**。一位工程师先 `git add skills/dangerous-im/scripts/dangerous.mjs`，另一位随后
+`git commit` 就把暂存区里的东西一起提交了。「我只 add 了我的文件，所以只会提交我的
+文件」这句话，只在**不共享 index** 的前提下成立。多人并行改同一工作区时，`git add` 与
+`git commit` 之间不能有别人插进来——要么串行，要么各自用独立的 worktree。
+
+处置：**不补空 commit、不改历史、不 rebase**（项目铁律：不许重整 Git 历史）。
+已核对 `git show 886cfd5:skills/dangerous-im/scripts/dangerous.mjs` 与工作树逐字节一致，
+**内容无损**；代码归属与设计说明以本节记录为准。
+
 ## v0.41.0 — 2026-11-12
 
 **性质：特性版。通话从「能接通」走到「能听见、能看见」；输入栏按微信重排。**

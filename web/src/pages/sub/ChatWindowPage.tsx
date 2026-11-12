@@ -7,7 +7,7 @@
 //
 // 分页的实现要点是「滚动锚点」：向前插入历史时必须把 scrollTop 补偿相同的增量，
 // 否则内容一插入视图就跳回顶部，用户永远追不上自己刚才看的那条。
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { ChangeEvent, KeyboardEvent as ReactKeyboardEvent, ReactNode } from 'react';
 import { api } from '../../api';
 import { useAuth } from '../../auth';
@@ -22,6 +22,14 @@ import { useLongPress } from '../../components/useLongPress';
 import { CHAT_IMAGE_OPTIONS, compressImage, uploadImage } from '../../upload';
 import { copyText } from '../../clipboard';
 import { newId } from '../../uuid';
+// v0.39.0 语音消息：录制条 / 播放气泡 / 能力判定 / 上行，全部来自 src/av
+// （那一层是 `npm run test:av` 覆盖的纯逻辑，本页只负责把它们接起来）。
+import { VoiceRecorderBar } from '../../av/VoiceRecorderBar';
+import { VoiceMessage, formatVoiceDuration } from '../../av/VoiceMessage';
+import { uploadVoice } from '../../av/recorder';
+import type { VoiceClip, VoiceRecordError } from '../../av/recorder';
+import { voicePlayer } from '../../av/player';
+import { useAvCapability } from '../../av/useAvCapability';
 import type {
   MentionView,
   MessageView,
@@ -48,6 +56,41 @@ interface PendingPhoto {
   blob: Blob;
   failed: boolean;
 }
+
+/**
+ * 正在发送（或发送失败）的语音。
+ *
+ * 和 `PendingPhoto` 同一个理由：上行要几秒，中间必须有个东西在屏幕上，
+ * 否则用户会以为「按了松手什么都没发生」，然后录第二遍。
+ */
+interface PendingVoice {
+  clip: VoiceClip;
+  /** 录制侧测得的时长；服务端 `duration_ms` 与气泡上的 `N″` 都用它。 */
+  durationMs: number;
+  /** 0–1 的上行进度。 */
+  progress: number;
+  failed: boolean;
+}
+
+/** 录制被取消的三种来源，与 `VoiceRecorderBar` 的 `onCancelled` 逐字一致。 */
+type VoiceCancelReason = 'gesture' | 'background' | 'error';
+
+/**
+ * 录音失败码 → 用户读的一句话。
+ *
+ * 与 `AvCapability.text`（`pipeline.ts:CODE_TEXT`）刻意分开写：那一份讲的是
+ * 「这台设备**能不能**录音」（渲染入口时就要知道），这一份讲的是「**这一次**
+ * 录失败了」（拿到 `VoiceRecorderError.code` 之后才知道）。两者的触发时机不同，
+ * 合成一份必然出现「因为一次 device_busy，入口从此变成禁用」。
+ * 文案本身与 CODE_TEXT 对齐，避免同一个原因两套说法。
+ */
+const VOICE_ERROR_TEXT: Record<VoiceRecordError, string> = {
+  codec_unsupported: '当前浏览器不支持可用的录音格式，只能发文字',
+  perm_denied_mic: '麦克风权限被拒绝，请在浏览器设置里允许后重试',
+  no_mic_device: '没有检测到可用的麦克风',
+  device_busy: '麦克风正被其它应用占用，稍后重试',
+  unknown: '录音失败，请重试',
+};
 
 function pad2(n: number): string {
   return String(n).padStart(2, '0');
@@ -160,7 +203,9 @@ function QuotePreview({ quoted }: { quoted: QuotedMessageView }) {
     ? '原消息已撤回'
     : quoted.kind === 'image'
       ? '[图片]'
-      : quoted.text;
+      : quoted.kind === 'voice'
+        ? '[语音]'
+        : quoted.text;
   return (
     <div className={`msg-quote${quoted.recalled ? ' msg-quote--recalled' : ''}`}>
       <span className="msg-quote-name">{name}</span>
@@ -250,6 +295,9 @@ function MessageItem({
     mine && m.kind !== 'system' && !Number.isNaN(createdMs) &&
     Date.now() - createdMs <= RECALL_WINDOW_MS;
   const isImage = m.kind === 'image' && !!m.blob_id;
+  // 语音：kind 是唯一判据（服务端只在 kind==='voice' 时才下发 duration_ms）。
+  // blob_id 为空 = 已被撤回 / 已清理，此时按普通文本兜底，不画一个点不动的播放器。
+  const isVoice = m.kind === 'voice' && !!m.blob_id;
   // v0.19.0 / R7：机器人 sender 恒定展示「AI」标识，不可关闭。
   const fromBot = !!m.sender?.is_bot;
 
@@ -258,7 +306,8 @@ function MessageItem({
   // 菜单顺序：引用 → 复制 → 撤回 → 删除。
   const actions = [];
   actions.push({ key: 'quote', label: '引用', onSelect: onQuote });
-  if (!isImage) {
+  // 图片没有正文、语音的正文是服务端合成的「[语音] N″」——两者都不该出现「复制」。
+  if (!isImage && !isVoice) {
     actions.push({
       key: 'copy',
       label: '复制',
@@ -301,7 +350,7 @@ function MessageItem({
             <div className="msg-sender"><span className="bot-ai-chip">AI</span></div>
           )}
           <div
-            className={`bubble lp-target ${isImage ? 'bubble--img' : ''}`}
+            className={`bubble lp-target${isImage ? ' bubble--img' : ''}${isVoice ? ' bubble--voice' : ''}`}
             {...lp.handlers}
           >
             {/* 引用块永远在内容上方，图片消息也一样（否则「引用了哪张图」看不出来）。 */}
@@ -315,6 +364,25 @@ function MessageItem({
                   onOpenImage();
                 }}
               />
+            ) : isVoice ? (
+              /* 语音的点击已经在 VoiceMessage 内部（单例播放器），所以这里用
+                 **捕获阶段**挡掉长按之后浏览器补的那个 click —— 长按要出菜单，
+                 不该顺带播一下。冒泡阶段拦不住：那时 inner 的 onClick 已经跑完。 */
+              <span
+                className="av-voice-hit"
+                onClickCapture={(e) => {
+                  if (lp.consume()) {
+                    e.stopPropagation();
+                    e.preventDefault();
+                  }
+                }}
+              >
+                <VoiceMessage
+                  blobId={m.blob_id!}
+                  durationMs={typeof m.duration_ms === 'number' ? m.duration_ms : 0}
+                  mine={mine}
+                />
+              </span>
             ) : (
               <span className="bubble-text">{renderMessageText(m.text, m.mentions)}</span>
             )}
@@ -336,6 +404,10 @@ export default function ChatWindowPage() {
   const rt = useRealtime();
   const { account } = useAuth();
   const params = nav.current?.params ?? {};
+  // 能力判定（ARCH-AV §2.8.4 的唯一入口）：本页只问「语音消息这一维能不能用」，
+  // 不自己读 MediaRecorder / permissions —— 入口按钮与探测页必须得出同一份结论。
+  const av = useAvCapability();
+  const voiceCap = av.voiceMsg;
 
   const [key, setKey] = useState('');
   const [text, setText] = useState('');
@@ -344,6 +416,9 @@ export default function ChatWindowPage() {
   const [muted, setMuted] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [pendingPhoto, setPendingPhoto] = useState<PendingPhoto | null>(null);
+  // v0.39.0 语音：`recording` 为 true 时挂载录制浮层（它自己 portal 到 body 并开始录）。
+  const [recording, setRecording] = useState(false);
+  const [pendingVoice, setPendingVoice] = useState<PendingVoice | null>(null);
   const [hasMore, setHasMore] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [sendFailed, setSendFailed] = useState(false);
@@ -425,6 +500,11 @@ export default function ChatWindowPage() {
     pendingIdRef.current = null;
     setSendFailed(false);
   }, [key]);
+
+  // 语音播放器是**全站单例**（`av/player.ts` 里只有一个 <audio>）：
+  // 切会话 / 离开页面时必须 stop，否则上一段语音会在新会话里继续出声，
+  // 而且「任何时刻只有一条在播」这条验收也会在跨页时被打破。
+  useEffect(() => () => voicePlayer.stop(), [key]);
 
   function updateText(v: string) {
     setText(v);
@@ -605,6 +685,15 @@ export default function ChatWindowPage() {
     if (el) el.scrollTop = el.scrollHeight;
   }, [pendingPhoto?.url]);
 
+  // 语音 pending 行同理。依赖只取「有没有」而不是 progress：
+  // 上传期间每涨 1% 都强行贴底的话，用户想上翻看看历史会被一直拽回来。
+  const voicePendingVisible = pendingVoice !== null;
+  useLayoutEffect(() => {
+    if (!voicePendingVisible || !stickBottomRef.current) return;
+    const el = bodyRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [voicePendingVisible]);
+
   // 表情面板一展开，可视区就矮了一截。此时如果用户原本贴着底，
   // 必须重新贴底，否则最后一条消息被新出现的面板挤到看不见的地方。
   useLayoutEffect(() => {
@@ -775,6 +864,102 @@ export default function ChatWindowPage() {
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [rt, conversationType, peerId, roomId, dropPending],
+  );
+
+  /**
+   * 上传一条语音，然后落成消息（v0.39.0）。
+   *
+   * 两步顺序不可换：先 `POST /voices` 拿 blob_id，再 `POST /messages` 带上
+   * blob_id + duration_ms。服务端对语音消息会重验「blob 是我自己的、未过期」，
+   * 所以不存在「先发消息再补音频」的路径。
+   *
+   * 失败时把 clip 留在 pending 气泡上：音频还在内存里，点一下能重发同一份
+   * （服务端按明文 SHA256 去重，重传不会产生第二个 blob）。
+   */
+  async function uploadAndSendVoice(clip: VoiceClip): Promise<void> {
+    // 服务端 1..60000 毫秒硬校验（与迁移 0037 的 check 约束逐字一致）。
+    // 录满 60s 时四舍五入会得到 60000，仍在界内；这里再夹一次是防「录制侧改了上限」。
+    const durationMs = Math.min(60000, Math.max(1, Math.round(clip.durationMs)));
+
+    // ⚠️ `uploadVoice` 的 target 是 camelCase，而图片的 `uploadImage` 吃 snake_case
+    // 的 meta —— 两个对象不能复用，写混了上传会 400（缺少 peer_id / room_id）。
+    const target: { conversationType: 'direct' | 'room'; peerId?: number; roomId?: number } = {
+      conversationType: conversationType === 'room' ? 'room' : 'direct',
+    };
+    if (target.conversationType === 'direct' && peerId != null) target.peerId = peerId;
+    if (target.conversationType === 'room' && roomId != null) target.roomId = roomId;
+
+    setPendingVoice({ clip, durationMs, progress: 0, failed: false });
+    setError('');
+    stickBottomRef.current = true;
+    try {
+      const res = await uploadVoice(clip, target, (ratio) => {
+        setPendingVoice((cur) => (cur && !cur.failed ? { ...cur, progress: Math.min(1, ratio) } : cur));
+      });
+      setPendingVoice((cur) => (cur ? { ...cur, progress: 1 } : cur));
+      await rt.sendVoice({
+        conversation_type: target.conversationType,
+        peer_id: peerId,
+        room_id: roomId,
+        blob_id: res.blobId,
+        duration_ms: durationMs,
+      });
+      setPendingVoice(null);
+      setMuted(false);
+    } catch (err) {
+      const code = err instanceof Error ? (err as { code?: string }).code : undefined;
+      if (code === 'muted') {
+        setMuted(true);
+        setError('你已被禁言，暂时无法发送消息');
+        setPendingVoice(null);
+      } else if (code === 'payload_too_large') {
+        setError('语音过大（上限 4MB），请缩短后重发');
+        setPendingVoice(null);
+      } else if (code === 'invalid_voice' || code === 'invalid_message' || code === 'not_friend' || code === 'not_room_member') {
+        // 这几种都是「重试也不会成功」，直接收起 pending，别让用户白点。
+        setError(err instanceof Error ? err.message : '这段录音无法发送');
+        setPendingVoice(null);
+      } else {
+        setError(err instanceof Error ? err.message : String(err));
+        setPendingVoice((cur) => (cur ? { ...cur, failed: true } : cur));
+      }
+    }
+  }
+
+  // 🔴 录制浮层的三个回调必须是**稳定引用**。
+  //
+  // `VoiceRecorderBar` 只在挂载时 start()，而它的 effect 依赖 [onCancelled, onError] ——
+  // 依赖一变就会「清理（cancel 当前录音）→ 重新 start()」。本页每次 WS 到消息、
+  // 每次进度更新都会重渲染，内联箭头函数必然每次都是新引用，于是录到一半的音频
+  // 会被静默取消。所以外壳用 useMemo 固定只创建一次，实现走 ref 取最新闭包。
+  const voiceCbRef = useRef({
+    recorded: (_clip: VoiceClip): void => {},
+    cancelled: (_why: VoiceCancelReason): void => {},
+    failed: (_code: VoiceRecordError): void => {},
+  });
+  voiceCbRef.current = {
+    recorded: (clip) => {
+      setRecording(false);
+      void uploadAndSendVoice(clip);
+    },
+    cancelled: (why) => {
+      setRecording(false);
+      // gesture = 用户自己上滑取消的，不用提示（他刚刚就是要取消）。
+      if (why === 'background') showHint('录音已取消：录音时切到其它应用会中断麦克风');
+      else if (why === 'error') showHint('录音失败，请重试');
+    },
+    failed: (code) => {
+      setRecording(false);
+      setError(VOICE_ERROR_TEXT[code] || VOICE_ERROR_TEXT.unknown);
+    },
+  };
+  const voiceRecorderCbs = useMemo(
+    () => ({
+      onRecorded: (clip: VoiceClip): void => voiceCbRef.current.recorded(clip),
+      onCancelled: (why: VoiceCancelReason): void => voiceCbRef.current.cancelled(why),
+      onError: (code: VoiceRecordError): void => voiceCbRef.current.failed(code),
+    }),
+    [],
   );
 
   async function onPickImage(file: File | undefined) {
@@ -963,6 +1148,40 @@ export default function ChatWindowPage() {
               />
             </div>
           )}
+
+          {/* 发送中的语音：与图片的 pending 行同构 —— 上行期间屏幕上要有东西。
+              失败后点一下重发同一份 clip（服务端按 SHA256 去重，不会产生第二个 blob）。 */}
+          {pendingVoice && (
+            <div className="msg-row mine">
+              <div className="msg-main">
+                <div className="bubble bubble--voice">
+                  <button
+                    type="button"
+                    className={`av-voice av-voice-mine${pendingVoice.failed ? ' av-voice-failed' : ''}`}
+                    aria-label={pendingVoice.failed ? '语音发送失败，点此重试' : '语音发送中'}
+                    onClick={() => {
+                      if (pendingVoice.failed) void uploadAndSendVoice(pendingVoice.clip);
+                    }}
+                  >
+                    <span className="av-voice-icon" aria-hidden="true">
+                      {pendingVoice.failed ? '!' : '↑'}
+                    </span>
+                    <span className="av-voice-dur">
+                      {formatVoiceDuration(pendingVoice.durationMs)}
+                      {pendingVoice.failed
+                        ? ' 发送失败，点此重试'
+                        : ` 发送中 ${Math.round(pendingVoice.progress * 100)}%`}
+                    </span>
+                  </button>
+                </div>
+              </div>
+              <Avatar
+                objectKey={account?.avatar_object ?? null}
+                name={account?.nickname || account?.username || '我'}
+                size={34}
+              />
+            </div>
+          )}
         </div>
 
         {/* 表情面板：Unicode 字符走文本通道，不需要新消息类型。
@@ -1047,7 +1266,9 @@ export default function ChatWindowPage() {
                 <span className="quote-bar-text">
                   {quoteTarget.kind === 'image'
                     ? '[图片]'
-                    : truncateRunes(quoteTarget.text, 40)}
+                    : quoteTarget.kind === 'voice'
+                      ? '[语音]'
+                      : truncateRunes(quoteTarget.text, 40)}
                 </span>
               </div>
               <button
@@ -1074,6 +1295,36 @@ export default function ChatWindowPage() {
                 <path d="M21 16l-5-5L5 20" />
               </svg>
             </button>
+            {/* v0.39.0 语音消息入口。能不能用**只**问 `voiceCap`（useAvCapability）：
+                  · hidden  → 整个不渲染（非安全上下文 / 内核不支持 / 服务端关了开关）；
+                  · kind==='no' → 渲染但灰着，点一下把 `AvCapability.text` 说清楚 ——
+                    静默失效会让用户以为是自己手机坏了、反复点。
+                  · kind==='retry'（device_busy）→ 照常可点，真的录失败会在
+                    onError 里给出「稍后重试」；提前禁掉等于替用户决定他占用没占用。 */}
+            {!voiceCap.hidden && (
+              <button
+                type="button"
+                className={`chat-input-icon${voiceCap.kind === 'no' ? ' chat-input-icon--off' : ''}`}
+                aria-label={voiceCap.kind === 'no' ? voiceCap.text || '语音消息不可用' : '发送语音消息'}
+                aria-disabled={voiceCap.kind === 'no'}
+                title={voiceCap.kind === 'no' ? voiceCap.text : '发送语音消息'}
+                onClick={() => {
+                  if (voiceCap.kind === 'no') {
+                    showHint(voiceCap.text || '当前设备无法录音');
+                    return;
+                  }
+                  // 录制浮层会盖住整个屏幕，先收掉表情面板，免得回来时它还在。
+                  setEmojiOpen(false);
+                  setRecording(true);
+                }}
+              >
+                <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                  <rect x="9" y="2.5" width="6" height="11" rx="3" />
+                  <path d="M5.5 11a6.5 6.5 0 0 0 13 0" />
+                  <path d="M12 17.5V21" />
+                </svg>
+              </button>
+            )}
             <button
               type="button"
               className="chat-input-icon"
@@ -1116,6 +1367,18 @@ export default function ChatWindowPage() {
       </div>
 
       {hint && <div className="toast">{hint}</div>}
+
+      {/* 录制浮层（v0.39.0）：挂载即开始录 —— 用户刚点了麦克风，手势成立，不违反
+          自动播放 / 权限策略。它自己 `createPortal` 到 document.body（`.ptr-body`
+          的 transform 会把 position:fixed 的包含块改掉），所以放在这一层没有布局影响，
+          放这里只是因为「聊天页的语音入口」比一个独立文件更好找。 */}
+      {recording && (
+        <VoiceRecorderBar
+          onRecorded={voiceRecorderCbs.onRecorded}
+          onCancelled={voiceRecorderCbs.onCancelled}
+          onError={voiceRecorderCbs.onError}
+        />
+      )}
     </SubPage>
   );
 }

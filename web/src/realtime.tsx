@@ -55,6 +55,22 @@ export interface SendImageParams {
   blob_id: string;
 }
 
+/**
+ * 语音消息（v0.39.0）。
+ *
+ * 正文不在这里：服务端 `POST /messages` 的 voice 分支**拒绝**客户端上送的正文，
+ * 由它自己合成 `[语音] N″` 作为老客户端的兜底显示（见
+ * `server/internal/httpapi/messages.go`）。客户端多送一个 text 就是 400。
+ */
+export interface SendVoiceParams {
+  conversation_type: string;
+  peer_id?: number;
+  room_id?: number;
+  blob_id: string;
+  /** 1–60000 毫秒。服务端按迁移 0037 的约束逐字校验，超范围 400。 */
+  duration_ms: number;
+}
+
 export interface RealtimeContextValue {
   connection: WsState;
   syncing: boolean;
@@ -89,6 +105,8 @@ export interface RealtimeContextValue {
   loadMore: (params: OpenChatParams) => Promise<{ has_more: boolean }>;
   sendText: (params: SendTextParams) => Promise<void>;
   sendImage: (params: SendImageParams) => Promise<void>;
+  /** 发一条语音消息（音频已由 `uploadVoice()` 上传拿到 blob_id）。 */
+  sendVoice: (params: SendVoiceParams) => Promise<void>;
   /** 撤回自己发的消息（2 分钟窗口，服务端判定）。 */
   recallMessage: (messageId: string) => Promise<void>;
   /** 本地删除一条消息：只影响本机显示，服务端与对方都不受影响。 */
@@ -640,6 +658,28 @@ export default function RealtimeProvider({ children }: { children: ReactNode }) 
     ingestLocal(m);
   }
 
+  /**
+   * 语音消息落库（v0.39.0）。
+   *
+   * 与 `sendImage` 只差 `kind` 与 `duration_ms`：音频已经走 `POST /voices` 上传完毕，
+   * 这里只是把 blob_id 挂到一条消息上。**不送 text** —— 服务端 voice 分支
+   * 对非空正文直接 400（正文由它合成，防止一条语音伪装成任意文字）。
+   */
+  async function sendVoice(params: SendVoiceParams): Promise<void> {
+    const body: Record<string, unknown> = {
+      client_msg_id: newId(),
+      conversation_type: params.conversation_type,
+      kind: 'voice',
+      blob_id: params.blob_id,
+      duration_ms: params.duration_ms,
+      device_key: getDeviceKey(),
+    };
+    if (params.conversation_type === 'direct' && params.peer_id != null) body.peer_id = params.peer_id;
+    if (params.conversation_type === 'room' && params.room_id != null) body.room_id = params.room_id;
+    const m = await api<MessageView>('/messages', { method: 'POST', body: JSON.stringify(body) });
+    ingestLocal(m);
+  }
+
   function setActiveKey(key: string | null): void {
     activeKeyRef.current = key;
     setActiveKeyState(key);
@@ -723,6 +763,7 @@ export default function RealtimeProvider({ children }: { children: ReactNode }) 
     loadMore,
     sendText,
     sendImage,
+    sendVoice,
     recallMessage,
     removeLocalMessage,
     setConversationPref,

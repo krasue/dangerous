@@ -174,6 +174,14 @@ export interface MessageView {
   kind: string;
   text: string;
   blob_id: string | null;
+  /**
+   * v0.39.0：语音消息时长（毫秒）。
+   *
+   * 服务端只在 `kind === 'voice'` 时下发该字段（`omitempty`），非语音消息
+   * 恒为 `undefined` —— 所以判断语音一律用 `kind`，**不能**用 `duration_ms != null`，
+   * 否则老服务端（还没有这个字段）上的语音会被画成文字。
+   */
+  duration_ms?: number;
   /** v0.13.0：已撤回。为 true 时 text 恒为空串、blob_id 恒为 null。 */
   recalled: boolean;
   created_at: string;

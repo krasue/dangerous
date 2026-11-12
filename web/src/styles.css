@@ -3610,6 +3610,19 @@ textarea.ui-input { height: auto; min-height: 84px; padding: 11px 12px; line-hei
   background: var(--panel-2); color: var(--text-3); cursor: default;
 }
 .av-voice-expired-text { font-size: 12px; }
+/* 语音气泡**不吃**外层 `.bubble` 的底和内边距：`.av-voice` 自带底色与圆角。
+   与 `.bubble--img` 同一个坑 —— `.msg-row.mine .bubble` 是三个 class 的特异性，
+   所以这里也必须是三个，并且定义在它之后，否则"我方"气泡会多出一圈绿边。 */
+.msg-row .bubble.bubble--voice { padding: 0; background: transparent; box-shadow: none; }
+/* 长按拦截层：存在的唯一目的是在**捕获阶段**挡掉长按后浏览器补的 click，
+   不参与布局语义，所以只是把内部的 inline-flex 原样兜住。 */
+.av-voice-hit { display: inline-flex; }
+/* 发送中的语音：复用气泡几何，但没有播放语义；失败时红边 + 红字提示可重试 */
+.av-voice-failed { box-shadow: 0 0 0 1px rgba(220, 38, 38, 0.45) inset; }
+.av-voice-failed .av-voice-dur { color: var(--red); }
+/* 输入区的语音入口：能力判定为「不可用」时灰掉。**仍然可点** ——
+   点了要把 `AvCapability.text` 的原因说清楚，静默禁用等于让用户反复试。 */
+.chat-input-icon--off { opacity: 0.45; }
 
 /* ── 录制浮层（portal 到 body）──────────────────────────────── */
 .av-rec-mask {

@@ -222,14 +222,31 @@ CREATE TABLE IF NOT EXISTS call_sessions (
 --
 -- 下面 E2 里的 2 条 ADD CONSTRAINT 与 4 条 CREATE INDEX 一共引用 8 个列
 -- （media_type / relay_bytes_in / relay_bytes_out / relay_used /
---  caller_id / callee_id / started_at / created_at）。列真的缺了的时候，
--- E2 会先裸炸一个 42703，这里精心写的「缺哪一列」点名**永远不会被执行到** ——
+--  caller_id / callee_id / started_at / created_at）。**E1 放在末尾**时，
+-- E2 会先裸炸一个 42703，这里精心写的「缺哪一列」点名永远不会被执行到 ——
 -- 排障从「照着异常信息改」退回「猜是哪一列」。
 --
--- 这不是推演，是 QA 在隔离 PG 集群上实测出来的：
+-- 这不是推演，是 QA 在隔离 PG 集群上实测出来的（**E1 上移之前**）：
 --   DROP COLUMN reason / duration_ms / recorded_by_node → P0001 当场点名 ✅
 --   DROP COLUMN relay_bytes_in / media_type / created_at → 裸 42703 ❌
 -- 前三列不被 E2 引用，后三列被引用 —— 差别只在这一点上，与「断言写没写」无关。
+--
+-- 🔴 第二个理由（QA 把 E1 整段挪回末尾做变异实测出来的，比第一个更大）：
+--   E1 放在末尾时，`duration_ms` / `recorded_by_node` 这两列**不会**裸炸 42703 ——
+--   它们会被 **F 段**先抓到，报的是
+--     「0037: call_sessions 缺少约束 call_sessions_duration_check」
+--     「0037: call_sessions 缺少约束 call_sessions_node_check」
+--   也就是把「列被删了」误诊成「约束丢了」。
+--
+--   为什么会被误诊：`DROP COLUMN ... CASCADE` 会连带删掉引用该列的 CHECK 约束。
+--   于是 F 段的观察是对的（该约束确实不在），定性是错的（不是「约束丢了」，
+--   是「列没了 → 约束建不起来 → 约束也不在」），而报错文案「缺少约束 %」
+--   把这个错误定性直接说出口了。排障的人会去 ALTER TABLE ADD CONSTRAINT，
+--   然后撞上 42703，再花一轮才明白问题在列上。
+--
+--   这是纪律 H 的教科书案例：**观察对、定性错**。比第一个理由更值得防 ——
+--   裸炸 42703 至少老实，指错方向的 42703 才是真的贵。
+--   所以 E1 前移同时守住两件事：E2 引用的 8 列裸炸、F 段的 2 类误诊。
 --
 -- 反过来，F 段（约束存在性断言）必须在 E2 **之后**：E2 的职责就是把约束
 -- 补回来，提前断言等于在「本来会被修好」的状态上报错。

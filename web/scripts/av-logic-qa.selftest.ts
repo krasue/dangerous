@@ -248,12 +248,12 @@ setUA(UA.ipadDesktop, 5);
 eq('W11 iPad 桌面 UA → iosVersion 为 null', iosVersion(), null);
 eq('W11 iPad 桌面 UA → 硬规则不生效（fail-open）', isIOSBelowMin(), false);
 finding(
-  'W11 iPad 桌面版 UA 上 iOS 14.3 硬规则静默失效',
+  'W11 iPad 桌面版 UA 上 iOS 14.3 硬规则 **fail-open**（注释已于 fb779be 如实，残留的是行为本身）',
   'iosVersion() 靠 /OS (\\d+)[_.](\\d+)/ 取版本，而 iPadOS 13+ 的桌面 UA 里没有 "OS <数字>" 段' +
     '（只有 "Mac OS X 10_15_7"），所以即使 maxTouchPoints>1 判出了"这是 iPad"，也拿不到版本 → 返回 null →' +
-    'isIOSBelowMin() false。wechat.ts:53-56 的注释声称这个组合解决了 iPad 误判，实际只解决了' +
-    '"是不是 iOS"，没解决"版本是多少"。后果是 fail-open：iPadOS 13–14.2 的用户不会被拦。' +
-    '不可从 UA 修复；正确的兜底是 canary/协商探测，且文档要按 fail-open 写。',
+    'isIOSBelowMin() false。**fb779be 之后注释已改成如实**（只解决"是不是 iOS"，不解决版本），' +
+    '这里记录的不再是"注释撒谎"，而是这条 fail-open 本身：iPadOS 13–14.2 不会被 UA 拦住。' +
+    '从 UA 修不了；真正的保护是 canary + 协商探测 —— 这两个能力不回归，这条就不算漏洞。',
 );
 
 // ════════════════════════════════════════════════════════════
@@ -282,13 +282,17 @@ setWindow({
     }
   },
 });
-eq('P5 isTypeSupported 抛异常 → 当前实现返回 false', probe.probeCodec(), false);
-finding(
-  'P5 probeCodec 把"抛异常"当成"不支持"，与"缺方法就放行"的政策相反',
-  'probeCodec 里 "没有 isTypeSupported 的极老实现 → 乐观放行(true)"，但 "isTypeSupported 抛异常 → false"。' +
-    'false 会一路走到 codec_unsupported，kind=no（终态、只能发文字），用户没有任何重试路径。' +
-    '同一份不确定性，一处放行一处判死。建议抛异常也走乐观：真录不出来时 media 层还有一次失败机会。',
-);
+eq('P5 isTypeSupported 抛异常 → 乐观放行（不是终态）', probe.probeCodec(), true);
+// 反向守护：不许被"一律 return true"糊过去 —— 真·不支持（两个容器都是 false）
+// 仍然必须返回 false，否则 codec_unsupported 这条码永远走不到。
+setWindow({
+  MediaRecorder: class {
+    static isTypeSupported(): boolean {
+      return false;
+    }
+  },
+});
+eq('P5b 两个容器都不支持 → 仍然 false（放行不等于一律放行）', probe.probeCodec(), false);
 
 // P6：没有 MediaRecorder
 setWindow({});
@@ -429,20 +433,27 @@ eq('D5 开关关闭 → 隐藏', d5.videoCall.hidden, true);
 eq('D5 开关关闭 → 不渲染但 kind=no', d5.videoCall.kind, 'no');
 eq('D5 开关关闭的文案', d5.videoCall.text, '功能维护中');
 
-// D6：降级目标被开关关掉 —— 这一格是缺口
+// D6：降级目标被开关关掉 —— 曾经是缺口，`7a0a325` 修了，这里从"记录缺陷"
+// 改成"断言正确行为"。这样它就从一条永远绿的观察，变成一条能挡住回归的用例：
+// 谁把 ④ 的判据退回"开关前的码"，这几条立刻红。
 const d6 = runPipeline(facts({ videoCall: { camDenied: true } }), cfg({ voice_call: false }));
 eq('D6 语音通话被开关关闭 → 该维度隐藏', d6.voiceCall.hidden, true);
-if (d6.videoCall.kind === 'degrade') {
-  finding(
-    'D6 降级目标被开关关闭时，视频维度仍然给出 degrade',
-    'runPipeline 的 ④ 步读的是"开关应用前"的语音码，而 applySwitches 在 ④ 之后才跑 —— ' +
-      '于是 voice_call=false 时语音维度已经 hidden（"功能维护中"），视频维度却还写着 degradeTo:audio。' +
-      '用户点视频会进入一个语音通话也被关掉的状态。今天灰度不会这么配（按维度同批开），' +
-      '但 ④ 的判据应该是"降级目标最终可用"，而不是"开关前可用"。',
-  );
-} else {
-  check('D6 降级目标被开关关闭时不许 degrade', false, `实际 kind=${d6.videoCall.kind}`);
-}
+eq('D6 降级目标最终不可用 → 视频不许 degrade', d6.videoCall.kind, 'no');
+// 形状必须与语音维度一致（四条）。这是两条独立路径的交叉验证：
+// 工程师在组 5 里从"实现者"角度断言同样四条，我从"用户看到的界面"角度再断一次。
+eq('D6 形状与语音一致：hidden', d6.videoCall.hidden, true);
+eq('D6 形状与语音一致：文案', d6.videoCall.text, '功能维护中');
+eq('D6 形状与语音一致：reasonCode', d6.videoCall.reasonCode, 'unknown');
+eq('D6 形状与语音一致：degradeTo 不许残留', d6.videoCall.degradeTo, undefined);
+eq('D6 两个维度对用户说的是同一句话', d6.videoCall.text, d6.voiceCall.text);
+
+// D6 的两个反向守护 —— 防"一律取消降级"这种过头修复（这类过头比原缺陷更难发现：
+// 它让本该能用的场景静默降级消失，而所有"不许 degrade"的断言都还是绿的）。
+const d6b = runPipeline(facts({ videoCall: { camDenied: true } }), CFG);
+eq('D6b 🔴 语音可用时 degrade 必须保留', d6b.videoCall.kind, 'degrade');
+const d6c = runPipeline(facts(), cfg({ voice_call: false }));
+eq('D6c 🔴 摄像头正常 + 语音通话关闭 → 视频不受牵连', d6c.videoCall.kind, 'ok');
+eq('D6c 视频维度不被隐藏', d6c.videoCall.hidden, false);
 
 // hidden 只允许出现在两个码上
 setUA(UA.none);
@@ -476,25 +487,24 @@ const d10 = runPipeline(facts(), CFG);
 eq('D10 非微信 + 全绿 → ok', d10.videoCall.kind, 'ok');
 eq('D10 ok 的文案为空', d10.videoCall.text, '');
 
-// D11：契约说 runPipeline 是 (facts, config) 的纯函数
+// D11：输出依赖 UA 这件事本身是事实断言；契约那半边已由 7a0a325 改成如实。
 const f11 = facts();
 setUA(UA.none);
 const r11a = runPipeline(f11, CFG);
 setUA(UA.iosWechat16);
 const r11b = runPipeline(f11, CFG);
-// 这里断的是**当前事实**（输出依赖 UA），并把"这与注释里的契约不一致"记成缺口，
-// 不写成失败：UA 在会话内不变，今天不会算错，但它让"纯函数"这句话无法被直接验证。
 check(
-  'D11 输出确实依赖 UA（与"纯函数"的注释矛盾）',
+  'D11 输出确实依赖 UA（③ 步读 navigator）',
   !sameCapabilitySet(r11a, r11b),
   '两次结果相同 —— 若真如此，说明微信分支根本没生效，先查 W/D 段',
 );
 finding(
-  'D11 runPipeline 不是它自己声称的纯函数',
-  'pipeline.ts:13-15 写"同一份 (facts, config) 永远给同一份输出、不许读时间"。实际 applyWechat 里' +
-    'isWeChat() 读 navigator.userAgent —— 输出多了第三个隐藏输入。今天不影响正确性（UA 在会话内不变），' +
-    '但它让"纯函数"这个契约无法被测试直接验证，也让 sameCapabilitySet 的短路在某些场景下不可靠。' +
-    '建议把 isWeChat 的结果作为参数传进 runPipeline（或放进 Facts），契约与实现就对上了。',
+  'D11 runPipeline 的纯度是"除 UA 外"的—— 契约已如实登记，残留是不能写同值快捷路径',
+  'pipeline.ts 头部已改为「除 navigator.userAgent 外」（7a0a325），契约与实现不再矛盾。' +
+    '残留两点：① 函数本身的那个 docblock 仍写着「纯函数：同一份输入永远得到同一份输出」' +
+    '（改头没改身，只读函数的人会看不到例外）；② 因为多了这个隐藏输入，调用方不能靠' +
+    '「同一份 (facts, config) 必然同值」做任何缓存/短路 —— sameCapabilitySet 只在 UA 不变的' +
+    '前提下有效。真正修法是 UA 进 Facts，属改签名，今天不做。',
 );
 
 // ════════════════════════════════════════════════════════════

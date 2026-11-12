@@ -94,14 +94,29 @@ function mapGumError(err: unknown, kind: 'mic' | 'cam'): MediaError {
 export async function acquireMic(session: MediaSession): Promise<MediaStream> {
   const md = mediaDevices();
   if (!md) throw new MediaError('unknown', '浏览器不支持 getUserMedia');
+  if (session.released) throw new MediaError('unknown', '通话已结束，不再申请麦克风');
+  let stream: MediaStream;
   try {
-    const stream = await md.getUserMedia({ audio: true });
-    session.mic = stream;
-    session.released = false;
-    return stream;
+    stream = await md.getUserMedia({ audio: true });
   } catch (err) {
     throw mapGumError(err, 'mic');
   }
+  // 🔴 到手时**再判一次** `released`。授权框可能开着十几秒，这期间通话可能已经
+  // 结束（用户取消 / 本地 30s 超时 / 对方挂断）并走过一次 `releaseMedia()`。
+  //
+  // 这里原来写的是 `session.released = false;` —— 那等于**把释放标记翻回去**，
+  // 后果是这路流再也没人 stop：用户看到「没人通话，麦克风指示灯却长亮」。
+  // 对一个以隐私为定位的产品，这种信任损伤不可逆。所以不翻标记，直接停掉并拒绝。
+  //
+  // 🔴 这条与 `CallProvider` 里的「幽灵呼叫」复查是**两件事**，别合并：
+  //    那边管「本端已经结束，就不许再发 invite 让对方响」；这边管「已经释放的
+  //    session，不许再往里塞新流」。前者是产品行为，后者是资源所有权。
+  if (session.released) {
+    stopStream(stream, 'mic-acquired-after-release');
+    throw new MediaError('unknown', '通话已结束，麦克风已丢弃');
+  }
+  session.mic = stream;
+  return stream;
 }
 
 /**
@@ -113,14 +128,22 @@ export async function acquireMic(session: MediaSession): Promise<MediaStream> {
 export async function acquireCamera(session: MediaSession): Promise<MediaStream> {
   const md = mediaDevices();
   if (!md) throw new MediaError('unknown', '浏览器不支持 getUserMedia');
+  if (session.released) throw new MediaError('unknown', '通话已结束，不再申请摄像头');
+  let stream: MediaStream;
   try {
-    const stream = await md.getUserMedia({ video: true });
-    session.cam = stream;
-    session.released = false;
-    return stream;
+    stream = await md.getUserMedia({ video: true });
   } catch (err) {
     throw mapGumError(err, 'cam');
   }
+  // 与 `acquireMic` 同一条判据、同一段理由（见上）。摄像头比麦克风更容易撞上：
+  // 视频通话里麦克风先到手、摄像头可能晚十几秒（用户在权限框上犹豫），
+  // 而这段时间足够对方把电话挂掉。
+  if (session.released) {
+    stopStream(stream, 'cam-acquired-after-release');
+    throw new MediaError('unknown', '通话已结束，摄像头已丢弃');
+  }
+  session.cam = stream;
+  return stream;
 }
 
 /** canary 的结论：要么可用，要么带一个原因码。 */

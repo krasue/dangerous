@@ -58,11 +58,12 @@ import type { SignalRequest } from './signal';
 /**
  * 定时器语义。四个 reason 是**闭集**，与 PRD §7.2 的四个计时器一一对应。
  *
- * 这一笔只有 `prepare_timeout` 有生产者（`preparing` 的 30s）。
- * `ring_timeout` 归服务端（45s 它自己推 `call.state{missed}`），
- * `ice_timeout` / `media_watchdog` 要等 `webrtc.ts` 接进来才有意义 ——
- * **保留类型、不写执行分支**，原因见 `timersFor()` 的注释：
- * 客户端自己判未接会让两边各发一次终态。
+ * 三个有生产者，一个有意识没有：
+ *   · `prepare_timeout`  ← `preparing` 的 30s（本文件 ②）；
+ *   · `ice_timeout`      ← 迁移到 `connected` 的 15s（本文件 ⑤ / ⑧）；
+ *   · `media_watchdog`   ← 迁移到 `active` 的 15s（本文件 ⑧）；
+ *   · `ring_timeout`     **没有**生产者，而且永远不该有：振铃 45s 归服务端
+ *     （它到点自己推 `call.state{missed}`），客户端再判一次会让两端各发一次终态。
  */
 export type TimerReason = 'prepare_timeout' | 'ring_timeout' | 'ice_timeout' | 'media_watchdog';
 
@@ -88,6 +89,22 @@ export type CallEffect =
  * 自测里有一条断言只钉「armTimer 的 ms 是 30000」—— 改一处忘另一处会立刻红。
  */
 const PREPARE_TIMEOUT_MS = 30_000;
+
+/**
+ * ICE 兜底：`connected` 之后 15s 还没到 `active` → `failed / ice_failed`。
+ * **必须**与 `callMachine.timersFor('connected').iceMs` 同值，理由同上
+ * （本文件不能运行时 import 它）。自测 17.x 有一条断言专门比对两者。
+ */
+export const ICE_TIMEOUT_MS = 15_000;
+
+/**
+ * 媒体看门狗：`active` 之后 15s 检查一次「接通了却没人听得见」。
+ * **必须**与 `callMachine.timersFor('active').mediaWatchdogMs` 同值。
+ *
+ * 🔴 它不是「15s 没声音就挂断」的定时器，是**观测点**：到点只提示，不迁移状态。
+ * 把它写成挂断，就会把「对方在安静的房间」判成「通话失败」。
+ */
+export const MEDIA_WATCHDOG_MS = 15_000;
 
 /**
  * `callMachine.isTerminal` 的同义副本（本文件不能运行时 import 它）。
@@ -143,6 +160,41 @@ export function inviteFor(after: CallSnapshot): { peerId: number; mediaType: Med
 }
 
 /**
+ * 被叫接听之后的下一步：**立刻 answer，还是先等 offer**。
+ *
+ * ── 为什么它是一个被单独抽出来、单独断言的纯函数 ──────────────
+ *
+ * offer 与被叫的「点接听」是两条独立的时间线，谁先到都有可能：
+ *
+ *   ① offer 早到（主叫建连接很快，或信令快、用户手慢）
+ *      → 接听那一刻 `pendingOfferRef` 里已经有 SDP，必须**立刻** `acceptOffer`
+ *        + 回 `answer`；
+ *   ② offer 晚到（常见：用户秒接，主叫还在 `createOffer`）
+ *      → 接听时手上什么都没有，只能等 `onRemoteSdp` 那半条路把它送进来。
+ *
+ * 两个方向少写一个，现象是「**一半的来电接不通**」—— 而且它是**时序相关**的：
+ * 你手测接得通的顺序，换台机器、换个网络就换成了另一条路径。这种 bug 靠手测
+ * 永远只能证明「这一台这一次通了」，所以判断本身必须是纯的、可断言的。
+ *
+ * ── 三个取值，不是两个 ───────────────────────────────────────
+ *
+ * 说明里给的形状是 `'wait_offer' | 'answer_now'`。这里多一个 `'not_accepted'`，
+ * 理由是：`idle` / `ringing` 与「已接听但还在等 offer」在语义上是**两件不同的事**
+ * （前者的正确动作是「什么都别做」，后者是「offer 一到就 answer」）。合并成一个
+ * 值之后，`calleePlan` 就没法把「用户还没接听」这个前置条件表达出来，调用方
+ * 还得在函数外面再判一次 `phase` —— 那道外置判断不在断言范围内。
+ *
+ * `active` **不**算已接听：被叫的媒体与 answer 一定发生在到 `active` 之前，
+ * 到了 `active` 还来问这个问题说明状态已经跑歪了，此时不动比乱答一次安全。
+ */
+export type CalleePlan = 'not_accepted' | 'wait_offer' | 'answer_now';
+
+export function calleePlan(phase: ClientPhase, hasPendingOffer: boolean): CalleePlan {
+  if (phase !== 'connected') return 'not_accepted';
+  return hasPendingOffer ? 'answer_now' : 'wait_offer';
+}
+
+/**
  * 一次状态迁移 → 需要对外做的动作。**纯函数**：不改任何模块状态、不读时间、不读 DOM。
  *
  * 对照表（`before` = reduce 前，`after` = reduce 后）：
@@ -153,9 +205,12 @@ export function inviteFor(after: CallSnapshot): { peerId: number; mediaType: Med
  * | `preparing → calling`（`local/prepared`） | disarmTimer（**无 signal**，invite 走 inviteFor） |
  * | `preparing → 终态`                       | releaseMedia, disarmTimer |
  * | `calling → ended`（`local/cancel`）       | signal(cancel), releaseMedia, disarmTimer |
- * | `ringing → connected`（`local/accept`）   | signal(accept), acquireMedia |
+ * | `ringing → connected`（`local/accept`）   | signal(accept), acquireMedia, armTimer(15s, ice_timeout) |
+ * | `calling → connected`（`frame/accept` 等） | armTimer(15s, ice_timeout) |
+ * | `connected → active`（`local/media-connected`） | armTimer(15s, media_watchdog) |
  * | `ringing → 终态`（`local/reject`）        | signal(reject{reason}), disarmTimer |
- * | `connected/active → 终态`（`local/hangup`）| signal(hangup), releaseMedia, disarmTimer |
+ * | `connected/active → 终态`（`local/hangup`）| signal(hangup + 中继事实 + media_state), releaseMedia, disarmTimer |
+ * | `connected → 终态`（`timer/ice-timeout`）  | signal(ice_failed), releaseMedia, disarmTimer |
  * | **任何** `frame/*` 导致的迁移到终态        | releaseMedia, disarmTimer（**无 signal**） |
  * | `终态 → idle`（clear / close-after-terminal） | releaseMedia, disarmTimer |
  * | 其余（含 `frame/*` 只推水位、`local/toggle-*`） | 空 |
@@ -214,9 +269,16 @@ export function effectsFor(action: CallAction, before: CallSnapshot, after: Call
   //    服务端推来的 `call.state{connected}`（别的设备接了 / 主叫侧收到 accept）
   //    **什么都不能发**：再发一次 accept 是重复裁决，服务端会把本端当成
   //    第二个接听者，双设备竞态那套 losers 帧就会打到自己身上。
+  //
+  //    ICE 兜底（15s）在两条路上都要起：从这一刻起本端在状态机上就是「已接通」，
+  //    而「已接通但候选永远没配对成功」正是它要抓的东西 —— 与谁把状态推到
+  //    connected 无关。顺序放在 `acquireMedia` **之后**只是为了读起来对得上
+  //    时序（`runEffects` 是同步遍历，`acquireMedia` 本身是异步的，真正防
+  //    「授权弹窗开着就把表跑完」的是 `CallProvider` 里 `mediaInFlight` 那一段）。
   if (before.phase === 'ringing' && after.phase === 'connected') {
-    if (action.type !== 'local/accept') return [];
-    return [...signalFx(callId, { action: 'accept' }), { kind: 'acquireMedia', mediaType }];
+    const iceTimer: CallEffect = { kind: 'armTimer', ms: ICE_TIMEOUT_MS, reason: 'ice_timeout' };
+    if (action.type !== 'local/accept') return [iceTimer];
+    return [...signalFx(callId, { action: 'accept' }), { kind: 'acquireMedia', mediaType }, iceTimer];
   }
 
   // ⑥ 任何非 idle → idle（`clear` / `local/close-after-terminal`）。
@@ -249,7 +311,49 @@ export function effectsFor(action: CallAction, before: CallSnapshot, after: Call
 
       case 'local/hangup':
         // PRD T16：任一方挂断。
-        return [...signalFx(callId, { action: 'hangup' }), { kind: 'releaseMedia' }, { kind: 'disarmTimer' }];
+        //
+        // 🔴 中继事实（`relay_used` / `relay_bytes_*`）与 `media_state` 必须在
+        //    body 里**有键**，哪怕值是零。理由不是「多带点信息更好」：
+        //    这几个字段**不报就是恒 0**，而恒 0 在管理侧的聚合里与「真的没走中继」
+        //    完全同形 —— 界面显示 0 而不是「无数据」，Q8 的成本可见性会**静默**失效，
+        //    而且从数据上看不出来。
+        //
+        //    这里的 `false / 0 / 0` 是**占位值**：真实值由执行层用
+        //    `peer.stats()` 覆盖（`CallProvider` 的 `factsOf`）。占位而不是省略，
+        //    是为了让「忘了覆盖」表现为「值是零」而不是「键不存在」—— 后者连
+        //    `JSON.stringify` 都会把键吃掉，服务端连「有人在挂断」都看不出来。
+        //    `active_ms` 同理，它在执行层用接通时刻算（状态机不读时间）。
+        //
+        // 🔴 顺序也有依赖：signal 在 releaseMedia **之前**。执行层要在 PC
+        //    关闭之前取 `getStats()`，而关 PC 是 releaseMedia 那一格的活。
+        //    自测 17.12 钉的就是这个顺序。
+        return [
+          ...signalFx(callId, {
+            action: 'hangup',
+            relay_used: false,
+            relay_bytes_in: 0,
+            relay_bytes_out: 0,
+            media_state: { muted: after.muted, cam_off: after.camOff },
+          }),
+          { kind: 'releaseMedia' },
+          { kind: 'disarmTimer' },
+        ];
+
+      case 'timer/ice-timeout':
+        // T15：`connected` 15s 还没到 `active`。
+        //
+        // 🔴 `ice_failed` 是 `signal.ts` 里八个上行动作中**唯一没有生产者**的那个
+        //    （`callEffects.ts` 旧注释里点名过这件事）。它就是这里的生产者：
+        //    服务端要知道这通电话是「连接没打通」而不是「有人挂断」—— 两者的
+        //    结果词不同（`failed/ice_failed` vs `ended/ended`），会话记录里
+        //    一条能看出是网络问题，另一条看不出。
+        //
+        //    媒体照样释放：麦克风不能因为「没连上」而一直亮着。
+        return [
+          ...signalFx(callId, { action: 'ice_failed' }),
+          { kind: 'releaseMedia' },
+          { kind: 'disarmTimer' },
+        ];
 
       default:
         // 🔴 走到这里的是 `frame/state{ended}`（本笔还没有第二个生产者）：
@@ -265,9 +369,18 @@ export function effectsFor(action: CallAction, before: CallSnapshot, after: Call
     }
   }
 
-  // ⑧ 其余迁移都没有对外动作：
+  // ⑧ 进入 `connected` / `active` 的其余路径：
   //      · `frame/accept` 的 calling → connected（对端接了，本端只需要等 SDP/ICE）；
-  //      · `local/media-connected` 的 connected → active / calling → connected
-  //        （ICE 通了，媒体本来就已经在手上）。
+  //      · `frame/state{connected}` 的 calling/ringing → connected；
+  //      · `local/media-connected` 的 connected → active（ICE 通了，计时开始）。
+  //    媒体本来就已经在手上，所以没有 acquire / release，**只有定时器**。
+  if (after.phase === 'connected') {
+    return [{ kind: 'armTimer', ms: ICE_TIMEOUT_MS, reason: 'ice_timeout' }];
+  }
+  if (after.phase === 'active') {
+    return [{ kind: 'armTimer', ms: MEDIA_WATCHDOG_MS, reason: 'media_watchdog' }];
+  }
+
+  // ⑨ 其余迁移都没有对外动作。
   return [];
 }

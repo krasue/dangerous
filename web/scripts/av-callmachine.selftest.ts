@@ -54,7 +54,7 @@ const { actionForFrame } = (await import(pathToFileURL(join(staged, 'frameToActi
 const { callFrameTypeOf } = (await import(pathToFileURL(join(staged, 'callFrames.ts')).href)) as unknown as typeof import(
   '../src/av/callFrames.ts'
 );
-const { effectsFor, inviteFor } = (await import(pathToFileURL(join(staged, 'callEffects.ts')).href)) as unknown as typeof import(
+const { effectsFor, inviteFor, calleePlan } = (await import(pathToFileURL(join(staged, 'callEffects.ts')).href)) as unknown as typeof import(
   '../src/av/callEffects.ts'
 );
 type CallSnapshot = import('../src/av/callMachine.ts').CallSnapshot;
@@ -541,8 +541,11 @@ const CALLER_START: CallAction[] = [
   );
 
   // ── 被叫接听（T10）──
+  //
+  // 期望里带上 `armTimer`：接听那一刻状态机就进了 `connected`，ICE 兜底的 15s
+  // 从这一刻开始算（17.1/17.2 单独钉它的值与语义）。
   const acceptFx = fxOf(ringing, { type: 'local/accept' });
-  eq('16.4 local/accept → signal 在前、acquireMedia 在后', kindsOf(acceptFx), 'signal,acquireMedia');
+  eq('16.4 local/accept → signal 在前、acquireMedia 在后，末尾起 ICE 兜底', kindsOf(acceptFx), 'signal,acquireMedia,armTimer');
   const acceptSig = sigsOf(acceptFx)[0];
   check(
     '16.5 接听发的是 accept，且 call_id 是本通电话',
@@ -614,10 +617,15 @@ const CALLER_START: CallAction[] = [
     kindsOf(fxOf(connected, { type: 'local/camera-unavailable' })),
     '',
   );
+  // ⚠️ 这一条的**期望值改过**（原来是「整个 kind 序列为空」）。原因：迁移到
+  // `connected` 现在会起 ICE 兜底的 15s 表（17.1），于是「空数组」不再是它的
+  // 正确期望。收窄成「没有信令」才是这一条**本来要守的东西** ——
+  // 它对端接听时本端绝不能回一条 accept（那是替对方裁决），也不能顺手 hangup。
+  // 定时器不是对外动作，把它算进「什么都不发」里只会让这条断言看起来更强。
   eq(
-    '16.15 对端接听（frame/accept）→ 本端没有对外动作',
-    kindsOf(fxOf(calling, { type: 'frame/accept', data: { call_id: 'call_1', seq: 2 } })),
-    '',
+    '16.15 对端接听（frame/accept）→ 本端一条信令都不发',
+    sigsOf(fxOf(calling, { type: 'frame/accept', data: { call_id: 'call_1', seq: 2 } })).length,
+    0,
   );
 
   // ── 收尾 ──
@@ -669,6 +677,173 @@ const CALLER_START: CallAction[] = [
     Number(sigsOf(acceptFx)[0]?.body.seq),
     0,
   );
+}
+
+// ── 17. 接上媒体之后的副作用：ICE 兜底 / 看门狗 / 中继事实 / 被叫 answer 时机 ──
+//
+// 这一节守的东西全部是「**界面上看不出来**」的：
+//   · ICE 兜底的 15s 没人起 → 卡在「已接通」永远不动，谁也不知道该挂；
+//   · 挂断不带中继事实 → 恒 0，与「真的没走中继」在聚合里同形（Q8 静默失效）；
+//   · 挂断的 signal 排到 releaseMedia 后面 → PC 先关、`getStats()` 拒绝，
+//     于是 relay_used 永远 false（**看起来**只是网络没走中继）；
+//   · 被叫的 answer 只写了「等 offer」或只写了「立刻 answer」中的一半 →
+//     一半的来电接不通，且只在某一种时序下复现。
+//
+// ⚠️ 与第 16 节同规矩：不断言 signal 的 `seq` 是几（它恒为 0 占位）。
+{
+  const PREPARE_CALLER: CallAction = {
+    type: 'local/prepare', role: 'caller', callId: null, mediaType: 'video', peerId: 2, peerName: 'bob',
+  };
+  const idle: CallSnapshot = { ...IDLE };
+  const preparing = reduce(idle, PREPARE_CALLER);
+  const calling = reduce(preparing, { type: 'local/prepared', callId: 'call_1' });
+  const connected = reduce(calling, { type: 'frame/accept', data: { call_id: 'call_1', seq: 2 } });
+  const active = reduce(connected, { type: 'local/media-connected' });
+
+  function fxOf(s: CallSnapshot, a: CallAction): CallEffect[] {
+    return effectsFor(a, s, reduce(s, a));
+  }
+  const kindsOf = (fx: CallEffect[]): string => fx.map((e) => e.kind).join(',');
+  const sigsOf = (fx: CallEffect[]): Extract<CallEffect, { kind: 'signal' }>[] =>
+    fx.filter((e): e is Extract<CallEffect, { kind: 'signal' }> => e.kind === 'signal');
+  const timersOf = (fx: CallEffect[]): Extract<CallEffect, { kind: 'armTimer' }>[] =>
+    fx.filter((e): e is Extract<CallEffect, { kind: 'armTimer' }> => e.kind === 'armTimer');
+
+  // ── ICE 兜底：从「connected」开始算 15s ──
+  //
+  // 两条进入 connected 的路各钉一条：主叫（`frame/accept`）与被叫（`local/accept`）。
+  // 只写一条的话，另一条走的是 `effectsFor` ⑤ 那个分支，改坏了不会红。
+  const callerIce = timersOf(fxOf(calling, { type: 'frame/accept', data: { call_id: 'call_1', seq: 2 } }))[0];
+  check(
+    '17.1 主叫 calling → connected 起 armTimer(15000, ice_timeout)',
+    callerIce?.ms === 15000 && callerIce.reason === 'ice_timeout',
+    callerIce ? `实际 ${String(callerIce.ms)}ms / ${String(callerIce.reason)}` : '没有 armTimer —— 卡在「已接通」永远不会收敛',
+  );
+
+  const calleeRinging = reduce(
+    { ...IDLE },
+    {
+      type: 'frame/invite',
+      data: {
+        call_id: 'call_2',
+        seq: 1,
+        media_type: 'audio',
+        from: { id: 7, username: 'alice', nickname: 'A' },
+        started_at: '',
+        ring_timeout_ms: 45000,
+      },
+    },
+  );
+  const calleeAcceptFx = fxOf(calleeRinging, { type: 'local/accept' });
+  const calleeIce = timersOf(calleeAcceptFx)[0];
+  check(
+    '17.1b 被叫 ringing → connected 也起同一个 ICE 兜底（两条路都要有）',
+    calleeIce?.ms === 15000 && calleeIce.reason === 'ice_timeout',
+    calleeIce ? `实际 ${String(calleeIce.ms)}ms / ${String(calleeIce.reason)}` : '被叫接听后没有任何兜底 —— 只会在主叫侧失败',
+  );
+
+  // ── 媒体看门狗：从「active」开始算 15s ──
+  const dog = timersOf(fxOf(connected, { type: 'local/media-connected' }))[0];
+  check(
+    '17.2 connected → active 起 armTimer(15000, media_watchdog)',
+    dog?.ms === 15000 && dog.reason === 'media_watchdog',
+    dog ? `实际 ${String(dog.ms)}ms / ${String(dog.reason)}` : '没有看门狗 —— 「接通了却没人听得见」永远不会被说出来',
+  );
+
+  // ── 与 `callMachine.timersFor()` 的逐值一致性（两处常量，必须同值）──
+  //
+  // `callEffects.ts` 零运行时 import（见它的文件头），所以这两组数字在仓库里
+  // 存在两份。改一处忘另一处不会报错，只会让某一种时序下的兜底早/晚几秒。
+  eq('17.3 ICE 兜底的 15s 与 timersFor(connected).iceMs 同值', 15000, timersFor('connected')?.iceMs);
+  eq('17.4 看门狗的 15s 与 timersFor(active).mediaWatchdogMs 同值', 15000, timersFor('active')?.mediaWatchdogMs);
+
+  // ── 🔴 挂断必须带中继事实（Q8）──
+  //
+  // 守的是「不报就是恒 0」那个陷阱：这三个字段**没键**时，服务端收到的是
+  // 「没报」；而管理侧聚合把「没报」与「真的没走中继」算成同一个 0。
+  // 于是成本可见性静默失效，界面上显示 0，数据上看不出来。
+  //
+  // `effectsFor` 只能给占位值（真实值要 `peer.getStats()`，那是异步的、
+  // 在 `CallProvider` 里覆盖）。所以这里断言的是**键存在**，不是值对不对。
+  const hangupFx = fxOf(connected, { type: 'local/hangup' });
+  const hangupBody = sigsOf(hangupFx)[0]?.body;
+  check(
+    '17.5 hangup 的 body 里 relay_used 必须**有键**（哪怕是 false）',
+    !!hangupBody && 'relay_used' in hangupBody,
+    `实际 body 的键：${hangupBody ? Object.keys(hangupBody).join(',') : '（没有 signal）'} —— 缺键 = 服务端恒 0 = 成本统计静默失真`,
+  );
+  check(
+    '17.6 hangup 的 body 里两个字节数字段也必须**有键**',
+    !!hangupBody && 'relay_bytes_in' in hangupBody && 'relay_bytes_out' in hangupBody,
+    `实际 body 的键：${hangupBody ? Object.keys(hangupBody).join(',') : '（没有 signal）'}`,
+  );
+  // 与 17.5/17.6 不是同一条：那两个字段由执行层覆盖，`media_state` 是
+  // `effectsFor` 从快照里直接读的（它没有别的数据源，写错就永远错）。
+  const mutedHangup = sigsOf(fxOf({ ...connected, muted: true, camOff: true }, { type: 'local/hangup' }))[0]?.body;
+  check(
+    '17.7 hangup 的 media_state 必须是这一格的快照（静音/关摄像头是真的要报上去）',
+    mutedHangup?.media_state?.muted === true && mutedHangup.media_state.cam_off === true,
+    mutedHangup?.media_state
+      ? `实际 muted=${String(mutedHangup.media_state.muted)} cam_off=${String(mutedHangup.media_state.cam_off)}`
+      : '没有 media_state —— 挂断记录里看不出这通电话是静音打的',
+  );
+  // 🔴 顺序断言：signal 必须在 releaseMedia **之前**。
+  // 反过来（先关 PC 再 `getStats()`）会让 `getStats()` 拒绝，
+  // 于是 17.5/17.6 那三个字段虽然**有键**、值却永远是最小值 —— 键存在这条挡不住。
+  eq(
+    '17.8 挂断的 signal 必须排在 releaseMedia 之前（否则 getStats 已经关了）',
+    kindsOf(hangupFx),
+    'signal,releaseMedia,disarmTimer',
+  );
+
+  // ── T15：ICE 超时要上报 ice_failed ──
+  //
+  // `ice_failed` 是八个上行动作里最后一个没有生产者的。缺了它，服务端只能把
+  // 「连接没打通」记成「有人挂断」—— 会话记录里一条能看出是网络问题，另一条看不出。
+  const iceFailFx = fxOf(connected, { type: 'timer/ice-timeout' });
+  eq(
+    '17.9 timer/ice-timeout 到点必须上报 ice_failed',
+    String(sigsOf(iceFailFx)[0]?.body.action),
+    'ice_failed',
+  );
+  eq(
+    '17.10 timer/ice-timeout 也要释放媒体（麦克风不能因为没连上就长亮）',
+    kindsOf(iceFailFx),
+    'signal,releaseMedia,disarmTimer',
+  );
+
+  // ── 🐕 看门狗**不是**挂断器 ──
+  //
+  // 17.2 只说「15s 到了有个表」；这两条守的是「那个表不许改状态」：
+  // 到 active 的迁移只产出定时器（没有 signal / releaseMedia），而 ICE 超时
+  // 在 active 里是**空操作**（`reduce` 只在 connected 里认它）。
+  // 两条一起保证「对方在安静的房间」不会被判成「通话失败」。
+  eq(
+    '17.11 迁移到 active 只产出定时器（看门狗不许发信令），也不许释放媒体',
+    kindsOf(fxOf(connected, { type: 'local/media-connected' })),
+    'armTimer',
+  );
+  eq(
+    '17.12 通话中（active）收到 ICE 超时 → 空操作（不许掐断已经在通话中的电话）',
+    kindsOf(fxOf(active, { type: 'timer/ice-timeout' })),
+    '',
+  );
+
+  // ── 🔴 被叫接听之后：立刻 answer 还是先等 offer ──
+  //
+  // 这两条路少写一条就是「一半的来电接不通」，而它**只在时序不同时复现**：
+  // 用户秒接（offer 还没到）与信令快（offer 早到）走的是两个不同的分支。
+  // 所以判断本身被抽成纯函数 `calleePlan`，六个输入组合逐个断言 ——
+  // 合成一条的话，四种错法里只有一种能被告知。
+  eq('17.13 calleePlan(idle, 无 offer) → 什么都不做', calleePlan('idle', false), 'not_accepted');
+  eq('17.14 calleePlan(idle, 有 offer) → 什么都不做（还没接听就不许 answer）', calleePlan('idle', true), 'not_accepted');
+  eq('17.15 calleePlan(ringing, 无 offer) → 什么都不做', calleePlan('ringing', false), 'not_accepted');
+  // 🔴 这一格是整节最容易写错的一条：**offer 到了但用户还没点接听**。
+  // 若把它判成 answer_now，就会在对方还在振铃时替用户接听 —— 双设备竞态那套
+  // losers 帧会打到自己，而界面上「铃声停了」，看起来像对方挂断。
+  eq('17.16 calleePlan(ringing, 有 offer) → 仍然不许 answer（用户还没点接听）', calleePlan('ringing', true), 'not_accepted');
+  eq('17.17 calleePlan(connected, 无 offer) → 先等 offer', calleePlan('connected', false), 'wait_offer');
+  eq('17.18 calleePlan(connected, 有 offer) → 立刻 answer', calleePlan('connected', true), 'answer_now');
 }
 
 // ── 结果 ────────────────────────────────────────────────────

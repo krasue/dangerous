@@ -1,11 +1,6 @@
 /**
  * 通话全屏界面（ARCH-AV §4.1 `CallOverlay.tsx`）。
  *
- * 这一笔**只做界面**，明确不含：`webrtc.ts`（对端连接）、`signal.ts`（信令上行）、
- * `media.ts`（采集）。三个按钮点了只 `dispatch` 本地动作 —— 状态机会如实改变
- * `muted` / `camOff`，所以按钮的按下态看得见，但**远端此时听不到任何声音**。
- * 「界面能不能看」和「通话能不能通」是两件事，混在一笔里就验不清是哪一半坏了。
- *
  * 四条实现约束：
  *   1. **portal 到 `document.body`**。`.ptr-body { will-change: transform }` 会为
  *      后代 `position:fixed` 创建包含块 —— 不 portal 的话「全屏」遮罩只能盖住
@@ -19,8 +14,29 @@
  *      `pointer-events:none` + 卡片 `pointer-events:auto`，否则通话中整页点不动。
  *
  * 文案一律来自 `callMachine.ts` 的 `terminalText()`，本文件不拼任何终态句子。
+ *
+ * ── 媒体元素（这一笔新增）────────────────────────────────────
+ *
+ * 三条都不是风格问题，写错任何一条都会让「接通了但没声音 / 没画面」：
+ *
+ *   ① 🔴 **音频通话也必须有媒体元素**。远端声音唯一的出口就是它 —— 语音通话
+ *      没有画面区，很容易顺手写成「没有 stage 就不渲染 video」，于是接得通、
+ *      界面也对，就是听不见。所以没有 stage 时渲染一个不占位的 `<audio>`。
+ *
+ *   ② 🔴 `playsInline` 必须有。iOS Safari 缺了它，远端 video 会被系统接管成
+ *      全屏播放器，来电界面整个消失、三个按钮点不到。
+ *
+ *   ③ 🔴 **不用 `src={url}`，用 `srcObject`，而且用 `ref` 回调挂**。媒体流是
+ *      对象不是 URL；用回调而不是 `useEffect`，是因为元素在「ringing → 有声」
+ *      这个切换里会**换位置**（从隐藏的 audio 换成 stage 里的 video），换位置
+ *      就是重新挂载 —— `useEffect` 的依赖没变就不会再跑，新元素上永远没有
+ *      `srcObject`。回调 ref 在每次挂载时都会拿到新元素。
+ *
+ * 画面显示判据：**远端真的来了视频轨**（`remoteHasVideo`，来自
+ * `stream.getVideoTracks()`），不用 `mediaType === 'video'` 预判 ——
+ * 对方可能拒了摄像头，也可能中途关掉；反过来语音通话也可能意外收到视频轨。
  */
-import { useEffect } from 'react';
+import { useCallback, useEffect } from 'react';
 import type { ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { useCall } from './CallProvider';
@@ -53,6 +69,42 @@ function statusLine(s: CallSnapshot): string {
   }
 }
 
+/**
+ * 画面区里那句提示。**只在没有远端视频轨时显示**（有轨就是画面，不叠字）。
+ *
+ * 三个分支的理由：
+ *   · 有流但没视频轨 → 对方关了摄像头（**不是**「连接中」，说「连接中」会让人一直等）；
+ *   · 没流且通话已结束 → 空串：终态那 3 秒里写「视频连接中…」是在说假话，
+ *     而且会盖住下面那句真正的终态文案；
+ *   · 其余 → 确实还在连。
+ */
+function stageHint(s: CallSnapshot, hasStream: boolean): string {
+  if (hasStream) return '对方未开启摄像头';
+  if (isTerminal(s.phase)) return '';
+  return '视频连接中…';
+}
+
+/**
+ * 把 MediaStream 挂到 `<video>` / `<audio>` 上（回调 ref，见文件头 ③）。
+ *
+ * `muted` 的元素（本地小窗）不需要 `play()` 的手势豁免；远端元素必须有声音，
+ * 而 `play()` 在部分内核上会返回一个被拒绝的 Promise（自动播放策略）——
+ * 那一次拒绝**不**改变任何状态：流已经挂上了，用户点一下界面就会响。
+ */
+function attachStream(stream: MediaStream | null) {
+  return (el: HTMLMediaElement | null): void => {
+    if (!el) return;
+    if (el.srcObject !== stream) el.srcObject = stream;
+    if (!stream) return;
+    try {
+      const p = el.play();
+      if (p && typeof p.catch === 'function') p.catch(() => {});
+    } catch {
+      /* 老内核的 play() 直接抛：同上，不阻断任何东西 */
+    }
+  };
+}
+
 function PhoneIcon({ hangup }: { hangup?: boolean }) {
   return (
     <svg
@@ -71,6 +123,7 @@ function PhoneIcon({ hangup }: { hangup?: boolean }) {
     </svg>
   );
 }
+
 
 function MicIcon({ off }: { off?: boolean }) {
   return (
@@ -116,14 +169,19 @@ function CallButton(props: {
 }
 
 export function CallOverlay() {
-  const { state, dispatch } = useCall();
+  const { state, dispatch, remoteStream, remoteHasVideo, localStream, mediaWarning } = useCall();
   const terminal = isTerminal(state.phase);
+
+  // 媒体元素的 ref 回调：依赖只有 stream 本身，其它状态变化不需要重新挂流。
+  const attachRemote = useCallback(attachStream(remoteStream), [remoteStream]);
+  const attachLocal = useCallback(attachStream(localStream), [localStream]);
 
   // 终态驻留 3 秒后收起（PRD T21 / callMachine.TERMINAL_DWELL_MS）。
   //
   // 🔴 这是本文件**唯一**的定时器，而且它不是状态机的定时器：`timersFor()` 里的
-  // 30s / 15s / 看门狗都归 CallProvider（还没写）。这里只负责「把已经结束的通话
-  // 从屏幕上收走」，否则一个 ended 的黑色遮罩会永远盖在手机上。
+  // 30s / ICE 15s / 媒体看门狗都归 CallProvider（`armTimer`），这里只负责
+  // 「把已经结束的通话从屏幕上收走」，否则一个 ended 的黑色遮罩会永远盖在手机上。
+  // 两个定时器职责不同，所以它们**不共用**句柄，也不许合并。
   useEffect(() => {
     if (!terminal) return;
     const id = window.setTimeout(() => {
@@ -137,6 +195,14 @@ export function CallOverlay() {
 
   const isVideo = state.mediaType === 'video';
   const name = state.peerName || '未知联系人';
+  /**
+   * 画面区只在**视频通话、且不在振铃**时出现（振铃时是来电页，微信也是这个形态）。
+   *
+   * ⚠️ 这个变量只决定「有没有那块区域」，**不**决定「有没有画面」：
+   * 画面由 `remoteHasVideo` 决定（见文件头）。两者混用就会在「视频通话但对方
+   * 关了摄像头」时留一块黑，而不是显示头像。
+   */
+  const showStage = isVideo && state.phase !== 'ringing';
 
   return createPortal(
     <div className="call-layer" data-phase={state.phase} data-role={state.role ?? ''} data-media={state.mediaType ?? ''}>
@@ -152,15 +218,34 @@ export function CallOverlay() {
           {isVideo && state.cameraUnavailable ? (
             <div className="call-note">摄像头不可用，将以语音方式接通</div>
           ) : null}
+          {/* 媒体看门狗的提示。**只是提示**：它不迁移状态、不挂断电话，
+              唯一的作用是把「接通了却没人听得见」说出来，而不是让人对着
+              一块「通话中」的界面反复「喂？」。 */}
+          {mediaWarning ? <div className="call-note">{mediaWarning}</div> : null}
         </div>
 
-        {/* 视频通话的画面区。这一笔没有媒体，所以只是一块留白 + 提示；
-            接 webrtc 之后这里换成远端 <video>，DOM 位置不用再动。 */}
-        {isVideo && state.phase !== 'ringing' ? (
-          <div className="call-stage" aria-hidden="true">
-            <span className="call-stage-hint">视频画面</span>
+        {/* 画面区（视频通话）。远端轨真的到了才是画面，否则是提示文案。
+            `.call-stage` 现在需要 `position: relative`（远端 video 绝对铺满、
+            本地小窗绝对定位），这条 CSS 由负责人合并，见交付说明。 */}
+        {showStage ? (
+          <div className="call-stage">
+            {remoteStream ? (
+              // 远端的**声音**也走这个元素（视频通话没有第二个出口）。
+              <video className="call-video" ref={attachRemote} autoPlay playsInline />
+            ) : null}
+            {remoteHasVideo ? null : (
+              <span className="call-stage-hint">{stageHint(state, remoteStream !== null)}</span>
+            )}
+            {/* 本地小窗：镜像（CSS `transform: scaleX(-1)`），并且**必须 muted**，
+                否则自己的声音会从自己的扬声器回来，听起来像回声/啸叫。 */}
+            {localStream ? <video className="call-preview" ref={attachLocal} muted autoPlay playsInline /> : null}
           </div>
         ) : null}
+
+        {/* 🔴 音频通话（以及视频通话的振铃阶段）：远端声音唯一的出口。
+            没有它，语音通话接得通、界面全对，就是**听不见** —— 而且这个错
+            在任何「界面截图」型的验收里都看不出来。 */}
+        {!showStage && remoteStream ? <audio ref={attachRemote} autoPlay playsInline /> : null}
 
         <div className="call-actions">
           {state.phase === 'ringing' ? (

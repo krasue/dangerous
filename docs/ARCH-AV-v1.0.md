@@ -2975,7 +2975,7 @@ README「关于隐私」发布前必须按本节改，**ARCH 与 PRD 不得出�
 （文件名故意避开既有的 `class-diagram.mermaid` / `sequence-diagram.mermaid`，
 那是 v0.8.0 IM 基座的产物，不能被本需求覆盖。）
 
-### 11.1 类图与代码的差（**只记录，不重画**；截至 `4b77220`）
+### 11.1 类图与代码的差（**只记录，不重画**；服务端 A–F 截至 `4b77220`，前端 G–I 截至 `4a619d9`）
 
 > **⚠️ 这不是缺陷登记，是排期。** `ARCH-AV-class.mermaid` 是**设计期**画的，
 > 代码演进后已经**不是零星偏差**：`Session` 一个字不差，`Registry` / `Service` / `*Deliverer`
@@ -2983,10 +2983,13 @@ README「关于隐私」发布前必须按本节改，**ARCH 与 PRD 不得出�
 > **什么时候修**：等本需求最终放行、跑过一次之后**单独一笔**修，
 > 提交信息只写「图落后于代码」，**不许混任何语义修订** —— 混在一起就分不清
 > 「图改错了」还是「语义改了」。
-> **范围**：`Registry` / `Service` / `Session` / `CallStore` / `CallSessionRow` / 各 `*Deliverer`
-> （`ws.Hub` 是被依赖方，按约定不展开）。**前端那 20 个类本轮没扫** —— 不是范围外，
-> 是 `probe.ts` / `pipeline.ts` / `wechat.ts` / `media.ts` 此刻正在工程师手上，
-> 扫出来的是**移动靶**，等那几笔落了再扫一次才有意义。
+> **范围**：服务端 `Registry` / `Service` / `Session` / `CallStore` / `CallSessionRow` / 各 `*Deliverer`
+> （`ws.Hub` 是被依赖方，按约定不展开）；**前端 18 个 `class` 块 + 2 个只在字段/签名里出现的名字**（见 G–I）。
+> **「前端那 20 个类本轮没扫，因为是移动靶」这个理由已经到期**：`probe.ts` / `pipeline.ts` / `wechat.ts` /
+> `media.ts` 连同其余 8 个文件全部入库（`git ls-files web/src/av/` 12 条，v0.39.0），现在是**静止靶**。
+> 当时的判断没错 —— 错在只写了「等一等」，没写「等到什么算等到了」。判据就是这 12 个文件入库。
+> **这是 §8 纪律 H 的一个现场**：我给出了观察（正在改），给出了定性（所以先别扫），
+> 但没给「这个定性在什么条件下失效」—— 于是一条有时效的结论被写成了一条通则。
 > **判据（双向）**：图上每个成员都能在代码里 `grep` 到，且每个 `grep` 到的公开方法都在图上。
 > **做不到双向就先不画那个类** —— 空着比画错强，这与「两个同名类会被合并成成员取并集的假类」是同一个道理。
 
@@ -3053,5 +3056,296 @@ README「关于隐私」发布前必须按本节改，**ARCH 与 PRD 不得出�
 1. 先删 A 表里**整个类型不存在**的那四个（`DeliverVerdict` / `TurnIssuer` / `IceServerSet` / `Service.startRingTimer`）—— 它们是设计期形状，在旧名字上改成员名没有意义。
 2. 再补 B 表缺的公开方法，补的时候按双向判据逐条核（图上能 `grep` 到 / `grep` 到的都在图上）。
 3. C 表**前三条**（锁类型 / 值语义 / 可空性）**先别动**：那是语义分歧，要么改代码要么单独定，**别混进「图落后于代码」那一笔** —— 混了就分不清是图画错了还是语义改了。C 表**第 4 条例外**：它已经有结论（两份矛盾的幂等声明，见 §8 G），跟着 §8 G 的修法走，不等重画。
+
+**G．前端：图落后于代码（图该改，代码是对的）**
+
+> **编号说明（防误引）**：本节的 `G` / `H` / `I` 是**清单编号**（接着 A–F 排），与 §8 的**纪律 G / 纪律 H** 不是同一个命名空间，
+> 与 §9 的 `X1–X40` 也不是。引用时写「§11.1 G3」或「§11.1 H1」，不要只写「G」。
+> （这正是 §8 引用纪律里那条「一个字母/编号只能有一个所指」的现场 —— 我这一节差点自己撞上。）
+
+> **先读四条前置事实，它们决定下面怎么读。**
+> ① **范围清点**：前端段有 **18 个 `class` 块**（`AvCapability` / `AvCapabilitySet` / `Facts` / `FactsStore` /
+> `Probe` / `Pipeline` / `WechatBranch` / `MediaManager` / `MediaSession` / `Recorder` / `RecordedAudio` /
+> `Player` / `PeerSession` / `CallMachine` / `CallState` / `CallProvider` / `CallOverlay` / `SignalApi`），
+> 加两个只在字段/签名里出现的名字（`IceServerSet` —— `PeerSession.prepare` 的入参；`PeerBrief` ——
+> `CallState.peer` 的类型）**凑成 20**。`CallEvent` 另在 `reduce` 签名里出现一次，没算进 20。
+> ② **锚点用「类名.成员名」，不用行号**。A 表那套 `L15` / `L60–61` 的锚点是给一次性阅读用的；
+> 这张图任何一次重排会让全部行号失效，而类名不会。这也是 §8 那条「不用行号做锚点」的本来意思。
+> ③ 🔴 **扫描基线写清楚，否则这份清单从提交那刻开始就过期**：
+> 我的基线是 **v0.39.0 已入库的 12 个文件 / 3236 行**（`git ls-files web/src/av/` → 12 条）。
+> **扫到一半时工作区变了** —— 出现了 3 个**未入库**的新文件：`CallProvider.tsx`（59 行）/ `callFrames.ts`（47 行）/
+> `frameToAction.ts`（51 行），`ls -la` 的时间戳都在最近几分钟内，是**工程师正在写**的东西；
+> 另有 `signal.ts` 处于**已改未提交**状态（`git status` → ` M web/src/av/signal.ts`），`callFrames.ts` 就是从中拆出来的。
+> 我不评价、也不纳入它们的对账（那是我扫的时候不存在的靶），但必须把这件事写在结论旁边：
+> **`H1` 里「`CallProvider` 不存在」这句话在写下的那一刻就已经不准确了。**
+> 这就是「移动靶」的第二次出现 —— 上次我因为它推迟了扫描，这次它在扫描**中间**动了。
+> 正确的做法不是再推迟（那样永远扫不成），而是：**结论绑定基线**（v0.39.0）+ **标出基线之后的可疑处**（H1 的注）。
+> ④ 与此同时，一条结论此刻仍然成立：**这 15 个文件没有一个被 `web/src/av/` 之外的地方 import**
+> （`grep -rn "CallProvider\|callFrames\|frameToAction" web/src` 去掉本源文件后 → **0**；
+> `MainLayout.tsx` 的 `CallProvider` → 0，`realtime.tsx` 的 `subscribeAvFrames` → **0**）。
+> 所以「库层写完、接线没接」这个判断在**新文件出现之后依然成立** —— 新文件只加深了它（又多 157 行没人 import）。
+
+**G1 `Probe`** —— 图上 6 个成员，代码是 7 个导出函数（`probe.ts` 里**没有 `Probe` 这个对象**，图上的 `<<module>>` 刻板印象本身是对的）。
+
+| 图 | 代码（`web/src/av/probe.ts`） | 差的性质 |
+|---|---|---|
+| `probeA(cfg AvConfigView)` | `probeA(now: number = Date.now()): Facts` | **不吃 `cfg`**。事实层不读服务端开关 —— 开关是 `runPipeline` 的入参（§2.8.2「开关不是原因码的一部分」）。图上是设计期把 config 提前注进了事实层，方向反了 |
+| `-iosVersion(ua)` | **不在 probe.ts** —— `wechat.ts:75` 的**导出**函数 `iosVersion(ua?, maxTouchPoints?)` | 归属变了，且图上写成私有、代码是导出 |
+| `-pickRecorderMime()` | **不存在**。`probeCodec(): boolean` 只回答「有没有一个能用的容器」；**挑 mime 的是 `media.ts::pickAudioMime(isSupported)`** | 图上把「能不能录」与「用哪个容器」合成一个方法，代码分成两处（后者为可单测而注入 `isSupported`） |
+| `-deviceCounts(devices)` | `probeDevices(): Promise<DeviceCounts>` | 名字不同，且**不吃入参** —— 代码自己 `enumerateDevices()`，返回 `null` 表示「未知」而不是 `0` |
+| —（图上没有） | 另有导出函数 `probeNegotiation()` / `micAlreadyGranted()`，以及类型 `SecureContextKind` / `DimFacts` / `Facts` / `DeviceCounts` / `ProbeBResult` / `FactsListener` | 缺 2 个函数 + 6 个类型（图上的 `AvCapability` 之外的**全部**数据形状都在这里） |
+
+**核查动作**：`grep -nE "^export" web/src/av/probe.ts` → **16 条**（7 函数 + 1 类 `FactsStore` + 6 类型 + 2 条转出 `AV_DIMS`/`AvDim`）；
+`grep -rn "pickRecorderMime\|iosVersion" web/src/av/` → `pickRecorderMime` **0 命中**、`iosVersion` 3 处**全在 `wechat.ts`**。
+
+**G2 `Facts`** —— 这条差的是**一代**，不是几个字段名。
+
+| 图 | 代码 | 差的性质 |
+|---|---|---|
+| 12 个扁平字段：`secureContext` / `hasGUM` / `hasRecorder` / `canCreateOffer` / `iosVersion` / `audioInputs` / `videoInputs` / `recorderMime` / `canary` / `camVerdict` / `micVerdict` / `observedAt` | `Facts = { voiceMsg: DimFacts; voiceCall: DimFacts; videoCall: DimFacts }`，`DimFacts` **16 字段**（`probe.ts:31`），每个维度**各一份 `observedAt`** | 形状完全不同：**三维度各一份**（PRD v1.2 之后的事）。图上 6 个字段名在代码里 **0 命中**（`hasGUM` / `canCreateOffer` / `recorderMime` / `canary` / `camVerdict` / `micVerdict`）；`secureContext` → `secure`，其余是**语义对应**不是改名 |
+| 图上 `canary` / `camVerdict` / `micVerdict` | 0 命中 | 🔴 这三个是**结论**，不是事实。代码把「canary 的观测」留成事实（`canaryFakeSuccess: boolean`）、把「能不能用」留给 `kind`。图把结论塞进事实层，与 §2.8.8「事实层只出事实」**方向相反** ⇒ 这条不是「代码缺三个字段」，是**图该删三个字段** |
+| —（图上没有） | `micDenied` / `camDenied` / `noMicDevice` / `noCamDevice` / `deviceBusy` / `canaryFakeSuccess` / `negotiationFailed` / `codecSupported` / `osTooOld` / `hasMediaApi` / `hasCallApi` / `hasRecorderApi` —— **14 个原因码里 13 个的事实前置逐条对得上**（`wechat_blocked` 是例外，见下方注） | 图上 12 个字段**覆盖不了 14 个原因码**，这是「图落后」在这里的定量说法 |
+
+> **注（这条不是图的问题，是图与 `Facts` 共同的问题）**：14 个码里 `wechat_blocked` 的事实来源是
+> **UA**，而 UA **既不在图上的 `Facts` 里、也不在代码的 `DimFacts` 里** —— `pipeline.ts` 的 ③ 步自己读
+> `navigator.userAgent`，这就是它那段「纯度声明除一条例外」的由来。也就是说：
+> 「是不是微信」这件事，事实层没接，决策层自己伸手拿了，而这件事只在**一行注释**里被交代过。
+> 按 §8 纪律 G（一个保证只许有一个裁决者），这里目前是**没有裁决者**。
+
+**核查动作**：`grep -n "interface Facts\|interface DimFacts" web/src/av/probe.ts` → 两处；
+`grep -c "?" web/src/av/probe.ts` 不可用作判据，改数 `probe.ts:31-64` 的字段行数 = **16**；
+`for s in hasGUM canCreateOffer recorderMime camVerdict micVerdict; do grep -rn "$s" web/src; done` → **全 0**。
+
+**G3 `FactsStore`** —— 图上 5 个成员里 2 个对、1 个形状变、**1 个代码里没有而且图上的写法更好**。
+
+| 图 | 代码 | 差的性质 |
+|---|---|---|
+| `-byDim FactsMap` | `-facts: Facts`（整份，三维度都在里面）+ `-listeners: Set<FactsListener>` | 图暗示「按维度分槽存」，代码是「一份对象 + 整体替换」。实质差别：`patchAll` 能**一次原子地改三个维度**（env 类事实需要），分槽存做不到 |
+| `+get()` / `+subscribe(fn) unsubscribe` | ✓ 同名同义 | **对上** |
+| `+patch(dim, next Facts) bool` | `patch(dim: AvDim, patch: Partial<DimFacts>, observedAt = Date.now()): boolean` | 第二参是 **`Partial<DimFacts>`**（图上写整份 `Facts`）；多一个 `observedAt` 入参 —— 这是「缓存里的旧结论要带**原**时间戳写回」那条需求的接口，`probeA` 之外唯一带时间参的入口 |
+| `-isStale(dim, at) bool` | **不存在**（0 命中）。判据 `cur.observedAt > observedAt` 在 `patch` 与 `patchAll` 里**各写了一遍**（`probe.ts:332` / `probe.ts:347`） | 🔴 **图上的形状比代码好。** 一个私有判据、一个读者，正是 §8 纪律 C 要的样子；代码现在是两处内联。**修图时不要把它改成两处 —— 要改的是代码**，把 `isStale(cur, at)` 抽回来 |
+| —（图上没有） | `replace(next)`（只给 `probeA` 起点用）/ `patchAll(patch, observedAt)` / `-emit()` / `FactsListener` 类型 | 缺 3 个成员 |
+
+**核查动作**：`grep -rn "isStale\|byDim" web/src` → **0 / 0**；
+`grep -rnE "\.patchAll\(|\.patch\(" web/src --include=*.ts --include=*.tsx | grep -v av/probe.ts` → **6 个调用点，全在 `useAvCapability.ts`**（`patch('videoCall')` 1 处 + `patchAll` 5 处）。
+
+**G4 `Pipeline`** —— 图上 5 个成员，代码 15 条 `export`。其中**一条不只是改名**。
+
+| 图 | 代码 | 差的性质 |
+|---|---|---|
+| `run(facts, cfg)` | `runPipeline(facts, config, ui?)` | 名不同；多第三参 `ui?: PipelineUi`（`canaryState` 与 `rerunCanary` 从 hook 注进来 —— 图把它们画成 `AvCapabilitySet` 的自有成员，实际是**外部注入**） |
+| `-codeOf(dim, facts)` | `codeForDim(dim, f: DimFacts)`（**导出**） | 名不同；入参是**单个维度的 `DimFacts`**，不是整份 `Facts` |
+| `-applyWechat(codes reasonList)` | `applyWechat(dim, code): {code, text}`（私有） | 图是**批量**（吃一张码表），代码是**单维度**；且代码一次返回「判定后的码 + 文案」，图上分成 `applyWechat` + `applyTextOverlay` 两步 |
+| `-applyTextOverlay(cap)` | **不存在**（0 命中）。文案叠加并进 `applyWechat` 的第二个返回位，再由 `withText()` 贴回 | ③ 的**两个动作**（判定叠加 / 文案叠加）在图上是两个函数、在代码里是**一个函数的两个返回位**。§2.8.5 要的是「两个动作不能合并成一件」，代码满足了语义但**图上更能表达「两件事」** ⇒ 这里**图更好**，修图时别合并 |
+| `-validateDegrade(caps)` | **不存在**（0 命中）。④ 内联在 `runPipeline` 里（`pipeline.ts:351` 起那一整块 `if (cap.videoCall.kind === 'degrade')`） | 🔴 后果不是形状：**四步里唯一一步不能被单独断言**。①（`probeA`）/②（`codeForDim`）/③（`applyWechat`）都是可单测的函数或纯数据，④ 只能靠整条 `runPipeline` 的输出来验。而 §9.3.2 的四个组合用例里 ①②③ 三条正是 ④ 的判据 —— 现在它们只能端到端测 |
+| —（图上没有） | 15 条导出 = **4 函数**（`codeForDim` / `kindFor` / `runPipeline` / `sameCapabilitySet`）+ **3 常量**（`AV_CONFIG_DEFAULT` / `CODE_TEXT` / `CODE_HINT`）+ **8 类型**（`AvKind` / `AvReason` / `AvCategory` / `AvCapability` / `AvCapabilitySet` / `AvConfig` / `PipelineUi` / `MediaFailureIsAvReason`）；另有 5 个私有函数（`isHiddenCode` / `capFor` / `switchesOff` / `applySwitches` / `withText`） | `kindFor` 是「码 → kind」的唯一映射表（照抄 §2.8.2 的地方）；`switchesOff` 有**两个语义不同的读者**（开关叠加 + ④ 判据），是「一份判断两处用」的正例 |
+
+**核查动作**：`grep -cE "^export (function\|const\|type\|interface)" web/src/av/pipeline.ts` → **15**；
+`grep -rn "validateDegrade\|applyTextOverlay" web/src` → **0 / 0**；
+`applySwitches` 的关键是它**在 ④ 之后**才跑（`runPipeline` 里循环在 ④ 之后）—— 这正是 `7a0a325` 那笔修的「降级目标要看开关后」。
+
+**G5 `WechatBranch`** —— 图上 3 个成员，`AV_WECHAT_BRANCH` 的值对（三维度全 `'B'`）。
+
+| 图 | 代码 | 差的性质 |
+|---|---|---|
+| `+AV_WECHAT_BRANCH WechatBranchMap` | `AV_WECHAT_BRANCH`，类型是**内联对象字面量** `{voiceMsg: WechatBranch; ...}`；`WechatBranchMap` 这个类型名 **0 命中** | 值对上，类型名没落 |
+| `+isWeChat(ua)` | `isWeChat(ua = defaultUserAgent()): boolean` | **对上** |
+| `+branchFor(dim)` | **不存在**（0 命中）。读分支就是 `AV_WECHAT_BRANCH[dim]`（`pipeline.ts:296` 直接下标） | 少一层包装。补不补是风格，不是缺陷 —— 但图上把它画成方法，会让人以为读分支有校验 |
+| —（图上没有） | `AV_DIMS` / `AvDim` / `iosVersion` / `IOS_MIN` / `isIOSBelowMin` / `WECHAT_HINT`（14 键） | 6 个。其中 `WECHAT_HINT` 是「文案叠加」的**唯一数据源**，图上完全没有它的位置 |
+
+**核查动作**：`grep -c "branchFor" web/src/av/*.ts` → 0；`grep -n "WECHAT_HINT\|AV_DIMS" web/src/av/wechat.ts` → 各 1 处定义。
+
+**G6 `MediaManager`** —— **代码里它是无状态的**，这一点比任何成员名都重要。
+
+| 图 | 代码（`media.ts`） | 差的性质 |
+|---|---|---|
+| `+acquireMic() PromiseMediaSession` | `acquireMic(session: MediaSession): Promise<MediaStream>` | 签名反了：**session 由调用方持有并传入**，函数只回 stream |
+| `+acquireCamera()` | `acquireCamera(session)` 同上 | 同上 |
+| `+canaryMic() PromiseCanaryResult` | `canaryMic(): Promise<CanaryResult>` | **对上**（`CanaryResult` 就是图上的 `PromiseCanaryResult`） |
+| `+releaseMedia(s, why)` | `releaseMedia(session: MediaSession \| null, why: string): void` | **对上**，且代码多一层 `null` 容错（幂等 + 部分释放两条硬要求都在这一个函数里） |
+| `+current() MediaSession` | **不存在**（0 命中） | 图假设媒体层持有「当前会话」；代码里 session 在**调用方**（`VoiceRecorder.session`，将来的 `CallProvider`）。`media.ts` 里**没有任何模块级可变状态** —— 只有 3 个常量和 10 个函数（6 导出 / 4 私有） |
+| `+previewStart() MediaStreamPtr` | **不存在**（0 命中） | 见 **H4**（不是遗漏，是决定变了） |
+| `-pollLive(t, ms)` | 私有 `waitReadyStateLive(stream, timeoutMs)` | 入参 track → stream，名字不同，语义一致 |
+| —（图上没有） | `newMediaSession()` / `MediaError` / `MediaFailure` / `mapGumError` / `stopStream` / `pickAudioMime` / `mediaDevices()` / `CANARY_WINDOW_MS`=500 | 8 个。`mapGumError` 是「浏览器异常 → 原因码」的唯一翻译点（逐个 `name` 判而不是只判 `NotAllowedError`）|
+
+**核查动作**：`grep -n "^let \|^var " web/src/av/media.ts` → **0**（无模块级可变状态）；
+`grep -rn "current()\|previewStart" web/src/av/media.ts` → 0 / 0。
+
+**G7 `MediaSession`** —— 图上 4 个字段，对上 1 个。
+
+| 图 | 代码 | 差的性质 |
+|---|---|---|
+| `+audio MediaStreamTrackPtr` / `+video MediaStreamTrackPtr` | `mic: MediaStream \| null` / `cam: MediaStream \| null` | 名字（audio→mic、video→cam）**和类型**（track→stream）都不同 |
+| `+acquiredAt number` | **不存在**（0 命中） | 图想用它支持「预览起点 = 流到手那一刻」（§2.10）。代码把这个时刻记在需要它的地方（`VoiceRecorder.startedAt` / `CallSnapshot.connectedAt`），没有集中在会话上 |
+| `+released bool` | ✓ 同名，且是 `releaseMedia()` 幂等的**唯一依据** | **对上** |
+
+**核查动作**：`grep -rn "acquiredAt" web/src` → **0**；`grep -n "interface MediaSession" -A6 web/src/av/media.ts` → 3 个字段。
+
+**G8 `Recorder` / `RecordedAudio` / `Player`** —— 三个类名全都换过。
+
+| 图 | 代码 | 差的性质 |
+|---|---|---|
+| `Recorder` | `class VoiceRecorder`（`recorder.ts:62`） | 类名加了领域前缀 |
+| `+start` / `+stop` / `+cancel` | ✓ 三个都在（`stop(): Promise<VoiceClip \| null>`，`cancel(): void`） | **对上** |
+| `+onTick(cb)` | **属性** `onProgress: ((elapsedMs, warn) => void) \| null` | 方法 → 属性；回调多一个 `warn`（进入 58s 提示区）|
+| `-pickMime()` | **不存在**（0 命中）。`start()` 里用 `media.ts::pickAudioMime(recorderSupported)` | 挑容器不归录音器管，归媒体层（为了能在 Node 里单测优先级顺序）|
+| —（图上没有） | `elapsedMs()` / `onDiscarded(why: 'background' \| 'error')` / `VoiceRecorderError` / `VoiceRecordError` / `VOICE_MAX_MS`=60s / `VOICE_WARN_MS`=58s / `uploadVoice()` | 7 个。`onDiscarded` 对应「切后台丢弃不能静默」，`uploadVoice` 对应 `POST /voices` |
+| `RecordedAudio{blob, durationMS, mime}` | `VoiceClip{blob, mime, durationMs}`（`recorder.ts:37`） | **字段一个不差**，只有类型名不同 —— 与 E 节的 `Session` 同类：形状对、名字不是那个名字 |
+| `Player` `<<singleton player.ts>>` | `class VoicePlayer`（**未导出**）+ `export const voicePlayer = new VoicePlayer()`（`player.ts:196`） | 「单例」这个刻板印象对，类名不对 |
+| `+play(blobId, durationMS)` | `play(blobId: string, fallbackDurationMs = 0)` | 第二参语义变了：**不是权威时长**，是拿不到 metadata 时的兜底（`durationOf()` 优先读 `<audio>.duration`） |
+| `+pause()` / `+stop()` | ✓ | **对上** |
+| `+current() string` | **不存在**（0 命中）。读当前播放对象用 `get(): PlayerState` | 返回从「一个 id」变成「一份状态」 |
+| —（图上没有） | `PlayerState{blobId, playing, positionMs, durationMs, error, expired}` / `subscribe(fn)` / `MAX_CACHED`=24 / `-loadUrl` / `-remember` / `-startRaf` / `-stopRaf` / `-durationOf` / `-element` | `error` 与 `expired` 是图上**完全没有的两个概念**（410 过期必须与网络失败分开，X7 那条的落点就在这两个字段上） |
+
+**核查动作**：`grep -rn "onTick\|pickMime\|RecordedAudio\|\"current()\"" web/src/av` → 全 0；
+`grep -n "class VoiceRecorder\|interface VoiceClip\|class VoicePlayer\|export const voicePlayer" web/src/av/{recorder,player}.ts` → 4 条命中。
+
+**G9 `PeerSession`** —— 前端差得最多的一处：**图上 13 个成员，只有 3 个同名同义（`createOffer` / `addRemoteCandidates` / `close`），另有 2 个参数语义相反**。
+
+| 图 | 代码（`webrtc.ts:157`） | 差的性质 |
+|---|---|---|
+| `+prepare(mediaType, ice IceServerSet)` | **无此方法**。PC 在构造函数里建：`new PeerSession(iceServers: IceServerView[], handlers: PeerHandlers, iceOpts?)`；本地流走 `addLocalStream(stream)` | 从「两段式 prepare」变成「构造即建、挂流另一步」。`mediaType` 不入参 —— 挂哪路轨由流自己决定 |
+| `+createOffer()` | `createOffer(): Promise<string>`（挂断后返回**空串**不抛） | **对上** |
+| `+applyAnswer(sdp)` | `acceptAnswer(sdp): Promise<void>` | 改名 |
+| `+applyRemoteOffer(sdp)` | `acceptOffer(sdp): Promise<string>`（吃 offer、产 answer） | 改名 |
+| `+addRemoteCandidates(cs)` | `addRemoteCandidates(cands: CallICECandidate[] \| null)` | **对上**（且**逐条 try/catch**，不用 `Promise.all`） |
+| `+setMuted(m)` | `setMicEnabled(enabled)` | 🔴 **参数语义相反**：图是「是否静音」，代码是「是否启用」。照图调 `setMuted(false)` 会把人静音 |
+| `+setCamOff(b)` | `setCamEnabled(enabled)` | 同上，方向也相反 |
+| `+detectRelayUsed() PromiseBool` | `stats(): Promise<RelayFacts>` → `{used, bytesIn, bytesOut}` | 一个问题换成一次取三件（Q8 成本可见性要的是字节数，不只一个布尔） |
+| `+activeMS()` | **不存在**（0 命中），且 `active_ms` 这个字段在前端**整个 0 命中** —— 不是「换了个实现」，是**还没写**。状态机里唯一记下的时刻是 `CallSnapshot.connectedAt`（`callMachine.ts:69`），但它目前**只有声明与初值、没有读者** | 图上把它画成 PeerSession 上的一个取值方法；代码侧连「谁算这个时长」都还没定。这条属 **T05 未完成**，不是图形状问题 |
+| `+flushIce()` | 不在 `PeerSession` 上 —— 是**另一个类** `IceBatcher.flush()`（`webrtc.ts:45`），构造时注入 `handlers.onIceBatch` | 图上把批量逻辑画成了 PeerSession 的一个方法，实际是独立类 |
+| `+onIceCandidate(cb)` / `+onIceState(cb)` | 无这两个注册方法。构造入参 `PeerHandlers`：`onIceBatch` / `onConnected` / `onIceFailed` / `onRemoteStream`（**四个，且第一个是批量**） | 回调注册 → 构造注入；ICE 状态回调拆成「连上」/「失败」两个，`disconnected` **故意不上报**（切网会自愈） |
+| `PeerSession ..> IceServerSet : 消费` | 消费的是 `IceServerView[]`（`signal.ts:16`）。`IceServerSet` 在前端 **0 命中** | 与 A 表「`IceServerSet` 不存在」同一件事，前端侧同样不存在 |
+| —（图上没有） | `hasRemoteVideo()` / `remoteStreamOrNull()` / `close()`（图上有 `close` ✓）/ `IceBatcher`（整个类）/ `RelayFacts` / `PeerHandlers` / `toCandidate()` / `iceTransportPolicy:'all'` | 图上没有 `IceBatcher` 与 `RelayFacts` 两个类型；`hasRemoteVideo` 是「渲染以轨道为准，不用 `media_type` 预判」那条的落点 |
+
+**核查动作**：`grep -nE "^  (async )?[a-zA-Z]+\(" web/src/av/webrtc.ts` → `PeerSession` 共 **14 个成员**（构造 + 12 个公开方法 + 1 个私有 `setKindEnabled`）；
+`grep -rn "setMuted\|setCamOff\|detectRelayUsed\|activeMS\|flushIce" web/src` → **全 0**；
+`grep -n "class IceBatcher" web/src/av/webrtc.ts` → 1（图外的新类）。
+
+**G10 `CallMachine` / `CallState`** —— 前端第二多处差；`CallState` 连名字都换了。
+
+| 图 | 代码（`callMachine.ts`） | 差的性质 |
+|---|---|---|
+| `<<reducer callMachine.ts>>` `CallMachine` | **没有这个对象**，是纯模块 | 刻板印象对（reducer），但类块让人以为可以 `new` |
+| `+initial CallState` | `export const IDLE: CallSnapshot` | 改名 |
+| `+reduce(s CallState, ev CallEvent)` | `reduce(state: CallSnapshot, action: CallAction): CallSnapshot` | `CallEvent` → **`CallAction`**（22 个成员，分「本地动作 / 定时器 / 下行帧」三组） |
+| `+isTerminal(state)` | `isTerminal(phase: ClientPhase): boolean` | 入参从整份快照收窄成单个 `phase`。**这不是能力退化** —— 终态判定本来就只看 phase（`result` 只决定**哪一个**终态），代码把它显式化成签名了。我原本想写「拿不到 `result` 判不了 `failed` 与 `ended`」，核了一下是错的：两者**都是终态**，这里不需要区分 |
+| `+canAccept(s)` / `+canHangup(s)` | **均不存在**（0 命中） | 「能不能接 / 能不能挂」现在没有任何一个函数回答 —— 按 §4.1 / T05 它们该由 `CallOverlay` 承载，而那个文件还没写。所以不是被删，是**暂时无家**。**标确定性**：前半句是事实（0 命中），「该由 CallOverlay 承载」是我按 T05 清单推的 |
+| `CallState`（14 字段） | **`CallSnapshot`**（18 字段，`callMachine.ts:48`） | 名字不同 + 字段集不同，见下 |
+
+`CallSnapshot` 与 `CallState` 的字段差（逐条核过）：
+
+- **图上有、代码没有**：`peer: PeerBrief`（代码拆成 `peerId` + `peerName` 两个扁平字段）、`relayUsed`（0 命中 —— 中继事实留在 `RelayFacts` 里，随上行 `hangup` 发走，**不进状态机**）、`prepareDeadlineAt`（0 命中 —— 30s 由 `timersFor('preparing')` 给常量，deadline 不落状态）
+- **代码有、图上没有**：`role` / `endedAt` / `ringAck` / `connectedAt` / `note`（`note` 是「已取消」「未获得麦克风权限，已取消」这类本地补充文案，`toTerminal` 特意不清空它）
+- **只是大小写**：`callID`→`callId`、`durationMS`→`durationMs`、`lastSeq`→**`lastDownSeq`**（后者不是大小写，是把「上行/下行两个计数器」那条硬约束写进了名字）
+- **代码另有 4 个导出**：`timersFor` / `shouldApplyDownSeq` / `terminalText` / `TERMINAL_DWELL_MS`（3s 驻留）
+
+**核查动作**：`grep -rn "canAccept\|canHangup\|PeerBrief\|prepareDeadlineAt\|relayUsed" web/src` → **全 0**；
+`grep -n "interface CallSnapshot" -A26 web/src/av/callMachine.ts` → 数出 18 个字段。
+
+**G11 `SignalApi`** —— 5 个成员里 1 个对，**1 个整体搬了家**。
+
+| 图 | 代码（`signal.ts`） | 差的性质 |
+|---|---|---|
+| `+getAvConfig(force)` | `getAvConfig(force = false)` ✓ | **对上**（且内有 TTL 缓存 `min(ttl, 1800s)`） |
+| `+invite(peerID, mediaType, clientCallID)` | `inviteCall(peerId, mediaType, clientCallId = newId())` | 改名；`clientCallId` 有默认值 |
+| `+sendSignal(callID, in UplinkSignal)` | `sendSignal(callId, body: SignalRequest)` | 🔴 `UplinkSignal` 在**前端 0 命中** —— 那是服务端的名字。前端叫 `SignalRequest` |
+| `+listSessions(peerID, before)` | `listCallSessions(peerId, limit = 50, before?)` | 改名；图**缺 `limit`** 参数 |
+| `+uploadVoice(blob, meta)` | **不在这里** —— `recorder.ts:219` 的 `uploadVoice(clip, target, onProgress?)`，走 `../api` 的 `uploadXHR` | 🔴 **归属变了**：语音上传归录音模块，不归信令模块。连带两条关系线错：`SignalApi ..> UplinkSignal : 序列化`（前端无此类型）、`Recorder ..> SignalApi : 上传`（`recorder.ts` **不 import `signal.ts`**） |
+| —（图上没有） | `nextUpSeq` / `resetUpSeq` / `resetAvConfigCache` / `callFrameTypeOf` + **14 个 `interface` + 2 个 `type`** | 4 个函数 + 16 个类型。`nextUpSeq` / `resetUpSeq` 是「上行 seq 自己一套计数器」那条硬约束的落点，图上完全没有位置。⚠️ **`callFrameTypeOf` 与 `CallFrameType` 在我核完之后已经搬去 `callFrames.ts`（未入库）** —— 见本节末尾的时效声明 |
+
+> ⚠️ **G11 的时效声明（这一条比结论本身重要）**：`signal.ts` 在我核它的**同一分钟**被改（`git status` → ` M web/src/av/signal.ts`）。
+> 因此上面的**条数会漂**：核的当刻是 `fn=7 / interface=14 / type=2`，且 `callFrameTypeOf` 已不在 `signal.ts` 里。
+> **但三条结论不受影响**，因为它们不依赖条数：
+> ① `uploadVoice` 不在 `signal.ts`（`recorder.ts` 的 `import` 里没有它，也没有 `./signal`）；
+> ② `UplinkSignal` 在前端 0 命中（前端叫 `SignalRequest`）；
+> ③ `invite` / `listSessions` 在代码里叫 `inviteCall` / `listCallSessions`，且 `listCallSessions` 多一个 `limit`。
+> —— 这就是「观察与定性分开」的用处：**条数是观察，会过期；归属是定性，能活过这一次改动**。
+
+**核查动作**：`grep -nE "^import|from '" web/src/av/recorder.ts` → 只有 `../api` 与 `./media`，**没有 `./signal`**；
+`grep -rn "UplinkSignal" web/src` → **0**；`grep -n "export async function uploadVoice" web/src/av/recorder.ts` → 1 处；
+`grep -nE "^export (async )?function" web/src/av/signal.ts` → **7 条**（`getAvConfig` / `resetAvConfigCache` / `inviteCall` / `sendSignal` / `listCallSessions` / `nextUpSeq` / `resetUpSeq`），
+`grep -cE "^export interface" web/src/av/signal.ts` → **14**、`grep -cE "^export type" …` → **2**。
+
+**G12 图上前端段没有的类型（4 个，都在代码里）**
+
+| 代码里的类型 | 为什么图上该有它 |
+|---|---|
+| `useAvCapability()` + `AvCapabilityHandle`（`useAvCapability.ts:135`） | §2.8.4 指定的**唯一入口**、§2.8.7 表里的「谁来判」、J11 写的「集中在 `useAvCapability()` 内部执行」—— 而图上没有任何类块放它。更糟的是**关系画错了**：`Probe ..> FactsStore : 三个触发点 patch` 与 `Pipeline --> FactsStore` 让人以为 patch 发生在 `probe.ts` / `pipeline.ts` 里，实际 **6 个 `patch`/`patchAll` 调用点全在 `useAvCapability.ts`**，`probe.ts` 里 0 个（它只**定义**这个类） |
+| `IceBatcher`（`webrtc.ts:45`） | 承担「批量 3 条 / 200ms / `complete` 强制 flush」的全部逻辑，是 §2.6.1 那条 P0 的实现载体 |
+| `RelayFacts`（`webrtc.ts:121`） | Q8 成本可见性的**唯一数据源**（`used` / `bytesIn` / `bytesOut` 三个值一起进 `hangup`） |
+| `PlayerState`（`player.ts:13`） | 语音气泡的渲染输入；`error` / `expired` 两个状态是「410 过期」那条的落点 |
+
+**H．前端：设计期形状没实现（代码缺，不是图错）**
+
+**H1 `CallProvider`** —— **入库历史里从未出现**（`git log --all -- web/src/av/CallProvider.tsx` → 空），
+**但工作区此刻有一个 59 行的未入库草稿**（见前置事实 ③）。所以准确说法是两句，不能并成一句：
+
+- **可证的事实**：v0.39.0 里没有这个文件；它在 §4.1 文件清单与 T05 子步骤 4 里；`MainLayout.tsx` 里 `CallProvider` **0 命中**，`realtime.tsx` 里 `subscribeAvFrames` **0 命中**（→ 就算文件写完了，组件树与帧订阅两处也都还没接）。
+- **不成立的定性**：「T05 未完成，`CallProvider` 还不存在」—— 我扫的时候它还不在，写完这份清单再 `ls` 它就出现了。**这条差已经从「缺」变成「在写」**。
+
+**图上另有一个位置问题是真存在的**：图里有 `CallProvider` 这个 `class` 块、也有 `CallProvider --> CallOverlay : 渲染`，
+**却没有「它挂在组件树的哪一层」** —— 而 §4.2 明写 `MainLayout.tsx` 要改成 `RealtimeProvider > CallProvider > MainShell`。
+这一条不受草稿影响：**图的形状里没有宿主层级**，而接线正需要它。
+
+**H2 `CallOverlay`** —— **从未入库**（`git log --all -- web/src/av/CallOverlay.tsx` → 空），
+且**截至写下这一行**目录里也没有它（`ls web/src/av/` → 15 个文件，无 `CallOverlay`）。
+按 H1 的教训，这句话是**带时刻的事实**，不是永久结论 —— 它比 `CallProvider` 晚落是排期问题，不是设计问题。
+图上 `<<portal to document.body>>` 的刻板印象与 T05 子步骤 5 一致，且这正是项目铁律（fixed 覆盖层必须 portal）——
+所以这条**不只是没实现，还是不许省略**。`CallOverlay` 也是 `canAccept` / `canHangup`（G10）将来唯一的家。
+
+**H3 `AvCapabilitySet.canCall(peerID)`** —— 代码里 0 命中，但**不该补**。
+
+§2.8.7 把「能不能呼这个人」定为**权限**、把「这台设备能不能通话」定为**能力**，`canCall(peerId)` 走**目录数据**；
+同一节还写明 `visible = canCall(peer) && !cap.hidden`，两个条件是**独立的取反**。
+图把 `canCall` 画成 `AvCapabilitySet` 的成员，等于把权限塞回能力集 —— 与 §2.8.7 **方向相反**。
+⇒ 修图时**删这个成员**，不要补实现；入口显隐属于 T05 的 `ChatWindowPage` / `UserProfilePage` 集成。
+（`canCall` 本身至今 0 命中，是因为那步集成也还没做，见 H1。）
+
+**H4 `MediaManager.previewStart()`** —— 代码里 0 命中，且**不需要**。
+
+§2.10 已定「摄像头预览的生命周期：起点是**摄像头流到手那一刻**」——没有「主动开预览」这个动作，
+拿到的流直接挂给 `<video srcObject>`，不需要媒体层再出一个「开始预览」的接口。
+这条与 `acquiredAt`（G7）是同一件事的两面：**图上的两个成员都在服务一个已经被推翻的设计**。
+⇒ 修图时删；**并标确定性**：我能证明代码里没有它（0 命中）、能引 §2.10 的结论（预览起点由流到手决定）；
+「因此不需要一个方法」是**我的推断**，不是文档里的一句原话 —— 如果将来 `CallOverlay` 真要一个「先静音预览」的动作，
+该新建的是一个明确「不采集、只挂已有流」的函数，**不是把 `previewStart` 复活**。
+
+**对 T04 / T05 文件清单的影响（你专门问的那条）**
+
+| 清单里写的 | 仓库实际（基线 v0.39.0 + 工作区此刻） |
+|---|---|
+| §4.1 / T04 的 9 个前端新文件（`probe` / `pipeline` / `useAvCapability` / `wechat` / `media` / `recorder` / `player` / `VoiceRecorderBar` / `VoiceMessage`） | **9 个全部入库**（v0.39.0） |
+| T04 子步骤 10 的集成（`ChatWindowPage.tsx` 用上 `VoiceRecorderBar` / `VoiceMessage` / `useAvCapability`） | **一处都没有**（0 命中）⇒ T04 是「组件写完、页面没接」 |
+| T05 的 5 个新文件（`webrtc` / `signal` / `callMachine` / `CallProvider` / `CallOverlay`） | 前 3 个**入库**；`CallProvider` **入库历史里没有、工作区有草稿**；`CallOverlay` **连草稿都没有** |
+| T05 的集成（`realtime.tsx` 加 `subscribeAvFrames`、`MainLayout.tsx` 加 `CallProvider`） | **均未开始**（各 0 命中） |
+| 清单里**没写**的：`callFrames.ts` / `frameToAction.ts` | 工作区里**有草稿**（47 + 51 行），§4.1 与 T05 的文件清单里**都没有这两个名字** |
+
+**结论**：排期表里「T04 开工」与仓库对不上 —— 仓库是「**T04 组件层完成、T04 集成层未做、T05 三个库文件完成、`CallProvider` 在写、`CallOverlay` 与全部集成未动**」。
+所以 **T04 不能整体重开**：重开会把 9 个已入库文件当新文件重写一遍，而它们的问题不在文件里，在「没人 import」。
+真正剩下的是**接线**：`ChatWindowPage`（语音入口 + 气泡）+ `realtime.tsx` 开口 + `CallProvider` + `CallOverlay` + `MainLayout` 组件树。
+最后一行那个「清单没写、代码里已经有」的差还要单独说一句：**§4.1 的文件清单已经落后于工作区**，
+`callFrames` / `frameToAction` 是不是该进清单、`CallProvider` 是不是被拆成了三个文件 —— 这是**排期口径**，我不改清单，只把事实摆出来。
+—— 这条我只是核出事实，**怎么排由你定**；我按纪律不替别人判断这些残留该怎么清。
+
+**I．约定省略（不算差）**
+
+1. **`PromiseVoid` / `PromiseFacts` / `PromiseSession` / `PromiseCanaryResult` / `PromiseConfig` / `PromiseSessions` / `PromiseUpload` / `PromiseBool` / `PromiseString` / `PromiseRecorded` / `FactsMap` / `stringList` / `candidateList` / `verdictList` / `TimerPtr` / `MediaStreamPtr` / `timeTime` / `bytes` / `Context`** —— 全部是图头第 4–5 行「扁平化：返回值只写一个名字」与「被依赖方不展开」两条约定的产物，**逐条去对等于白跑一遍**。代码里是 `Promise<void>` / `Promise<Facts>` / `string[]` / `*time.Timer` / `context.Context` 这些。**不算差。**
+2. **`<<module xxx.ts>>` 用 `class` 块表示模块**（`Probe` / `Pipeline` / `WechatBranch` / `MediaManager` / `SignalApi` / `CallMachine`）—— Mermaid 没有模块图形，这是**唯一能出图的写法**。所以「模块里的函数被画成方法」本身不算差；**算差的是成员名对不上**（见 G1 / G4 / G5 / G6 / G11，那几条每一条都单独给了代码位置）。
+3. **`IceServerSet` / `IceServer`** —— A 表已判服务端不存在；前端侧同名 0 命中，真实类型是 `IceServerView`（`signal.ts:16`）。按约定「被依赖方不展开」可以留，**但留的代价是**：读图的人会去 `grep IceServerSet`，拿到 0 命中后不知道该找什么。**建议修图时把这两个块换成 `IceServerView` 一个块**（这条属「改图」，不属「约定」）。
+
+**对得上的（也有，别只看差）**
+
+- **`AvCapability` 8 个成员，字段名与类型一个不差**（`kind` / `hidden` / `reasonCode` / `category` / `text` / `reason` / `contextDetail` / `degradeTo`，`pipeline.ts:53`）。它是前端段的 `Session` —— **14 个原因码的出口就这一个结构**，它没漂，说明这套契约当初画对了。
+- `FactsStore.get()` / `subscribe()`（G3）、`WechatBranch.isWeChat()`（G5）、`MediaManager.releaseMedia()`（G6）、`MediaSession.released`（G7）、`Recorder.start/stop/cancel`（G8）、`Player.pause/stop`（G8）、`PeerSession.createOffer/addRemoteCandidates`（G9）、`SignalApi.getAvConfig`（G11）—— **13 个成员同名同义**。
+- 关系线里有 3 条是对的：`AvCapabilitySet o-- AvCapability`、`FactsStore o-- Facts : 三份事实 各带 observedAt`（代码确实是三维度各带 `observedAt`）、`CallProvider --> MediaManager : 全部获取与释放`（这条描述的**约束**至今成立，即使 `CallProvider` 还没写）。
+
+**汇总一句**：前端 18 个类块里，`AvCapability` **一个完全对得上**；`CallProvider` / `CallOverlay` **两个在 v0.39.0 里不存在**
+（前者扫描期间已在工作区出现草稿，见 H1；后者连草稿都没有）；
+剩下 **15 个**全部落在「名字 / 签名 / 字段集变了，图该跟着改」——其中两处不是改名而是**语义相反或放错位置**
+（`PeerSession.setMuted` 与 `AvCapabilitySet.canCall`），一处是**该删而不是补**（`MediaManager.previewStart`），
+一处是**图的写法比代码好、要改的是代码**（`FactsStore.isStale`）。
+**没有一个类是「代码写错了」**。这是前端段与服务端段最不一样的地方：服务端那 16 条里有真缺陷（C 表第 4 条），前端这 30 多条里一条都没有 —— 它们全是**描述与实现之间的时差**。
+**而时差是会动的**：这份清单在我写完它的过程中就失效了两行（`CallProvider`、`signal.ts` 的归属核对）。所以它只对 **v0.39.0** 负责，不对之后负责。
 
 **文档结束。**

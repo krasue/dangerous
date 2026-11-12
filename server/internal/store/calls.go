@@ -45,10 +45,21 @@ type CallSessionRow struct {
 //
 // 🔴 用 ON CONFLICT DO NOTHING 而不是报错：终结路径可能被多个来源同时触发
 // （客户端 hangup、45s 定时器、ICE 失败上报），它们拿到的是同一个 call_id。
-// 第一个写入者赢，其余静默返回 nil —— 调用方据此判断「我是不是那个负责
-// 推终态帧的人」（用 RowsAffected），避免同一通电话给两端各推两次终态。
 //
 // 返回 (true, nil) 表示本次真的插入了；(false, nil) 表示早已存在（幂等命中）。
+//
+// 🟡 关于这个 bool 的定位（别读成裁决接口）：它是**观测信号**，不是裁决。
+//
+// 历史沿革：这个 bool 的初版设计意图确实是「调用方据 RowsAffected 判断自己是
+// 不是那个负责推终态帧的人」。那个意图**没有写错**，问题出在后来 —— 谁先赢
+// 这件事被上移到了 Registry.Finish 里的 Won：更早（在落库之前就裁决）、更强
+// （锁内 CAS，终态吸收一切）。于是这个 bool 在判决意义上被取代了，但没人回头
+// 删掉这段注释。
+//
+// 它今天**仍然有用**，只是换了个岗位：relay 收端没有 Won 可看 —— 那条路径是
+// 「对端节点把一条完整快照推过来」，终态由控制器裁决，本机这个会话不跑状态机，
+// 于是 inserted 是唯一能看见「这条已经落过库了」的东西。所以别顺手把它改成
+// error-only 签名：你删掉的是 relay 收端唯一的重复信号源。
 func (s *Store) InsertCallSession(ctx context.Context, row CallSessionRow) (bool, error) {
 	if s == nil || s.pool == nil {
 		return false, ErrDisabled

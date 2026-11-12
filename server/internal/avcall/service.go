@@ -907,6 +907,15 @@ func (s *Service) finalize(ctx context.Context, snap Session, out Outcome, req S
 		RelayUsed: relayUsed, RelayBytesIn: req.RelayBytesIn, RelayBytesOut: req.RelayBytesOut,
 		RecordedByNode: s.cfg.NodeID,
 	}
+	// 这里丢弃 inserted 是**有前提的**：上一层已经裁决过了 —— 能走到 finalize
+	// 说明 Outcome.Won 为真，而 Won 的裁决比 RowsAffected 更早（落库之前）、
+	// 更强（Registry 锁内 CAS，终态吸收一切后续请求）。所以「本次是不是真的
+	// 插进去了」在这个位置**不携带额外信息**，读到 false 也不代表有并发兄弟赢了。
+	//
+	// 🔴 别照抄到没有 Won 的地方。没有 Won 挡在前面时，这个 bool 是你唯一能
+	// 看见「别人先落过库了」的东西 —— relay 收端就是那种地方（终态裁决在
+	// 控制器那边，本节点没有 Won 参与判决），所以 `Inbound` 的 relay 分支
+	// 接住了这个 bool。
 	if _, err := s.store.InsertCallSession(ctx, row); err != nil {
 		s.log.Error("通话记录写入失败", "call", snap.CallID, "err", err)
 	}
@@ -1076,8 +1085,21 @@ func (s *Service) Inbound(ctx context.Context, node int16, req federation.CallSi
 				RecordedByNode: s.cfg.NodeID,
 			}
 			// 对端节点看到的是被叫视角：谁打给谁由控制器告知，不改写。
-			if _, err := s.store.InsertCallSession(ctx, row); err != nil {
+			//
+			// 🟡 这里接 inserted 是**为了看得见**，不是为了挡住什么。
+			// 结构上这条路径应该只走一次（控制器终态只 relay 一次），所以
+			// false 表示「有东西没照结构走」—— 值得一条日志。但它**不可达**，
+			// 因此既不加 return 也不加分支：在不可达路径上加没人能证明对错的
+			// 逻辑是信仰，不是工程。
+			//
+			// 🔴 这条 Warn 不阻止重复推帧 —— 它出现时说明这一帧**已经**推给
+			// 设备了（Push 在上面，落库在下面）。它的全部价值是把「带快照的
+			// relay 不是一次」这件事从不可观测变成可观测。
+			inserted, err := s.store.InsertCallSession(ctx, row)
+			if err != nil {
 				s.log.Error("对端节点落库失败", "call", req.CallID, "err", err)
+			} else if !inserted {
+				s.log.Warn("对端重复落库（结构上不该发生，帧已推）", "call", req.CallID)
 			}
 			s.reg.Retire(req.CallID)
 		}

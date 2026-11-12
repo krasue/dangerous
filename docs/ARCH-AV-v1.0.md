@@ -1125,7 +1125,7 @@ export function releaseMedia(session: MediaSession, why: CallEndReason): void
 | `server/internal/federation/wire.go` | `PushMessage.DurationMS`；`CallSignal` / `CallSignalAck` 结构 |
 | `server/internal/federation/s2s.go` | 新增 `PostCallSignal(ctx, apiBase, sig) (CallSignalAck, error)` |
 | `server/cmd/dangerous-server/main.go` | 装配 `avcall.Service` + `sweeper.Start(ctx)`；未开 `AvEnabled` 时不装配 |
-| `web/src/realtime.tsx` | 新增 `subscribeAvFrames(cb)`：把 `type.startsWith('call.')` 的帧转发给订阅者（不改既有 switch 语义）；`call_hint` 通知触发通话记录重拉 |
+| `web/src/realtime.tsx` | 新增 `subscribeFrames(cb)`：**通用帧广播**，把收到的每一帧交给订阅方自己决定要不要（**不做 `call.` 前缀过滤** —— 见下方「为什么不前缀过滤」，已落 `0387548`）；`call_hint` 通知触发通话记录重拉 |
 | `web/src/pages/MainLayout.tsx` | `RealtimeProvider > CallProvider > MainShell`；`CallOverlay` 由 CallProvider 渲染 |
 | `web/src/pages/sub/ChatWindowPage.tsx` | 顶栏通话入口（窄屏一个图标→ActionSheet，宽屏两图标）；输入区「按住说话」切换；`kind==='voice'` 渲染 `VoiceMessage`；通话记录提示条合并 |
 | `web/src/pages/sub/UserProfilePage.tsx` | 「发消息」下方两个整行按钮（语音通话 / 视频通话） |
@@ -1137,6 +1137,19 @@ export function releaseMedia(session: MediaSession, why: CallEndReason): void
 | `deploy/config/server.env.example` | 新增 AV / TURN 变量与注释（含安全组端口清单指引） |
 | `VERSION` | `v0.39.0`（**先 bump 再 build**） |
 | `CHANGELOG.md` | v0.39.0 条目 |
+
+#### 为什么不前缀过滤（`subscribeFrames` 而不是 `subscribeAvFrames`）
+
+实现时把名字和做法一起改了（`0387548`），理由值得记在这里，因为它是**结构性的**：
+
+**前缀过滤是「知道得更多才能做得更少」** —— 传输层若按 `type.startsWith('call.')` 过滤，就必须懂 AV 的帧命名约定，
+于是帧类型加个子类型、改个前缀，就得改传输层（而传输层是被全站共用的）。
+通用广播只把「这条我要不要」交给听众自己决定：`CallProvider` 拿 `actionForFrame(type)` 判，不认识就丢。
+
+**一个只知道「有帧来了」的传输层，比一个知道「哪些是 AV 帧」的传输层更难出错。**
+
+代价要写明：每帧都会过一次订阅回调（一个函数调用 + 一次类型判断），换来的是**传输层与 AV 的帧词汇表解耦**。
+按本需求的帧量级（信令级，非流媒体）这点开销可以忽略。
 
 ---
 
@@ -2185,7 +2198,8 @@ sequenceDiagram
    取消 / 30s 超时 → `idle`。**不存在 `idle → calling` 直通路径。**
    **摄像头失败（T2b）不产生任何迁移**：单测断言「`NotAllowedError` 后状态快照
    除 `cameraUnavailable` 外逐字段相等」，且**不得**落到 `failed`。
-4. `CallProvider.tsx`：`realtime.tsx` 新增 `subscribeAvFrames`；`CallProvider`
+4. `CallProvider.tsx`：`realtime.tsx` 新增**通用帧广播** `subscribeFrames`（**不按 `call.` 前缀过滤** ——
+   传输层不懂 AV 的帧词汇表，理由见 §4.2「为什么不前缀过滤」；已落 `0387548`）；`CallProvider`
    订阅并驱动状态机；暴露 `useCall()`。
    **🔴 只给「有生产者」的 7 个帧写 handler**（§5.2「生产者」表）：
    `call.busy` / `call.reject` / `call.cancel` / `call.hangup` 是**保留常量、当前无生产者**，
@@ -2975,7 +2989,7 @@ README「关于隐私」发布前必须按本节改，**ARCH 与 PRD 不得出�
 （文件名故意避开既有的 `class-diagram.mermaid` / `sequence-diagram.mermaid`，
 那是 v0.8.0 IM 基座的产物，不能被本需求覆盖。）
 
-### 11.1 类图与代码的差（**只记录，不重画**；服务端 A–F 截至 `4b77220`，前端 G–I 截至 `4a619d9`）
+### 11.1 类图与代码的差（**只记录，不重画**；服务端 A–F 截至 `4b77220`，前端 G–J 截至 `9218880`）
 
 > **⚠️ 这不是缺陷登记，是排期。** `ARCH-AV-class.mermaid` 是**设计期**画的，
 > 代码演进后已经**不是零星偏差**：`Session` 一个字不差，`Registry` / `Service` / `*Deliverer`
@@ -2984,7 +2998,7 @@ README「关于隐私」发布前必须按本节改，**ARCH 与 PRD 不得出�
 > 提交信息只写「图落后于代码」，**不许混任何语义修订** —— 混在一起就分不清
 > 「图改错了」还是「语义改了」。
 > **范围**：服务端 `Registry` / `Service` / `Session` / `CallStore` / `CallSessionRow` / 各 `*Deliverer`
-> （`ws.Hub` 是被依赖方，按约定不展开）；**前端 18 个 `class` 块 + 2 个只在字段/签名里出现的名字**（见 G–I）。
+> （`ws.Hub` 是被依赖方，按约定不展开）；**前端 18 个 `class` 块 + 2 个只在字段/签名里出现的名字**（见 G–J）。
 > **「前端那 20 个类本轮没扫，因为是移动靶」这个理由已经到期**：`probe.ts` / `pipeline.ts` / `wechat.ts` /
 > `media.ts` 连同其余 8 个文件全部入库（`git ls-files web/src/av/` 12 条，v0.39.0），现在是**静止靶**。
 > 当时的判断没错 —— 错在只写了「等一等」，没写「等到什么算等到了」。判据就是这 12 个文件入库。
@@ -3059,9 +3073,10 @@ README「关于隐私」发布前必须按本节改，**ARCH 与 PRD 不得出�
 
 **G．前端：图落后于代码（图该改，代码是对的）**
 
-> **编号说明（防误引）**：本节的 `G` / `H` / `I` 是**清单编号**（接着 A–F 排），与 §8 的**纪律 G / 纪律 H** 不是同一个命名空间，
-> 与 §9 的 `X1–X40` 也不是。引用时写「§11.1 G3」或「§11.1 H1」，不要只写「G」。
+> **编号说明（防误引）**：本节的 `G` / `H` / `I` / `J` 是**清单编号**（接着 A–F 排），与 §8 的**纪律 G / 纪律 H** 不是同一个命名空间，
+> 与 §9 的 `X1–X40` 也不是。引用时写「§11.1 G3」「§11.1 H5」「§11.1 J」，不要只写「G」「J」。
 > （这正是 §8 引用纪律里那条「一个字母/编号只能有一个所指」的现场 —— 我这一节差点自己撞上。）
+> **四节的处置各不相同，别顺着读**：G = 改描述；H = 补或删（看具体条）；I = 不动；**J = 先定裁决者再改代码**。
 
 > **先读四条前置事实，它们决定下面怎么读。**
 > ① **范围清点**：前端段有 **18 个 `class` 块**（`AvCapability` / `AvCapabilitySet` / `Facts` / `FactsStore` /
@@ -3071,19 +3086,22 @@ README「关于隐私」发布前必须按本节改，**ARCH 与 PRD 不得出�
 > `CallState.peer` 的类型）**凑成 20**。`CallEvent` 另在 `reduce` 签名里出现一次，没算进 20。
 > ② **锚点用「类名.成员名」，不用行号**。A 表那套 `L15` / `L60–61` 的锚点是给一次性阅读用的；
 > 这张图任何一次重排会让全部行号失效，而类名不会。这也是 §8 那条「不用行号做锚点」的本来意思。
-> ③ 🔴 **扫描基线写清楚，否则这份清单从提交那刻开始就过期**：
-> 我的基线是 **v0.39.0 已入库的 12 个文件 / 3236 行**（`git ls-files web/src/av/` → 12 条）。
-> **扫到一半时工作区变了** —— 出现了 3 个**未入库**的新文件：`CallProvider.tsx`（59 行）/ `callFrames.ts`（47 行）/
-> `frameToAction.ts`（51 行），`ls -la` 的时间戳都在最近几分钟内，是**工程师正在写**的东西；
-> 另有 `signal.ts` 处于**已改未提交**状态（`git status` → ` M web/src/av/signal.ts`），`callFrames.ts` 就是从中拆出来的。
-> 我不评价、也不纳入它们的对账（那是我扫的时候不存在的靶），但必须把这件事写在结论旁边：
-> **`H1` 里「`CallProvider` 不存在」这句话在写下的那一刻就已经不准确了。**
-> 这就是「移动靶」的第二次出现 —— 上次我因为它推迟了扫描，这次它在扫描**中间**动了。
-> 正确的做法不是再推迟（那样永远扫不成），而是：**结论绑定基线**（v0.39.0）+ **标出基线之后的可疑处**（H1 的注）。
-> ④ 与此同时，一条结论此刻仍然成立：**这 15 个文件没有一个被 `web/src/av/` 之外的地方 import**
-> （`grep -rn "CallProvider\|callFrames\|frameToAction" web/src` 去掉本源文件后 → **0**；
-> `MainLayout.tsx` 的 `CallProvider` → 0，`realtime.tsx` 的 `subscribeAvFrames` → **0**）。
-> 所以「库层写完、接线没接」这个判断在**新文件出现之后依然成立** —— 新文件只加深了它（又多 157 行没人 import）。
+> ③ **扫描基线（这条最容易被读漏）**：G / H 的对账是拿 **v0.39.0 的 12 个入库文件**做的；落笔前又核了一遍到 **`9218880`**（此时 15 个文件全部入库）。
+> 期间工作区动过两次：`0387548`（`realtime.tsx` 加通用帧广播 `subscribeFrames`）、`9218880`（`CallProvider` + `frameToAction` + `MainLayout` 挂载入库）。
+> **所以凡是「某处 0 命中」的话，请连同它后面那句「截至哪个提交」一起读** —— 这条清单已经有四处在我写下之后被代码改掉（`CallProvider` 从「不存在」变成「已入库」、
+> `MainLayout` 从 0 变成 1、`subscribeFrames` 换了名字、`signal.ts` 拆出 `callFrames.ts`）。
+> 移动靶的教训不是「等它不动」（它不会不动），是「**结论必须带基线**」。
+> ④ 🔴 **孤岛这条要收窄说**（原来是「12 个文件 0 外部引用」，现在不准确了）：
+> 15 个文件里**只有 1 处外部引用** —— `web/src/pages/MainLayout.tsx:32` → `'../av/CallProvider'`。
+> 逐文件数引用方（`grep -rlE "from '(\.\.?/)*(av/)?<name>'" web/src` 去掉本源文件）：**0 引用的是 4 个** ——
+> `VoiceMessage` / `VoiceRecorderBar` / `useAvCapability` / `webrtc`。
+> 于是结论要分两半说：
+> · **语音那条链依然是孤岛**，而且证据比之前更硬 —— 它的**唯一入口**（`useAvCapability`）与**两个 UI**
+>   （`VoiceRecorderBar` / `VoiceMessage`）都是 0 引用，不只是「叶子没人 import」；
+> · **通话那条链接上了半根**：`MainLayout → CallProvider → {callMachine, frameToAction → callFrames}`；
+>   但 `CallProvider` **没有 import `webrtc` / `signal` / `media`**，而 `webrtc` 至今 0 引用 ⇒
+>   **帧能进状态机，媒体与信令还没接**。
+> 结论改写：「库层写完、接线一根没接」→ **「语音一根没接；通话接了『帧』这一根，媒体与信令还没接」**。
 
 **G1 `Probe`** —— 图上 6 个成员，代码是 7 个导出函数（`probe.ts` 里**没有 `Probe` 这个对象**，图上的 `<<module>>` 刻板印象本身是对的）。
 
@@ -3106,11 +3124,11 @@ README「关于隐私」发布前必须按本节改，**ARCH 与 PRD 不得出�
 | 图上 `canary` / `camVerdict` / `micVerdict` | 0 命中 | 🔴 这三个是**结论**，不是事实。代码把「canary 的观测」留成事实（`canaryFakeSuccess: boolean`）、把「能不能用」留给 `kind`。图把结论塞进事实层，与 §2.8.8「事实层只出事实」**方向相反** ⇒ 这条不是「代码缺三个字段」，是**图该删三个字段** |
 | —（图上没有） | `micDenied` / `camDenied` / `noMicDevice` / `noCamDevice` / `deviceBusy` / `canaryFakeSuccess` / `negotiationFailed` / `codecSupported` / `osTooOld` / `hasMediaApi` / `hasCallApi` / `hasRecorderApi` —— **14 个原因码里 13 个的事实前置逐条对得上**（`wechat_blocked` 是例外，见下方注） | 图上 12 个字段**覆盖不了 14 个原因码**，这是「图落后」在这里的定量说法 |
 
-> **注（这条不是图的问题，是图与 `Facts` 共同的问题）**：14 个码里 `wechat_blocked` 的事实来源是
-> **UA**，而 UA **既不在图上的 `Facts` 里、也不在代码的 `DimFacts` 里** —— `pipeline.ts` 的 ③ 步自己读
-> `navigator.userAgent`，这就是它那段「纯度声明除一条例外」的由来。也就是说：
-> 「是不是微信」这件事，事实层没接，决策层自己伸手拿了，而这件事只在**一行注释**里被交代过。
-> 按 §8 纪律 G（一个保证只许有一个裁决者），这里目前是**没有裁决者**。
+> ⚠️ **这张表最后一行不是「时差」，是「缺陷」—— 它不在这张表里排队。**
+> `wechat_blocked` 的事实来源是 UA，而 UA 既不在图上的 `Facts`、也不在代码的 `DimFacts` 里：
+> ③ 步自己读 `navigator.userAgent`。**这一条单开 §11.1 J**，因为它和第 31 条时差不是一回事 ——
+> 排在同一张表里的并列本身就在暗示「同等确定」，而它比其余每一条都更需要单独处置。
+> 只留一句指路：**「是不是微信」这件事，事实层拒收、决策层自取、而自取只在一行注释里备案。**
 
 **核查动作**：`grep -n "interface Facts\|interface DimFacts" web/src/av/probe.ts` → 两处；
 `grep -c "?" web/src/av/probe.ts` 不可用作判据，改数 `probe.ts:31-64` 的字段行数 = **16**；
@@ -3276,21 +3294,19 @@ README「关于隐私」发布前必须按本节改，**ARCH 与 PRD 不得出�
 | `RelayFacts`（`webrtc.ts:121`） | Q8 成本可见性的**唯一数据源**（`used` / `bytesIn` / `bytesOut` 三个值一起进 `hangup`） |
 | `PlayerState`（`player.ts:13`） | 语音气泡的渲染输入；`error` / `expired` 两个状态是「410 过期」那条的落点 |
 
-**H．前端：设计期形状没实现（代码缺，不是图错）**
+**H．前端：设计期形状没实现（代码缺，不是图错）—— 只有 H5 例外，那一条是「图缺一个维度」**
 
-**H1 `CallProvider`** —— **入库历史里从未出现**（`git log --all -- web/src/av/CallProvider.tsx` → 空），
-**但工作区此刻有一个 59 行的未入库草稿**（见前置事实 ③）。所以准确说法是两句，不能并成一句：
+**H1 `CallProvider`** —— **已入库（`9218880`，59 行），但它只接了帧这一根线**。
 
-- **可证的事实**：v0.39.0 里没有这个文件；它在 §4.1 文件清单与 T05 子步骤 4 里；`MainLayout.tsx` 里 `CallProvider` **0 命中**，`realtime.tsx` 里 `subscribeAvFrames` **0 命中**（→ 就算文件写完了，组件树与帧订阅两处也都还没接）。
-- **不成立的定性**：「T05 未完成，`CallProvider` 还不存在」—— 我扫的时候它还不在，写完这份清单再 `ls` 它就出现了。**这条差已经从「缺」变成「在写」**。
-
-**图上另有一个位置问题是真存在的**：图里有 `CallProvider` 这个 `class` 块、也有 `CallProvider --> CallOverlay : 渲染`，
-**却没有「它挂在组件树的哪一层」** —— 而 §4.2 明写 `MainLayout.tsx` 要改成 `RealtimeProvider > CallProvider > MainShell`。
-这一条不受草稿影响：**图的形状里没有宿主层级**，而接线正需要它。
+- **事实（截至 `9218880`）**：`web/src/av/CallProvider.tsx` 存在且入库；`MainLayout.tsx:32` `import { CallProvider } from '../av/CallProvider'`，并在 `:489-491` 把它包在 `RealtimeProvider` 里面。
+- **它的 import 只有 4 条**：`react` / `../realtime` / `./callMachine` / `./frameToAction`。
+  **没有 `webrtc` / `signal` / `media`** ⇒ 帧能进状态机，**媒体与信令一个都还没接**（`webrtc` 至今 0 引用，见前置事实 ④）。
+- **图上对不上的部分**：图把 `CallProvider` 画成「订阅 `call.*` 帧 + 暴露 `useCall()` + 持有 `PeerSession` + 驱动 `MediaManager`」的**总装**（三条关系线：`--> PeerSession` / `--> MediaManager` / `--> SignalApi`）。代码现在只实现了第一条的一半（订阅 + 归约），**后两条一条都没建**。
+  ⇒ 所以 H1 的性质不是「没实现」，是**「实现了 1/3，而图上看不出这个 1/3」**。
 
 **H2 `CallOverlay`** —— **从未入库**（`git log --all -- web/src/av/CallOverlay.tsx` → 空），
-且**截至写下这一行**目录里也没有它（`ls web/src/av/` → 15 个文件，无 `CallOverlay`）。
-按 H1 的教训，这句话是**带时刻的事实**，不是永久结论 —— 它比 `CallProvider` 晚落是排期问题，不是设计问题。
+且**截至 `9218880`** 目录里也没有它（`ls web/src/av/` → 15 个文件，无 `CallOverlay`）。
+这句话是**带时刻的事实**，不是永久结论（H1 已经演示过一次它怎么过期）。
 图上 `<<portal to document.body>>` 的刻板印象与 T05 子步骤 5 一致，且这正是项目铁律（fixed 覆盖层必须 portal）——
 所以这条**不只是没实现，还是不许省略**。`CallOverlay` 也是 `canAccept` / `canHangup`（G10）将来唯一的家。
 
@@ -3311,22 +3327,49 @@ README「关于隐私」发布前必须按本节改，**ARCH 与 PRD 不得出�
 「因此不需要一个方法」是**我的推断**，不是文档里的一句原话 —— 如果将来 `CallOverlay` 真要一个「先静音预览」的动作，
 该新建的是一个明确「不采集、只挂已有流」的函数，**不是把 `previewStart` 复活**。
 
-**对 T04 / T05 文件清单的影响（你专门问的那条）**
+**H5 `CallProvider` 在图上没有「挂在组件树哪一层」** —— 与 H1 同一个文件，**不同性质**：H1 是「成员没实现」，H5 是「图上少了一整个维度」。
+（编号排在最后是为了不打乱 H1–H4 的既有引用；引用时写「§11.1 H5」，别写「H1 附」。）
 
-| 清单里写的 | 仓库实际（基线 v0.39.0 + 工作区此刻） |
+- **图上有的**：`CallProvider` 这个 `class` 块，以及 `CallProvider --> CallOverlay : 渲染`。
+- **图上没有的**：**宿主层级**。类图画的是「类型之间的关系」，画不出「组件树的父子」—— 而 `RealtimeProvider > CallProvider > MainShell`
+  这条**不是一个类型关系**，它是**挂载顺序**。
+- **为什么这条不是吹毛求疵**：代码已经把它写实了 —— `MainLayout.tsx:32` import、`:489-491` 用 `<CallProvider>` 包住主壳，
+  且注释明写「CallProvider 在 RealtimeProvider **里面**」（它要用 `useRealtime()` 拿 `subscribeFrames`）。
+  也就是说 **§4.2 的那条要求已经被正确实现，唯一没记下来的地方就是这张图**。
+- **影响 T05 接线顺序**：`CallProvider` 必须晚于 `realtime.tsx` 的帧广播、且必须早于 `CallOverlay`（后者由它渲染）——
+  这条顺序在图上读不出来。**这就是「图落后」在这一处比别处更贵的理由：它漏掉的不是名字，是顺序。**
+- **处置**：按「图落后于代码，单独一笔修、不混语义修订」的规矩，**现在不改图**，只在这里登记。
+
+**对 T04 / T05 文件清单的影响（截至 `9218880`）**
+
+| 清单里写的 | 仓库实际 |
 |---|---|
 | §4.1 / T04 的 9 个前端新文件（`probe` / `pipeline` / `useAvCapability` / `wechat` / `media` / `recorder` / `player` / `VoiceRecorderBar` / `VoiceMessage`） | **9 个全部入库**（v0.39.0） |
-| T04 子步骤 10 的集成（`ChatWindowPage.tsx` 用上 `VoiceRecorderBar` / `VoiceMessage` / `useAvCapability`） | **一处都没有**（0 命中）⇒ T04 是「组件写完、页面没接」 |
-| T05 的 5 个新文件（`webrtc` / `signal` / `callMachine` / `CallProvider` / `CallOverlay`） | 前 3 个**入库**；`CallProvider` **入库历史里没有、工作区有草稿**；`CallOverlay` **连草稿都没有** |
-| T05 的集成（`realtime.tsx` 加 `subscribeAvFrames`、`MainLayout.tsx` 加 `CallProvider`） | **均未开始**（各 0 命中） |
-| 清单里**没写**的：`callFrames.ts` / `frameToAction.ts` | 工作区里**有草稿**（47 + 51 行），§4.1 与 T05 的文件清单里**都没有这两个名字** |
+| T04 子步骤 10 的集成（`ChatWindowPage.tsx` 用上 `VoiceRecorderBar` / `VoiceMessage` / `useAvCapability`） | **一处都没有**（0 命中）⇒ 语音这条链最上层三个文件全都没人用 |
+| T05 的 5 个新文件（`webrtc` / `signal` / `callMachine` / `CallProvider` / `CallOverlay`） | 前 **4** 个**入库**（`CallProvider` 落于 `9218880`）；`CallOverlay` **不存在**（T05 第 4 步未开始） |
+| T05 的集成：`realtime.tsx` 开口 | ✅ **已落 `0387548`**，函数名是 **`subscribeFrames`**（通用帧广播，不是 `subscribeAvFrames`；理由见本节末尾「名字勘误」） |
+| T05 的集成：`MainLayout.tsx` 挂 `CallProvider` | ✅ **已落 `9218880`**（`:32` import、`:489-491` 挂载） |
+| 清单里**没写**的：`callFrames.ts` / `frameToAction.ts` | **已入库**（`0387548` / `9218880`），但 §4.1 与 T05 的文件清单里**都没有这两个名字** |
 
-**结论**：排期表里「T04 开工」与仓库对不上 —— 仓库是「**T04 组件层完成、T04 集成层未做、T05 三个库文件完成、`CallProvider` 在写、`CallOverlay` 与全部集成未动**」。
-所以 **T04 不能整体重开**：重开会把 9 个已入库文件当新文件重写一遍，而它们的问题不在文件里，在「没人 import」。
-真正剩下的是**接线**：`ChatWindowPage`（语音入口 + 气泡）+ `realtime.tsx` 开口 + `CallProvider` + `CallOverlay` + `MainLayout` 组件树。
-最后一行那个「清单没写、代码里已经有」的差还要单独说一句：**§4.1 的文件清单已经落后于工作区**，
-`callFrames` / `frameToAction` 是不是该进清单、`CallProvider` 是不是被拆成了三个文件 —— 这是**排期口径**，我不改清单，只把事实摆出来。
-—— 这条我只是核出事实，**怎么排由你定**；我按纪律不替别人判断这些残留该怎么清。
+**结论**（跟着上面两次提交改写）：**T04 不能整体重开** —— 重开会把 9 个已入库文件当新文件重写，而它们的问题不在文件里，在「没人 import」。
+现在的实际缺口只有两处：**`CallOverlay`（T05 第 4 步）** 与 **`ChatWindowPage` 的语音入口 + 气泡（T05 第 5 步 / T04 子步骤 10）**；
+另外 `webrtc` / `signal` / `media` 三条线还没被 `CallProvider` 接上（见 H1）。
+最后一行那个「清单没写、代码里已经有」的差还要单独说一句：**§4.1 的文件清单落后于代码** ——
+`callFrames` / `frameToAction` 要不要进清单、`CallProvider` 是否算被拆成了三个文件，这是**排期口径**，我不改清单，只把事实摆出来。
+
+**名字勘误（`subscribeAvFrames` → `subscribeFrames`，正文已同步）**
+
+`subscribeAvFrames` 是一个**永远 0 命中的锚点** —— 我扫的时候那个提交（`0387548`）还没落，我按 T05 子步骤 4 的写法引了它；
+现在代码里的名字是 **`subscribeFrames`**（`realtime.tsx:118` 接口、`:526` 实现、`:720` 暴露）。**本文所有出现处已改**，
+留这一条是为了让「照着旧名字 grep 不到」的人有一个落点。
+
+改名的理由（工程侧给的，我认，记在这里免得下一代又问一遍）：
+**前缀过滤是「知道得更多才能做得更少」** —— 传输层若按 `call.` 前缀过滤，就必须懂 AV 的帧命名约定，
+于是帧类型加个子类型、改个前缀，就得改传输层。通用广播只把「这条我要不要」交给听众自己判断。
+**一个只知道「有帧来了」的传输层，比一个知道「哪些是 AV 帧」的传输层更难出错。**
+
+这也是本文自己那条规矩的实例（§11.1 开头「锚点用类名/字面串，不用行号」+ §8 引用纪律「可 `grep` 的才写」）：
+**一个 grep 不到的锚点，会让下一个读文档的人以为接线没做，而实际上做了。**
 
 **I．约定省略（不算差）**
 
@@ -3334,18 +3377,101 @@ README「关于隐私」发布前必须按本节改，**ARCH 与 PRD 不得出�
 2. **`<<module xxx.ts>>` 用 `class` 块表示模块**（`Probe` / `Pipeline` / `WechatBranch` / `MediaManager` / `SignalApi` / `CallMachine`）—— Mermaid 没有模块图形，这是**唯一能出图的写法**。所以「模块里的函数被画成方法」本身不算差；**算差的是成员名对不上**（见 G1 / G4 / G5 / G6 / G11，那几条每一条都单独给了代码位置）。
 3. **`IceServerSet` / `IceServer`** —— A 表已判服务端不存在；前端侧同名 0 命中，真实类型是 `IceServerView`（`signal.ts:16`）。按约定「被依赖方不展开」可以留，**但留的代价是**：读图的人会去 `grep IceServerSet`，拿到 0 命中后不知道该找什么。**建议修图时把这两个块换成 `IceServerView` 一个块**（这条属「改图」，不属「约定」）。
 
+**J．`wechat_blocked` 没有裁决者 —— 前端段唯一一条真缺陷（不是时差，别和上面排在一起）**
+
+> **为什么单开一节**：G / H / I 三十多条讲的都是「描述与实现之间有时差」，处置是「改描述」；
+> 这一条讲的是「**同一件事有两个作者，谁都没有裁决权**」，处置是「**先定一个裁决者，再改代码**」。
+> 把它们排进同一张表，等于用并列暗示「同等确定」—— 那正是 §8 纪律 H 说的坏法。
+
+**J.1 现象（三处表态，全部可 `grep`）**
+
+| 位置 | 它说了什么 | 核查动作 |
+|---|---|---|
+| `wechat.ts` 文件头 | 「这个文件**只**回答两件事：① 是不是微信 + iOS 版本（事实）；② 三个维度能不能用（产品结论）」+「判定叠加与文案叠加都只在 `pipeline.ts` 里做，**别在这里顺手改结论**」 | `grep -n "只回答两件事" web/src/av/wechat.ts` |
+| `probe.ts` 文件头 | 「🔴 本文件**禁止**出现 `wechat_blocked`、禁止按微信版本号区间猜结论」—— 把「是不是微信」整体**推出了事实层** | `grep -n "禁止出现" web/src/av/probe.ts` |
+| `pipeline.ts` 的 `applyWechat` | 函数体第一行 `if (!isWeChat()) return ...`，而 `isWeChat(ua = defaultUserAgent())` 自己读 `navigator.userAgent` —— **决策层直接读全局** | `grep -n "isWeChat()" web/src/av/pipeline.ts` → **3 处**：注释 1 处（`:19`）+ 代码 2 处（`:289` 的 `applyWechat`、`:382` 的 ④ 之后文案跟随） |
+
+**事实数据里没有任何微信字段**：`grep -n "isWechat\|wechatEnv" web/src/av/probe.ts` → **0**。
+（注意别用 `grep -c wechat probe.ts` 当判据 —— 它返回 **3**，但 3 处全是**噪声**：`:8` 是那句禁令本身、`:13`/`:14` 是从 `./wechat` 的 import。
+**用「有没有这个字段」判，不要用「这个单词出现过没有」判** —— 这是本节最容易被写成假结论的一个核查。）
+
+**J.2 为什么这是缺陷而不是时差**
+
+时差 = 描述与实现不一致，**实现本身自洽**。缺陷 = **实现内部对同一件事有多处表态，且没有一处有裁决权**。
+这里「是不是微信」这个事实的处境是：**事实层拒收**（`probe.ts` 明文禁止）、**决策层自取**（`pipeline.ts` 调 `isWeChat()`）、
+**而「自取」这件事只在一行注释里备案**（`pipeline.ts` 顶部那段「纯度声明**除 `navigator.userAgent` 外**……今天不做」）。
+
+按 §8 纪律 G 的原文「**一个保证只许有一个裁决者；兜底层不许在注释里自称裁决者**」——这里**零个裁决者**，
+而注释正在充当裁决者。这也是它危害不在结果的原因：**行为是对的**（UA 在会话内不变，输出稳定，341 条测试全绿），
+危害在**下一次**——任何人要加「微信小程序内」这个新环境时，不知道往哪一层加，而三个文件头各说一套。
+
+**J.3 裁决者该是谁：我选 ①，不选 ②**
+
+三个候选（team-lead 给的）：
+① `Facts` 承载「微信环境」这个事实，`probe.ts` 填 → **事实层裁决**
+② `pipeline. ③` 保留自己的判断，但签名显式收 `ua: string` → **决策层裁决 + 参数化**
+③ 保持现状，把「为什么允许例外」写成一节规格 → **注释继续当裁决者**
+
+**我选 ①。四条理由，第一条是决定性的：**
+
+1. **代码里已经有一个同类先例，而且就在同一条解析链上。** `osTooOld` 也是「从 UA 解析出来的事实」，
+   它**已经在 `DimFacts` 里**，由 `probe.ts` 调 `wechat.ts::isIOSBelowMin()` 填进去。
+   选 ② 会造成**同一种东西两种处置**：`osTooOld` 解析后进事实，`isWechat` 解析后当参数传 ——
+   下一个读代码的人必然问「这两个为什么不一样」，而答案只能是「一个是后加的」。
+   **为避免这个不对称，比省下那点工作量重要。**
+2. **「一个裁决者」问的不是「谁读 UA」，是「谁有权回答『这是不是微信』」。**
+   选项 ② 里回答这个问题的仍然是 `pipeline.ts`（它调 `isWeChat()`），**裁决权一步都没搬，只搬了 I/O**。
+   所以 team-lead 说 ② 「同时满足一个裁决者和纯函数可测」—— 我认为它**只满足后者**。
+3. **可测性 ① 也给得起，而且顺带删掉一段假声明。** `probeA` 已经是「同步 + 带时间参」的形状（`probeA(now)`），
+   `probeSecureContext` 那一族就是同一个模板；加一个环境字段即可。pipeline 变纯之后，
+   `pipeline.ts` 顶部那段「纯度声明除一条例外」**整段可以删除** —— 这正是纪律 H 的反面应用（一句假声明比没有声明更糟）。
+4. **它顺手修掉一个文件职责的错位。** `wechat.ts` 现在同时装**事实**（`isWeChat` / `iosVersion` / `IOS_MIN`）与
+   **结论**（`AV_WECHAT_BRANCH` / `WECHAT_HINT`）。选 ① 要求把结论表挪回 `pipeline.ts`（决策层），
+   `wechat.ts` 只留 UA 解析 —— 这本来就是 `probe.ts` / `pipeline.ts` 那条「事实 / 决策」划线在 `wechat.ts` 上的缺失。
+
+**J.4 代价（我必须先说出来，否则上面四条就成了推销）**
+
+选 ① 不是「加个字段」，是一次**文件职责重划**：要动 `wechat.ts`（结论表搬走）、`probe.ts`（类型 + `emptyDim` + `probeA`）、
+`pipeline.ts`（`applyWechat` 改吃事实、删纯度例外）、`useAvCapability.ts`（env 类事实走 `patchAll`，与 `secure` / `osTooOld` 同路）。
+工作量大约是选 ② 的**两三倍**，且要重跑一次 §9.3.2 的四个组合用例。**这正是当初写成注释而不是改签名的真实原因**（代码自己也这么写着）。
+
+**J.5 一个形状建议（不是代码）：别叫 `isWechat: boolean`**
+
+微信有**两种环境共用同一个 UA 标记** `MicroMessenger`：微信内置浏览器、微信小程序 WebView。
+用布尔就是在最开始把这两者合并，将来要分就得改类型（而那时它已经在 `Facts` 里被三处 reader 依赖）。
+建议枚举，与 §2.8.3「安全上下文必须三态、不能一个布尔」**同一个理由**：
+
+```
+wechatEnv: 'none' | 'browser' | 'miniprogram'
+```
+
+—— 三态的理由不是「将来可能要」，是**今天判错就会给错建议**：小程序里给「点右上角…在浏览器打开」是**死路**
+（小程序没有那个菜单）。这条与 §2.8.5 的 `WECHAT_HINT` 是同一类错误。
+
+**J.6 为什么不用 ③**：把「今天不做」写成规格 = 把技术债升格为契约。
+而 §8 纪律 G 的原文就是「兜底层不许在注释里自称裁决者」—— 选项 ③ 恰恰是让那行注释继续当裁决者。
+
+> **本节只回答「裁决者该是谁」，不动代码。** 改法属工程任务。
+
 **对得上的（也有，别只看差）**
 
 - **`AvCapability` 8 个成员，字段名与类型一个不差**（`kind` / `hidden` / `reasonCode` / `category` / `text` / `reason` / `contextDetail` / `degradeTo`，`pipeline.ts:53`）。它是前端段的 `Session` —— **14 个原因码的出口就这一个结构**，它没漂，说明这套契约当初画对了。
 - `FactsStore.get()` / `subscribe()`（G3）、`WechatBranch.isWeChat()`（G5）、`MediaManager.releaseMedia()`（G6）、`MediaSession.released`（G7）、`Recorder.start/stop/cancel`（G8）、`Player.pause/stop`（G8）、`PeerSession.createOffer/addRemoteCandidates`（G9）、`SignalApi.getAvConfig`（G11）—— **13 个成员同名同义**。
 - 关系线里有 3 条是对的：`AvCapabilitySet o-- AvCapability`、`FactsStore o-- Facts : 三份事实 各带 observedAt`（代码确实是三维度各带 `observedAt`）、`CallProvider --> MediaManager : 全部获取与释放`（这条描述的**约束**至今成立，即使 `CallProvider` 还没写）。
 
-**汇总一句**：前端 18 个类块里，`AvCapability` **一个完全对得上**；`CallProvider` / `CallOverlay` **两个在 v0.39.0 里不存在**
-（前者扫描期间已在工作区出现草稿，见 H1；后者连草稿都没有）；
+**汇总一句**：前端 18 个类块里，`AvCapability` **一个完全对得上**；`CallProvider` / `CallOverlay` **两个在扫描基线（v0.39.0）里不存在**
+（前者已落 `9218880` 但只接了帧这一根线，见 H1；后者至今没有文件）；
 剩下 **15 个**全部落在「名字 / 签名 / 字段集变了，图该跟着改」——其中两处不是改名而是**语义相反或放错位置**
 （`PeerSession.setMuted` 与 `AvCapabilitySet.canCall`），一处是**该删而不是补**（`MediaManager.previewStart`），
 一处是**图的写法比代码好、要改的是代码**（`FactsStore.isStale`）。
-**没有一个类是「代码写错了」**。这是前端段与服务端段最不一样的地方：服务端那 16 条里有真缺陷（C 表第 4 条），前端这 30 多条里一条都没有 —— 它们全是**描述与实现之间的时差**。
-**而时差是会动的**：这份清单在我写完它的过程中就失效了两行（`CallProvider`、`signal.ts` 的归属核对）。所以它只对 **v0.39.0** 负责，不对之后负责。
+
+**但「全是时差」这句话现在要收回一半 —— 前端有一条真缺陷，就是 §11.1 J。**
+`wechat_blocked` 没有裁决者：事实层拒收、决策层自取、自取只在一行注释里备案。
+它是这三十多条里唯一**不能用「改描述」处置**的一条，因为它要动的是代码，而动的顺序是「先定裁决者」。
+
+**而时差是会动的**：这份清单落笔到现在，已经被代码改掉四处（`CallProvider` 从「不存在」到「已入库」、`MainLayout` 从 0 到 1、
+`subscribeAvFrames` 改名 `subscribeFrames`、`signal.ts` 拆出 `callFrames.ts`）。
+所以它只对**写明的那两个基线**（服务端 `4b77220` / 前端 `9218880`）负责，不对之后负责 ——
+**要引用它，先看它带没带基线。**
 
 **文档结束。**

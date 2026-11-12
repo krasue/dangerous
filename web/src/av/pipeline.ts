@@ -5,14 +5,21 @@
  *   ① 事实采集      probe.ts 负责（这里只读 Facts）
  *   ② 单维度定码    按 §2.8.3 的 10 级优先级，每个维度取出**唯一**一个码
  *   ③ 微信叠加      **判定**叠加（只改 ok/unknown）+ **文案**叠加（所有码）
- *   ④ 跨维度校验    `degrade` 只在「降级目标（语音通话）可用」时成立
+ *   ④ 跨维度校验    `degrade` 只在「降级目标（语音通话）**最终**可用」时成立
+ *                    （最终 = ③ 叠加之后 **且** 功能开关之后）
  *
  * 🔴 ③ 必须在 ④ 之前（顺序不可调换）：先校验再叠加会出现「校验时语音看起来可用、
  * 叠加后语音被 A/B 禁用」的漏洞，产出非法的 `degrade`。
  *
- * 🔴 `runPipeline` 必须是**幂等纯函数**：同一份 (facts, config) 永远给同一份输出，
- * 可以被反复调用（挂载 / canary 回来 / 首次点视频实测 三个触发点各自整条重跑）。
- * 不许做缓存、不许读时间、不许发请求 —— 那些都在 useAvCapability.ts 里。
+ * 🔴 `runPipeline` 的纯度声明（**除 `navigator.userAgent` 外**）：同一份
+ * (facts, config) 永远给同一份输出，可以被反复调用（挂载 / canary 回来 /
+ * 首次点视频实测 三个触发点各自整条重跑）。不许做缓存、不许读时间、
+ * 不许发请求 —— 那些都在 useAvCapability.ts 里。
+ *
+ * ⚠️ 那个例外是 ③ 步的 `isWeChat()`（`applyWechat` 里读 UA）。写清楚是因为
+ * 一句假的纯度声明比没有声明更糟：它会让人在别处依赖「两次调用必然同值」。
+ * 实际影响为零（UA 在会话内不变），但它确实让这个契约无法被单测直接验证。
+ * 要真变成纯函数，就得把 UA 提进 Facts —— 那是改签名的事，今天不做。
  */
 import type { DimFacts, Facts, SecureContextKind } from './probe';
 import type { MediaFailure } from './media';
@@ -241,18 +248,30 @@ function capFor(dim: AvDim, code: AvReason, f: DimFacts, opts?: { noDegrade?: bo
 }
 
 /**
+ * 这个维度的功能开关是否关闭（`av` 总闸 + 按维度的分闸）。
+ *
+ * 抽出来是因为它有两个**语义不同**的读者：
+ *   - `applySwitches` 用它决定要不要把这一格换成「功能维护中」；
+ *   - ④ 步用它判「降级目标（语音通话）最终可不可用」。
+ * 两处各写一份判断必然会漂（一处记得 `av` 总闸、另一处忘了）。
+ */
+function switchesOff(dim: AvDim, config: AvConfig): boolean {
+  return (
+    !config.av ||
+    (dim === 'voiceMsg' && !config.voice_msg) ||
+    (dim === 'voiceCall' && !config.voice_call) ||
+    (dim === 'videoCall' && !config.video_call)
+  );
+}
+
+/**
  * 功能开关叠加：关闭时 `hidden` + 独立文案（「功能维护中」）。
  *
  * 🔴 开关**不进** 14 个原因码：塞进去会污染「能力」语义，也会让探测页在灰度期
  * 一片红码（用户以为设备坏了，其实是我们关了功能）。
  */
 function applySwitches(cap: AvCapability, dim: AvDim, config: AvConfig): AvCapability {
-  const off =
-    !config.av ||
-    (dim === 'voiceMsg' && !config.voice_msg) ||
-    (dim === 'voiceCall' && !config.voice_call) ||
-    (dim === 'videoCall' && !config.video_call);
-  if (!off) return cap;
+  if (!switchesOff(dim, config)) return cap;
   return {
     kind: 'no',
     hidden: true,
@@ -315,20 +334,48 @@ export function runPipeline(facts: Facts, config: AvConfig, ui?: PipelineUi): Av
     videoCall: withText(capFor('videoCall', wechat.videoCall.code, facts.videoCall), wechat.videoCall.text),
   };
 
-  // ④ 跨维度校验：`degrade` 只在「降级目标（语音通话）可用」时成立。
-  //    注意这里读的是 **③ 之后**的语音结论 —— 这就是「③ 必须在 ④ 之前」的全部原因。
+  // ④ 跨维度校验：`degrade` 只在「降级目标（语音通话）**最终**可用」时成立。
+  //
+  //    「最终」= ③ 微信叠加之后 **且** 功能开关之后。这里原本只看了 ③ 的结果，
+  //    而 `applySwitches` 在这段之后才跑 —— 于是 `voice_call=false` 的节点上
+  //    会出现自相矛盾的一对：语音维度已经 hidden（「功能维护中」），视频维度
+  //    却还挂着 `degradeTo:'audio'`，文案说「将以语音方式接通」。用户点下去
+  //    进入的是一个语音也被关掉的状态。
+  //
+  //    所以判据必须是**开关后**的语音维度，不是开关前的码。
   if (cap.videoCall.kind === 'degrade') {
     const voiceCode = cap.voiceCall.reasonCode;
-    const voiceUsable = voiceCode === 'ok' || voiceCode === 'unknown';
+    const voiceOffBySwitch = switchesOff('voiceCall', config);
+    const voiceUsable = !voiceOffBySwitch && (voiceCode === 'ok' || voiceCode === 'unknown');
     if (!voiceUsable) {
-      // 视频维度**改取语音维度的码**，degrade 资格取消。
-      cap.videoCall = withText(
-        capFor('videoCall', voiceCode, facts.videoCall, { noDegrade: true }),
-        CODE_TEXT[voiceCode],
-      );
-      // 文案也要跟着语音维度（微信叠加过的版本），否则会出现
-      // 「红字是麦克风被拒、下面建议是浏览器打开」这种两段拼接。
-      if (isWeChat()) cap.videoCall.text = cap.voiceCall.text;
+      if (voiceOffBySwitch) {
+        // 降级目标本身被开关关掉。摄像头被拒时「视频通话」就等于「只剩音频」，
+        // 而音频这个功能被关了 —— 所以它不是「摄像头的问题」，也不能说
+        // 「将以语音方式接通」（那是假话）。
+        //
+        // 文案不自造：文案表是唯一来源，直接取语音维度开关后的那句
+        // 「功能维护中」，两个维度对用户说的是同一件事。
+        const voiceSwitched = applySwitches(cap.voiceCall, 'voiceCall', config);
+        cap.videoCall = {
+          kind: voiceSwitched.kind,
+          hidden: voiceSwitched.hidden,
+          reasonCode: voiceSwitched.reasonCode,
+          category: voiceSwitched.category,
+          text: voiceSwitched.text,
+          reason: `videoCall: 降级目标被开关关闭（voice_call=${String(config.voice_call)}）` +
+            '，摄像头不可用时的视频通话等价于语音通话',
+          contextDetail: null,
+        };
+      } else {
+        // 视频维度**改取语音维度的码**，degrade 资格取消。
+        cap.videoCall = withText(
+          capFor('videoCall', voiceCode, facts.videoCall, { noDegrade: true }),
+          CODE_TEXT[voiceCode],
+        );
+        // 文案也要跟着语音维度（微信叠加过的版本），否则会出现
+        // 「红字是麦克风被拒、下面建议是浏览器打开」这种两段拼接。
+        if (isWeChat()) cap.videoCall.text = cap.voiceCall.text;
+      }
     }
   }
 

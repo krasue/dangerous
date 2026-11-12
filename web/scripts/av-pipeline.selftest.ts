@@ -349,6 +349,34 @@ function config(over: Partial<AvConfig> = {}): AvConfig {
   eq('14.6 av=false 不影响探测结果字段的存在', typeof allOff.voiceCall.reason, 'string');
 }
 
+// ── 用例组 5：④ 的判据是「降级目标**最终**可用」（QA 的 D6）──────
+//
+// 这一组守的是一个自相矛盾的组合：`voice_call=false` 时语音维度已经
+// hidden（「功能维护中」），而视频维度还在说「将以语音方式接通」。
+// 根因是 ④ 读的是**开关前**的语音码，而 applySwitches 在 ④ 之后才跑。
+//
+// 15.6 / 15.7 是反向守护：改 ④ 时最容易犯的两种过头都在这两条上 ——
+// 「一律取消降级」和「语音关了就把视频也关掉」。
+
+{
+  const scoped = runPipeline(facts({ videoCall: { camDenied: true } }), config({ voice_call: false }));
+  eq('15.1 语音开关关闭 → 视频不得是 degrade', scoped.videoCall.kind === 'degrade', false);
+  eq('15.2 与语音维度一致：也不渲染', scoped.videoCall.hidden, true);
+  eq('15.3 不自造句子，沿用「功能维护中」', scoped.videoCall.text, '功能维护中');
+  eq('15.4 对照：语音维度自己也是 hidden', scoped.voiceCall.hidden, true);
+  eq('15.5 不得再声称要降级', scoped.videoCall.degradeTo, undefined);
+
+  // 反向守护一：语音可用时必须**保留** degrade —— 否则「摄像头被拒仍能通话」
+  // 这条产品行为会被悄悄砍掉（PRD §9.3.2 第 3 组）。
+  const normal = runPipeline(facts({ videoCall: { camDenied: true } }), config());
+  eq('15.6 语音可用时 degrade 必须保留', normal.videoCall.kind, 'degrade');
+
+  // 反向守护二：摄像头正常时语音开关关不关都与视频无关 —— 视频通话不需要
+  // 「语音通话」这个功能，它需要的是麦克风。只有**要降级**时才受牵连。
+  const camOk = runPipeline(facts(), config({ voice_call: false }));
+  eq('15.7 摄像头正常 + 语音关闭 → 视频不受牵连', camOk.videoCall.kind, 'ok');
+}
+
 // ── 用例组 6：probeCodec 的两个「不知道」必须同向（P1）──────────
 //
 // 这一格守的是形状而不是行为：`isTypeSupported` **不存在** 与 **抛异常**

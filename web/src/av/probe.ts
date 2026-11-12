@@ -128,23 +128,27 @@ function hasRecorderApi(): boolean {
  * Safari 只出 `audio/mp4`，Chromium 系出 `audio/webm;codecs=opus`。
  * 两个都 false 才是 `codec_unsupported`（只影响语音消息，**不影响通话**：
  * 合并这两个结论会让「能打电话的人发不了语音」或反过来）。
+ *
+ * 🔴 一条规则贯穿两个分支：**探测器坏了 ≠ 被探的东西坏了**。
+ * 「没有 isTypeSupported」与「isTypeSupported 一调就抛」是同一件事 ——
+ * 这个实现没法探。两个分支必须给同一个答案（乐观），否则「抛不抛异常」
+ * 这个与能力无关的实现细节会决定用户能不能发语音。
+ *
+ * 两个方向的代价不对称，所以选乐观：
+ *   - 误判「不支持」→ 语音功能对一个**能用的**浏览器**永久隐藏**，用户无法恢复；
+ *   - 误判「支持」→ 用户点语音、录音失败、看到一句报错。**可恢复、可诊断**。
  */
 export function probeCodec(): boolean {
   if (!hasRecorderApi()) return false;
   const MR = window.MediaRecorder;
   if (typeof MR.isTypeSupported !== 'function') {
-    // 没有 isTypeSupported 的极老实现：乐观放行，真录时再失败。
+    // 没这个方法 → 探不了 → 乐观（同下）。
     return true;
   }
   try {
     return MR.isTypeSupported('audio/webm;codecs=opus') || MR.isTypeSupported('audio/mp4');
   } catch {
-    // 🔴 和上面那个分支一样：我们**不知道**。两个分支的认知状态相同，
-    // 结论就必须同向 —— 一个乐观一个致命，等于让「抛不抛异常」这个
-    // 与能力无关的实现细节决定用户能不能发语音。
-    // 乐观是对的：真录时的失败**可观测、可降级、不终态**（MediaRecorder
-    // 会报错，我们落在 codec_unsupported 上，用户还能继续打字）；
-    // 而这里的 false 是终态，它用一次无证据的判断永久关掉一个功能。
+    // 一调就抛 → 也是探不了 → 同向乐观。理由见函数注释，别在这里另写一套。
     return true;
   }
 }

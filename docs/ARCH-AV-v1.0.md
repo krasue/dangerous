@@ -1095,9 +1095,11 @@ export function releaseMedia(session: MediaSession, why: CallEndReason): void
 | `web/src/av/recorder.ts` | `MediaRecorder` 封装：MIME 运行时探测、60s 上限、中断处理 |
 | `web/src/av/player.ts` | 单例 `<audio>`：全局同时只播一条、播放进度、错误降级 |
 | `web/src/av/webrtc.ts` | `PeerSession`：采集 / PC / ICE / `getStats()` 判 `relay_used` |
-| `web/src/av/signal.ts` | 上行 REST 封装 + 下行帧 TS 类型 + `/av/config` 缓存 |
+| `web/src/av/signal.ts` | 上行 REST 封装 + `/av/config` 缓存（**帧语法已拆出，见下一行**） |
+| `web/src/av/callFrames.ts` | **帧语法（纯类型 + 判别函数）**：`CallFrameType` / `callFrameTypeOf()` / 7 种帧的 data 类型。**零 import** —— 见下方「为什么这两个文件原设计里没有」 |
 | `web/src/av/callMachine.ts` | 客户端 10 态状态机（含 `preparing`，reducer 纯函数，可单测） |
-| `web/src/av/CallProvider.tsx` | 唯一通话状态持有者：订阅 `call.*` 帧、暴露 `useCall()` |
+| `web/src/av/frameToAction.ts` | **帧 → `CallAction` 的翻译表（纯函数）**：`actionForFrame(type, data)`。只依赖 `callMachine` 的类型与 `callFrames` 的判别，**不碰 React** |
+| `web/src/av/CallProvider.tsx` | 唯一通话状态持有者：订阅帧、适配、归约、暴露 `useCall()`（**职责边界见下方硬约束**） |
 | `web/src/av/CallOverlay.tsx` | portal→body 的全屏覆盖层（来电/通话同一组件的两形态） |
 | `web/src/av/VoiceRecorderBar.tsx` | 按住说话的录制浮层（计时/波形/上滑取消） |
 | `web/src/av/VoiceMessage.tsx` | 语音气泡（时长映射宽度/波形/进度/过期占位） |
@@ -1107,6 +1109,37 @@ export function releaseMedia(session: MediaSession, why: CallEndReason): void
 
 > 两个 mermaid 文件名**故意不叫** `sequence-diagram.mermaid` / `class-diagram.mermaid`
 > —— 那两个文件是 v0.8.0 的既有产物（IM 基座），不能被本需求覆盖。
+
+#### 为什么 `callFrames.ts` / `frameToAction.ts` 原设计里没有（不是漏写，是两个决定被推翻）
+
+| 原设计 | 现在 | 为什么推翻 |
+|---|---|---|
+| 帧语法（`CallFrameType` + `callFrameTypeOf`）留在 `signal.ts` | 搬到 `callFrames.ts`，**零 import** | `signal.ts` 顶部 `import { api }`。于是**任何想用 `callFrameTypeOf` 的地方 —— 包括纯逻辑自测 —— 都得把整个 REST 客户端拉进依赖图** |
+| 帧 → 动作的翻译写在 `CallProvider` 内部 | 拆成 `frameToAction.ts` 纯函数 | `CallProvider` 带 React 与订阅生命周期，**测不动**；而这张映射表的错法是「看起来对」（帧名拼错、把 `undefined` 当 `''` 判） |
+
+判据一句话：**纯逻辑要能脱离环境跑。** 工程侧的说法更准：**「依赖当模块放，别当环境要」**
+—— `api` 是**依赖**（可注入、可绕开、可在自测里换成假的），不该是「用我就要连网」的**环境**。
+
+这也解释 `callFrames.ts` 为什么必须**零 import**：它不是「import 少」，是**结构性地不许依赖任何东西** ——
+一旦它 import 了 `api`，「脱离环境跑」立刻失效，拆文件就白拆了。
+
+> **这一条与 §11.1 G4 是同一件事的两面，两处必须一起读**：
+> `validateDegrade` **没有名字**（④ 内联在 `runPipeline` 里）⇒ 降级校验只能端到端测；
+> `callFrameTypeOf` / `actionForFrame` **原本也没有名字**（一个埋在 REST 客户端里、一个埋在 React 组件里）⇒ 被拆出来**给了**名字 ⇒ 能单独断言。
+> **「能不能被单独断言」≈「它有没有名字」** —— 详见 §11.1 的通则一节。
+
+#### 🔴 `CallProvider` 的接线硬约束（排期用，不是风格建议）
+
+`CallProvider` 现在只做四步：**订阅 → 适配（`frameToAction`）→ 归约（`callMachine`）→ 上下文**。
+T05 第 4/5 笔还要往里加：**定时器、REST（`listCallSessions`）、媒体采集与建链（`webrtc.ts`）**。
+
+**每加一件事，它就更接近「测不动的胖组件」。** 而本项目已经有两个先例证明这条路通向哪儿：
+`signal.ts` 混了 `api`，把纯逻辑（`callFrameTypeOf`）埋了；`runPipeline` 混了 ④，让降级校验只剩端到端可测。
+
+> **每往 `CallProvider` 加一件事，先问「这件事能不能被单独断言」。不能，就地拆出去，不要等它长成 `runPipeline`。**
+
+这不是风格建议 —— 它是 §11.1 那三十多条「时差」的**成因**：
+不需要被单独断言的东西，就不会被写成有名字的东西；没有名字就只能靠整条链路验；整条链路一变，描述就跟不上。
 
 ### 4.2 修改
 
@@ -2989,7 +3022,7 @@ README「关于隐私」发布前必须按本节改，**ARCH 与 PRD 不得出�
 （文件名故意避开既有的 `class-diagram.mermaid` / `sequence-diagram.mermaid`，
 那是 v0.8.0 IM 基座的产物，不能被本需求覆盖。）
 
-### 11.1 类图与代码的差（**只记录，不重画**；服务端 A–F 截至 `4b77220`，前端 G–J 截至 `9218880`）
+### 11.1 类图与代码的差（**只记录，不重画**；服务端 A–F 截至 `4b77220`，前端 G–J 截至 `99a9ae7`）
 
 > **⚠️ 这不是缺陷登记，是排期。** `ARCH-AV-class.mermaid` 是**设计期**画的，
 > 代码演进后已经**不是零星偏差**：`Session` 一个字不差，`Registry` / `Service` / `*Deliverer`
@@ -3078,7 +3111,7 @@ README「关于隐私」发布前必须按本节改，**ARCH 与 PRD 不得出�
 > （这正是 §8 引用纪律里那条「一个字母/编号只能有一个所指」的现场 —— 我这一节差点自己撞上。）
 > **四节的处置各不相同，别顺着读**：G = 改描述；H = 补或删（看具体条）；I = 不动；**J = 先定裁决者再改代码**。
 
-> **先读四条前置事实，它们决定下面怎么读。**
+> **先读六条前置事实，它们决定下面怎么读。**（③⑤ 讲「这份清单怎么过期」，⑥ 与它后面那条通则最重要）
 > ① **范围清点**：前端段有 **18 个 `class` 块**（`AvCapability` / `AvCapabilitySet` / `Facts` / `FactsStore` /
 > `Probe` / `Pipeline` / `WechatBranch` / `MediaManager` / `MediaSession` / `Recorder` / `RecordedAudio` /
 > `Player` / `PeerSession` / `CallMachine` / `CallState` / `CallProvider` / `CallOverlay` / `SignalApi`），
@@ -3086,7 +3119,7 @@ README「关于隐私」发布前必须按本节改，**ARCH 与 PRD 不得出�
 > `CallState.peer` 的类型）**凑成 20**。`CallEvent` 另在 `reduce` 签名里出现一次，没算进 20。
 > ② **锚点用「类名.成员名」，不用行号**。A 表那套 `L15` / `L60–61` 的锚点是给一次性阅读用的；
 > 这张图任何一次重排会让全部行号失效，而类名不会。这也是 §8 那条「不用行号做锚点」的本来意思。
-> ③ **扫描基线（这条最容易被读漏）**：G / H 的对账是拿 **v0.39.0 的 12 个入库文件**做的；落笔前又核了一遍到 **`9218880`**（此时 15 个文件全部入库）。
+> ③ **扫描基线（这条最容易被读漏）**：G / H 的对账是拿 **v0.39.0 的 12 个入库文件**做的；落笔前又核了一遍到 **`99a9ae7`**（此时 15 个文件全部入库）。
 > 期间工作区动过两次：`0387548`（`realtime.tsx` 加通用帧广播 `subscribeFrames`）、`9218880`（`CallProvider` + `frameToAction` + `MainLayout` 挂载入库）。
 > **所以凡是「某处 0 命中」的话，请连同它后面那句「截至哪个提交」一起读** —— 这条清单已经有四处在我写下之后被代码改掉（`CallProvider` 从「不存在」变成「已入库」、
 > `MainLayout` 从 0 变成 1、`subscribeFrames` 换了名字、`signal.ts` 拆出 `callFrames.ts`）。
@@ -3102,6 +3135,36 @@ README「关于隐私」发布前必须按本节改，**ARCH 与 PRD 不得出�
 >   但 `CallProvider` **没有 import `webrtc` / `signal` / `media`**，而 `webrtc` 至今 0 引用 ⇒
 >   **帧能进状态机，媒体与信令还没接**。
 > 结论改写：「库层写完、接线一根没接」→ **「语音一根没接；通话接了『帧』这一根，媒体与信令还没接」**。
+> ⑤ **本节所有「0 命中」都是 2026-11-12 09:13 前后数的**（同一个会话内连续几轮 grep）。
+> **0 命中是「此刻不存在」的观察，不是「永远不存在」的性质** —— 库正在被人写，所以每一条都请当**带时刻的快照**读。
+> 带 commit 号不够（那看起来像范围），带时刻才是诚实：**过期了就是读者的责任，因为我给了你判断它过期的依据。**
+> ⑥ **本节最重要的不是那三十多条差，是下面这条通则** —— 它是唯一能**预防**下一批时差的东西，其余都只能记录已经发生的。
+
+**通则：可测性 = 有没有名字（G3 / G4 / `callFrames` / `frameToAction` 是同一件事的四次出现）**
+
+分开看，它们像四个风格问题；合起来看，是**一条原则的四次应用**：
+
+| # | 现象 | 名字有没有 | 后果 |
+|---|---|---|---|
+| G3 | `FactsStore.isStale` 的判据 `cur.observedAt > observedAt` 在 `patch` 与 `patchAll` 里**各写了一遍** | **没有名字**（图上有，代码没有） | 「旧结论不许盖新结论」这条保证**只能靠读两处代码确认**；漏改一处不会报错 |
+| G4 | ④ 跨维度校验内联在 `runPipeline` 里，`validateDegrade` **不存在** | **没有名字** | 四步里唯一一步不能单独断言；§9.3.2 的四个组合用例只能端到端测 |
+| §4.1 | `callFrameTypeOf` 原本埋在 `signal.ts`（连带 `import { api }`） | **原本没有名字**，拆到 `callFrames.ts` 后有了 | 现在能脱离环境跑；拆之前连纯逻辑自测都要拉进 REST 客户端 |
+| §4.1 | 「帧 → `CallAction`」的映射原本写在 `CallProvider` 内部 | **原本没有名字**，拆成 `frameToAction.ts` 后有了 | 现在能单测「每一帧翻成什么动作」；而这张表的错法是「看起来对」 |
+
+**为什么「有名字」等于「能单独断言」**：一个没有名字的片段，唯一的验证方式就是**把整条链路跑起来看结果**；
+而整条链路的输入输出离它很远，所以**错法会被掩盖**（④ 出错表现为「降级按钮文案不对」，`isStale` 出错表现为「偶尔不更新」）。
+有名字之后，输入输出就在函数边界上，**错法变成可以指名道姓的一条断言**。
+
+**推论（比结论有用）**：**抽不抽函数，判据不是「长不长」，是「它有没有独立的失败方式」。**
+
+- ④ 会**独立地**错（降级目标算错）→ 该有名字
+- `isStale` 会**独立地**错（旧结论盖掉新结论）→ 该有名字
+- `frameToAction` 会**独立地**错（帧名拼错）→ 该有名字
+- `acquireMic` 里那五行 `try/catch` 不会独立地错 → **不必**抽
+
+**这一条是本节唯一有预防价值的东西** —— 其余三十多条都只能事后记录，而它能在写的那一刻拦住。
+`§4.1` 那条「`CallProvider` 不许长成 `runPipeline`」就是它的应用：**每往胖组件里加一件事，先问它能不能被单独断言。**
+
 
 **G1 `Probe`** —— 图上 6 个成员，代码是 7 个导出函数（`probe.ts` 里**没有 `Probe` 这个对象**，图上的 `<<module>>` 刻板印象本身是对的）。
 
@@ -3141,7 +3204,7 @@ README「关于隐私」发布前必须按本节改，**ARCH 与 PRD 不得出�
 | `-byDim FactsMap` | `-facts: Facts`（整份，三维度都在里面）+ `-listeners: Set<FactsListener>` | 图暗示「按维度分槽存」，代码是「一份对象 + 整体替换」。实质差别：`patchAll` 能**一次原子地改三个维度**（env 类事实需要），分槽存做不到 |
 | `+get()` / `+subscribe(fn) unsubscribe` | ✓ 同名同义 | **对上** |
 | `+patch(dim, next Facts) bool` | `patch(dim: AvDim, patch: Partial<DimFacts>, observedAt = Date.now()): boolean` | 第二参是 **`Partial<DimFacts>`**（图上写整份 `Facts`）；多一个 `observedAt` 入参 —— 这是「缓存里的旧结论要带**原**时间戳写回」那条需求的接口，`probeA` 之外唯一带时间参的入口 |
-| `-isStale(dim, at) bool` | **不存在**（0 命中）。判据 `cur.observedAt > observedAt` 在 `patch` 与 `patchAll` 里**各写了一遍**（`probe.ts:332` / `probe.ts:347`） | 🔴 **图上的形状比代码好。** 一个私有判据、一个读者，正是 §8 纪律 C 要的样子；代码现在是两处内联。**修图时不要把它改成两处 —— 要改的是代码**，把 `isStale(cur, at)` 抽回来 |
+| `-isStale(dim, at) bool` | **不存在**（0 命中）。判据 `cur.observedAt > observedAt` 在 `patch` 与 `patchAll` 里**各写了一遍**（`probe.ts:332` / `probe.ts:347`） | 🔴 **图上的形状比代码好。** 一个私有判据、一个读者，正是 §8 纪律 C 要的样子；代码现在是两处内联。**修图时不要把它改成两处 —— 要改的是代码**，把 `isStale(cur, at)` 抽回来。这一条与 G4 是同一件事（**可测性 = 有没有名字**），见本节通则 |
 | —（图上没有） | `replace(next)`（只给 `probeA` 起点用）/ `patchAll(patch, observedAt)` / `-emit()` / `FactsListener` 类型 | 缺 3 个成员 |
 
 **核查动作**：`grep -rn "isStale\|byDim" web/src` → **0 / 0**；
@@ -3155,7 +3218,7 @@ README「关于隐私」发布前必须按本节改，**ARCH 与 PRD 不得出�
 | `-codeOf(dim, facts)` | `codeForDim(dim, f: DimFacts)`（**导出**） | 名不同；入参是**单个维度的 `DimFacts`**，不是整份 `Facts` |
 | `-applyWechat(codes reasonList)` | `applyWechat(dim, code): {code, text}`（私有） | 图是**批量**（吃一张码表），代码是**单维度**；且代码一次返回「判定后的码 + 文案」，图上分成 `applyWechat` + `applyTextOverlay` 两步 |
 | `-applyTextOverlay(cap)` | **不存在**（0 命中）。文案叠加并进 `applyWechat` 的第二个返回位，再由 `withText()` 贴回 | ③ 的**两个动作**（判定叠加 / 文案叠加）在图上是两个函数、在代码里是**一个函数的两个返回位**。§2.8.5 要的是「两个动作不能合并成一件」，代码满足了语义但**图上更能表达「两件事」** ⇒ 这里**图更好**，修图时别合并 |
-| `-validateDegrade(caps)` | **不存在**（0 命中）。④ 内联在 `runPipeline` 里（`pipeline.ts:351` 起那一整块 `if (cap.videoCall.kind === 'degrade')`） | 🔴 后果不是形状：**四步里唯一一步不能被单独断言**。①（`probeA`）/②（`codeForDim`）/③（`applyWechat`）都是可单测的函数或纯数据，④ 只能靠整条 `runPipeline` 的输出来验。而 §9.3.2 的四个组合用例里 ①②③ 三条正是 ④ 的判据 —— 现在它们只能端到端测 |
+| `-validateDegrade(caps)` | **不存在**（0 命中）。④ 内联在 `runPipeline` 里（`pipeline.ts:351` 起那一整块 `if (cap.videoCall.kind === 'degrade')`） | 🔴 后果不是形状：**四步里唯一一步不能被单独断言**。①（`probeA`）/②（`codeForDim`）/③（`applyWechat`）都是可单测的函数或纯数据，④ 只能靠整条 `runPipeline` 的输出来验。而 §9.3.2 的四个组合用例里 ①②③ 三条正是 ④ 的判据 —— 现在它们只能端到端测。**这一条是本节通则的样板**（可测性 = 有没有名字）；反面的样板是 `callFrames.ts` / `frameToAction.ts`（原本也没名字，拆出来就有了，见 §4.1） |
 | —（图上没有） | 15 条导出 = **4 函数**（`codeForDim` / `kindFor` / `runPipeline` / `sameCapabilitySet`）+ **3 常量**（`AV_CONFIG_DEFAULT` / `CODE_TEXT` / `CODE_HINT`）+ **8 类型**（`AvKind` / `AvReason` / `AvCategory` / `AvCapability` / `AvCapabilitySet` / `AvConfig` / `PipelineUi` / `MediaFailureIsAvReason`）；另有 5 个私有函数（`isHiddenCode` / `capFor` / `switchesOff` / `applySwitches` / `withText`） | `kindFor` 是「码 → kind」的唯一映射表（照抄 §2.8.2 的地方）；`switchesOff` 有**两个语义不同的读者**（开关叠加 + ④ 判据），是「一份判断两处用」的正例 |
 
 **核查动作**：`grep -cE "^export (function\|const\|type\|interface)" web/src/av/pipeline.ts` → **15**；
@@ -3298,14 +3361,14 @@ README「关于隐私」发布前必须按本节改，**ARCH 与 PRD 不得出�
 
 **H1 `CallProvider`** —— **已入库（`9218880`，59 行），但它只接了帧这一根线**。
 
-- **事实（截至 `9218880`）**：`web/src/av/CallProvider.tsx` 存在且入库；`MainLayout.tsx:32` `import { CallProvider } from '../av/CallProvider'`，并在 `:489-491` 把它包在 `RealtimeProvider` 里面。
+- **事实（截至 `99a9ae7`；`CallProvider` 落于 `9218880`）**：`web/src/av/CallProvider.tsx` 存在且入库；`MainLayout.tsx:32` `import { CallProvider } from '../av/CallProvider'`，并在 `:489-491` 把它包在 `RealtimeProvider` 里面。
 - **它的 import 只有 4 条**：`react` / `../realtime` / `./callMachine` / `./frameToAction`。
   **没有 `webrtc` / `signal` / `media`** ⇒ 帧能进状态机，**媒体与信令一个都还没接**（`webrtc` 至今 0 引用，见前置事实 ④）。
 - **图上对不上的部分**：图把 `CallProvider` 画成「订阅 `call.*` 帧 + 暴露 `useCall()` + 持有 `PeerSession` + 驱动 `MediaManager`」的**总装**（三条关系线：`--> PeerSession` / `--> MediaManager` / `--> SignalApi`）。代码现在只实现了第一条的一半（订阅 + 归约），**后两条一条都没建**。
   ⇒ 所以 H1 的性质不是「没实现」，是**「实现了 1/3，而图上看不出这个 1/3」**。
 
 **H2 `CallOverlay`** —— **从未入库**（`git log --all -- web/src/av/CallOverlay.tsx` → 空），
-且**截至 `9218880`** 目录里也没有它（`ls web/src/av/` → 15 个文件，无 `CallOverlay`）。
+且**截至 `99a9ae7`** 目录里也没有它（`ls web/src/av/` → 15 个文件，无 `CallOverlay`）。
 这句话是**带时刻的事实**，不是永久结论（H1 已经演示过一次它怎么过期）。
 图上 `<<portal to document.body>>` 的刻板印象与 T05 子步骤 5 一致，且这正是项目铁律（fixed 覆盖层必须 portal）——
 所以这条**不只是没实现，还是不许省略**。`CallOverlay` 也是 `canAccept` / `canHangup`（G10）将来唯一的家。
@@ -3340,7 +3403,7 @@ README「关于隐私」发布前必须按本节改，**ARCH 与 PRD 不得出�
   这条顺序在图上读不出来。**这就是「图落后」在这一处比别处更贵的理由：它漏掉的不是名字，是顺序。**
 - **处置**：按「图落后于代码，单独一笔修、不混语义修订」的规矩，**现在不改图**，只在这里登记。
 
-**对 T04 / T05 文件清单的影响（截至 `9218880`）**
+**对 T04 / T05 文件清单的影响（截至 `99a9ae7`）**
 
 | 清单里写的 | 仓库实际 |
 |---|---|
@@ -3469,9 +3532,14 @@ wechatEnv: 'none' | 'browser' | 'miniprogram'
 `wechat_blocked` 没有裁决者：事实层拒收、决策层自取、自取只在一行注释里备案。
 它是这三十多条里唯一**不能用「改描述」处置**的一条，因为它要动的是代码，而动的顺序是「先定裁决者」。
 
+**但本节最有价值的不是这些差，是那条通则。** 三十多条时差都只能事后记录；
+「**可测性 = 有没有名字**」能在写的那一刻拦住 —— 判据是「它有没有独立的失败方式」，不是「长不长」。
+`§4.1` 那条「`CallProvider` 不许长成 `runPipeline`」、以及 `callFrames.ts` / `frameToAction.ts` 被拆出来，
+都是同一条原则的应用。**要记的就这一句，剩下的可以忘。**
+
 **而时差是会动的**：这份清单落笔到现在，已经被代码改掉四处（`CallProvider` 从「不存在」到「已入库」、`MainLayout` 从 0 到 1、
 `subscribeAvFrames` 改名 `subscribeFrames`、`signal.ts` 拆出 `callFrames.ts`）。
-所以它只对**写明的那两个基线**（服务端 `4b77220` / 前端 `9218880`）负责，不对之后负责 ——
+所以它只对**写明的那两个基线**（服务端 `4b77220` / 前端 `99a9ae7`）与**那个时刻**（2026-11-12 09:13）负责，不对之后负责 ——
 **要引用它，先看它带没带基线。**
 
 **文档结束。**

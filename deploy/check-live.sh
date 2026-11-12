@@ -8,8 +8,9 @@
 #
 # 教训：**「进程活着」和「用户能用」是两件事**，而 healthz 只回答前者。
 #
-# 用法：./check-live.sh [部署根目录] [后端端口]
-#   默认 $HOME/dangerous 8081
+# 用法：./check-live.sh [部署根目录] [后端端口] [nginx 端口]
+#   默认 $HOME/dangerous 8081 8080
+#   nginx 端口只是**首选**：该端口不通会再试 80 / 443，并打印实际应答的端口。
 set -uo pipefail
 
 ROOT="${1:-$HOME/dangerous}"
@@ -59,11 +60,36 @@ else
 fi
 
 # 5. 前端首页真的能取到（走 nginx，不走后端）
-CODE="$(curl -s -o /dev/null -w '%{http_code}' -m 5 http://127.0.0.1:8080/ 2>/dev/null || echo 000)"
-if [ "$CODE" = "200" ]; then
-  ok "首页 200"
+#
+# 🔴 端口**不写死**。原来这里是 `http://127.0.0.1:8080/` —— 那是树莓派的形态
+#    （cpolar 隧道 `addr: 8080`），搬到阿里云就是错的：那边 nginx 监听 80/443，
+#    8080 上什么都没有。2026-11-12 第一次往阿里云发 v0.40.0 时，这一条红着，
+#    而站点在 80/443 上一切正常 —— **验收脚本自己错时，红的现象与真故障同形**，
+#    比漏报更费时间（要先把「是脚本错还是站点错」验一遍）。
+#
+#    现在的做法：显式端口优先，不通再依次试 80 / 443；但**必须把实际应答的端口
+#    打出来**。静默换端口会让「nginx 没监听预期端口」这件事变得看不见 ——
+#    那也是一种沉默。
+NGINX_PORT="${3:-8080}"
+HOME_CODE=""
+HOME_AT=""
+for p in "$NGINX_PORT" 80 443; do
+  # 443 要 -k：本机探测走的是发行版证书链，而对外由 nginx 自己终结 TLS
+  extra=""
+  [ "$p" = "443" ] && extra="-k"
+  c="$(curl -s $extra -o /dev/null -w '%{http_code}' -m 5 "$( [ "$p" = "443" ] && echo https || echo http )://127.0.0.1:${p}/" 2>/dev/null || echo 000)"
+  [ -z "$c" ] && c=000
+  if [ "$c" = "200" ]; then HOME_CODE=200; HOME_AT="$p"; break; fi
+  [ -z "$HOME_CODE" ] && HOME_CODE="$c"
+done
+if [ "$HOME_CODE" = "200" ]; then
+  if [ "$HOME_AT" = "$NGINX_PORT" ]; then
+    ok "首页 200（端口 ${HOME_AT}）"
+  else
+    ok "首页 200（端口 ${HOME_AT}；注意：预期端口 ${NGINX_PORT} 未应答）"
+  fi
 else
-  bad "首页 HTTP ${CODE} —— nginx 的 root 没有文件，用户看到的是 404"
+  bad "首页 HTTP ${HOME_CODE} —— 预期端口 ${NGINX_PORT}、80、443 都没给出 200，nginx 的 root 多半没有文件，用户看到的是 404"
 fi
 
 # 6. 公网隧道（2026-11-10 15:15 事故后加）。

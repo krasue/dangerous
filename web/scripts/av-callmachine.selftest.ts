@@ -173,6 +173,33 @@ const CALLER_START: CallAction[] = [
     data: { call_id: 'call_1', seq: 3, state: 'ended', result: 'canceled', reason: 'caller_cancel' },
   });
   eq('4.5 主叫侧同一个 result 是 ended', callerCanceled.phase, 'ended');
+
+  // 双设备竞态：**被叫侧的败者设备**收到的是 result=canceled + reason=answered_elsewhere。
+  //
+  // 这一格原先没测，于是它一直错着：terminalFor 只收 result，canceled 分支再看
+  // role/phase → 被叫 ringing 一律 'missed'，文案落到「对方已取消」。
+  // 两个错叠在一起：把「已接听」说成「未接」（会诱导用户回拨，而他其实接过），
+  // 还替主叫说了一句他没说过的话。
+  //
+  // 上面 3.10/3.11 只测了主叫侧 —— 主叫那条路本来就是对的，所以「测了主叫」
+  // 看起来像覆盖了这个 case。**单侧覆盖**正是它活下来的原因。
+  const elsewhereCallee = reduce(callee, {
+    type: 'frame/state',
+    data: { call_id: 'call_2', seq: 3, state: 'ended', result: 'canceled', reason: 'answered_elsewhere' },
+  });
+  eq('4.6 双设备竞态 → ended（被叫侧）', elsewhereCallee.phase, 'ended');
+  eq('4.7 被叫侧文案是「已在其它设备接听」', terminalText(elsewhereCallee), '已在其它设备接听');
+
+  // 🔴 反向守护（比 4.6/4.7 更重要）：**没有 reason 的被叫侧 canceled 仍是 missed**。
+  // 这是 T6（主叫真取消）。没有这一条，下一个人会以为「被叫侧 canceled 一律是
+  // answered_elsewhere」，然后把 `if (reason === ...)` 写成 unconditional 的
+  // `return 'ended'`，T6 就坏了 —— 而 4.6/4.7 依然全绿。
+  const realCancel = reduce(callee, {
+    type: 'frame/state',
+    data: { call_id: 'call_2', seq: 4, state: 'ended', result: 'canceled' },
+  });
+  eq('4.8 无 reason 的被叫侧取消仍是 missed（T6 反向守护）', realCancel.phase, 'missed');
+  eq('4.9 且文案是「对方已取消」', terminalText(realCancel), '对方已取消');
 }
 
 // ── 5. 🔴 omitempty：键不存在 ≠ 空串 ────────────────────────

@@ -145,15 +145,30 @@ function isServerState(s: string): s is 'ringing' | 'connected' | 'ended' {
  * 表来自 PRD §7.2：T5 rejected / T7,T12,T13 missed / T8 failed(busy) /
  * T15 failed(ice_failed) / T16 ended / T17 failed(network) / T18 ended(peer_offline) /
  * T20 ended(background)。
+ *
+ * 为什么 `reason` 也是入参（而不仅是文案用）：**判定和文案读的必须是同一份
+ * 输入**。原来这里只收 `result`，于是 `answered_elsewhere` 在判定这一步就被
+ * 丢了 —— 文案表里那条「已在其他设备接听」写得再好也走不到，因为 phase 早就
+ * 被判成 `missed` 了。一个事实两个读取点、其中一个读了另一个没读，两处就会
+ * 对同一件事得出不同结论。
  */
-function terminalFor(s: CallSnapshot, result: string): ClientPhase {
+function terminalFor(s: CallSnapshot, result: string, reason: string): ClientPhase {
   if (result === 'rejected') return 'rejected';
   if (result === 'missed') return 'missed';
   if (result === 'busy') return 'failed';
   if (result === 'failed') return 'failed';
   if (result === 'canceled') {
+    // 🔴 双设备竞态必须先拦：这不是「取消」，是「你在别处接了」。
+    // 被叫侧（role=callee, phase=ringing）原本会落到下面那个 'missed'，于是
+    // 界面上显示「对方已取消」—— 两个错叠在一起：一是把「已接听」说成「未接」，
+    // 二是替主叫说了一句他没说过的话（他没取消，是我在另一台设备接了）。
+    //
+    // 为什么这条判据是 reason 而不是别的：服务端 Accept 的 losers 帧推给其余
+    // 被叫设备时，用的正是 `Result: canceled, Reason: answered_elsewhere`
+    // （service.go 的 Accept 分支）；这是全系统唯一产生这个 (result, reason)
+    // 组合的地方。
+    if (reason === 'answered_elsewhere') return 'ended';
     // T6 / T13：主叫取消对被叫来说是「未接」，对主叫自己是「已结束」。
-    // 双设备竞态（reason='answered_elsewhere'）在主叫侧也是 ended。
     return s.role === 'callee' && s.phase === 'ringing' ? 'missed' : 'ended';
   }
   // result 缺失（老服务端 / 异常帧）：保守落到 ended —— 终态帧就是终态，
@@ -349,7 +364,7 @@ export function reduce(state: CallSnapshot, action: CallAction): CallSnapshot {
       const endedAt = d.ended_at ?? '';
 
       if (d.state === 'ended') {
-        const phase = terminalFor(state, result);
+        const phase = terminalFor(state, result, reason);
         const durationMs = typeof d.duration_ms === 'number' && isFinite(d.duration_ms) ? d.duration_ms : 0;
         return toTerminal(
           { ...state, startedAt: d.started_at ?? state.startedAt, endedAt, durationMs },

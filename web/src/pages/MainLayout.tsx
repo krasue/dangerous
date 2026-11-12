@@ -29,6 +29,7 @@ import BotEditPage from './sub/admin/BotEditPage';
 import SiteFilingPage from './sub/admin/SiteFilingPage';
 import FederationNodesPage from './sub/admin/FederationNodesPage';
 import RealtimeProvider, { useRealtime } from '../realtime';
+import { CallProvider } from '../av/CallProvider';
 import { useWideLayout } from '../useViewport';
 import { PullToRefresh } from '../components/PullToRefresh';
 import type { SubPageKey, SubPageStackItem, SubNav } from './SubPage';
@@ -483,7 +484,11 @@ function MainShell() {
 export default function MainLayout() {
   return (
     <RealtimeProvider>
-      <MainShell />
+      {/* CallProvider 在 RealtimeProvider **里面**：它从 realtime 的
+          subscribeFrames 分流 call.* 帧，反过来（realtime 依赖 av）会成环。 */}
+      <CallProvider>
+        <MainShell />
+      </CallProvider>
     </RealtimeProvider>
   );
 }

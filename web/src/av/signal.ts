@@ -210,24 +210,6 @@ export async function listCallSessions(
 
 // ── 下行帧（WS）─────────────────────────────────────────────
 
-/**
- * 只有 7 种帧**真的会被发出来**（ARCH §5.2「生产者」表）。
- *
- * 🔴 `call.busy` / `call.reject` / `call.cancel` / `call.hangup` 有常量声明但
- * **全仓库没有生产者**：拒接 / 取消 / 挂断 / 忙 一律表现为
- * `call.state{state:'ended', result:...}`。所以刻意**不**把它们放进这个联合类型
- * —— 放进来了就一定有人写 handler，而那个 handler 永远不会被调用，
- * 真正决定终态的 `call.state` 反倒被当成"其中一条路径"。
- */
-export type CallFrameType =
-  | 'call.invite'
-  | 'call.ringing'
-  | 'call.accept'
-  | 'call.offer'
-  | 'call.answer'
-  | 'call.ice'
-  | 'call.state';
-
 export interface CallInviteData {
   call_id: string;
   seq: number;
@@ -265,6 +247,11 @@ export interface CallICEData {
  * 🔴 `state` 是闭集三值 `ringing | connected | ended`。`canceled` 是 **result**
  * 的词，不是 state 的词（双设备竞态的正确答案是
  * `state:'ended', result:'canceled', reason:'answered_elsewhere'`）。
+ *
+ * 这几个载荷形状留在 `signal.ts`（不搬去 `callFrames.ts`）是刻意的：它们引用
+ * `CallPeerView` / `CallICECandidate`，而那两个是 `signal.ts` 自己的类型 ——
+ * 搬过去会造出一个类型层的循环引用，收益为零（`import type` 在运行时本来就被
+ * 擦掉，所以自测跑到 `callFrames.ts` 时并不会把这些载荷形状拉进依赖图）。
  */
 export interface CallStateData {
   call_id: string;
@@ -277,21 +264,11 @@ export interface CallStateData {
   ended_at?: string;
 }
 
-/** 把 WS 外层帧的 `type` 收窄成我们认的那 7 个（其余一律 null）。 */
-export function callFrameTypeOf(type: string): CallFrameType | null {
-  switch (type) {
-    case 'call.invite':
-    case 'call.ringing':
-    case 'call.accept':
-    case 'call.offer':
-    case 'call.answer':
-    case 'call.ice':
-    case 'call.state':
-      return type;
-    default:
-      return null;
-  }
-}
+// 帧语法（闭集 + 收窄）搬到了 `callFrames.ts`：那个文件零运行时依赖，
+// 能被纯逻辑自测直接跑；`signal.ts` 顶部 import 了 REST 客户端，不适合承担语法。
+// 这里 re-export，保持 `from './signal'` 的既有引用面不变。
+export { callFrameTypeOf } from './callFrames';
+export type { CallFrameType } from './callFrames';
 
 // ── 上行 seq：按 (call_id, device) 单点递增 ─────────────────
 

@@ -397,14 +397,26 @@ const CALLER_START: CallAction[] = [
   eq('15.1 invite', actionForFrame({ type: 'call.invite', data: {} })?.type, 'frame/invite');
   eq('15.2 ringing', actionForFrame({ type: 'call.ringing', data: {} })?.type, 'frame/ringing');
   eq('15.3 accept', actionForFrame({ type: 'call.accept', data: {} })?.type, 'frame/accept');
-  // 方向必须带下来（不靠下游从 role 推断）。两类变异能让它们各自单独红：
-  // 把 offer 的 kind 写成 'answer' → 只有 15.4 红；反之 15.5 红。
+  // 方向必须带下来（不靠下游从 role 推断）。
+  //
+  // ⚠️ 这两条**刻意合并**了「type 是 frame/sdp」与「kind 对不对」两件事：合并
+  // 之前它们是两条（`→ sdp` + `kind 是 offer`），而前者被后者严格包含 —— 留着
+  // 就是虚报哨兵数（一条强断言 + 一条它的弱副本，弱的那条永远不会单独红）。
+  // 合并之后每条仍然是**独立哨兵**：
+  //   把 offer 那格的 kind 写成 'answer' → 只有 15.4 红（15.5 不动）；
+  //   把 answer 那格改成别的 action      → 只有 15.5 红。
   const offer = actionForFrame({ type: 'call.offer', data: {} });
   const answer = actionForFrame({ type: 'call.answer', data: {} });
-  eq('15.4 offer → sdp', offer?.type, 'frame/sdp');
-  eq('15.5 answer → sdp', answer?.type, 'frame/sdp');
-  check('15.4b offer 的 kind 是 offer', offer?.type === 'frame/sdp' && offer.kind === 'offer', `实际 ${offer?.type === 'frame/sdp' ? String(offer.kind) : '动作类型不对'}`);
-  check('15.5b answer 的 kind 是 answer', answer?.type === 'frame/sdp' && answer.kind === 'answer', `实际 ${answer?.type === 'frame/sdp' ? String(answer.kind) : '动作类型不对'}`);
+  check(
+    '15.4 offer → frame/sdp 且 kind=offer',
+    offer?.type === 'frame/sdp' && offer.kind === 'offer',
+    offer?.type === 'frame/sdp' ? `kind 实际是 ${String(offer.kind)}` : `动作 type 实际是 ${String(offer?.type)}`,
+  );
+  check(
+    '15.5 answer → frame/sdp 且 kind=answer',
+    answer?.type === 'frame/sdp' && answer.kind === 'answer',
+    answer?.type === 'frame/sdp' ? `kind 实际是 ${String(answer.kind)}` : `动作 type 实际是 ${String(answer?.type)}`,
+  );
   eq('15.6 ice', actionForFrame({ type: 'call.ice', data: {} })?.type, 'frame/ice');
   eq('15.7 state', actionForFrame({ type: 'call.state', data: {} })?.type, 'frame/state');
 

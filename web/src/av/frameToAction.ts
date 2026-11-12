@@ -29,6 +29,15 @@
  *   - 本文件：**不许有 `default`**。它是**返回值**映射，未知帧意味着映射表跟
  *     不上闭集 —— 必须让编译器报错（往 `CallFrameType` 加成员却不加 case 时，
  *     函数末尾可达、隐式返回 undefined、TS2366 编译失败），而不是静默返回 null。
+ *
+ *     ⚠️ 这条保证**只在 `tsc` 路径上成立**。`test:av` 是
+ *     `node --experimental-strip-types`，它只剥类型标注、**不做类型检查** ——
+ *     所以「编译不过」在自测里表现为「运行到 undefined」，而断言只会告诉你
+ *     「期望 null，实际 undefined」。看到那种信息时的正确读法是：这道变异
+ *     同时被类型系统和断言抓住，**断言那道不是你证明的**。
+ *     判据：变异红了之后还要问「这个变异能编译过吗？」
+ *       - 编译**过** + 断言红 → 断言有牙
+ *       - 编译**不过** + 断言红 → 你证明的是类型系统，不是断言
  */
 import type { CallAction } from './callMachine';
 import { callFrameTypeOf } from './callFrames';

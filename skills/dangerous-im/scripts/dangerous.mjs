@@ -353,16 +353,35 @@ async function pass(method, p, body, opts = {}) {
 /**
  * 取「可重复」参数：优先 multi（保序），回落到逗号分隔的单值。
  * 同时把「写了 --image 但没给值」从静默布尔降级变成明确报错。
+ *
+ * 两条分支的语义**不同**，这是本函数唯一的坑（QA 实测踩过）：
+ *   ① 重复写（`--image a --image b`，即 multi 里 ≥ 2 个值）→ 每个值**逐字使用**，
+ *      绝不按逗号再切。路径本身可以含逗号（`--image "a,b.png" --image other.png`），
+ *      再切一刀就把用户给的路径毁了。
+ *   ② 只写了一次（`--image a.png,b.png`）→ 才按逗号切。这是老用法的糖，不能坏。
+ * 曾经两条分支都 flatMap(split(','))，于是「路径含逗号时改用重复写法」这个承诺是假的。
+ *
+ * 注意：parseArgs 会把每一次 `--image <值>` 都塞进 multi，所以「写了几次」= multi[key].length，
+ * 不能用 flags[key] 判断（它只保留最后一次）。逗号分隔这条糖因此只在出现一次时生效 ——
+ * 这是刻意的：多写一次就说明用户要的是「逐字」，此时再切就等于自作聪明。
  */
 function listFlag(flags, multi, key) {
   if (flags[key] === true) {
     die(`--${key} 缺少值（--${key} 后面要紧跟一个值；路径含空格请整体加引号）`);
   }
-  const raw = (multi[key] && multi[key].length)
-    ? multi[key]
-    : (typeof flags[key] === 'string' ? [flags[key]] : []);
-  return raw
-    .flatMap((s) => String(s).split(','))
+  const values = (multi[key] && multi[key].length) ? multi[key] : [];
+  // 分支 ①：重复写法 —— 逐字保留，只去首尾空白与空值（保序）。
+  if (values.length > 1) {
+    return values
+      .map((s) => String(s).trim())
+      .filter(Boolean);
+  }
+  // 分支 ②：单值回落 —— 这里才 split，逗号分隔的兼容写法靠它。
+  const single = values.length === 1
+    ? values[0]
+    : (typeof flags[key] === 'string' ? flags[key] : '');
+  return String(single)
+    .split(',')
     .map((s) => s.trim())
     .filter(Boolean);
 }
@@ -407,7 +426,13 @@ function precheckImageFiles(paths) {
     } catch {
       die('图片不存在或不可读：' + f, {
         code: 'invalid_image',
-        hint: '请检查路径；相对路径以当前工作目录为基准。',
+        // 这条 hint 是为一个真实的坑写的：路径含逗号时，用「逗号分隔写法」会被切成多个
+        // 片段，报错里出现的那个短字符串（如 `a`）就是切出来的碎片 —— 用户看着它根本
+        // 想不到是逗号被当成了分隔符，只会以为文件丢了。所以这里必须把原因和改法写出来。
+        hint: '请检查路径；相对路径以当前工作目录为基准。'
+          + '如果你给的路径本身含逗号（例如 "a,b.png"），这条报错里的短名字就是逗号被当成分隔符'
+          + '切出来的碎片。请改用重复写法，每个值都逐字使用、不再按逗号切：'
+          + '--image "a,b.png" --image other.png（--blob 同理）。',
       });
     }
     if (!st.isFile()) die('不是文件：' + f, { code: 'invalid_image' });

@@ -105,6 +105,9 @@ function makePng(name) {
 const IMG_A = makePng('a.png');
 const IMG_B = makePng('b.png');
 const IMG_C = makePng('c.png');
+// 文件名本身含逗号：这是「重复写法能不能救回逗号路径」的唯一证物（QA 实测缺陷的回归看守）。
+const IMG_COMMA = makePng('a,b.png');
+const IMG_PLAIN = makePng('plain.png');
 // 10 张用于触发「朋友圈最多 9 张」的本地预检
 const IMG_TEN = Array.from({ length: 10 }, (_, i) => makePng(`ten-${i + 1}.png`));
 
@@ -593,6 +596,68 @@ const tests = [
       eq(post.json.visibility, 'friends', '可见性');
       eq(r.json.image_count, 2, '输出 image_count');
       eq(r.json.uploaded_blobs.map((b) => b.blob_id), ['blob_m_1', 'blob_m_2'], '输出 uploaded_blobs 顺序');
+    },
+  },
+  {
+    // QA 实测缺陷的回归看守：listFlag 曾经对 multi 的每个值也 split(',')，
+    // 于是「路径含逗号时改用重复写法」这个承诺是假的 —— 两种写法都被切成碎片。
+    // 现在语义是「重复写法逐字使用，只有单值回落分支才按逗号切」。
+    name: 'moment-post 重复写 --image 保住含逗号的路径（逗号不再被当分隔符）',
+    fn: async () => {
+      const r = await cliOk(['moment-post', '逗号路径', '--image', IMG_COMMA, '--image', IMG_PLAIN]);
+      eq(r.json.ok, true, '含逗号的真文件名应该能过');
+      eq(r.json.image_count, 2, '两个真文件都应上传成功，image_count 应为 2');
+      eq((r.json.uploaded_blobs || []).length, 2, 'uploaded_blobs 应有 2 项');
+      // 逐字断言：path 必须原样含 "a,b.png"。如果它退化成 "a"，说明逗号又被当分隔符了。
+      includes(
+        String(r.json.uploaded_blobs[0].path),
+        'a,b.png',
+        'uploaded_blobs[0].path 必须逐字含 "a,b.png"（不能是切碎的 "a"）',
+      );
+      eq(
+        r.json.uploaded_blobs.map((b) => path.basename(String(b.path))),
+        ['a,b.png', 'plain.png'],
+        'uploaded_blobs 的文件名顺序与重复写法一致，且逗号原样保留',
+      );
+      const ups = hits('POST', /^\/api\/v1\/moments\/images$/);
+      eq(ups.length, 2, '应恰好上传两次');
+      eq(ups[0].file.filename, 'a,b.png', '第一次 multipart 的文件名应逐字是 a,b.png');
+      eq(ups[1].file.filename, 'plain.png', '第二次 multipart 的文件名应是 plain.png');
+    },
+  },
+  {
+    // 老的兼容写法不能因为上面那条修复而坏掉。
+    name: 'moment-post 兼容写法 --image a.png,b.png 仍按逗号切成 2 张（不回归）',
+    fn: async () => {
+      const r = await cliOk(['moment-post', '逗号糖', '--image', `${IMG_A},${IMG_B}`]);
+      eq(r.json.image_count, 2, '单值 + 逗号分隔仍是 2 张（回落分支的 split 行为不变）');
+      const ups = hits('POST', /^\/api\/v1\/moments\/images$/);
+      eq(ups.length, 2, '应恰好上传两次');
+      endsWith(ups[0].file.filename, 'a.png', '切出来的第一个应是 a.png');
+      endsWith(ups[1].file.filename, 'b.png', '切出来的第二个应是 b.png');
+      eq(r.json.blob_ids, ['blob_m_1', 'blob_m_2'], 'blob_ids 顺序与切分顺序一致');
+    },
+  },
+  {
+    // --blob 与 --image 共用同一个 listFlag：两个 key 都必须既支持逐字重复、又保留逗号糖。
+    name: '--blob 与 --image 共用 listFlag：重复写法不切逗号，逗号糖仍成立',
+    fn: async () => {
+      // ① 重复写法逐字保留（blob_id 里理论上也可能含逗号，行为必须与 --image 一致）
+      await cliOk(['moment-post', '逗号 blob', '--blob', 'blob,x', '--blob', 'blob_y']);
+      eq(
+        lastHit('POST', /^\/api\/v1\/moments$/).json.blob_ids,
+        ['blob,x', 'blob_y'],
+        '重复写的 --blob 必须逐字保留（逗号不切）',
+      );
+      eq(hits('POST', /\/images$/).length, 0, '纯 --blob 不该上传任何图');
+
+      // ② 兼容写法仍按逗号切（回落分支没坏）
+      await cliOk(['moment-post', '逗号糖 blob', '--blob', 'blob_p,blob_q']);
+      eq(
+        lastHit('POST', /^\/api\/v1\/moments$/).json.blob_ids,
+        ['blob_p', 'blob_q'],
+        '--blob 的逗号分隔兼容写法必须仍切成 2 个',
+      );
     },
   },
   {

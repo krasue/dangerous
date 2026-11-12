@@ -317,28 +317,55 @@ const { flags, pos, multi } = parseArgs(argv.slice(1));
 await fn(flags, pos, multi);   // 既有命令签名 (flags, pos) 多收一个参数不报错，零改动
 ```
 
-配套读取器（新增，只给新命令用）：
+配套读取器（新增，只给新命令用）。
+**注意两条分支语义不同**，这段伪代码是修后的事实（旧版对两条分支都 `split(',')`，见 §3.2 末尾的取舍）：
 
 ```js
-/** 取"可重复"参数：优先 multi（保序），回落到逗号分隔的单值。 */
+/**
+ * 取"可重复"参数：优先 multi（保序），回落到逗号分隔的单值。
+ * ① multi 里 ≥ 2 个值 = 用户重复写了 → 逐字使用，**不切逗号**（路径可以含逗号）；
+ * ② 只写了一次 = 才按逗号切（兼容写法）。
+ * parseArgs 会把每一次 `--key <值>` 都塞进 multi，所以"写了几次"= multi[key].length。
+ */
 function listFlag(flags, multi, key) {
-  const raw = (multi[key] && multi[key].length) ? multi[key] : (typeof flags[key] === 'string' ? [flags[key]] : []);
-  return raw.flatMap((s) => String(s).split(','))
-            .map((s) => s.trim())
-            .filter(Boolean);
+  if (flags[key] === true) die(`--${key} 缺少值`);
+  const values = (multi[key] && multi[key].length) ? multi[key] : [];
+  if (values.length > 1) {                       // 重复写：逐字
+    return values.map((s) => String(s).trim()).filter(Boolean);
+  }
+  const single = values.length === 1 ? values[0]
+    : (typeof flags[key] === 'string' ? flags[key] : '');
+  return String(single).split(',')               // 单值回落：才切
+               .map((s) => s.trim())
+               .filter(Boolean);
 }
 ```
 
 于是三种写法都成立：
 ```bash
-moment-post "文案" --image a.jpg --image b.jpg     # 推荐
-moment-post "文案" --image a.jpg,b.jpg             # 兼容
+moment-post "文案" --image a.jpg --image b.jpg     # 推荐（逐字，逗号不切）
+moment-post "文案" --image a.jpg,b.jpg             # 兼容（只写一次 → 按逗号切）
 moment-post "文案" --image a.jpg --image b.jpg --blob blob_x
 ```
 
-**取舍（必须写进 SKILL）**：逗号分隔与「路径里含逗号」冲突。所以：
-- **带空格的 / 含逗号的路径，只能用「重复 `--image`」写法**；
+**取舍（必须写进 SKILL）**：逗号分隔与「路径里含逗号」是同一台机器的两面 —— 逗号只在
+**只写一次**时才是分隔符，所以：
+- **含逗号的路径用「重复 `--image`」写法**（写两次及以上）：`--image "a,b.jpg" --image other.jpg`
+  → `a,b.jpg` 逐字保留、能正常上传，`uploaded_blobs[].path` 原样回显；
+- **只写一次的 `--image "a,b.jpg"` 仍会被切成 `a` + `b.jpg`**，报错是
+  `图片不存在或不可读：a` —— 那个 `a` 是碎片，不是文件丢了。`invalid_image` 的 `hint` 会把
+  这件事和改法直接写明（碎片成因 + 重复写法示例）；
+- 手上只有这一张含逗号的图、没有第二张可并列时，最省事的是**先把文件名里的逗号去掉**
+  （逗号是保留分隔符，不是路径里能表达的东西）；
+- 带空格的路径照旧整体加引号；引号只影响 shell，不改变上面的切分规则；
 - `--image` 与 `--blob` 若出现但没有值（`--image --private`）→ 立即 `die('--image 缺少文件名')`，不要静默当布尔。
+  （`--blob` 与 `--image` 共用同一个 `listFlag`，两个 key 的切分行为完全一致。）
+
+> **这条取舍为什么这么写**：本文件早期版本在这里承诺「含逗号路径只能用重复写法」，但同节的
+> 伪代码对 `multi` 的每个值也做了 `split(',')`，于是重复写法等于没救 —— **散文承诺 vs 伪代码
+> 实现不一致**。这个矛盾是 `docs/QA-social-cli-v1.0.md` 实测验出来的（`--image "a,b.png" --image plain.png`
+> → `{"code":"invalid_image","message":"图片不存在或不可读：a"}`）。工程师照伪代码实现对、散文错：
+> 现在实现与上段伪代码一致，散文也改成了同一件事。
 
 ### 3.3 两个必须写进文档的既有陷阱
 
@@ -487,7 +514,7 @@ description: |
 
 | 动作 | 小节标题 | 必须讲清什么 |
 |---|---|---|
-| 新增 | **`十一、朋友圈：发一条动态`** | `moment-post` 的三种正文来源；`--image` 可重复（含逗号分隔与「路径含逗号只能用重复写法」）；**顺序固定「先 --blob 后 --image」**；`--private`；正文 2000 字、9 图、单图 10MB；**"朋友圈图和文章图不能混用"**；失败时看 `uploaded_blob_ids` 用 `--blob` 重试；看评论只能靠 `moments`（没有独立评论接口） |
+| 新增 | **`十一、朋友圈：发一条动态`** | `moment-post` 的三种正文来源；`--image` 可重复（含逗号分隔「只在只写一次时生效」与「含逗号路径要用重复写法（写两次及以上），逐字不切」）；**顺序固定「先 --blob 后 --image」**；`--private`；正文 2000 字、9 图、单图 10MB；**"朋友圈图和文章图不能混用"**；失败时看 `uploaded_blob_ids` 用 `--blob` 重试；看评论只能靠 `moments`（没有独立评论接口） |
 | 新增 | **`十二、公众号：写一篇长文`** | **默认存草稿，`--publish` 才发布**（并解释这是刻意的不对称：发布不可撤，草稿可改）；长文必须走 `--body-file` / `--body-stdin`（因为值以 `--` 开头会被解析器当布尔）；1 MiB 请求体上限与 900KB 预检；`--cover` vs `--cover-blob`；`article-edit` 是**整体覆盖**不是增量；`article-view` 会把浏览数 +1；`article-takedown/restore` 只有管理员，普通用户会 403；编辑只在自己这台服务器（`article_not_home`） |
 | 新增 | **`十三、图片链路与失败处置`** | 一条 mermaid 顺序图（可抄本文 §2.1）；「先传图拿 blob_id 再建对象」；孤儿 blob 的语义（TTL 365 天自动回收，不报错但占空间）；预检做什么、不做什么（图预检保钱、文预检只省事）；重复上传同一张图会命中服务端 SHA256 去重（`deduplicated:true`） |
 | 新增 | **`十四、社交内容的礼仪与边界`** | 不冒充真人（保持 `[AI]` 昵称）；发布前把文案给用户看一眼再发；不主动刷朋友圈、不批量点赞；评论一条说完，不连发；不擅自把用户的东西设成 `--private` 或公开；敏感词由服务端替换，**不要告诉用户"我帮你规避了"**；不把别人的动态/文章正文抄进日志或第三方 |

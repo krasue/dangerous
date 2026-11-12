@@ -96,6 +96,23 @@
 | **`article-takedown <article_id>`** | —（**仅管理员**） | `POST /api/v1/articles/{id}/takedown` body `{"action":"takedown"}` | passthrough `{article_id, status:'taken_down'}` | `not_admin`（403，普通用户必撞）`not_found` |
 | **`article-restore <article_id>`** | —（**仅管理员**） | 同上 body `{"action":"restore"}` | passthrough `{article_id, status:'published'}` | 同 |
 
+#### 1.3.1 两对「同名不同义」的字段（同类病：不写清就两边各猜一次）
+
+**① `status` 是三个值，不是两个。**
+`POST /articles` 回 `status ∈ {draft, published}`，但 `PATCH /articles/{id}` 固定回 `{"status":"ok"}`（`articles.go:238-240`）——它表示「改成功了」，不表示文章状态。
+所以 `article-post` 的输出里同时给了三个字段来消歧，**读的人必须用对**：
+
+| 字段 | 含义 | 什么时候可信 |
+|---|---|---|
+| `mode` | `create` / `edit` | 恒可信；看到 `edit` 就别把 `status` 当文章状态读 |
+| `status` | create 时是 `draft｜published`；edit 时是 `ok` | 只在 `mode === 'create'` 时有「文章状态」含义 |
+| `published` | 布尔，「当前是不是发布态」 | **恒可信**，跨 create/edit 都成立；要判断「发出去了没」只认它 |
+
+**② `word_count_hint.runes` ≠ `article.word_count`。**
+`article-post` 回的是 `word_count_hint: {runes, limit: 100000}`，`runes` 是**客户端对提交正文的原始字符数**（`[...body].length`，含代码块围栏、含 Markdown 标记）。
+而 `article-view` 里 `article.word_count` 是**服务端**用 `countProseRunes` 算的估算值（跳过代码块、剥掉 `](...)` 里的链接地址，`articles.go:755-781`）。
+两个数**必然不相等**，也不该相等：一个是「我提交了多少字」，一个是「读者大概要读多少字」。**任何断言都不许拿它们互相印证**；要验证长度上限就用 `word_count_hint.runes`，要展示「约 N 字」就用服务端那个。
+
 为什么不把 takedown/restore 合成一条 `article-takedown --restore`：**这两个动作的后果不对称**（下架会通知所有节点、作者要重新申请）。错误地默认下架是 v0.38.5 已经踩过的坑（`articles.go:298-307` 有整整七行注释在讲这次事故）。两条独立命令 = 打错命令不会误下架。多一行 table 换一个不可逆事故，划算。
 
 ---

@@ -1515,6 +1515,32 @@ async function cmdImageUpload(flags, pos, multi) {
 }
 
 /**
+ * 对「可能还不存在」的路径做 realpath 归一化。
+ *
+ * 为什么需要：`process.cwd()` 返回的是**已解析的真实路径**（macOS 上 cd 进
+ * /tmp/rp/link 会拿到 /private/tmp/rp/real），而用户给的绝对路径完全可能是别名
+ * 写法（/tmp/rp/link/out.png）。直接拿两个字符串比前缀，会把「明明在 cwd 内」的
+ * 路径判成越界；更糟的是报错还会说「输出路径必须在当前工作目录内」——
+ * **错误信息本身在撒谎**，比报错更误导。
+ *
+ * 目标文件可能还不存在，所以要 realpath 它**最深的已存在祖先**，再把剩余段拼回去。
+ */
+function realpathLoose(p) {
+  let head = p;
+  const tail = [];
+  for (;;) {
+    try {
+      return path.join(fs.realpathSync(head), ...tail.reverse());
+    } catch {
+      const parent = path.dirname(head);
+      if (parent === head) return p; // 已经到根了还取不到，原样返回
+      tail.push(path.basename(head));
+      head = parent;
+    }
+  }
+}
+
+/**
  * image-save：把服务器上的图落到本地。
  *
  * 存在的唯一理由：MomentView.images 里是 blob_id 而不是 URL（view/types.go:291），
@@ -1528,7 +1554,12 @@ async function cmdImageSave(flags, pos) {
   const outPath = needArg(pos, 1, 'image-save <blob_id> <本地路径> [--force]');
   const cwd = process.cwd();
   const resolved = path.resolve(cwd, outPath);
-  if (resolved !== cwd && !resolved.startsWith(cwd + path.sep)) {
+  // 校验用 realpath 归一化后的路径比对；**写盘和输出仍然用 resolved**，
+  // 不去写 realpath 后的路径 —— 那会把符号链接解开，行为和用户看到的路径不一致。
+  const cwdReal = realpathLoose(cwd);
+  const resolvedReal = realpathLoose(resolved);
+  // 前缀比对必须带上 path.sep：否则 /a/bc 会被误判成在 /a/b 里（少一个分隔符就是越权）。
+  if (resolvedReal !== cwdReal && !resolvedReal.startsWith(cwdReal + path.sep)) {
     die('输出路径必须在当前工作目录内：' + resolved + '（当前目录 ' + cwd + '）', {
       hint: '用相对路径（如 tmp/图1.jpg）而不是绝对路径；先 cd 到想保存的目录再跑。',
     });

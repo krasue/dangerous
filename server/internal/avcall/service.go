@@ -955,10 +955,12 @@ func (s *Service) Inbound(ctx context.Context, node int16, req federation.CallSi
 		case ReserveBusy:
 			return federation.CallSignalAck{Result: federation.CallResultBusy}
 		case ReserveDuplicateCallID:
-			// 同一 call_id 在本节点**已有会话** —— 但它有两种状态，必须分开处理，
-			// 判据就是 delivered（X34 第二处）。原来这里写的是 `actual = devices`
-			// （推给**全部**在线设备，含已被别的通话占用的 → 双响），并且不管
-			// 状态一律往下走到「一帧发不出就 notHere」。
+			// 同一 call_id 在本节点**已有会话** —— 但它有两种状态，必须分开处理。
+			// 判据是「这次邀请有没有真的落到设备上」（X34 第二处，行为口径见 ARCH §9.2）。
+			// 具体字段：RingAt 非零 = 已落到过设备、零值 = 占位刚建、投递还在进行中。
+			// 🔴 别再把它写成一个布尔 —— 这个点之前在真值源上来回翻了四轮。
+			// 原来这里写的是 `actual = devices`（推给**全部**在线设备，含已被别的
+			// 通话占用的 → 双响），并且不管状态一律往下走到「一帧发不出就 notHere」。
 			old, ok := s.reg.Get(req.CallID)
 			if !ok {
 				// ReserveFor 说会话在、Get 说不在：登记表与手上这份不一致，

@@ -251,12 +251,28 @@ func (r *Registry) Delivered(callID string, peerNode int16,
 	if !ok || s.State != StateRinging {
 		return false
 	}
+	// 🔴 入口统一兜底：两条分支都不许自己写 RingAt（它们曾经各写一次，
+	// 于是「零值该怎么办」慢慢长成了两种答案：控制器兜底、对端不兜底）。
+	// 零值只有一个来源 —— 调用方拿不到投递时刻。照原样写进去会让
+	// `RingAt.IsZero()` 永远为真，而它是两个地方的唯一判据：
+	//   - `Abort` 闸（X30）：会误判「还没投递」而放行撤销，把一通正在响的
+	//     电话从 byCall 里抹掉，设备继续响、控制器再也找不到 call_id；
+	//   - 孤儿 ringing 回收（X35）：`RingAt` 零值的会话被明确跳过，
+	//     于是对端节点的忙标记**永远**不释放（「永远忙，直到进程重启」）。
+	if ringAt.IsZero() {
+		ringAt = r.now()
+	}
+	ringAt = ringAt.UTC()
+	// 🔴 只认首次投递。RingAt 是「这通电话从哪一刻开始响」，不是「最后一次
+	// 收到 invite 的时刻」。下面的定时器在 `if s.timer == nil` 只起一次，
+	// 起点若还能被重复投递往后推，「已经响了多久」与「还剩多少秒」就会
+	// 互相矛盾：45s 被悄悄拉长，而表从未重启过。所以零值才写、非零一律保留。
+	// ⚠️ 这不是多余的判断，别当成可删的守卫 —— 删掉它用例 3 会红。
+	if s.RingAt.IsZero() {
+		s.RingAt = ringAt
+	}
 	if s.Driver {
 		// 已被终结（极端并发：投递过程中客户端发了 hangup）→ 不启动定时器。
-		if ringAt.IsZero() {
-			ringAt = r.now()
-		}
-		s.RingAt = ringAt.UTC()
 		s.CallerDevices = append([]string(nil), callerDevices...)
 		s.CalleeDevices = append([]string(nil), calleeDevices...)
 		if s.timer == nil && r.onTimeout != nil {
@@ -267,15 +283,14 @@ func (r *Registry) Delivered(callID string, peerNode int16,
 		// 对端节点没有定时器（终态由控制器下发），但**必须有设备列表** ——
 		// 它的忙标记自愈判据「关联设备是否还在线」全靠这个列表，
 		// 空列表会让 Busy 立刻判成不忙，于是同一台机器上可以同时呼他两次。
-		if s.RingAt.IsZero() {
-			s.RingAt = ringAt.UTC()
-		}
 		s.CalleeDevices = append([]string(nil), calleeDevices...)
 	}
 	s.PeerNode = peerNode
-	// 注：RingAt 已经在上面两条分支里各写了一次 —— 它就是 Abort 闸判断
-	// 「已投递」的唯一依据（见 Abort 注释），**两条分支都必须写**：
-	// 对端节点投递成功后没有定时器，但它的会话同样不能被撤销。
+	// 注：RingAt 已在上面**入口处**统一写过一次，两条分支共用 —— 它就是
+	// Abort 闸判断「已投递」的唯一依据（见 Abort 注释）。两个分支都必须有
+	// RingAt（对端节点投递成功后没有定时器，但它的会话同样不能被撤销），
+	// 而这正是把它提到入口的原因：留在分支里各写一次，迟早有一边写漏或
+	// 写歪（历史上就是一边兜底、一边不兜底）。
 	return true
 }
 

@@ -39,6 +39,15 @@ export function VoiceRecorderBar({ onRecorded, onCancelled, onError }: VoiceReco
   const recorderRef = useRef<VoiceRecorder | null>(null);
   const startYRef = useRef<number | null>(null);
   const finishedRef = useRef(false);
+  // `onRecorded` 用 ref 取最新引用，**不进**下面那个 effect 的依赖。
+  //
+  // 🔴 原因：60s 自动收尾要在录制**中途**触发 `onRecorded`，于是它必须被 effect
+  // 里的闭包看见。但把 `onRecorded` 加进依赖会带来更糟的事 —— 那个 effect 的
+  // cleanup 会 `cancel()` 当前录音，父组件任何一次重渲染（拿到 WS 消息、上传进度）
+  // 都会换一个新的箭头函数，等于「说到一半被掐掉，然后从 0 重新开始录」。
+  // 一个必须稳定、一个必须最新，两个要求同时成立只能用 ref。
+  const onRecordedRef = useRef(onRecorded);
+  onRecordedRef.current = onRecorded;
 
   useEffect(() => {
     const r = new VoiceRecorder();
@@ -58,6 +67,14 @@ export function VoiceRecorderBar({ onRecorded, onCancelled, onError }: VoiceReco
       if (finishedRef.current) return;
       finishedRef.current = true;
       onCancelled(why);
+    };
+    // 60s 到点：录制器自己停并把 clip 从这里交出来（见 recorder.ts 的 onAutoStop）。
+    // 不接这个出口的后果是「录满 60 秒 → 松手 → 报录音失败」，而丢掉的正是最长的那条。
+    r.onAutoStop = (clip) => {
+      if (finishedRef.current) return;
+      finishedRef.current = true;
+      if (clip) onRecordedRef.current(clip);
+      else onCancelled('error');
     };
 
     let alive = true;

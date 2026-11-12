@@ -74,6 +74,21 @@ export class VoiceRecorder {
   onProgress: ((elapsedMs: number, warn: boolean) => void) | null = null;
   /** 切后台导致丢弃时回调（UI 需要明确告知，不能静默）。 */
   onDiscarded: ((why: 'background' | 'error') => void) | null = null;
+  /**
+   * **录满 60 秒自动收尾**时拿到音频（PRD §6.1 P0-03：不是弹窗问用户，是直接发）。
+   *
+   * 🔴 必须有这个出口，不能只靠 `stop()` 的返回值：60s 到点是**录制器自己**
+   * 发现并停的，那次 `stop()` 没有任何调用方 await，clip 会在 `finish()` 里
+   * 被造出来又丢掉 —— 丢掉的恰好是**最长、最想发**的那一条。
+   * 调用方（`VoiceRecorderBar`）把它接到自己的 `onRecorded` 上即可。
+   *
+   * ⚠️ **这条路径没有自测覆盖**，而且是故意的：它依赖浏览器 `MediaRecorder`
+   * 的真实计时与 `ondataavailable` 时序，而 `scripts/*.selftest.ts` 跑在 Node 里
+   * （没有 MediaRecorder、没有麦克风）。`test:av` 的 361 条**不包含**这条路径 ——
+   * 别因为全绿就以为它被测过。验证方式只有一种：在真机上按住说到 60 秒不松手，
+   * 看语音有没有自己发出去。
+   */
+  onAutoStop: ((clip: VoiceClip | null) => void) | null = null;
 
   /** 开始录制。失败抛 `VoiceRecorderError`（调用方负责提示，且**不**要发任何请求）。 */
   async start(): Promise<void> {
@@ -125,8 +140,18 @@ export class VoiceRecorder {
       const ms = this.elapsedMs();
       if (!this.warnFired && ms >= VOICE_WARN_MS) this.warnFired = true;
       this.onProgress?.(ms, this.warnFired);
-      // 60s 到点自动停（不是弹窗问用户）—— 上限是产品约束，不是建议。
-      if (ms >= VOICE_MAX_MS) this.stop();
+      // 60s 到点自动停**并发出去**（不是弹窗问用户）—— 上限是产品约束，不是建议。
+      //
+      // 🔴 先 `clearInterval` 再 `stop()`：`stop()` 的收尾是异步的（等 `onstop`），
+      // 这中间还会跑过至少一个 tick，第二个 `stop()` 会把 `stopResolve` 覆盖掉，
+      // 于是第一个 promise **永不 resolve** —— 越界自动发送立刻退化成「静默丢音频」。
+      if (ms >= VOICE_MAX_MS) {
+        if (this.tick !== undefined) {
+          window.clearInterval(this.tick);
+          this.tick = undefined;
+        }
+        void this.stop().then((clip) => this.onAutoStop?.(clip));
+      }
     }, 100);
 
     // 切后台丢弃：移动端切后台会掐麦克风，录出来的是残片。

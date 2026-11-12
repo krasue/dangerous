@@ -334,7 +334,13 @@ type CallICEData struct {
 type CallStateData struct {
 	CallID string `json:"call_id"`
 	Seq    uint64 `json:"seq"`
-	// State 取值 ringing | connected | ended（服务端只有三个状态）。
+	// State 的**类型域**是 ringing | connected | ended；
+	// 但当前**唯一生产者**（avcall/service.go:595 / :894）只发 ended ——
+	// 其余两个值客户端要能容错，不许假设不会收到。
+	//
+	// 🔴 别把这两个数写成一句话。「类型域最多三个」和「实际就发这三个」看起来
+	// 都是 3，而真相是 **域 3 / 生产者 1**。读一个字段的取值前，先确认自己读的
+	// 是「声明」还是「使用」：声明说能装什么，生产者说实际装什么。
 	State string `json:"state"`
 	// Result / Reason 只在 state=ended 时有意义，其余为空串。
 	Result string `json:"result,omitempty"`

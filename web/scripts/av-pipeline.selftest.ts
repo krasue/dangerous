@@ -349,6 +349,48 @@ function config(over: Partial<AvConfig> = {}): AvConfig {
   eq('14.6 av=false 不影响探测结果字段的存在', typeof allOff.voiceCall.reason, 'string');
 }
 
+// ── 用例组 6：probeCodec 的两个「不知道」必须同向（P1）──────────
+//
+// 这一格守的是形状而不是行为：`isTypeSupported` **不存在** 与 **抛异常**
+// 是同一份不确定性（我们不知道这个内核支持什么），必须给同一个答案。
+// 曾经的写法是一个乐观一个致命，而 `false` 一路走到 `codec_unsupported` ——
+// 那是**终态、不重试**，用一次无证据的判断永久关掉语音消息。
+//
+// `probeCodec` 读 `window.MediaRecorder`，所以这里临时造一个假 window，
+// 用完删掉（本组在文件末尾，不会影响前面的用例）。
+{
+  const probe = (await importStaged('probe.ts')) as unknown as typeof import('../src/av/probe.ts');
+  const g = globalThis as unknown as { window?: unknown };
+
+  // 1 极老实现：根本没有 isTypeSupported。
+  g.window = { MediaRecorder: function FakeMR() {} };
+  eq('16.1 缺 isTypeSupported → 乐观放行', probe.probeCodec(), true);
+
+  // 2 有 isTypeSupported 但抛异常 —— 认知状态与 1 完全相同。
+  g.window = {
+    MediaRecorder: Object.assign(function FakeMR() {}, {
+      isTypeSupported() { throw new Error('NotSupportedError'); },
+    }),
+  };
+  eq('16.2 抛异常 → 必须同向乐观（不能终态关功能）', probe.probeCodec(), true);
+
+  // 3 明确回答「都不支持」—— 这才是真结论，必须是 false。
+  g.window = {
+    MediaRecorder: Object.assign(function FakeMR() {}, { isTypeSupported: (): boolean => false }),
+  };
+  eq('16.3 明确的 false 仍是 false', probe.probeCodec(), false);
+
+  // 4 Safari：只出 audio/mp4。
+  g.window = {
+    MediaRecorder: Object.assign(function FakeMR() {}, {
+      isTypeSupported: (t: string): boolean => t === 'audio/mp4',
+    }),
+  };
+  eq('16.4 只支持 audio/mp4（Safari）→ true', probe.probeCodec(), true);
+
+  delete g.window;
+}
+
 // ── 结果 ────────────────────────────────────────────────────
 
 if (failures.length > 0) {

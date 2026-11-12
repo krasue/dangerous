@@ -139,7 +139,13 @@ export function probeCodec(): boolean {
   try {
     return MR.isTypeSupported('audio/webm;codecs=opus') || MR.isTypeSupported('audio/mp4');
   } catch {
-    return false;
+    // 🔴 和上面那个分支一样：我们**不知道**。两个分支的认知状态相同，
+    // 结论就必须同向 —— 一个乐观一个致命，等于让「抛不抛异常」这个
+    // 与能力无关的实现细节决定用户能不能发语音。
+    // 乐观是对的：真录时的失败**可观测、可降级、不终态**（MediaRecorder
+    // 会报错，我们落在 codec_unsupported 上，用户还能继续打字）；
+    // 而这里的 false 是终态，它用一次无证据的判断永久关掉一个功能。
+    return true;
   }
 }
 

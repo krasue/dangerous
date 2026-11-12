@@ -3677,6 +3677,52 @@ textarea.ui-input { height: auto; min-height: 84px; padding: 11px 12px; line-hei
 }
 .av-rec-bar.will-cancel .av-rec-hold { background: var(--red); }
 
+/* ── 通话入口（会话头部右侧，`.sub-right` 插槽）────────────────
+ *
+ * 为什么在这里而不是输入框那一排：那一排已经挤了「图片 / 语音 / 表情」三个
+ * 40px 图标 + 发送键，375px 上是靠 `.chat-input-text { min-width: 0 }`
+ * 才不溢出的（见 :866 的实测注释）。再加两个图标必然把发送键顶出屏幕。
+ *
+ * 尺寸 32×32 而不是 44：`.sub-navbar` 高度是 `--topbar-h`（52px 上下），
+ * 44 会顶满整条导航栏，和返回箭头抢视觉重量；32 是 `.sub-action` 的同高，
+ * 两处按钮看起来是一套的。触屏下限（44px）由 `.sub-right` 的 gap 与
+ * 导航栏自身高度兜住 —— 这是导航栏内的次级入口，不是主操作。
+ *
+ * 禁 `inset` 简写、禁 `100vh`（同 CallOverlay 那两条铁律）。
+ * 图标一律 `stroke="currentColor"`（在 JSX 里），这里不写死 fill 颜色 ——
+ * 写死了深色模式切换时会变成一个洗不掉的黑块。
+ */
+.call-entry {
+  width: 32px;
+  height: 32px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-2);
+  border-radius: 6px;
+  -webkit-tap-highlight-color: transparent;
+}
+.call-entry:active { background: var(--panel-2); }
+/* 通话进行中：`disabled` 会走到这一条（真 disabled，点了没有意义）。
+   能力不可用时是 `aria-disabled` + `--off`，仍然可点 —— 点了要把原因说出来。 */
+.call-entry:disabled { opacity: 0.35; }
+.call-entry--off { opacity: 0.45; }
+/* `.sub-title` 是**绝对定位居中**的（left:50% + translateX(-50%)），它的宽度
+   不受右槽里的兄弟节点约束 —— 也就是说「右侧有一排按钮」这件事，标题自己不知道。
+   群聊标题早就有这个问题，用 inline 的 maxWidth:56vw 挡过一次；私聊标题此前
+   右侧是空的，所以没人看见。加了两个通话入口之后，长昵称会**压到按钮下面**。
+   52vw 的取值：375px 上是 195px，居中后右边界约 285px，而右侧两个 32px 按钮
+   + 4px gap 从 299px 起 —— 留 14px 余量。只作用在聊天页这一个标题上，
+   不改 `.sub-title` 本身（别的二级页标题短，且有的没有右槽）。 */
+.sub-title--trunc {
+  display: inline-block;
+  max-width: 52vw;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: bottom;
+}
+
 /* ── 通话界面（CallOverlay，portal 到 document.body）────────────────
  *
  * 这一笔只有界面：三个控件点了只改本地状态（按下态看得见），远端听不到声音。

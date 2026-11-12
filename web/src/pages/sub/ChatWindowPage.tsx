@@ -30,6 +30,11 @@ import { uploadVoice } from '../../av/recorder';
 import type { VoiceClip, VoiceRecordError } from '../../av/recorder';
 import { voicePlayer } from '../../av/player';
 import { useAvCapability } from '../../av/useAvCapability';
+// v0.40.0 通话入口：能力判定与语音消息共用 `av`（同一份输出），
+// 通话状态与动作走 `useCall()`（CallProvider 已挂在 MainLayout 里）。
+import { useCall } from '../../av/CallProvider';
+import type { MediaType } from '../../av/callMachine';
+import type { AvCapability } from '../../av/pipeline';
 import type {
   MentionView,
   MessageView,
@@ -399,6 +404,66 @@ function MessageItem({
   );
 }
 
+/**
+ * 会话头部的通话入口（语音 / 视频）。
+ *
+ * 位置：`SubPage` 的 `right` 插槽（导航栏右侧），**不放输入框那一排** ——
+ * 那一排已经有「图片 / 语音 / 表情」三个 40px 图标 + 发送键，375px 上
+ * 是靠 `.chat-input-text { min-width: 0 }` 才不溢出的（styles.css:866 那条注释
+ * 记着实测数据）。再往里塞两个图标，发送键会重新被挤出屏幕。
+ *
+ * 可用性判据**只**问 `useAvCapability()`（与「发送语音消息」入口、探测页
+ * 是同一份输出，见 ARCH-AV §2.8.4 第 3 条）：
+ *   · `hidden` → 整个不渲染（非安全上下文 / 内核不支持 / 服务端关了开关）；
+ *   · `kind === 'no'` → 渲染但灰着，**仍然可点**：点了把 `cap.text` 说清楚。
+ *     静默禁用会让用户以为是自己手机坏了，然后反复点。
+ *   · `kind === 'retry'`（device_busy）/ `degrade`（摄像头被拒）→ 照常可点。
+ */
+function CallEntry(props: {
+  mediaType: MediaType;
+  cap: AvCapability;
+  /** 通话进行中 → 禁用，避免叠第二通（状态机对非 idle 的 `local/prepare` 是空操作）。 */
+  busy: boolean;
+  onStart: (mediaType: MediaType) => void;
+  onHint: (msg: string) => void;
+}) {
+  const { mediaType, cap, busy, onStart, onHint } = props;
+  if (cap.hidden) return null;
+  const isVideo = mediaType === 'video';
+  const label = isVideo ? '视频通话' : '语音通话';
+  const off = cap.kind === 'no';
+  return (
+    <button
+      type="button"
+      className={`call-entry${off ? ' call-entry--off' : ''}`}
+      aria-label={off ? cap.text || `${label}不可用` : label}
+      aria-disabled={off || busy}
+      title={off ? cap.text || `${label}不可用` : busy ? '通话进行中' : label}
+      // `busy` 用真 disabled（通话进行中点了也没有意义）；
+      // `off` 只上 aria-disabled —— 它必须可点，否则原因说不出来。
+      disabled={busy}
+      onClick={() => {
+        if (off) {
+          onHint(cap.text || `${label}不可用`);
+          return;
+        }
+        onStart(mediaType);
+      }}
+    >
+      {isVideo ? (
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+          <rect x="2.5" y="6" width="12" height="12" rx="2.5" />
+          <path d="M14.5 11l7-3.5v9L14.5 13" />
+        </svg>
+      ) : (
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+          <path d="M6.6 3.8h3l1.5 4-2 1.3a11.5 11.5 0 0 0 5.8 5.8l1.3-2 4 1.5v3a2 2 0 0 1-2.2 2A17.5 17.5 0 0 1 4.6 6a2 2 0 0 1 2-2.2z" />
+        </svg>
+      )}
+    </button>
+  );
+}
+
 export default function ChatWindowPage() {
   const nav = useSubNav();
   const rt = useRealtime();
@@ -408,6 +473,8 @@ export default function ChatWindowPage() {
   // 不自己读 MediaRecorder / permissions —— 入口按钮与探测页必须得出同一份结论。
   const av = useAvCapability();
   const voiceCap = av.voiceMsg;
+  // 通话状态与动作。只读 `phase` 和一个 dispatch 入口 —— 本页不自己拼通话状态。
+  const call = useCall();
 
   const [key, setKey] = useState('');
   const [text, setText] = useState('');
@@ -752,6 +819,49 @@ export default function ChatWindowPage() {
     window.setTimeout(() => setHint((h) => (h === msg ? '' : h)), 1600);
   }
 
+  // ── 通话入口（v0.40.0）─────────────────────────────────────
+  //
+  // 只在**私聊**出现：群聊暂不支持（服务端的 invite 是 1v1 语义，
+  // 拿 room_id 去当 peer_id 会发起一通打不通的电话）。
+  //
+  // `peerId` 优先取会话项里的 `conv.peer.id`：它带着最新昵称，而 `params.peer_id`
+  // 是进页面那一刻的 URL 快照；会话项还没回来时（冷启动直链）再退回 params。
+  const callPeerId = conv?.peer?.id ?? peerId;
+  const callInProgress = call.state.phase !== 'idle';
+
+  function startCall(mediaType: MediaType): void {
+    if (call.state.phase !== 'idle' || callPeerId == null) return;
+    call.dispatch({
+      type: 'local/prepare',
+      role: 'caller',
+      callId: null,
+      mediaType,
+      // `peerName` 只用于通话界面上的显示名，和标题栏保持一致。
+      peerId: callPeerId,
+      peerName: title,
+    });
+  }
+
+  const callButtons =
+    !isRoom && callPeerId != null ? (
+      <>
+        <CallEntry
+          mediaType="audio"
+          cap={av.voiceCall}
+          busy={callInProgress}
+          onStart={startCall}
+          onHint={showHint}
+        />
+        <CallEntry
+          mediaType="video"
+          cap={av.videoCall}
+          busy={callInProgress}
+          onStart={startCall}
+          onHint={showHint}
+        />
+      </>
+    ) : null;
+
   /** 把表情插到光标处，而不是一律追加到末尾 —— 在句子中间补一个笑脸是常事。 */
   function insertEmoji(emoji: string) {
     const el = textRef.current;
@@ -1011,10 +1121,14 @@ export default function ChatWindowPage() {
             {title}
           </button>
         ) : (
-          title
+          // 私聊标题要截断：右侧新加了两个通话入口，而 `.sub-title` 是绝对定位居中的，
+          // 长昵称会压到按钮下面（见 styles.css 里 `.sub-title--trunc` 的说明）。
+          <span className="sub-title--trunc">{title}</span>
         )
       }
       onBack={nav.pop}
+      // 语音 / 视频入口在导航栏右侧。群聊与「还没解析出对端」时不渲染（null）。
+      right={callButtons}
       flush
     >
       {(error || sendFailed) && (

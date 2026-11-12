@@ -48,12 +48,21 @@ function defaultUserAgent(): string {
 }
 
 /**
- * 解析 iOS 版本号（`[major, minor]`），非 iOS 返回 `null`。
+ * 解析 iOS 版本号（`[major, minor]`），取不到返回 `null`。
  *
- * 🔴 iPadOS 13+ 的 Safari 默认发**桌面版 UA**（`Macintosh; Intel Mac OS X`），
- * 只看 `/iPhone|iPad/` 会把 iPad 判成 macOS，于是「iOS 14.2 不支持」这条硬规则
- * 在 iPad 上静默失效。识别办法是 `maxTouchPoints > 1` + UA 里出现 `Macintosh`
- * ——触摸屏 Mac 目前不存在，这个组合只可能是 iPad。
+ * ✅ **解决的**：iPadOS 13+ 的 Safari 默认发桌面版 UA（`Macintosh; Intel Mac OS X`），
+ *    只看 `/iPhone|iPad/` 会把 iPad 判成 macOS。用 `maxTouchPoints > 1` +
+ *    UA 含 `Macintosh` 可以**认对平台**（触摸屏 Mac 目前不存在）。
+ *
+ * ❌ **没解决的（已知未解决，不是遗漏）**：认对平台之后**版本仍然取不到**。
+ *    桌面版 UA 里的 `Mac OS X 10_15_7` 是冻结值，`/OS (\d+)/` 匹配不上
+ *    （`OS` 后面跟的是 `X` 而不是数字），所以这里 return null → 上层
+ *    `osTooOld` 为 false → 「iOS 低于 14.3 不支持」这条硬规则**在 iPad 上
+ *    fail-open**。
+ *
+ *    为什么不修：从 UA 里拿不到真实版本，这是 UA 的性质，不是代码缺陷。
+ *    真正的保护不在这一层 —— 是 canary 实采（`canary_fake_success`）和
+ *    SDP 协商失败后的降级。**别为了「看起来完整」在这里编一个版本号出来。**
  */
 export function iosVersion(ua: string = defaultUserAgent(), maxTouchPoints?: number): [number, number] | null {
   const m = /OS (\d+)[_.](\d+)/.exec(ua);

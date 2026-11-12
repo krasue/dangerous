@@ -61,8 +61,16 @@ function defaultUserAgent(): string {
  *    fail-open**。
  *
  *    为什么不修：从 UA 里拿不到真实版本，这是 UA 的性质，不是代码缺陷。
- *    真正的保护不在这一层 —— 是 canary 实采（`canary_fake_success`）和
- *    SDP 协商失败后的降级。**别为了「看起来完整」在这里编一个版本号出来。**
+ *
+ *    **fail-open 在这里是结构上正确的**，不是「懒得修」：这条链上两个守卫的
+ *    方向相反 —— UA 判断**只能上判**（说不行一定不行，说行不一定行），
+ *    canary **只能下判**（真建链失败才说不行）。iPad 桌面 UA 取不到版本 →
+ *    上判缺席 → 由 canary 下判兜底。而 iOS 14.2 的已知失败形态恰好是
+ *    「`RTCPeerConnection` 存在但建链必失败」，这正是 canary 的设计目标。
+ *    反过来写成 fail-closed（取不到版本就拒绝），所有现代 iPad（15+，绝大多数）
+ *    会一起用不了通话 —— 拿一个几乎必然发生的误伤，防一个极少见的老设备。
+ *
+ *    **别为了「看起来完整」在这里编一个版本号出来，也别把注释写成「已兼容 iPad」。**
  */
 export function iosVersion(ua: string = defaultUserAgent(), maxTouchPoints?: number): [number, number] | null {
   const m = /OS (\d+)[_.](\d+)/.exec(ua);

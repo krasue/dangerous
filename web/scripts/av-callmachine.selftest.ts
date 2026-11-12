@@ -386,14 +386,25 @@ const CALLER_START: CallAction[] = [
 
 // ── 15. 帧 → 动作的映射（frameToAction.ts）──────────────────
 //
-// 这张表最容易犯的错是「看起来对」：`call.offer` 与 `call.answer` 都落到
-// `frame/sdp`，接反了不会有类型错误，现象是「接通了但对方没声音」。
+// 这张表的错法是「看起来对」：`call.ringing` 与 `call.accept` 的**载荷类型
+// 完全相同**（都是 CallControlData），两个目标 action 的 type 也都是合法字面量
+// —— 互换它们：零类型错误、零 lint、零 tsc。现象是两端对同一件事有不同理解
+// （被叫直接跳通话中 / 主叫永远响铃）。
+//
+// 注意 `call.offer` / `call.answer` **不是**这种风险：它们曾合并进同一格，
+// 给它们各写一条断言只会得到两条恒真的。现在它们带 `kind` 分开，才值得断言。
 {
   eq('15.1 invite', actionForFrame({ type: 'call.invite', data: {} })?.type, 'frame/invite');
   eq('15.2 ringing', actionForFrame({ type: 'call.ringing', data: {} })?.type, 'frame/ringing');
   eq('15.3 accept', actionForFrame({ type: 'call.accept', data: {} })?.type, 'frame/accept');
-  eq('15.4 offer → sdp', actionForFrame({ type: 'call.offer', data: {} })?.type, 'frame/sdp');
-  eq('15.5 answer → sdp', actionForFrame({ type: 'call.answer', data: {} })?.type, 'frame/sdp');
+  // 方向必须带下来（不靠下游从 role 推断）。两类变异能让它们各自单独红：
+  // 把 offer 的 kind 写成 'answer' → 只有 15.4 红；反之 15.5 红。
+  const offer = actionForFrame({ type: 'call.offer', data: {} });
+  const answer = actionForFrame({ type: 'call.answer', data: {} });
+  eq('15.4 offer → sdp', offer?.type, 'frame/sdp');
+  eq('15.5 answer → sdp', answer?.type, 'frame/sdp');
+  check('15.4b offer 的 kind 是 offer', offer?.type === 'frame/sdp' && offer.kind === 'offer', `实际 ${offer?.type === 'frame/sdp' ? String(offer.kind) : '动作类型不对'}`);
+  check('15.5b answer 的 kind 是 answer', answer?.type === 'frame/sdp' && answer.kind === 'answer', `实际 ${answer?.type === 'frame/sdp' ? String(answer.kind) : '动作类型不对'}`);
   eq('15.6 ice', actionForFrame({ type: 'call.ice', data: {} })?.type, 'frame/ice');
   eq('15.7 state', actionForFrame({ type: 'call.state', data: {} })?.type, 'frame/state');
 
@@ -404,7 +415,12 @@ const CALLER_START: CallAction[] = [
 
   // 🔴 call.hangup 有常量声明但**全仓库没有生产者**（拒接/挂断一律是
   // call.state{state:'ended'}）。若适配层认了它，就有了第二个终态来源。
-  eq('15.10 call.hangup → null（没有生产者的帧不许被认）', actionForFrame({ type: 'call.hangup', data: {} }), null);
+  // 🔴 闭集外有**四个**「有常量声明但没有生产者」的帧名。逐个断言，不要合成
+  // 一条：合成之后「三个里坏了一个」只告诉你坏了一个，还得手工二分才知道是哪个。
+  eq('15.10 call.hangup → null', actionForFrame({ type: 'call.hangup', data: {} }), null);
+  eq('15.10b call.busy → null', actionForFrame({ type: 'call.busy', data: {} }), null);
+  eq('15.10c call.reject → null', actionForFrame({ type: 'call.reject', data: {} }), null);
+  eq('15.10d call.cancel → null', actionForFrame({ type: 'call.cancel', data: {} }), null);
 
   // 载荷原样透传：不许在适配层重建对象（那会悄悄丢掉没列出的字段）。
   const inviteData = { call_id: 'c1', seq: 1, media_type: 'audio', from: { id: 7, username: 'a', nickname: 'A' }, started_at: '', ring_timeout_ms: 45000 };

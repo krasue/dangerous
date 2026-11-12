@@ -5,12 +5,30 @@
  *
  * 1. 它是**纯函数**（不读 DOM、不读时间、不发请求），所以能在 `test:av` 里
  *    直接断言 —— 而 Provider 里有 React 与订阅生命周期，测不动；
- * 2. 这张映射表最容易犯的错是「看起来对」：`call.offer` 与 `call.answer` 都
- *    落到 `frame/sdp`，接反了不会有任何类型错误，现象是「接通了但对方听不到」。
- *    这种错误只有对照表被断言时才会被发现。
+ * 2. 这张映射表的错法是「看起来对」：**`call.ringing` 与 `call.accept` 的载荷
+ *    类型完全相同**（都是 `CallControlData`），两个目标 action 的 type 也都是
+ *    合法字面量 —— **互换它们：零类型错误、零 lint、零 tsc**。
+ *    现象不是「报错」，是「两端对同一件事有不同理解」：被叫收到 `call.accept`
+ *    就以为自己已经接了（来电界面直接跳通话中），主叫收到 `call.ringing`
+ *    就以为还在响铃（永远不停）。**能被编译器抓到的错不用专门断言它；
+ *    抓不到的错，只有专门为它写的断言能抓。**
+ *
+ *    反例（不要照着这句去写断言）：`call.offer` / `call.answer` **不是**这种
+ *    风险 —— 它们被下面合并进同一格，不存在「接反」这条错误路径。给它们各写
+ *    一条断言只会得到两条恒真的断言。
  *
  * 参数用结构类型 `{ type: string; data: unknown }` 而不是 `ws.WsFrame`：
  * `av/` 这一层不依赖传输层的类型，`WsFrame` 天然满足这个形状。
+ *
+ * 🔴 关于 `switch` 里**该不该写 `default`** —— 判据不是风格，是「你这个
+ * switch 的默认行为是『什么都不做』还是『出错了』」。同一个项目里两处相反：
+ *
+ *   - `realtime.tsx` 的 `onFrame`：**必须有 `default: break;`**。它是**副作用**
+ *     分发器，未知帧什么都不做就是正确行为；有了 default，将来新增帧类型不会
+ *     让它掉进别的分支。
+ *   - 本文件：**不许有 `default`**。它是**返回值**映射，未知帧意味着映射表跟
+ *     不上闭集 —— 必须让编译器报错（往 `CallFrameType` 加成员却不加 case 时，
+ *     函数末尾可达、隐式返回 undefined、TS2366 编译失败），而不是静默返回 null。
  */
 import type { CallAction } from './callMachine';
 import { callFrameTypeOf } from './callFrames';
@@ -30,22 +48,35 @@ export function actionForFrame(frame: { type: string; data: unknown }): CallActi
   // 这里的 `as` 是唯一的类型断言点：`frame.data` 是 `unknown`（传输层不解析
   // 载荷，这是对的 —— 否则 ws.ts 就要懂 AV 的每一种帧）。收窄的责任在
   // `callFrameTypeOf` 已经确认过帧类型之后，于是断言的范围只有「载荷形状」。
-  // 🔴 故意**不写** `default: return null`：闭集穷尽性检查比运行期兜底更早
-  // 发现问题 —— 往 `CallFrameType` 加一个成员却忘了加 case，`tsc` 会直接报
-  // 「函数缺少返回语句」，而 `default` 会让它安静地返回 null。
   switch (kind) {
     case 'call.invite':
       return { type: 'frame/invite', data: frame.data as CallInviteData };
+    // 🔴 这两格长得一样，但**不能合并**：它们的 action type 不同，互换是一个
+    // 编译器抓不到的错误（见文件头）。两格分开写，才能让其中一格单独变红。
     case 'call.ringing':
       return { type: 'frame/ringing', data: frame.data as CallControlData };
     case 'call.accept':
       return { type: 'frame/accept', data: frame.data as CallControlData };
-    // 🔴 offer 与 answer 都是 SDP，都进 frame/sdp。reducer 按「我是主叫还是被叫」
-    // 决定这份 SDP 是「必须回的」还是「用来 setRemote 的」—— 不看是哪一个帧名。
-    // 反过来写（在适配层就分叉成两个动作）会让「谁该 setRemote」的知识散到两处。
+    // 方向（offer / answer）必须**带在 action 上**，不能靠下游从 role 推断。
+    //
+    // 曾经这里是两个标签合并进同一格、`kind` 直接丢掉，理由是「谁该 setRemote
+    // 的知识不该散到两处」。那个理由只对了一半：合并确实让 `frame/sdp` 只有
+    // 一个 action（知识不散），但**它也把方向信息丢了** —— `CallSDPData` 里
+    // 没有 kind（服务端也不发），于是下游 `webrtc.ts` 只能靠「我是主叫还是
+    // 被叫」猜这份 SDP 是 offer 还是 answer。
+    //
+    // 那个猜测在「1v1、无重协商」下成立，但它是一个**赌注**：多设备接听
+    // （双设备竞态）与重协商都会让方向不再由 role 唯一确定，猜错的代价是
+    // SDP 方向反了 —— 现象是接不通或串音。这和「凡是依赖 home_node 做路由
+    // 的判断，异地登录后必然失效」是同一个家族：**用别处的状态推断一件本来
+    // 就知道的事**。
+    //
+    // 所以：`frame/sdp` 仍然只有一个 action（知识不散），但 `kind` 作为动作
+    // 的兄弟字段一起带下去（信息不丢）。载荷本身**原样透传**，不重建对象。
     case 'call.offer':
+      return { type: 'frame/sdp', kind: 'offer', data: frame.data as CallSDPData };
     case 'call.answer':
-      return { type: 'frame/sdp', data: frame.data as CallSDPData };
+      return { type: 'frame/sdp', kind: 'answer', data: frame.data as CallSDPData };
     case 'call.ice':
       return { type: 'frame/ice', data: frame.data as CallICEData };
     case 'call.state':

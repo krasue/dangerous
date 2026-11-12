@@ -114,6 +114,16 @@ export interface RealtimeContextValue {
    * 于是帧类型改个前缀、加个子类型，就得改传输层。通用广播只把「这条我要不要」
    * 交给听众自己决定。**一个只知道「有帧来了」的传输层，比一个知道「哪些是
    * AV 帧」的传输层更难出错。**
+   *
+   * 🔴 订阅**必须**早于建连完成，否则第一条 `call.*` 帧会掉在窗口里。当前由
+   * 两件**互不相干**的事共同保证：
+   *   1. `CallProvider` 是 `RealtimeProvider` 的子 → React 的 effect 子先父后，
+   *      订阅 effect 先跑；
+   *   2. 建连本身要 `await` 拿 ticket，那个 `await` 让出后 effect 队列继续跑完
+   *      订阅。
+   * 这两条**都不是这条不变量自己的表达** —— 谁改其中任何一条（把建连改成同步、
+   * 或者把订阅挪进 `useLayoutEffect`、或者把 Provider 换个位置），都要回来读
+   * 这里，确认没有丢帧窗口。
    */
   subscribeFrames: (fn: (frame: WsFrame) => void) => () => void;
 }
@@ -503,6 +513,10 @@ export default function RealtimeProvider({ children }: { children: ReactNode }) 
         // 非致命帧级错误：不关连接，忽略（可在此记日志）。
         break;
       default:
+        // 🔴 这里的 `default` 是**必须**的：本函数是副作用分发器，未知帧什么
+        // 都不做就是正确行为。对比 `av/frameToAction.ts` 的 switch —— 那里
+        // **不许**有 default，因为它是返回值映射，未知帧必须让编译器报错。
+        // 判据不是风格，是「这个 switch 的默认行为是『什么都不做』还是『出错了』」。
         break;
     }
 

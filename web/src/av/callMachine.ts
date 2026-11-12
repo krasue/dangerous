@@ -115,7 +115,16 @@ export type CallAction =
   | { type: 'frame/invite'; data: CallInviteData }
   | { type: 'frame/ringing'; data: CallControlData }
   | { type: 'frame/accept'; data: CallControlData }
-  | { type: 'frame/sdp'; data: CallSDPData }
+  /**
+   * SDP 帧。`kind` 是**适配层从帧名带下来的**，不在服务端载荷里。
+   *
+   * 🔴 为什么方向要单独一个字段，而不是让下游从 `role` 推断：`role` 只在
+   * 「1v1、无重协商」时唯一确定方向；双设备接听与重协商都会让它失效，
+   * 而猜错的代价是 SDP 方向反了（接不通 / 串音）。**用别处的状态推断一件
+   * 本来就知道的事** —— 这和「依赖 home_node 做路由，异地登录必然失效」
+   * 是同一个家族。
+   */
+  | { type: 'frame/sdp'; kind: 'offer' | 'answer'; data: CallSDPData }
   | { type: 'frame/ice'; data: CallICEData }
   | { type: 'frame/state'; data: CallStateData };
 
@@ -340,6 +349,8 @@ export function reduce(state: CallSnapshot, action: CallAction): CallSnapshot {
     }
 
     // SDP / ICE 不改状态机（由 webrtc.ts 吃）：只推进水位。
+    // 🔴 `action.kind`（offer / answer）在这里**故意不用** —— 它是给 webrtc.ts
+    // 的（决定这份 SDP 是用来 setRemote 还是要回一份 answer），不是状态机的事。
     case 'frame/sdp': {
       const d = action.data;
       if (!shouldApplyDownSeq(state.lastDownSeq, d.seq)) return state;

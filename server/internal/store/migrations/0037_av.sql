@@ -216,49 +216,25 @@ CREATE TABLE IF NOT EXISTS call_sessions (
            AND (relay_used OR (relay_bytes_in = 0 AND relay_bytes_out = 0)))
 );
 
--- ── E2. 约束归一化（**必须在 CREATE TABLE 之外再做一遍**）────────
+-- ── E1. 列存在性自检（**必须在 E2 之前**）──────────────────────────
 --
--- 🔴 `CREATE TABLE IF NOT EXISTS` 在「表已经存在」时**什么也不做** ——
--- 包括它内部写的那六条 CHECK。于是有一个只在真实运维里才会出现的坏状态：
--- 表被建出来之后，任何人（或本迁移的早期版本）drop 掉其中一条约束，
--- 重跑迁移都显示成功，而那条检查从此永远不存在，脏数据随便进。
+-- 🔴 这一段的位置是有语义的，别顺手把它挪到文件末尾去「和 F 放一起」。
 --
--- 这不是假设：本迁移的初版把 media_type 写成了 ('voice','video')，
--- 修好之后重跑时才发现「表已存在」把新定义整个跳过了 —— 也就是
--- 「迁移成功、约束还是错的」。所以这两条**故意**用 DROP + ADD 重写。
-ALTER TABLE call_sessions DROP CONSTRAINT IF EXISTS call_sessions_media_check;
-ALTER TABLE call_sessions ADD  CONSTRAINT call_sessions_media_check
-  CHECK (media_type IN ('audio','video'));
-
-ALTER TABLE call_sessions DROP CONSTRAINT IF EXISTS call_sessions_relay_bytes_check;
-ALTER TABLE call_sessions ADD  CONSTRAINT call_sessions_relay_bytes_check
-  CHECK (relay_bytes_in >= 0 AND relay_bytes_out >= 0
-         AND (relay_used OR (relay_bytes_in = 0 AND relay_bytes_out = 0)));
-
--- 派生提示条（§2.7）按 peer 反查「我参与的通话」。
-CREATE INDEX IF NOT EXISTS call_sessions_caller_idx
-  ON call_sessions (caller_id, started_at DESC);
-CREATE INDEX IF NOT EXISTS call_sessions_callee_idx
-  ON call_sessions (callee_id, started_at DESC);
--- 中继用量聚合（D2 的管理侧只读查询）走这条部分索引。
-CREATE INDEX IF NOT EXISTS call_sessions_relay_idx
-  ON call_sessions (started_at) WHERE relay_used;
--- 30 天 TTL 清理的扫描键。
-CREATE INDEX IF NOT EXISTS call_sessions_created_idx
-  ON call_sessions (created_at);
-
--- ── F. 自检：媒体类型与列名必须与 wire 上的 invite.media_type 同名同值 ──
+-- 下面 E2 里的 2 条 ADD CONSTRAINT 与 4 条 CREATE INDEX 一共引用 8 个列
+-- （media_type / relay_bytes_in / relay_bytes_out / relay_used /
+--  caller_id / callee_id / started_at / created_at）。列真的缺了的时候，
+-- E2 会先裸炸一个 42703，这里精心写的「缺哪一列」点名**永远不会被执行到** ——
+-- 排障从「照着异常信息改」退回「猜是哪一列」。
 --
--- 这一段存在的唯一理由：'voice' 这个错值不会让任何东西立刻报错 ——
--- 建表成功、接口 201、通话能打通，只有**终结落库**那一刻 23514，
--- 而那条路径是最少被手动走到的（要真挂断一次）。
--- 与其让人在「挂了电话才发现没记录」时回来查，不如让迁移当场失败。
+-- 这不是推演，是 QA 在隔离 PG 集群上实测出来的：
+--   DROP COLUMN reason / duration_ms / recorded_by_node → P0001 当场点名 ✅
+--   DROP COLUMN relay_bytes_in / media_type / created_at → 裸 42703 ❌
+-- 前三列不被 E2 引用，后三列被引用 —— 差别只在这一点上，与「断言写没写」无关。
 --
--- 🔴 除了「值对不对」，还逐条检查**六条约束在不在**：上面 E2 的教训是
--- 「表已存在 → 内联约束被跳过」，而这类缺失在正常运行里完全无感。
+-- 反过来，F 段（约束存在性断言）必须在 E2 **之后**：E2 的职责就是把约束
+-- 补回来，提前断言等于在「本来会被修好」的状态上报错。
 DO $$
 DECLARE
-  cname text;
   col   text;
 BEGIN
   IF NOT EXISTS (
@@ -290,7 +266,57 @@ BEGIN
       RAISE EXCEPTION '0037: call_sessions 缺少列 %（表已存在时 CREATE TABLE IF NOT EXISTS 会整段跳过，所以这类缺失只在「终结落库」那一刻炸）', col;
     END IF;
   END LOOP;
+END $$;
 
+-- ── E2. 约束归一化（**必须在 CREATE TABLE 之外再做一遍**）────────
+--
+-- 🔴 `CREATE TABLE IF NOT EXISTS` 在「表已经存在」时**什么也不做** ——
+-- 包括它内部写的那六条 CHECK。于是有一个只在真实运维里才会出现的坏状态：
+-- 表被建出来之后，任何人（或本迁移的早期版本）drop 掉其中一条约束，
+-- 重跑迁移都显示成功，而那条检查从此永远不存在，脏数据随便进。
+--
+-- 这不是假设：本迁移的初版把 media_type 写成了 ('voice','video')，
+-- 修好之后重跑时才发现「表已存在」把新定义整个跳过了 —— 也就是
+-- 「迁移成功、约束还是错的」。所以这两条**故意**用 DROP + ADD 重写。
+ALTER TABLE call_sessions DROP CONSTRAINT IF EXISTS call_sessions_media_check;
+ALTER TABLE call_sessions ADD  CONSTRAINT call_sessions_media_check
+  CHECK (media_type IN ('audio','video'));
+
+ALTER TABLE call_sessions DROP CONSTRAINT IF EXISTS call_sessions_relay_bytes_check;
+ALTER TABLE call_sessions ADD  CONSTRAINT call_sessions_relay_bytes_check
+  CHECK (relay_bytes_in >= 0 AND relay_bytes_out >= 0
+         AND (relay_used OR (relay_bytes_in = 0 AND relay_bytes_out = 0)));
+
+-- 派生提示条（§2.7）按 peer 反查「我参与的通话」。
+CREATE INDEX IF NOT EXISTS call_sessions_caller_idx
+  ON call_sessions (caller_id, started_at DESC);
+CREATE INDEX IF NOT EXISTS call_sessions_callee_idx
+  ON call_sessions (callee_id, started_at DESC);
+-- 中继用量聚合（D2 的管理侧只读查询）走这条部分索引。
+CREATE INDEX IF NOT EXISTS call_sessions_relay_idx
+  ON call_sessions (started_at) WHERE relay_used;
+-- 30 天 TTL 清理的扫描键。
+CREATE INDEX IF NOT EXISTS call_sessions_created_idx
+  ON call_sessions (created_at);
+
+-- ── F. E2 的**事后校验**：约束补回来了吗、媒体类型的值对不对 ────────
+--
+-- ⚠️ 这一段**正常永远红不了** —— 它不是「防御未来的错误」，它是「确认 E2
+-- 真的执行了」。F 检查的是七条 CHECK 是否都在（其中 media_check 与
+-- relay_bytes_check 正是 E2 用 DROP + ADD 重写的那两条），外加 media_check
+-- 的定义里有没有混进 'voice'。换句话说：F 红 = E2 没生效，而不是
+-- 「有人写错了 SQL」。
+--
+-- 为什么这条也要留：'voice' 这个错值不会让任何东西立刻报错 ——
+-- 建表成功、接口 201、通话能打通，只有**终结落库**那一刻 23514，
+-- 而那条路径是最少被手动走到的（要真挂断一次）。本迁移的初版就踩过它。
+--
+-- 🔴 列存在性断言**不在这里**（见 E1）：E1 必须在 E2 之前跑，否则 E2 会先
+-- 裸炸 42703，这里的点名永远轮不到。两个断言的先后顺序是它们各自有效的前提。
+DO $$
+DECLARE
+  cname text;
+BEGIN
   IF EXISTS (
     SELECT 1 FROM pg_constraint
      WHERE conrelid = 'call_sessions'::regclass AND contype = 'c'

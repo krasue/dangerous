@@ -343,8 +343,14 @@ type Session struct {               // 每个活跃会话一条（与代码同�
 
 #### 45 秒的起算点：**控制器本机时钟**，不采信对端回传的时间戳
 
+> **本节是「45s 起算点」的唯一权威。** §2.9 状态表 / §7 T03 验收项 / §9.2 X20 都只是引用本节 ——
+> **改起点只改这里**，然后按 §8 表述纪律 G 去 `grep` 那几处引用一起改。
+
 PRD §11.3 定的是「45s 从 `invite` **送达对端节点**起算，不是从落库起算」。
 落地时的唯一实现方式：
+
+> **本段表达的事实**：45 秒的起点是「控制器收到 delivered 回执」那一刻的本机时刻，
+> 它必须在**投递完成的同一次事件**里写进会话，且不能用对端回传的时间戳。
 
 ```
 t0 := time.Now()            // 控制器本机 monotonic 时钟，在回执判定 result='delivered' 的那一刻
@@ -782,8 +788,8 @@ isWeChat() && AV_WECHAT_BRANCH[dim] === 'B' && baseCode ∈ { 'ok', 'unknown' }
 | iOS 微信 | `iPhone; ... MicroMessenger/` | 拦截 | PRD §13.3 W1（真机实测不通） | 已实测，仅需复测新版本 |
 | Android 微信 | `Android ... MicroMessenger/` + `WeChat/arm64` | 拦截 | 同上 | 已实测，仅需复测新版本 |
 | **企业微信（移动）** | `wxwork/4.x` + `MicroMessenger/` | 拦截 | ❗**无证据**，按 fail-closed 挡 | 需真机：wxwork 内 `getUserMedia` / `RTCPeerConnection` |
-| **企业微信（桌面 Win/Mac）** | `wxwork/` + 桌面 UA | 拦截 | ❗**无证据**（大概率 Chromium） | 需真机：能否建立通话 |
-| **桌面微信（Win/Mac）** | `WindowsWechat(0x...)` / `MacWechat` | 拦截 | ❗**无证据**（大概率 Chromium） | 需真机：同上 |
+| **企业微信（桌面 Win/Mac）** | `wxwork/` + 桌面 UA | 拦截 | ❗**无证据**（推测：Chromium 内核，未核实） | 需真机：能否建立通话 |
+| **桌面微信（Win/Mac）** | `WindowsWechat(0x...)` / `MacWechat` | 拦截 | ❗**无证据**（推测：Chromium 内核，未核实） | 需真机：同上 |
 | **小程序 webview** | `... miniProgram/wx...` | 拦截 | 已知更严（部分基础库无 `mediaDevices`） | 需真机：确认是否有 `mediaDevices` |
 | QQ 浏览器 | `MQQBrowser/` + `MicroMessenger/` | 拦截 | 结论方向正确，文案正确 | 低优先 |
 | iPadOS 13+（桌面版 UA） | `Macintosh` + `maxTouchPoints>1` | **fail-open**（不拦） | ❗取不到版本号，iOS 14.3 硬规则失效 | 需真机：确认 iPadOS 14.2 实机行为 |
@@ -913,7 +919,7 @@ isWeChat() && AV_WECHAT_BRANCH[dim] === 'B' && baseCode ∈ { 'ok', 'unknown' }
 |---|---|---|---|
 | 1 | `preparing` | **界面立刻可见**："正在准备…" + 取消按钮 | 这一瞬间就是"点了有反应"的正面回答 |
 | 2 | `preparing` | **只申请 `{audio: true}`** | 必须在点击的**同步调用链**里发起，不能先 `await` 网络 |
-| 3a | → `calling` | 麦克风到手 → **立即发 `invite{media_type:<主叫选择>}`** | **不等摄像头**；45s **从此刻起算** |
+| 3a | → `calling` | 麦克风到手 → **立即发 `invite{media_type:<主叫选择>}`** | **不等摄像头**；45s **从此刻起算**（起算点的定义见 §2.4） |
 | 3b | → `idle` | 麦克风被拒 / 无麦克风设备 | **不发 `invite`**；本地报 `perm_denied_mic` / `no_mic_device`；被叫**全程无感知** |
 | 3c | → `idle` | 用户取消 / 本地 **30s** 无结果 | 不发信令；文案「未获得麦克风权限，已取消」 |
 | 4 | `calling` | 紧接申请 `{video:true}`（仅 `media_type==='video'`） | 失败 → 本地 `camera_unavailable`，**不回改 invite、不回改来电文案、不 cancel** |
@@ -929,7 +935,7 @@ idle ── preparing ────────────────── cal
 ```
 
 - **30s 严格早于 `invite`**：它到点时**一个信令都还没发**，所以「30s 超时」不可能被误解成"无人接听"。
-- **45s 严格晚于 `invite`**：从 `invite` 送达那一刻起算（内存 `Session.RingAt`），**不是**从进 `preparing` 起算。
+- **45s 严格晚于 `invite`**：从 `invite` 送达那一刻起算（内存 `Session.RingAt`，**权威见 §2.4**），**不是**从进 `preparing` 起算。
 - 因此**不存在**「主叫还在权限弹窗上、而 45s 已经在跑」的窗口 —— 这个窗口只在前置了 `invite` 的方案里才有，本方案结构上消除。
 
 **一条不可达路径（留给读代码的人，不要当流程实现）**：混合方案下**不存在**
@@ -1657,6 +1663,9 @@ req  { "mode":"ring"|"relay", "call_id":"...", "seq":3,
 
 **被叫节点的判定（`mode=ring`）是「设备级减法」，不是「账号级短路」：**
 
+> **本段表达的事实**：被叫侧先取**本机在线设备**，在同一把锁里判忙并占位，
+> 只推给**占到的**设备；一台都占不到就回 `not_here`（这是正常答案，不是错误）。
+
 ```
 devices := Hub.OnlineDevices(该账号)                  // 本机在线设备
 if len(devices) == 0 { return not_here }              // 一台都不在线
@@ -2058,7 +2067,7 @@ sequenceDiagram
   `reject{reason:'busy'}` → 控制器下发**终态帧** `call.state{state:'ended', result:'busy'}`
   （**没有 `call.busy` 这条帧**，见 §5.2 生产者表），`call_sessions.result='busy'`
   （**不是 `rejected`**）。反例断言：静默忽略 → 主叫 45s 后收到 `missed` → 用例失败。
-- **45s 起算点**：`RingAt` 必须等于「控制器收到 delivered 回执」的本机时刻；
+- **45s 起算点**（**权威见 §2.4**，本条只写验收判据）：`RingAt` 必须等于「控制器收到 delivered 回执」的本机时刻；
   把 S2S 回执里的 `delivered_at` 伪造成 +30s（模拟对端时钟超前）后，
   超时**仍在 45s±200ms** 触发（不允许变成 75s 或 15s）。
 - **ICE 批量**：跨节点单通音频通话（双端 NAT 后、实际走 relay），数
@@ -2327,7 +2336,7 @@ relay_bytes_in/out 采信客户端 getStats() 汇总（拿不到就 0），**只
    而不是 `busy`（PRD T8）。**不要给裁决体加正交的 `busy:bool`** —— 没有消费者，
    且会造出两个可能互相矛盾的真相源（§5.3 ⑦ 已撤回该设计要求）。
 3. **帧字段只有一种类型**：`candidates` 永远是数组，单条也包成数组；
-   `state` 永远只有 `ringing|connected|ended` 三值，`canceled` 只属于 `result`。
+   `state` 永远只有 `ringing|connected|ended` 三值，`canceled` 只属于 `result`（**唯一权威见 §5.2 禁令**）。
    协议里不允许一个字段两种形状 —— 跨版本兼容时必爆，而且爆在建连关键路径。
 
 ── 鉴权（三条，缺一不可）──────────────────────────────
@@ -2383,6 +2392,15 @@ relay_bytes_in/out 采信客户端 getStats() 汇总（拿不到就 0），**只
   **把硬失败改成静默降级，正好制造出文档声称的那个 bug。**
   **判据：这句话是在描述我跑过的路径，还是我想象的路径？** 跑过 → 陈述句；没跑 → 加标记。
   「形状上可辨认」是这条的抓手：抽象的「要谨慎」没人执行得了，`【设想】` 这种前缀能被执行。
+  **它有两种等价形态，按载体选**：
+  · **行内前缀** —— 段落里临时出现的设想（`【设想】` + 一句）。
+  · **§9 的 X 表第一列**（「曾经的表述」）—— 整张表都是设想，**不再逐行加前缀**。
+    为什么这种更强：行内前缀只标了「这是想的」，而 X 表还带**编号 / 核过的代码事实 / 现口径**，
+    读者能一路看到「想的是什么 → 实际是什么 → 现在按哪个做」，这是前缀给不了的。
+  **但代价必须承认**：`【设想】` 是**自解释**的，**结构不是** —— 不知道这条映射的人从 §9 翻进来，
+  只会看到一张四列表，不会想到「第一列是想过的」。所以这条映射**同时写在两处**
+  （本节 + §9.2 / §9.3 的表头），让「从哪儿进来」的人都能看见。
+  **让人看见，比让人知道，可靠。**
 
 > **为什么写成纪律而不是口号**：复核**同时能证伪和证实**——它既抓到了"读了旧副本"，
 > 也确认了"产品经理真的改到位了"。省下这一步的代价，是把错的口径当成事实写进契约。
@@ -2515,6 +2533,18 @@ relay_bytes_in/out 采信客户端 getStats() 汇总（拿不到就 0），**只
   并列本身就在暗示「同等确定」。要并排，就在格子里各带各的标记。
   与 §8 引用纪律的分工：引用纪律管「**事实**的形状是否可辨认」，H 管「**持有这个事实的人**自己知不知道
   有几分把握」—— 前者对读者，后者对作者。
+  **🔴 H 的边界（不写清楚，它会被当成万能的）：H 只保证「读者知道这句话值多少力气去验」，
+  不保证「作者的定性是对的」。** 前者是「该不该验」的问题（能靠格式规定），
+  后者是「验完对不对」的问题（**只能靠别人真的去验**）。
+  写成一句可操作的话：**标了确定性 ≠ 标对了。**
+  · **反例一**（就在本文件里，§11.1 C 表第 3、4 条）：我给那两条标了「属设计意图问题，
+    不该混进『图落后于代码』那一笔」—— **标记齐全、定性是错的**，错在把「图头声明要省略返回值」
+    这一步漏核了。抓住它的不是 H，是读的人去验证。**H 提高被验证的概率，不提高正确的概率。**
+  · **反例二**（自报，发生在用 A–H 审计本文件的过程中）：我一度要写「§11.1 E 节正文说
+    15 个成员、括号里列了 16 个，自相矛盾」—— 回原文一看，**两处都没写数字**，
+    是我把 §11.1 B 的「`Registry` 实际公开 15 个」串到了 E。**观察（我记得有个 15）被当成事实，
+    定性（所以矛盾）没核就写。** 那条若进了审计报告，读的人会去改一个**不存在的数字** ——
+    这正是 H 要防的伤害，而 **H 自己防不住它**；防住它的动作只有一个：**回原文看一眼**。
 
 ── 测试纪律（本需求新增，两条；**都由变异实验抓出来，不是理论**）────────────
 · **第一条：任何一条判据都必须知道「哪条用例是它唯一的守护者」，并在那条用例里注明。**
@@ -2635,6 +2665,10 @@ relay_bytes_in/out 采信客户端 getStats() 汇总（拿不到就 0），**只
 
 ### 9.2 代码事实（**不会因为文档改而改，文案必须跟着代码走**）
 
+> **读法**：本表**第一列是设想**（`【设想】` 的**结构化形态**，见 §8 引用纪律）——
+> 第二列是**核过的代码事实**，第三列是现行口径。整张表都是设想，所以**不再逐行加前缀**：
+> 前缀在这里没有增量信息，反而会盖住「事实列与口径列」的对照。
+
 | # | 曾经的表述 | 代码 / 环境事实 | 现口径（已回写） |
 |---|---|---|---|
 | **X1** | 「音频在客户端加密后上传，服务端只落密文」 | `handleUploadImage` 收**明文**，服务端用本机 KEK `Seal` 后落盘，下载时 `Open` 后发明文。这是**服务端持密钥的静态加密** | ✅ 接口层明文 + 服务端 KEK 加密落盘；**不是客户端加密、不是 E2EE**。README 隐私章节按此写 |
@@ -2667,6 +2701,9 @@ relay_bytes_in/out 采信客户端 getStats() 汇总（拿不到就 0），**只
 | **X40** | 「`started_at` 只有一个地方写，兜一处就够」／一般形态「同一个值有多个写出点，逐个 copy 过去，每处单独看起来都对」 | **`started_at` 有四个出口**，各自格式化、**没有一处兜零值**：① 终态帧 `data.StartedAt`；② 落库行 `row.StartedAt`；③ 跨节点快照（对端节点会把它落成**自己那一行**，喂裸零值等于**把同一个 bug 复制到另一台机器**）；④ 接听后推给「被判出局」设备的 ended 帧。零值落成 `0001-01-01T00:00:00Z`，**三层防线全都不拦**：列是 `NOT NULL`，但零值 `time.Time` **不是 NULL**；`call_sessions_span_check` 是 `ended_at >= started_at`，公元 1 年更早、**也是真的**；Go 侧该字段**修复前全库测试零断言**（`git grep 'StartedAt' -- '*_test.go'` 在 `3f9801f^` 上零命中，修复后 19 处）。**原以为只有一处，实际四处** —— 逐个 copy 的代价不是多写三遍，是**漏了三处，而没有任何一处会报** | ✅ **P1，本版已修**（`cc75680`）：抽 `ringStartedAt(ringAt, fallback)`，`fallback` 取「这次终结 / 这次告知的时刻」—— 零值意味着占位刚建、投递还没落地就被终结，真实振铃时长是 0，`started_at == ended_at` 是**事实**；四个出口统一走它。**通则**：**一个事实有几个写出点，就必须有几个兜底 —— 除非把它抽成一个函数。** 判据：`grep` 那个值的构造式出现了几次；**出现几次就有几个漏点**。**同族第二件事（另一种错，别并成一条）**：④ 那一帧里 `started_at` 与 `ended_at` 原先来自**两次** `s.now()`，理论上能出现 `started_at > ended_at` 的一微秒 —— 两端界面拿到一个**自相矛盾的区间（负的振铃时长）**。**同一帧里的多个时间戳必须取同一次时钟**（`toldAt := s.now().UTC()` 取一次，两个字段都用它）。⚠️ 这一格**与 `span_check` 无关**：`span_check` 只挡落库，**帧这一侧没有任何东西拦** —— 别把它读成「反正约束会拦」。**测试**：`TestFinalizePlaceholderStartedAtIsSane`，第三子断言「已投递会话的 `started_at` 必须保持 `RingAt`」是兜底的**唯一哨兵**（兜底改成无条件覆盖 → 前两条仍绿，只有它红） |
 
 ### 9.3 上一轮报上去的 **12 条 PRD 内部矛盾**（已全部回写，防回退）
+
+> **读法**：同 §9.2 —— **第一列是设想**（`【设想】` 的结构化形态），第二列是 PRD 的现行口径，
+> 第三列是落点。**不再逐行加前缀。**
 
 | # | 旧的 A 处（已作废） | 现口径 | PRD 落点 |
 |---|---|---|---|
@@ -2962,7 +2999,7 @@ README「关于隐私」发布前必须按本节改，**ARCH 与 PRD 不得出�
 | L17 | `+Unbind(callID string)` | 无此方法。解绑是私有的 `unbindLocked`（`registry.go:649`） |
 | L19 | `+CASState(callID string, from string, to string) bool` | 无此方法。接听走 `Accept(callID, deviceKey)`（`registry.go:358`） |
 | L20 | `+IsBusy(accountID int64) bool` | 无此方法。`Busy(accountID) (Session, bool)`（`registry.go:615`） |
-| L21 | `+ActiveDevices(callID string) stringList` | 无此方法。设备清单挂在 `Session.CallerDevices / CalleeDevices` 上 |
+| L21 | `+ActiveDevices(callID string) stringList` | **无此方法**（`grep -n "ActiveDevices" server/internal/avcall/` → **0 命中**）。设备清单挂在 `Session.CallerDevices / CalleeDevices` 上 |
 | L53 | `+DeliverInbound(sig federationCallSignal) ack` | `Inbound(ctx, node int16, req federation.CallSignal) federation.CallSignalAck`（`service.go:952`）—— **名字都不一样** |
 | L54 | `+Finalize(callID string, result string, reason string)` | **没有导出的 `Finalize`**。`finalize(ctx, snap Session, out Outcome, req SignalRequest)`（`service.go:841`）是私有的，且**只有状态迁移的赢家**能进 |
 | L55 | `-startRingTimer(callID string, d timeDuration)` | 无此方法。定时器在 `Registry.Delivered` 里起（`registry.go:280` 的 `time.AfterFunc`），回调经 `SetTimeoutHandler`（`registry.go:77`）接到 `onRingTimeout`（`service.go:927`） |
@@ -3009,7 +3046,7 @@ README「关于隐私」发布前必须按本节改，**ARCH 与 PRD 不得出�
 
 **E．唯一一个字不差的类**
 
-`Session`（图 L26–43）：成员逐个对得上（`CallID / CallerID / CalleeID / MediaType / State / Seq / RingAt / ConnectedAt / CallerDevices / CalleeDevices / PeerNode / Driver / ClientCallID / uplink / timer / retiredAt`），连 `-retiredAt` 是私有的都对。**它也是最该对的** —— 本需求所有判定（X30 撤销闸、X35 孤儿回收、X39 零值兜底）都挂在这个结构上。
+`Session`（图 L26–43）：**16 个成员**逐个对得上（对照 `session.go:187-225`：`CallID / CallerID / CalleeID / MediaType / State / Seq / RingAt / ConnectedAt / CallerDevices / CalleeDevices / PeerNode / Driver / ClientCallID / uplink / timer / retiredAt`），连 `-retiredAt` 是私有的都对。**它也是最该对的** —— 本需求所有判定（X30 撤销闸、X35 孤儿回收、X39 零值兜底）都挂在这个结构上。
 
 **F．真要修的时候按这个顺序（否则会画出一个新假类）**
 

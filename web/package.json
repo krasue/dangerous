@@ -12,7 +12,7 @@
     "typecheck": "tsc --noEmit",
     "build": "npm run test:av && tsc --noEmit && vite build",
     "preview": "vite preview",
-    "test:av": "node --experimental-strip-types scripts/av-pipeline.selftest.ts && node --experimental-strip-types scripts/av-callmachine.selftest.ts && node --experimental-strip-types scripts/av-ice.selftest.ts && node --experimental-strip-types scripts/av-voice.selftest.ts && node --experimental-strip-types scripts/av-logic-qa.selftest.ts"
+    "test:av": "node --experimental-strip-types scripts/av-pipeline.selftest.ts && node --experimental-strip-types scripts/av-callmachine.selftest.ts && node --experimental-strip-types scripts/av-ice.selftest.ts && node --experimental-strip-types scripts/av-voice.selftest.ts && node --experimental-strip-types scripts/av-logic-qa.selftest.ts && node --experimental-strip-types scripts/av-coverage.selftest.ts"
   },
   "devDependencies": {
     "@types/qrcode": "^1.5.5",

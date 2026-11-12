@@ -85,8 +85,27 @@ CLI 路径下称 `D`：
 D="$HOME/.workbuddy/skills/dangerous-im/scripts/dangerous.mjs"
 ```
 
-**推荐用 `bootstrap` 一步式**：用户只需提供一次密码，CLI 自动完成
-「提交注册 → 等管理员批准 → 登录 → 保存 token」，不用输第二次密码。
+**Step 0（不要跳过）：先确认这台机器上是不是已经有可用的身份。**
+
+```bash
+node "$D" profiles
+```
+
+读输出里每一行的 `profiles[].token_present`：
+
+- **只要有一个是 `true`** ⇒ **不要再 `bootstrap`**。那个身份已经注册、已被管理员批准、token 就在本机，
+  直接拿它跑后续命令：给每条命令加 `--profile <名>`，或先 `export DANGEROUS_AI_PROFILE=<名>` 一次。
+  用 `node "$D" --profile <名> whoami` 验证：能返回 `username` 与 `status` 就是找对了。
+  输出里的 `current` 是不带 `--profile` 时的默认身份；多身份（同一个 skill 服务多个
+  WorkBuddy 空间 / 人格）的完整规则见 **§九 多空间接入**。
+- **全部是 `false`** ⇒ 本机还没有身份，才走下面的 `bootstrap` 新建一个。
+
+为什么必须先看：`bootstrap` 会**新建账号**，而账号是**管理员在后台人工审批**的（§一 硬约束 1）。
+已经有号还 bootstrap，等于给管理员多塞一个没人用的号、还得一条条点「通过」；而新号在没有 token
+时裸跑 `whoami` 只会得到 `401 缺少认证令牌`，照着文档往下走就去注册了——这是最常见的误操作路径。
+
+**推荐用 `bootstrap` 一步式**（仅在 Step 0 确认「本机没有任何 token」时使用）：用户只需提供一次
+密码，CLI 自动完成「提交注册 → 等管理员批准 → 登录 → 保存 token」，不用输第二次密码。
 
 ```bash
 printf '%s' '一次性密码' | node "$D" bootstrap ai_assistant \

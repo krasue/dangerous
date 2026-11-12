@@ -14,7 +14,7 @@
 > 函数签名为准；`.go` / `.tsx` 的具体实现由工程师完成。
 >
 > **口径纪律（重要）**：凡本文与聊天记录冲突，以 **PRD 现行正文**为准；
-> 本文与 PRD 仍冲突的，一律列在 §9.2「PRD 内部矛盾 / PRD × 代码冲突」里，
+> 本文与 PRD 仍冲突的，一律列在 §9「PRD 内部矛盾 / PRD × 代码冲突」里，
 > **不自行拍板**，报主理人改文档。
 >
 > **阅读顺序建议**：先看 §1 结论表，再看 §2.2（outbox 为什么不能用）与
@@ -808,7 +808,7 @@ isWeChat() && AV_WECHAT_BRANCH[dim] === 'B' && baseCode ∈ { 'ok', 'unknown' }
 **这不是"优先级高低"，而是"降级目标是否存在"。** 写进 2.8.3 的线性优先级表
 会写错——2.8.3 是**单维度内**排序，本节是**跨维度一致性约束**，两层不可混。
 
-> ⚠️ **WebKit 上的一个现实（与 PRD §9.3.2 可执行性说明不一致，已报 §9.2 X19）**：
+> ⚠️ **WebKit 上的一个现实（与 PRD §9.3.2 可执行性说明不一致，已报 §9.3 X19）**：
 > Safari 未实现 `permissions.query({name:'camera'})`，未授权时 `enumerateDevices()`
 > 返回空表，所以**渲染入口那一刻拿不到 `perm_denied_cam`**。本设计的处理：
 > 视频入口初始给 `ok`（乐观放行，PRD §9.3 纪律 3），用户点击后在
@@ -1731,7 +1731,7 @@ return busy                                           // devices 非空但全占
 
 `quota` **不作为 reason 出现**（Q8 / §13.3 N1：不设硬上限、本版不实现强制结束）。
 **因此 PRD §7.2 的 T19（中继配额耗尽 → `ended` + `quota`）在本版永不触发**，
-属 PRD 残留条款，已列入 §9.2 X13 请产品删改。**不要预埋 `quota` 文案与分支**——
+属 PRD 残留条款，已列入 §9.3 X13 请产品删改。**不要预埋 `quota` 文案与分支**——
 预埋的东西没人测，将来加护栏时它会以"看起来能用"的形态误导实现者。
 
 ---
@@ -2554,12 +2554,12 @@ relay_bytes_in/out 采信客户端 getStats() 汇总（拿不到就 0），**只
 · **改一处权威结论时，先 `grep` 它的旧说法在全文的分布** —— **权威表和验收项是照抄高发区，
   比正文更危险。**（本需求两次实例：六处 `call.busy`、两处 `byAccount`，全在权威表 / 时序图 /
   验收项里 —— 新写的那一处一改就对，旧的照抄位没人动。）
-· **§9.2 的 X 编号是文档所有者的命名空间。** 任何人在提交信息或代码注释里引用 X 号之前，
+· **§9 的 X 编号是文档所有者的命名空间。** 任何人在提交信息或代码注释里引用 X 号之前，
   必须先 `grep` 确认它已存在 —— **引用一个不存在的号，等于给未来的排查者留一条死链**：
   `git log --grep X40` 能查到提交，文档里却没有 X40，于是读的人只有两个选择，
   要么怀疑文档漏了、要么怀疑自己搜错了，**两个都让人放弃追这条线**。
   （本需求实例：`3f9801f` / `cc75680` 的提交信息写了 `（X39）` `（X40）`，
-  而当时 §9.2 只到 X38。提交信息不可改，唯一的干净路径是**文档把这号补上** —— 这也是本条存在的理由：
+  而当时 §9 只到 X38。提交信息不可改，唯一的干净路径是**文档把这号补上** —— 这也是本条存在的理由：
   补一行文档很便宜，而「已经发出去的引用」是收不回来的。）
 
 ---
@@ -2891,16 +2891,72 @@ README「关于隐私」发布前必须按本节改，**ARCH 与 PRD 不得出�
 （文件名故意避开既有的 `class-diagram.mermaid` / `sequence-diagram.mermaid`，
 那是 v0.8.0 IM 基座的产物，不能被本需求覆盖。）
 
-> **⚠️ 已知：图落后于代码，且这不是缺陷登记，是排期。**
-> `ARCH-AV-class.mermaid` 是**设计期**画的，代码演进后至少有这些地方对不上：
-> `Registry` 里还挂着 `byAccount`（`fb975ce` 已删、改成设备键占用索引）、
-> `Service.Invite` 的返回类型图上写 `Session` 而实际是 `InviteResponse`。
-> **是否修、什么时候修**：等本需求最终放行、跑过一次之后**单独一笔**修，
+### 11.1 类图与代码的差（**只记录，不重画**；截至 `4b77220`）
+
+> **⚠️ 这不是缺陷登记，是排期。** `ARCH-AV-class.mermaid` 是**设计期**画的，
+> 代码演进后已经**不是零星偏差**：`Session` 一个字不差，`Registry` / `Service` / `*Deliverer`
+> 三块的**方法集整体还是设计期的形状**。
+> **什么时候修**：等本需求最终放行、跑过一次之后**单独一笔**修，
 > 提交信息只写「图落后于代码」，**不许混任何语义修订** —— 混在一起就分不清
 > 「图改错了」还是「语义改了」。
-> **范围只限 AV 相关类**（`Registry` / `Service` / `Session` / `Hub` / `CallStore` /
-> `CallSessionRow` / 各 `*Deliverer`），不要顺手扫全仓库的类图。
+> **范围**：`Registry` / `Service` / `Session` / `CallStore` / `CallSessionRow` / 各 `*Deliverer`
+> （`ws.Hub` 是被依赖方，按约定不展开）。**前端那 20 个类本轮没扫** —— 不是范围外，
+> 是 `probe.ts` / `pipeline.ts` / `wechat.ts` / `media.ts` 此刻正在工程师手上，
+> 扫出来的是**移动靶**，等那几笔落了再扫一次才有意义。
 > **判据（双向）**：图上每个成员都能在代码里 `grep` 到，且每个 `grep` 到的公开方法都在图上。
 > **做不到双向就先不画那个类** —— 空着比画错强，这与「两个同名类会被合并成成员取并集的假类」是同一个道理。
+
+**A．图上有、代码里没有（读图的人会去找不存在的东西）**
+
+| 图（行） | 图上的写法 | 代码实际 |
+|---|---|---|
+| L15 | `-byAccount map~int64,string~` | **不存在**。`fb975ce` 删掉账号级占用，改设备键 `busyDevices map[string]string`（`registry.go:39`） |
+| L16 | `+Bind(s Session) error` | 无此方法。登记只有 `ReserveFor`（`registry.go:116`） |
+| L17 | `+Unbind(callID string)` | 无此方法。解绑是私有的 `unbindLocked`（`registry.go:649`） |
+| L19 | `+CASState(callID string, from string, to string) bool` | 无此方法。接听走 `Accept(callID, deviceKey)`（`registry.go:358`） |
+| L20 | `+IsBusy(accountID int64) bool` | 无此方法。`Busy(accountID) (Session, bool)`（`registry.go:615`） |
+| L21 | `+ActiveDevices(callID string) stringList` | 无此方法。设备清单挂在 `Session.CallerDevices / CalleeDevices` 上 |
+| L53 | `+DeliverInbound(sig federationCallSignal) ack` | `Inbound(ctx, node int16, req federation.CallSignal) federation.CallSignalAck`（`service.go:952`）—— **名字都不一样** |
+| L54 | `+Finalize(callID string, result string, reason string)` | **没有导出的 `Finalize`**。`finalize(ctx, snap Session, out Outcome, req SignalRequest)`（`service.go:841`）是私有的，且**只有状态迁移的赢家**能进 |
+| L55 | `-startRingTimer(callID string, d timeDuration)` | 无此方法。定时器在 `Registry.Delivered` 里起（`registry.go:280` 的 `time.AfterFunc`），回调经 `SetTimeoutHandler`（`registry.go:77`）接到 `onRingTimeout`（`service.go:927`） |
+| L60–61 | `+Ring(...)` / `+Relay(...) DeliverVerdict` | 接口是 `Push(accountID, f, exclude) []string` / `PushDevices(accountID, devices, f) []string` / `Online(accountID) []string`（`deliver.go:16`） |
+| L73–75 | `FederatedDeliverer.Ring / Relay / -fanout` | `Peers(ctx) map[int16]string`（`deliver.go:130`）/ `Signal(ctx, apiBase, req) (ack, error)`（`deliver.go:149`）；**没有 `fanout`** |
+| L78–83 | `DeliverVerdict{Node, Result, Devices, Busy}` | **整个类型不存在**。扇出裁决是私有的 `ringOutcome{node, devices, delivered, busy}`（`service.go:384`）—— 字段名也对不上（`Node/Result` vs `node/delivered`） |
+| L85–91 | `TurnIssuer{-secret, -urls, -ttl, +Issued, +Enabled}` | **整个类型不存在**。是包级函数 `BuildIceServers(cfg, accountID, now) (bool, []IceServer)`（`turn.go:55`） |
+| L93–96 | `IceServerSet{TTLSeconds, Servers}` | **不存在**。TTL 走 `view.AvConfigView.IceTTL`，服务器列表是 `[]avcall.IceServer`（`turn.go:21`） |
+| L105–109 | `Sweeper{-store, -every, +Start, +Stop, -loop}` | `Sweeper{store, ttl, log, tick, now}`（`sweeper.go:20`）/ `Start(ctx)`（`sweeper.go:43`）/ `runOnce`（`sweeper.go:62`）。**没有 `Stop()`，没有 `loop`** |
+| L128 | `+CreatedAt timeTime`（`CallSessionRow`） | **Go 结构体里没有这个字段**（`store/calls.go:20`）。列在库里，`row` 不读它 |
+
+**B．代码有、图上没有（按类给，只列公开方法）**
+
+- `Registry`（`registry.go`）：图上 6 个，实际公开 15 个。缺 `NewRegistry:57`、`SetTimeoutHandler:77`、`ReserveFor:116`、`Abort:211`、`Delivered:246`、`ByClientCallID:309`、`NextSeq:331`、`Accept:358`、`Finish:394`、`Retire:431`、`ReapedOrphans:555`、`UplinkSeen:591`、`Busy:615`、`Count:633`。
+- `Service`（`service.go`）：图上 4 个，实际公开 5 个 —— 缺 `New:82`、`Registry:108`；`Signal:487` 图上有但签名错（见 C）。
+- `Deliverer` 三件：缺 `PushDevices`（`deliver.go:68`）、`Online`（`deliver.go:82`）；`RemoteDeliverer{Peers, Signal}`（`deliver.go:103`）图上**完全没有**，而它才是跨节点那条路的类型。
+- 缺的字段：`Registry` 的 `busyDevices / byClientCall / hub / ringTimeout / onTimeout / now / tombstone / reaped`；`Service` 的 `local / remote / log / now / rate`；`FederatedDeliverer` 的 `peers / self`。
+
+**C．类型 / 可空性 / 签名不一致（四条，都不是「画错」，是没跟上）**
+
+| 图（行） | 代码 | 差异性质 |
+|---|---|---|
+| L13 `-mu sync.RWMutex` | `mu sync.Mutex`（`registry.go:36`） | 锁的类型不同。**`RWMutex` 是设计意图，代码用了 `Mutex`** —— 这条要你在「改图」与「改代码」之间选，选之前先看 `Get` 拿的是写锁还是读锁 |
+| L14 `-byCall map~string,Session~` | `map[string]*Session`（`registry.go:37`） | 值是**指针**。图上的写法暗示「取值即副本」，实际取值要 `clone()` —— 这个差别决定「能不能在锁外读」 |
+| L18 `+Get(callID string) Session` | `Get(callID) (Session, bool)`（`registry.go:298`） | **可空性**。图上没有 `bool`，会让人以为查不到时拿到零值会话继续用 |
+| L144 `+InsertCallSession(...) error` | `InsertCallSession(...) (bool, error)`（`store/calls.go:52`） | 多一个 `bool`（是否真插入 / 幂等命中）。图上少了它，会让人以为「重复插入」与「首次插入」无法区分 |
+
+**D．三处「画的不是错，是没写清」**
+
+1. L145 `ListCallSessionsByPeer(ctx, accountID, peerID, before, limit)` —— 实际是 `(ctx, me, peer int64, limit int, before time.Time) ([]store.CallSessionRow, bool, error)`（`store/calls.go:84`）。**参数顺序不同，返回值多一个 `bool`**（还有没有更早的）。
+2. L413 `AvConfigView o-- IceServer` —— 实际持的是 `view.IceServerView`（`view/types.go:367`），不是 `avcall.IceServer`。两者字段一样、**package 不同**；画成一条线会让人以为服务端内部类型直接下发。
+3. `CallStore` 在代码里**没有这个名字的类型** —— 落库方法挂在 `*store.Store` 上，而 `avcall` 侧另有一个私有接口 `callStore`（7 个方法，含 `AreFriends` / `GetPublicAccountByID`，`service.go:35`）。图上把两者画成了一个。
+
+**E．唯一一个字不差的类**
+
+`Session`（图 L26–43）：成员逐个对得上（`CallID / CallerID / CalleeID / MediaType / State / Seq / RingAt / ConnectedAt / CallerDevices / CalleeDevices / PeerNode / Driver / ClientCallID / uplink / timer / retiredAt`），连 `-retiredAt` 是私有的都对。**它也是最该对的** —— 本需求所有判定（X30 撤销闸、X35 孤儿回收、X39 零值兜底）都挂在这个结构上。
+
+**F．真要修的时候按这个顺序（否则会画出一个新假类）**
+
+1. 先删 A 表里**整个类型不存在**的那四个（`DeliverVerdict` / `TurnIssuer` / `IceServerSet` / `Service.startRingTimer`）—— 它们是设计期形状，在旧名字上改成员名没有意义。
+2. 再补 B 表缺的公开方法，补的时候按双向判据逐条核（图上能 `grep` 到 / `grep` 到的都在图上）。
+3. C 表那四条**先别动**：它们是语义分歧（锁类型 / 值语义 / 可空性 / 幂等返回值），要么改代码要么单独定，**别混进「图落后于代码」那一笔** —— 混了就分不清是图画错了还是语义改了。
 
 **文档结束。**

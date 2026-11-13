@@ -127,6 +127,11 @@ export default function Login() {
       // 验不了签（老浏览器没有 Ed25519）或内容对不上：**不参与自动选点**，
       // 但仍然列出来供人工点选。老设备因此从「完全没有选点」变成
       // 「看得见、要自己点一下」，这是 PRD §2.4 明确要求的放宽。
+      const others = list.filter((c) => !c.self);
+      if (others.length === 0) {
+        // 网络里只有自己一台：没有任何可选项，不要平白展开一块面板。
+        return;
+      }
       setExtra({
         title: found.verify === 'unsupported' ? '这台服务器知道的其它服务器（本浏览器无法校验）' : '这台服务器知道的其它服务器（未通过校验）',
         candidates: list,

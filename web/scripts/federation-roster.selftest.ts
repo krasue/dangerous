@@ -158,6 +158,11 @@ function checkNormalize(): void {
   const noId = normalizeRoster({ manifest_rev: 1, nodes: [{ api_base: 'https://a.example' }, { node_id: 'n1' }] });
   check(!!noId && noId.nodes.length === 1, '缺 node_id 的行被丢弃（清单才是身份权威）');
 
+  // api_base 在 Go 侧是 *string，没配地址时发 null。归一化成空串，
+  // 下游只需要判 '' 一种情况（否则每个调用点都要写 `=== null || === ''`）。
+  const nullApi = normalizeRoster({ manifest_rev: 1, nodes: [{ node_id: 'n5', api_base: null }] });
+  check(!!nullApi && nullApi.nodes[0].api_base === '', 'api_base 为 null → 归一成空串（不是 "null"）');
+
   check(normalizeRoster(null) === null, 'null 响应 → null');
   check(normalizeRoster({}) === null, '没有 nodes 数组 → null');
   check(normalizeRoster({ nodes: 'nope' }) === null, 'nodes 不是数组 → null');
@@ -184,7 +189,16 @@ function checkStatuses(): void {
   const partial = rosterToStatuses(
     normalizeRoster({
       manifest_rev: 1,
-      nodes: [{ node_id: 'n9', status: 'online', load1: null, mem_used_ratio: 0.1, db_ping_ms: 1 }],
+      nodes: [
+        {
+          node_id: 'n9',
+          status: 'online',
+          api_base: 'https://n9.example.net',
+          load1: null,
+          mem_used_ratio: 0.1,
+          db_ping_ms: 1,
+        },
+      ],
     }) as FedNodeRoster,
   );
   check(partial.statuses['n9'] === null, 'online 但 load1 为 null → 不参与打分（不是「负载 0」）');
@@ -193,10 +207,29 @@ function checkStatuses(): void {
   const unknown = rosterToStatuses(
     normalizeRoster({
       manifest_rev: 1,
-      nodes: [{ node_id: 'n9', status: 'draining', load1: 0.1, mem_used_ratio: 0.1, db_ping_ms: 1 }],
+      nodes: [
+        {
+          node_id: 'n9',
+          status: 'draining',
+          api_base: 'https://n9.example.net',
+          load1: 0.1,
+          mem_used_ratio: 0.1,
+          db_ping_ms: 1,
+        },
+      ],
     }) as FedNodeRoster,
   );
   check(unknown.statuses['n9'] === null, '未知 status → 不参与打分（保守）');
+
+  // 后端本应把「api 为空」算成 retired；万一没算，客户端也要自己兜一层，
+  // 否则列表里会出现一条点了没反应的空白地址。
+  const noApi = rosterToStatuses(
+    normalizeRoster({
+      manifest_rev: 1,
+      nodes: [{ node_id: 'n8', status: 'online', api_base: null, load1: 0.1, mem_used_ratio: 0.1, db_ping_ms: 1 }],
+    }) as FedNodeRoster,
+  );
+  check(noApi.skip['n8'] === true, '没地址的节点即便 status=online 也进跳过名单（不给空白地址）');
 }
 
 function checkRanking(): void {

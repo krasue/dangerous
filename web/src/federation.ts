@@ -520,7 +520,10 @@ export async function loadStatus(
 export interface FedRosterNode {
   node_id: string;
   name: string;
-  /** 对外基址，可能为空串（= 这个节点没有配对外地址）。 */
+  /**
+   * 对外基址。线上可能发 `null`（Go 侧是 `*string`：节点没配对外地址时就是空）。
+   * 归一化时统一压成空串，于是下游只需要判 `''` 这一种情况。
+   */
   api_base: string;
   realm: string;
   weight: number;
@@ -664,6 +667,12 @@ export function rosterToStatuses(roster: FedNodeRoster): {
   for (let i = 0; i < roster.nodes.length; i++) {
     const n = roster.nodes[i];
     if (n.retired) {
+      skip[n.node_id] = true;
+      continue;
+    }
+    // 没有对外基址的节点给了也连不上。后端本应把它算成 retired（`api 为空`），
+    // 这里再兜一层：宁可少列一台，也不要让用户点到一个空地址。
+    if (!n.api_base) {
       skip[n.node_id] = true;
       continue;
     }

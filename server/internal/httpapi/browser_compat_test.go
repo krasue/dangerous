@@ -26,6 +26,18 @@ var browserCompatBanned = map[string]string{
 	"AbortSignal.timeout(": "AbortSignal.timeout 需 Safari 16 / Chrome 103",
 }
 
+// compatLayerFile 是兼容层自身，它必须直接调用新 API 才能提供降级。
+const compatLayerFile = "uuid.ts"
+
+// compatLayerExempt 是 compatLayerFile 唯一有理由直接触碰的 needle。
+//
+// 🔴 只放行这一个，而不是整文件跳过。uuid.ts 恰恰是最可能接触老内核 API 的那个
+// 文件（它是最后一道兜底），整文件豁免等于对它不设防 —— 将来有人「顺手」在里面
+// 写一个 .replaceAll( 或 structuredClone(，门禁一声不响地放过去，而这段代码正是
+// 在最老的机器上跑的。收窄之后它和别的文件一样要过其余 5 个检查（扫原文，
+// 与 .ts 那套口径一致），只是多了 randomUUID 这一项合法出口。
+const compatLayerExempt = "crypto.randomUUID("
+
 // 手机浏览器兼容性的静态契约（v0.9.4）。
 //
 // 真实故障：用户在某手机浏览器上「按发送没反应、发图片也没反应」，控制台报
@@ -42,6 +54,12 @@ func TestBrowserCompatNoUnpolyfilledAPIs(t *testing.T) {
 
 	// 只允许在 uuid.ts 内部触碰 randomUUID，且必须包在 typeof 判断里。
 	banned := browserCompatBanned
+	// 豁免是「按 needle 名字」放的：万一今后有人改写了清单里那个键，
+	// 豁免会静默失效（uuid.ts 的合法调用反而被拦）。这里把耦合钉住。
+	if _, ok := banned[compatLayerExempt]; !ok {
+		t.Fatalf("compatLayerExempt=%q 不在 browserCompatBanned 里；"+
+			"豁免项与禁用清单已经对不上了", compatLayerExempt)
+	}
 
 	err := filepath.WalkDir(filepath.Join(root, "src"), func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -50,18 +68,18 @@ func TestBrowserCompatNoUnpolyfilledAPIs(t *testing.T) {
 		if d.IsDir() || !(strings.HasSuffix(path, ".ts") || strings.HasSuffix(path, ".tsx")) {
 			return nil
 		}
-		// 兼容层自身必须调用这些 API，跳过本文件。
-		// ⚠️ 这个豁免不是无条件的：本测试后半段对它另做结构约束
-		// （调用只能有一处、且必须在 typeof 守卫之后），见 K9-5。
-		if filepath.Base(path) == "uuid.ts" {
-			return nil
-		}
+		// 兼容层自身必须调用 randomUUID，但**只放行这一项**：其余 5 个 needle
+		// 照样扫它的原文（见 compatLayerExempt 的注释）。
+		isCompatLayer := filepath.Base(path) == compatLayerFile
 		data, rerr := os.ReadFile(path)
 		if rerr != nil {
 			return rerr
 		}
 		text := string(data)
 		for needle, why := range banned {
+			if isCompatLayer && needle == compatLayerExempt {
+				continue
+			}
 			if strings.Contains(text, needle) {
 				t.Errorf("%s 使用了 %q：%s", path, needle, why)
 			}

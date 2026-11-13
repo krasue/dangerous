@@ -34,6 +34,20 @@
 #    这里先用 `<meta[^>]*name="dangerous-version"[^>]*>` 定位**整条标签**
 #    （`[^>]*` 保证不跨标签、也不会吃到注释里的散文），再从中取 content。
 #    属性顺序变了、多了别的属性都不受影响。
+#
+# 🔴 但有一类**残留歧义**必须写在这里，别指望判据自己解决：注释里如果出现
+#    **字面标签形状**（`<!-- <meta name="dangerous-version"> 说明 -->`），它和
+#    「真写了一个没有 content 的 meta」在 grep 眼里完全一样 —— 只有 HTML 解析器
+#    才能分辨，而本脚本故意不引入解析器（部署机上不能指望有）。
+#    处置办法分两层：
+#      1. **带 content 的候选优先**（见下面第 1 步）。所以「注释在前、真 meta 在后」
+#         这种形态**不会**被误判 —— 这一条是实质修复：之前用 head -n 1 取第一条，
+#         一句写在 head 里的注释就能把一次合法发布判红。
+#      2. 一个带 content 的候选都没有时，退回 exit 4，并把命中的片段**原样打印**，
+#         文案只说「读不到 content、可能命中的是一句注释」，不断言原因。
+#    在这套仓库里这个形态是够不着的：web/scripts/version-meta.selftest.ts 有一条
+#    断言要求产物里 `<meta name="dangerous-version"` 恰好出现 1 次，注释里再写一次
+#    字面标签会在构建期就红。
 set -uo pipefail
 
 HTML="${1:-}"
@@ -48,15 +62,28 @@ if [[ ! -f "$HTML" ]]; then
   exit 2
 fi
 
-META_FRAG="$(grep -oE '<meta[^>]*name="dangerous-version"[^>]*>' "$HTML" 2>/dev/null | head -n 1)"
+CANDIDATES="$(grep -oE '<meta[^>]*name="dangerous-version"[^>]*>' "$HTML" 2>/dev/null || true)"
+
+# 第 1 步：优先取「带 content」的那条候选。属性顺序无关 —— 先把整条标签取出来，
+# 再看它里面有没有 `content="`。这样注释里的字面标签（没有 content）不会抢在前面。
+META_FRAG="$(printf '%s\n' "$CANDIDATES" | grep -F 'content="' | head -n 1 || true)"
+
+# 第 2 步：一条带 content 的都没有 —— 区分「根本没有 meta」与「有标签但读不到 content」。
 if [[ -z "$META_FRAG" ]]; then
-  echo "没有 <meta name=\"dangerous-version\" ...>：前端版本哨兵会静默不工作" >&2
-  exit 3
+  BARE_FRAG="$(printf '%s\n' "$CANDIDATES" | head -n 1 || true)"
+  if [[ -z "$BARE_FRAG" ]]; then
+    echo "没有 <meta name=\"dangerous-version\" ...>：前端版本哨兵会静默不工作" >&2
+    exit 3
+  fi
+  echo "命中的标签里读不到 content=\"...\"：${BARE_FRAG}" >&2
+  echo "（可能真的写了没有 content 的 meta，也可能只是注释里的字面标签；两者 grep 分不出）" >&2
+  exit 4
 fi
 
 META_V="$(printf '%s' "$META_FRAG" | sed -n 's/.*content="\([^"]*\)".*/\1/p')"
 if [[ -z "$META_V" ]]; then
-  echo "meta 存在但没有 content：${META_FRAG}" >&2
+  # 带 content=" 却抽不出值，只可能是 content="" 这种空值。
+  echo "meta 的 content 是空值：${META_FRAG}" >&2
   exit 4
 fi
 

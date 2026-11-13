@@ -171,6 +171,12 @@ else
       printf '    ⇒ 用户会看到一条**点刷新也消不掉**的「有新版本」横幅：每次都判不等，刷新后还是同一份 JS\n'
       printf '    ⇒ 重做：(cd web && npm ci && npm run build) 后重打快照\n'
       ;;
+    4)
+      FVER_ERR="$(bash "$FVER_TOOL" "$DEPLOY_HTML" "$FILE_V" 2>&1 >/dev/null || true)"
+      bad "web/dist/index.html 里有 dangerous-version 标签，但读不到 content=\"...\""
+      printf '    ⇒ 判据报的是：%s\n' "$(printf '%s' "$FVER_ERR" | head -n 1)"
+      printf '    ⇒ 可能是 meta 写坏了（缺 content），也可能只是注释里的字面标签 —— grep 分不出，两种都要人工看一眼\n'
+      ;;
     *)
       FVER_ERR="$(bash "$FVER_TOOL" "$DEPLOY_HTML" "$FILE_V" 2>&1 >/dev/null || true)"
       bad "读取前端产物版本失败（退出码 ${FVER_RC}）：${FVER_ERR}"

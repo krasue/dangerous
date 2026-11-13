@@ -18,6 +18,7 @@ import RoomDetailPage from './sub/RoomDetailPage';
 import RoomInvitationsPage from './sub/RoomInvitationsPage';
 import PrivacySettingsPage from './sub/PrivacySettingsPage';
 import PrivacyNoticePage from './sub/PrivacyNoticePage';
+import UpdatePage from './sub/UpdatePage';
 import MomentsPage from './sub/MomentsPage';
 import UserListPage from './sub/admin/UserListPage';
 import UserDeletePage from './sub/admin/UserDeletePage';
@@ -33,6 +34,9 @@ import { CallProvider } from '../av/CallProvider';
 import { CallOverlay } from '../av/CallOverlay';
 import { useWideLayout } from '../useViewport';
 import { PullToRefresh } from '../components/PullToRefresh';
+import { applyUnreadBadge } from '../badge';
+import { checkVersion, shouldAutoCheck } from '../version';
+import type { VersionSnapshot } from '../version';
 import type { SubPageKey, SubPageStackItem, SubNav } from './SubPage';
 import { SubNavContext } from './SubPage';
 
@@ -214,6 +218,8 @@ function renderSub(current: SubPageStackItem, onBack: () => void): ReactNode {
       return <PrivacySettingsPage />;
     case 'privacy_notice':
       return <PrivacyNoticePage />;
+    case 'update':
+      return <UpdatePage />;
     case 'moments':
       return <MomentsPage />;
     case 'articles':
@@ -352,6 +358,46 @@ function MainShell() {
     return () => navigator.serviceWorker.removeEventListener('message', onSwMessage);
   }, []);
 
+  // v0.43.0：未读数同步到「标题前缀 / favicon 红点 / 系统角标」。
+  // `rt.unreadTotal` 是每次渲染 reduce 出来的新数字，值没变时 applyUnreadBadge
+  // 内部会直接 return（见 badge.ts 的去重），所以这里不需要自己做比对。
+  // 这个效应是纯增强：badge.ts 三条分支各自 try/catch，失败不会影响任何现有功能。
+  useEffect(() => {
+    applyUnreadBadge(rt.unreadTotal);
+  }, [rt.unreadTotal]);
+
+  // v0.43.0：版本自动检查（「我 → 检查更新」页负责手动检查）。
+  //   · 启动时检查一次；之后每次回到前台（visibilitychange）再检查；
+  //   · 两者都受 1 小时节流（version.ts 的 shouldAutoCheck），
+  //     唯一例外是「刚点过立即更新并重载」——那时必须再核对一次。
+  //   · 失败完全静默：断网、超时、服务端没起，都不弹错、不影响登录与收发。
+  const [versionSnapshot, setVersionSnapshot] = useState<VersionSnapshot | null>(null);
+  useEffect(() => {
+    let cancelled = false;
+
+    function check() {
+      if (cancelled || !shouldAutoCheck()) return;
+      checkVersion()
+        .then((snap) => {
+          if (!cancelled) setVersionSnapshot(snap);
+        })
+        .catch(() => {
+          /* 静默：拿不到版本号就当没有新版本，绝不打扰用户 */
+        });
+    }
+
+    function onVisibilityChange() {
+      if (document.visibilityState === 'visible') check();
+    }
+
+    check();
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      cancelled = true;
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
+  }, []);
+
   const shownToast = toast || rt.notice;
 
   // v0.17.0：四个 Tab 顶栏统一「居中标题 + 搜索 + 加号」双图标（对照微信 iOS）。
@@ -435,7 +481,7 @@ function MainShell() {
             {tab === 'chats' && <ChatsTab />}
             {tab === 'contacts' && <ContactsTab refreshTick={contactsTick} />}
             {tab === 'discover' && <DiscoverTab />}
-            {tab === 'me' && <MeTab onOpen={pushSub} />}
+            {tab === 'me' && <MeTab onOpen={pushSub} updateAvailable={versionSnapshot !== null && versionSnapshot.newer} />}
           </PullToRefresh>
         </div>
       </div>

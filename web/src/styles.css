@@ -1026,6 +1026,28 @@ select.profile-input { text-align-last: right; }
 }
 .toggle.on .knob { transform: translateX(20px); }
 
+/* ── 检查更新页（v0.43.0） ───────────────────────────────
+   页面主体复用 .menu / .menu-row / .settings-hint 那套既有排版，
+   这里只补三样：主按钮的外边距、「有新版本」小红字、手动刷新的步骤块。 */
+.upd-actions { margin: 16px 12px 0; }
+.upd-tip { margin: 10px 16px 12px; font-size: 12px; line-height: 1.6; color: var(--text-3); }
+.upd-warn {
+  margin: 0 12px 12px; padding: 10px 12px;
+  font-size: 12px; line-height: 1.6; color: var(--text);
+  background: var(--panel); border-radius: var(--radius);
+  border-left: 3px solid var(--icon-orange);
+}
+.upd-steps {
+  margin: 4px 12px 12px; padding: 12px 14px;
+  background: var(--panel); border-radius: var(--radius);
+}
+.upd-steps-title { font-size: 13px; font-weight: 500; color: var(--text); margin-bottom: 6px; }
+.upd-steps ol { padding-left: 20px; list-style: decimal; font-size: 13px; line-height: 1.7; color: var(--text-2); }
+.upd-steps ol li { margin: 4px 0; }
+.upd-steps-tip { margin-top: 8px; font-size: 12px; line-height: 1.6; color: var(--text-3); }
+/* 「我」页「检查更新」右侧的小红字（复用 .tab-badge 的红，不加背景块） */
+.me-new { flex: 0 0 auto; font-size: 13px; color: var(--red); }
+
 /* ── 通用确认弹窗 ───────────────────────────────────── */
 .dialog-mask { position: fixed; top: 0; right: 0; bottom: 0; left: 0; inset: 0; z-index: 80; background: var(--mask); display: grid; place-items: center; padding: 24px; }
 .dialog { width: min(360px, 100%); background: var(--panel); border-radius: 12px; padding: 20px 18px 16px; box-shadow: 0 8px 40px rgba(0, 0, 0, 0.2); }

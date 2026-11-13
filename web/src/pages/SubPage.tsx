@@ -38,7 +38,9 @@ export type SubPageKey =
   // v0.33.0：公众号（列表 / 阅读 / 编辑）
   | 'articles'
   | 'article'
-  | 'article_edit';
+  | 'article_edit'
+  // v0.43.0：检查更新（「我 → 检查更新」，入口在 MeTab）
+  | 'update';
 
 export interface SubPageStackItem {
   key: SubPageKey;

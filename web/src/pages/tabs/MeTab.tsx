@@ -5,10 +5,16 @@ import type { ReactNode } from 'react';
 import { Avatar } from '../../components/Avatar';
 import { useAuth } from '../../auth';
 import { statusLabel } from '../../types';
+import { APP_VERSION } from '../../version';
 import type { SubPageKey } from '../SubPage';
 
 interface MeTabProps {
   onOpen: (page: SubPageKey) => void;
+  /**
+   * 最近一次自动检查发现「服务端版本 ≠ 本机构建版本」（v0.43.0）。
+   * 只在「检查更新」那一行右侧换一个小红字，不弹窗、不挡任何操作。
+   */
+  updateAvailable?: boolean;
 }
 
 type Tone = 'green' | 'blue' | 'gray' | 'purple' | 'orange';
@@ -75,7 +81,17 @@ function AdminIcon() {
   );
 }
 
-export default function MeTab({ onOpen }: MeTabProps) {
+/** 检查更新用的顺时针箭头（环形 + 箭头，与系统「刷新 / 更新」语义一致）。 */
+function RefreshIcon() {
+  return (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M20 12a8 8 0 1 1-2.7-6" />
+      <path d="M20 4v4.4h-4.4" />
+    </svg>
+  );
+}
+
+export default function MeTab({ onOpen, updateAvailable = false }: MeTabProps) {
   const { account } = useAuth();
   if (!account) return null; // RequireAuth 保证非空。
 
@@ -135,6 +151,14 @@ export default function MeTab({ onOpen }: MeTabProps) {
         <button type="button" className="menu-row" onClick={() => onOpen('privacy_notice')}>
           <MenuIcon tone="gray"><StatusIcon /></MenuIcon>
           <span className="label">隐私说明</span>
+          <span className="chev">›</span>
+        </button>
+        {/* v0.43.0：检查更新。右侧平时显示本机构建版本；服务端版本不一致时换成小红字，
+            不做弹窗、不拦操作 —— 版本号只是提示。 */}
+        <button type="button" className="menu-row" onClick={() => onOpen('update')}>
+          <MenuIcon tone="green"><RefreshIcon /></MenuIcon>
+          <span className="label">检查更新</span>
+          {updateAvailable ? <span className="me-new">有新版本</span> : <span className="val">{APP_VERSION}</span>}
           <span className="chev">›</span>
         </button>
         {hasTools && (

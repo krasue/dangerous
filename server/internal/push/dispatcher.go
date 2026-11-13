@@ -65,6 +65,16 @@ type SubscriptionStore interface {
 	DeletePushSubscriptionsByID(ctx context.Context, id int64) error
 }
 
+// BroadcastStore 是「向全体订阅者群发」需要的存储能力（*store.Store 实现）。
+//
+// 单独一个接口、而不是塞进 SubscriptionStore：会话消息永远只发给
+// Job.Recipients 里算好的那批人，它没有任何理由去扫全表。把「能扫全表」
+// 这件事从会话派发器的必需能力里摘出去，副作用是明显的：
+// 「公告不该借道会话模型」这条约束在类型上就成立了，不靠注释提醒。
+type BroadcastStore interface {
+	ListPushSubscriptionPage(ctx context.Context, afterID int64, limit int) ([]store.PushSubscription, error)
+}
+
 // Dispatcher 是异步推送派发器：有界队列 + 固定 worker。
 type Dispatcher struct {
 	store  SubscriptionStore
@@ -72,6 +82,11 @@ type Dispatcher struct {
 	sender *Sender
 	logger *slog.Logger
 	jobs   chan Job
+
+	// broadcast 只在传入的 store 额外实现了 BroadcastStore 时非 nil。
+	// 用可选接口 + 类型断言，是为了不打乱既有 SubscriptionStore 的实现方
+	// （单测替身只实现会话派发需要的那四个方法）。
+	broadcast BroadcastStore
 
 	wg        sync.WaitGroup
 	closeOnce sync.Once
@@ -88,6 +103,9 @@ func NewDispatcher(st SubscriptionStore, hub *ws.Hub, sender *Sender, logger *sl
 		sender: sender,
 		logger: logger,
 		jobs:   make(chan Job, queueSize),
+	}
+	if bs, ok := st.(BroadcastStore); ok {
+		d.broadcast = bs
 	}
 	for i := 0; i < workers; i++ {
 		d.wg.Add(1)
@@ -226,8 +244,16 @@ func (d *Dispatcher) handle(job Job) {
 	wg.Wait()
 }
 
-// deliver 投递单条订阅并维护失败状态。
+// deliver 投递单条订阅并维护失败状态（会话派发路径不关心成败，只做记账）。
 func (d *Dispatcher) deliver(ctx context.Context, sub store.PushSubscription, payload []byte) {
+	_ = d.deliverOne(ctx, sub, payload)
+}
+
+// deliverOne 投递单条订阅并维护失败状态，返回发送错误（nil = 成功）。
+//
+// 返回错误是给「需要统计成败条数」的调用方用的（v0.44.0 发版播报要回
+// sent / failed）。会话派发路径用 deliver 包一层，行为与之前逐字一致。
+func (d *Dispatcher) deliverOne(ctx context.Context, sub store.PushSubscription, payload []byte) error {
 	err := d.sender.Send(ctx, sub.Endpoint, sub.P256DH, sub.Auth, payload)
 	switch {
 	case err == nil:
@@ -246,6 +272,7 @@ func (d *Dispatcher) deliver(ctx context.Context, sub store.PushSubscription, pa
 			d.logger.Warn("记录推送失败状态失败", "err", terr)
 		}
 	}
+	return err
 }
 
 // DeliverAccount 立刻向某账号的全部订阅发一条通知，返回成功 / 失败数。
@@ -263,16 +290,11 @@ func (d *Dispatcher) DeliverAccount(ctx context.Context, accountID int64, n Noti
 	payload := MarshalNotification(n)
 	sent, failed := 0, 0
 	for _, sub := range subs {
-		err := d.sender.Send(ctx, sub.Endpoint, sub.P256DH, sub.Auth, payload)
-		if err == nil {
-			sent++
-			_ = d.store.TouchPushSubscription(ctx, sub.ID, true)
+		if err := d.deliverOne(ctx, sub, payload); err != nil {
+			failed++
 			continue
 		}
-		failed++
-		if errors.Is(err, ErrGone) {
-			_ = d.store.DeletePushSubscriptionsByID(ctx, sub.ID)
-		}
+		sent++
 	}
 	return sent, failed
 }

@@ -60,6 +60,11 @@ type App struct {
 	// 所有调用点都要按「可能不支持」处理，不得假设它一定发得出去。
 	Push *push.Dispatcher
 
+	// v0.44.0：发版播报器（启动时自动播一次 + 管理员接口手动重推）。
+	// 为 nil（无 DB / 未配 VAPID / 单测）时 /admin/announce-version 返回 503。
+	// 用具体类型而不是接口：push 不依赖 httpapi，引用它不会成环。
+	Announcer *push.Announcer
+
 	// v0.19.0：服务端内置 AI 机器人服务。未装配（无 DB / kill switch 关闭）时为 nil，
 	// handleSendMessage 的旁路 Enqueue 与全部 /admin/bots 接口都按「可能不存在」处理。
 	Bot *bot.Service
@@ -282,6 +287,10 @@ func NewRouter(app *App) http.Handler {
 	mux.HandleFunc("POST /api/v1/push/unsubscribe", app.withAccount(app.handlePushUnsubscribe))
 	// 自测通知：跨 ECDH/HKDF/GCM/VAPID/厂商推送五段链路，点一下就知道哪段断了。
 	mux.HandleFunc("POST /api/v1/push/test", app.withAccount(app.handlePushTest))
+	// v0.44.0：手动触发一次「新版本已发布」播报（仅管理员）。
+	// 启动时会自动播一次；这条路由只用于**重推**（上一次抢到了播报权却一条都没发出去），
+	// 即使 version_announcements 里已有该版本，这里也照样真发一遍。
+	mux.HandleFunc("POST /api/v1/admin/announce-version", app.withAdmin(app.handleAdminAnnounceVersion))
 
 	// ── T02/B7：聊天群 / 邀请 / 成员 / 解散 ──
 	// v0.38.4：凡「改了群」的入口一律走 withRoomNudge —— 成功后请全网立刻来拉一轮。

@@ -18,6 +18,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
@@ -280,6 +281,35 @@ func main() {
 	}
 	app.Push = webPush
 
+	// ── v0.44.0：发版播报 ──────────────────────────────
+	// 「服务端版本一变就给全体订阅者推一条通知」，点开是站点首页。
+	//
+	// 位置：必须在 webPush 装配之后（要用它发），在 srv.ListenAndServe 之前
+	// （发版信息不该等到第一批请求之后才开始走）。
+	//
+	// 🔴 三条不能违反的性质：
+	//  1) 它跑在**独立 goroutine** 里 —— 播报要发几千条 HTTP，同步做会把启动
+	//     拖成几十秒（nginx 直接 502）。
+	//  2) 失败绝不影响启动：AnnounceOnStartup 内部把所有错误吃掉只记日志，
+	//     这里再包一层也拿不到 error（签名就是无返回值的）。
+	//  3) 关停时要能等它收尾：announceWG 在 webPush.Close() 之前 Wait ——
+	//     否则它可能拿着已经关闭的连接池（defer db.Close()）去发推送。
+	//     announceWG 的完成靠 ctx（SIGTERM）取消，不会拖住优雅退出。
+	var announceWG sync.WaitGroup
+	if db != nil && webPush != nil {
+		announcer := push.NewAnnouncer(db, webPush, slog.Default())
+		app.Announcer = announcer
+		announceWG.Add(1)
+		go func() {
+			defer announceWG.Done()
+			// 内部：判版本形态 → 等 PG/订阅状态稳定的几秒 → 抢播报权 → 分批发。
+			// 「这一版到底该不该播」的判据只有一处（push.AnnounceableVersion）。
+			announcer.AnnounceOnStartup(ctx, cfg.Version)
+		}()
+	} else {
+		slog.Info("发版播报未启用", "database", db != nil, "web_push", webPush != nil)
+	}
+
 	// ── v0.23.0：跨节点目录同步 ─────────────────────────
 	// 位置不能提前：同步器要用到已装配好的 app（管理接口通过 app.FedSync 触发），
 	// 也不能再往后：必须在 srv.ListenAndServe 之前跑起来，否则首个同步周期
@@ -413,6 +443,9 @@ func main() {
 	// 再停清理器（避免它继续查库），然后 drain HTTP，最后由 defer 关闭连接池。
 	hub.Close()
 	cleaner.Stop()
+	// v0.44.0：等发版播报收尾。ctx 此时已取消，AnnounceVersion 在下一批边界
+	// 就会返回，所以在途的单条 HTTP 请求最多占一个 10s 客户端超时，不会卡住退出。
+	announceWG.Wait()
 	// 先停推送派发器：它拿着 DB 连接，关库前必须等它把在途批次跑完。
 	if webPush != nil {
 		webPush.Close()

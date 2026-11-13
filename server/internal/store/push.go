@@ -103,6 +103,42 @@ func (s *Store) ListPushSubscriptionsByAccounts(ctx context.Context, accountIDs 
 	return out, rows.Err()
 }
 
+// ListPushSubscriptionPage 按 id 升序取一页**全体**订阅（v0.44.0 发版播报用）。
+//
+// 为什么是「按 id 游标分页」而不是一次 SELECT 全表：
+//   - 订阅可能有几千条，一次全拿进内存没有必要，而且之后每一批都要重新遍历；
+//   - 用 OFFSET 分页会在「边发边删」（410 会删行）时跳过记录 —— 游标是
+//     `id > afterID`，删掉的都是已经落在游标之前的行，不会让后面的行往前挪。
+//
+// afterID 传 0 表示从头开始。返回空切片表示取完了。
+func (s *Store) ListPushSubscriptionPage(ctx context.Context, afterID int64, limit int) ([]PushSubscription, error) {
+	if s == nil || s.pool == nil {
+		return nil, fmt.Errorf("database not configured")
+	}
+	if limit <= 0 {
+		return nil, nil
+	}
+	rows, err := s.pool.Query(ctx, `
+		SELECT id, account_id, endpoint, p256dh, auth, device_key
+		  FROM push_subscriptions
+		 WHERE id > $1
+		 ORDER BY id
+		 LIMIT $2`, afterID, limit)
+	if err != nil {
+		return nil, fmt.Errorf("list push subscription page: %w", err)
+	}
+	defer rows.Close()
+	out := make([]PushSubscription, 0, limit)
+	for rows.Next() {
+		var p PushSubscription
+		if err := rows.Scan(&p.ID, &p.AccountID, &p.Endpoint, &p.P256DH, &p.Auth, &p.DeviceKey); err != nil {
+			return nil, fmt.Errorf("scan push subscription: %w", err)
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
 // CountPushSubscriptions 返回该账号的订阅数（设置页显示「本机已开启」用）。
 func (s *Store) CountPushSubscriptions(ctx context.Context, accountID int64) (int, error) {
 	if s == nil || s.pool == nil {

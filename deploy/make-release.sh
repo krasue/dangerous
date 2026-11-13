@@ -404,7 +404,13 @@ fi
 
 CREATED="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 # 最新迁移文件名写入 MANIFEST，供目标机核对数据库版本。
-LATEST_MIGRATION="$(find server/internal/store/migrations -maxdepth 1 -type f -name '*.sql' -print 2>/dev/null | sed 's|.*/||' | LC_ALL=C sort | tail -1)"
+# 🔴 `|| true` 在这里是对的药：**要值，但「目录不存在」是合法状态**（比如从最小
+#    仓库或无迁移的版本上发）。没有它，`find` 失败 + 本脚本 `set -o pipefail` ⇒
+#    这条赋值让整个脚本**静默退出 1**，而此刻 `git tag` 已经打好、快照目录已经
+#    建好 —— 留下一份「有 tag、没 MANIFEST」的半成品，屏幕上没有任何报错。
+#    这条是自测（deploy/gates.selftest.sh）第一次真跑就撞出来的：合成仓库没有
+#    server/ 目录，脚本跑到这里无声无息地死了。
+LATEST_MIGRATION="$(find server/internal/store/migrations -maxdepth 1 -type f -name '*.sql' -print 2>/dev/null | sed 's|.*/||' | LC_ALL=C sort | tail -1 || true)"
 if [[ -z "${LATEST_MIGRATION}" ]]; then
   LATEST_MIGRATION="none"
 fi

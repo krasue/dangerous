@@ -2,6 +2,66 @@
 
 > 格式：每个发布版本一节，倒序。版本号真源在 `VERSION`；打 tag 前必须先更新本文件。
 
+## v0.46.0 — 2026-11-13
+
+**性质：能力版。把「网页快捷方式」换成真正的安卓应用，并让它以后能自己更新。**
+
+用户的原话是：**「我要的不是安装到桌面，我要的是安卓客户端程序更新后要能够通知用户，把安装到桌面改成安装应用程序，点击以后就下载更新，安装客户端应用程序。」**
+
+v0.44.0 做的「安装到桌面」是 PWA 语义 —— 装的是一个网页快捷方式。这一版把它整条换掉。
+
+### 一、安卓 App 现在能自己发现、下载、安装新版本
+
+`android/` 的 Kotlin 工程一直存在（WebView 壳 + 原生 WS 推送 + Keystore 加密令牌），但它停在 `versionCode=6 / versionName=0.20.4`，而且原生层**没有任何更新能力**（`DownloadManager` / `ACTION_VIEW` / `REQUEST_INSTALL_PACKAGES` / 版本检查，全部 0 命中）。
+
+新增四个类：`UpdateChecker`（拉 `latest.json`，任何一项不合法都返回 null —— **绝不谎报有新版本**）、`ApkDownloader`（OkHttp 下载，进度回调，`sha256` 不符就删文件，支持 Range 续传）、`ApkInstaller`（`FileProvider` + `ACTION_VIEW` 唤起系统安装器，未开「安装未知应用」时跳设置并记住回来续装）、`UpdateManager`（状态机）。
+
+`NativeBridge` 加四个 `@JavascriptInterface`（`getClientInfo` / `checkUpdate` / `startUpdate` / `getUpdateState`），**网页靠它判断自己是新壳还是老壳** —— 老壳没有这些方法，这是可靠判据。
+
+🔴 **系统限制不是偷懒**：装 APK 必须由系统安装器执行，用户要么在「安装未知应用」里授权一次，要么每次点一下系统确认框。**没有 root 就不可能静默安装。**
+
+### 二、「安装到桌面」整条删除，换成「安装应用程序」
+
+`web/src/install.ts` 的五态（`prompt` / `menuOnly` / `ios` / `wechat` / `hidden`）重划为六态：
+
+| 状态 | 判据 | 呈现 |
+|---|---|---|
+| `newShell` | 在壳里 + `canSelfUpdate === true` | **不显示安装行**，改为「检查更新」 |
+| `oldShell` | 在壳里但能力缺失（如 0.20.4） | 「更新到新版本 / 去下载」+ 引导用浏览器 |
+| `androidBrowser` | 非壳 + 安卓 UA | 「安装应用程序」，点了直接下 APK |
+| `ios` | iOS | 说明「iPhone 装不了安卓包」+ 原有加主屏幕步骤 |
+| `wechat` | 微信 X5 | 「右上角 … → 在浏览器打开」 |
+| `desktop` | 桌面 | 「安装应用程序（安卓）」 |
+
+`beforeinstallprompt` 那一整套（`canPromptInstall` / `promptInstall` / `subscribeInstallPrompt`）**已删除**，不新旧并存。
+
+### 三、老壳的第一次升级：一次性的手工动作
+
+**这一版之后，老用户必须手动装一次新 APK。** 原因是物理的：手机上那个 0.20.4 的壳里没有更新代码，老 App 不会执行它自己不认识的代码。装上新壳之后，以后的更新就闭环了。
+
+老壳里点同源 APK 链接会落到它那个**静默吞异常**的 `DownloadManager`（Android 7–9 上表现为「点了没反应」），所以：
+
+- `latest.json` 的 `url` 指向 **apex 域名** `https://<USER_DOMAIN>/dl/...`，与页面 `https://www.<USER_DOMAIN>` **不同 host** → 老壳必然 `ACTION_VIEW` 跳系统浏览器；
+- 网页运行时比较两者 origin，**相同且在老壳里**时改为展开「可长按复制的地址 + 三步说明」面板，绝不做一个点了没反应的按钮；
+- 真浏览器即使同源也直接下（Chrome 本来就能下，不该让人手抄地址）。
+
+### 四、`versionCode` 由 `VERSION` 推导，手改不算
+
+`android/app/build.gradle.kts` 读 `rootProject.file("../VERSION")`：
+
+```
+versionName = VERSION 去掉 v        (v0.46.0 → 0.46.0)
+versionCode = MAJOR*10000 + MINOR*100 + PATCH   (v0.46.0 → 4600)
+```
+
+四条断言在**配置阶段**就红（不产 APK）：`VERSION` 存在且格式合法、结果 `> 6`、不低于 `android/last-published-code.txt`、次版本与修订号必须 `< 100`（否则 `v0.100.0` 与 `v1.0.0` 会算出同一个号 —— 装上了却收不到下一次更新的那种故障）。
+
+### 五、服务端 `/dl/` 静态分发
+
+新增 `server/internal/httpapi/dl.go`：文件名白名单 + `filepath.Rel` 二次确认不出目录；`.apk` 给 `immutable` 一年、`latest.json` 给 `no-cache`（缓存清单会让「别人都有更新就我没有」）；`HEAD` 显式注册（下载器先探体积，只注册 GET 会拿到 405 判成「包不可用」）；Range 交给 `http.ServeContent`。`/api/v1/*` 语义一条未动。
+
+🔴 **部署侧必须显式代理 `/dl/`**：nginx 只把 `/api/` 转给后端，`/dl/` 会落进 `location / { try_files ... /index.html }`，客户端拿到的是 HTML 而状态码是 200 —— 症状是「检查更新永远失败」却查不出错。
+
 ## v0.44.0 — 2026-11-13
 
 **性质：结构性补丁 + 能力版。补上「一个不知道自己过期的客户端，怎么知道自己过期了」，以及「用户怎么真的能把它装成一个 App」。**

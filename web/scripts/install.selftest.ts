@@ -30,6 +30,7 @@ import {
   shouldShowUpdateBanner,
   UPDATE_BANNER_DISMISS_KEY,
 } from '../src/update-banner.ts';
+import { isVersionNewer } from '../src/version.ts';
 
 let failed = 0;
 let assertions = 0;
@@ -365,6 +366,30 @@ check(shouldShowUpdateBanner(null, clean) === false, '还没检查（snapshot=nu
 check(shouldShowUpdateBanner({ newer: false, serverVersion: 'v0.44.0' }, clean) === false, '版本一致（newer=false）→ 不显示');
 check(shouldShowUpdateBanner({ newer: true, serverVersion: '' }, clean) === false, '服务端没给版本号 → 不显示（不谎报）');
 check(shouldShowUpdateBanner({ newer: true, serverVersion: 'v0.44.0' }, clean) === true, '真有新版本 → 显示');
+
+// 🔴 v0.45.0：`isVersionNewer` 从「不相等」改成「服务端**高于**本地」。
+//    下面四条向量里，**第三条（回滚）是这次修改存在的全部理由**：旧的 `!==` 实现会让
+//    版本更高的客户端在服务端回滚（v0.45 → v0.44）后看到一条点刷新也消不掉的横幅 ——
+//    刷新后本地版本没变，判据永远成立。第四条证明用的是数字段比较而不是字符串比较
+//    （`v0.9.0` < `v0.10.0`）：少它的话，前三条的期望在字符串比较下也全部成立，
+//    等于没证明「真的用了 compareVersions」。
+//    实测：把实现换回 `!==` 后，只有第三条与第四条红，前两条照样绿 —— 装饰性判据的典型形状。
+check(
+  isVersionNewer('v0.45.0', 'v0.45.0') === false,
+  '版本相同 → 不提示（否则每次检查更新都会横幅）',
+);
+check(
+  isVersionNewer('v0.46.0', 'v0.45.0') === true,
+  '服务端更高 → 提示（这是横幅存在的唯一理由）',
+);
+check(
+  isVersionNewer('v0.44.0', 'v0.45.0') === false,
+  '服务端更低（回滚场景）→ **不提示**：旧实现 `!==` 在这里返回 true，刷新永远消不掉',
+);
+check(
+  isVersionNewer('v0.9.0', 'v0.10.0') === false,
+  '按数字段比较而不是字符串比较（v0.9.0 < v0.10.0）—— 否则「用了 compareVersions」没被证明',
+);
 
 dismissUpdateBanner(clean);
 check(clean.map[UPDATE_BANNER_DISMISS_KEY] === '1', '关闭写入 sessionStorage（值为 1）');

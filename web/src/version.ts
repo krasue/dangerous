@@ -174,15 +174,23 @@ export function compareVersions(a: string, b: string): number {
 }
 
 /**
- * 服务端版本与本机构建版本不一致就算「有新版本」。
+ * 服务端版本是否**高于**本机构建版本（是 → 提示「有新版本」）。
  *
- * 两边都是 `vX.Y.Z` 形式的整串版本号，直接比较字符串即可，不做 semver 解析
- * （`v0.42.0` 与 `v0.42.0-rc1` 的先后不在本项目的使用范围内）。
+ * 🔴 v0.45.0 起判「高于」，不再判「不相等」。旧实现在**服务端回滚**（v0.45 → v0.44）时
+ * 也返回 true，于是版本更高的客户端会看到一条**点刷新也消不掉**的横幅：刷新后本地版本
+ * 没变，判据永远成立。这正是本版要消灭的那类体验。
+ *
+ * 「不一致就提示」不是这条横幅的职责：强推客户端升级由 `min_client` 表达
+ * （见 `isBelowMinClient`），两件事已经分开，别再混回去。
+ *
+ * 比较用 `compareVersions`（按数字段比大小），不是字符串比较 —— `v0.9.0` 低于 `v0.10.0`。
+ * 两边都是 `vX.Y.Z` 形式；`v0.42.0` 与 `v0.42.0-rc1` 的先后不在本项目使用范围内
+ * （按数字段解析后两者相等 → 返回 false，即「不提示」，这是安全侧）。
  * 任一为空都返回 false：拿不到版本号时不该谎报「有新版本」。
  */
 export function isVersionNewer(serverVersion: string, localVersion: string): boolean {
   if (!serverVersion || !localVersion) return false;
-  return serverVersion.trim() !== localVersion.trim();
+  return compareVersions(serverVersion.trim(), localVersion.trim()) > 0;
 }
 
 /** 当前版本是否低于服务端要求的最低版本（仅用于显示一行提示）。 */

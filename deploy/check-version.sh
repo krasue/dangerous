@@ -169,7 +169,7 @@ for bin in "$DIR"/bin/dangerous-server-*; do
   if [[ "$HAVE_GO" == "0" ]]; then
     bad "本机没有 Go 工具链，无法读取 $NAME 的 vcs 信息"
     inf "请在有 Go 的机器上执行本脚本，或手动运行：go version -m \"$bin\" | grep 'vcs\\.'"
-    inf "若这份快照是用 --allow-unverified-bin 产出的，请换一台有 Go 的机器验收；这个开关不放行验收。"
+    inf "若这份快照的 bin_verified=false（产自没有 Go 工具链的机器），请换一台有 Go 的机器重新验收；验收不认任何放行开关。"
     continue
   fi
 

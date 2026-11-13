@@ -5,13 +5,23 @@
 - 执行环境：macOS（darwin/arm64）、Go `go1.27.3`、Node `v22.22.2`、仓库根 `VERSION` = `v0.44.0`
 - 线上环境：n1 阿里云 `<N1_PUBLIC_IP>`（`/opt/dangerous`，system 单元）、n0 树莓派（`/home/<DEPLOY_USER>/dangerous`，user 单元）
 
-> **关于 HEAD**：验收开始时 `HEAD = 2a3a42f`（与 tag 一致）。验收过程中另一名 teammate 在本仓库（共享 worktree）提交了 v0.45.0 的 deploy 改动，HEAD 前移到 `d222e08`。**tag `v0.44.0` 始终指向 `2a3a42f`，未被动过**；我的四处变异实验文件（`install.ts`/`sw.js`/`push.ts`/`vite.config.ts`）在 `2a3a42f..HEAD` 区间内**未被任何人改动**，四个文件的 sha256 与实验前逐字节一致，未发生覆盖。详见 §7。
+> **基准锚定（重要）**：本报告验的代码是 `v0.44.0` = `2a3a42f`；报告的提交落在**冻结点 `d222e08`** 之上（`git rev-parse 5bbe86c^` = `d222e089f1…`）。
+>
+> 验收开始时 `HEAD = 2a3a42f`（与 tag 一致）；期间另一名 teammate 在共享 worktree 提交了三个 v0.45.0 的 **deploy 侧**改动（`6cdd330` / `531118c` / `d222e08`，全部只碰 `deploy/`），HEAD 前移到 `d222e08` 后**冻结**。**tag `v0.44.0` 始终指向 `2a3a42f`，未被动过**；线上跑的就是 `2a3a42f` 的产物，`deploy/` 脚本不参与运行时，所以 C/D/E/F 的线上结论不受影响。
+>
+> 我的四处变异实验文件（`install.ts`/`sw.js`/`push.ts`/`vite.config.ts`）在 `2a3a42f..d222e08` 区间内**未被任何人改动**（`git log 2a3a42f..d222e08 -- <四文件>` 为空），四个文件在全部实验结束后的 sha256 与实验前逐字节一致。详见 §7。
+>
+> **关于 `deploy/` 三项新增（已按新版本重跑相关项）**：`check-frontend-version.sh` 的退出码语义现为 `0 / 2 / 3 / 4 / 5 / 6`，**6 是 v0.45.0 新增**（`public/** ↔ dist/**` 内容一致 + 路径集合相等）。本报告凡引用退出码处一律按新版；D1 已改用该门禁实测（`exit 0`），并额外做了「篡改 dist 后必须 `exit 6`」的反向验证（§D-D1b）。
 
 ---
 
 ## 1. 结论一句话
 
 **有条件通过**：未发现阻塞级缺陷，A~H 的实测判据全部成立（含真实重启的播报幂等、真实变异证伪、线上三链一致、逐字节一致的 sw.js）；**最严重的问题是「新功能最关键的不变量在常规测试里零覆盖」** —— `TestVersionAnnouncementClaimIsAtomic` / `TestVersionAnnouncementRecordsRecipients` 这两条 v0.44.0 新增的真库用例，在没有 `DANGEROUS_TEST_DATABASE_URL` 时整组 SKIP，所以 `go test ./...` 全绿**并不能**证明「并发抢占只有一个赢家」成立（本次由我手工在真库上补验，结论成立）。另有 4 处「验收清单/代码注释的说法与实测不符」，均不影响线上行为，见 §4。
+
+**冻结后按 `d222e08` 重跑的部分**（只涉及 `deploy/`）：`check-frontend-version.sh` 的退出码已升到 `0/2/3/4/5/6`，D1 改用该门禁复验（正常 `exit 0`），并额外做了反向验证 —— 往 `dist/sw.js` 尾部加一行注释必须 `exit 6`，实测确实 `exit 6`，还原后 `exit 0`。**线上行为不受这三个 deploy 提交影响**（线上跑的是 `2a3a42f` 的产物，`deploy/` 不参与运行时），C/D/E/F 结论不变。
+
+**另外，B4「没有任何断言能抓住」这条已被真实构建钉死**：我用变异后的 `vite.config.ts` 真的跑了一次 `npx vite build`，`dist/index.html` 仍然注入恰好 1 条 meta、sha256 与未变异时**逐字节相同**（`ceb0f23a…`）、`version-meta` 11 条全绿 → 该变异是**行为等价**的，不是「逃过门禁的真回归」。`engineer-2` 曾判断这条会让 dist 丢 meta、红 2 条，对当前 `index.html` **不成立**（真实构建产物一字未变），证据见 §3-B4。
 
 ---
 
@@ -22,7 +32,7 @@
 | # | 断言/命令 | 期望 | 实际（真实输出片段） | 通过? |
 |---|---|---|---|---|
 | A1 | `cd web && npm run test:fed`（六组） | 0 失败 | 六组 `结论：全部通过`，`0 项失败` ×3 组 | ✅ |
-| A2 | 各组断言条数 | 报告需列各自条数 | `federation-canonical 37` / `federation-roster 40` / `rescue-inline 109` / `install 96 项断言` / `version-sentinel 62 项断言` / `push-entry 48 项断言`；**合计 392** | ⚠️ 见 §4-记账-1 |
+| A2 | 各组断言条数（**逐组列，任一组的数变了都说明断言被动过**） | 六组之和 = ? | `federation-canonical 37` + `federation-roster 40` + `rescue-inline 109` + `install 96` + `version-sentinel 62` + `push-entry 48` = **392**。与 403 差的 11 条是第 7 组 `version-meta`（产物断言，只在 build 里跑，见 A3）→ **392 + 11 = 403**，与 CHANGELOG 的「七组 403」一致；六组本身**不可能**等于 403 | ⚠️ 清单措辞，见 §4-记账-1 |
 | A3 | 第 7 组 `version-meta`（产物断言） | 11 条 | `npm run test:fed` **不含**它；单独跑得 `11 项断言，0 项失败` / `content="v0.44.0"` | ✅（392+11=**403**） |
 | A4 | `cd server && go test ./... -count=1` | 全绿，且不能出现 `(cached)` | 19 个包全 `ok`，无 `(cached)`；`internal/httpapi 3.530s` | ✅ |
 | A5 | `cd server && go vet ./...` | 无输出、退出 0 | 无输出，`VET_EXIT=0` | ✅ |
@@ -42,12 +52,14 @@ ok  github.com/qclaw/dangerous/internal/store      3.870s
 
 ### B. 证伪 403 条断言（改坏源码看是否真红）
 
+**方法（先证明变异落地，再判读结论）**：每条变异先用 `sed -n` 打印改动处 + `git diff --stat` 确认为「1 file changed」，再跑测试；跑完 `git checkout --` 恢复，并再打印一次 + 复核 sha256。「变异没落地」与「真绿」在屏幕上完全同形，所以不打印就等于没做。B1~B3 另有**内在证据**：红的断言名字与改坏的逻辑一一对应（改 Chromium 分支付红的就是 Chrome 向量那条），文本门禁不可能凭空产出这些名字。B4 是唯一「绿」的结论，因此专门补了真实构建（见下）。
+
 | # | 改坏什么 | 期望 | 实际（真实输出片段） | 通过? |
 |---|---|---|---|---|
 | B1 | `install.ts`：`if (platform === 'chromium') return 'hidden';` | 相关断言红 | `96 项断言，5 项失败`；红的是 `FAIL 安卓 Chrome 事件还没到 → menuOnly…`、`FAIL 桌面 Chrome 事件还没到 → menuOnly`、`FAIL 真 Mac 上的 Chrome（触点数 0）→ menuOnly`、`FAIL 穷举 3 个 Chromium 向量：拿不到事件时一个都不许 hidden`、`FAIL 事件到达后 installEntryState 翻成 prompt（入口从 hidden 变成可点）` | ✅ 真红 |
 | B2 | `sw.js`：`respondWith(fetch(req)…)` → `respondWith(new Response(''))` | 静态门禁红 | `96 项断言，1 项失败`；`FAIL respondWith 里就是原样 fetch(req) —— 纯透传，不构造自定义响应` | ✅ 真红 |
 | B3 | `push.ts` 在 `enablePush()` 外再插一处 `Notification.requestPermission()` | 「全仓只有一处」红 | `48 项断言，3 项失败`；`FAIL push.ts 里只有一处（第二处往往就是「顺手在别处再问一次」的开始）`、`FAIL 剥掉注释后，push.ts 里 requestPermission 只出现 1 次…`（`实际 2 次`）、`FAIL 而且那唯一一处就是带调用括号的真调用…` | ✅ 真红 |
-| B4 | `vite.config.ts` 幂等判据改回 `html.indexOf('name="dangerous-version"')` | 应有断言抓 | **403 条全绿**（`test:fed` 392 + `version-meta` 11 全过）→ **没有任何断言能抓**。但它**不是回归**（见 §3-B4 与 §4-记账-3） | ⚠️ 抓不住，但前提本身不成立 |
+| B4 | `vite.config.ts` 幂等判据改回 `html.indexOf('name="dangerous-version"')` | 应有断言抓 | **403 条全绿**（`test:fed` 392 + `version-meta` 11 全过）→ 没有断言能抓。**且重跑真实 `npx vite build` 证明了这条变异根本不会改变产物**：dist 仍注入恰好 1 条 meta，`dist/index.html` sha256 与未变异时**逐字节相同**（`ceb0f23a…`）。所以「抓不住」是对的，清单给的前提不成立 | ⚠️ 抓不住，但**不是回归**（见 §3-B4） |
 
 > 四处变异均已 `git checkout --` 恢复；恢复后 sha256 与实验前逐字节一致（`install.ts c2e29920…`、`sw.js 889c8ed4…`、`push.ts 172786a0…`、`vite.config.ts 88be985c…`）。
 
@@ -101,7 +113,8 @@ n0：
 
 | # | 断言 | 期望 | 实际 | 通过? |
 |---|---|---|---|---|
-| D1 | 部署后 `dist/sw.js` vs 仓库 `public/sw.js` | 逐字节相同 | 三方 sha256 全等：`889c8ed46ced4c3b9e1393842fc54d36041f90d5c8c1cc65192cf2cfcd072913`（本地 public / 本地 dist / n1 dist / n0 dist），大小 6389 字节 | ✅ |
+| D1 | 部署后 `dist/sw.js` vs 仓库 `public/sw.js` | 逐字节相同 | 四方 sha256 全等：`889c8ed46ced4c3b9e1393842fc54d36041f90d5c8c1cc65192cf2cfcd072913`（本地 public / 本地 dist / n1 dist / n0 dist），大小 6389 字节；本地 `dist/index.html` sha256 亦与两个公网首页相同（`ceb0f23a…`） | ✅ |
+| D1b | 用 v0.45.0 新门禁 `check-frontend-version.sh` 机器化复验（退出码 0/2/3/4/5/**6**） | `exit 0`；篡改 dist 后必须 `exit 6` | 正常：`v0.44.0` / `EXIT=0`。**反向验证**：向 `dist/sw.js` 尾部追加一行 `// qa-probe` → `EXIT=6` 且给出 `产物里的静态资源与源不符（public/** ↔ dist/**）：内容不同：sw.js`；还原后 `EXIT=0`、sha256 回到 `889c8ed4…` | ✅ 新门禁真活 |
 | D2 | 零缓存 | 无 `caches` | `grep -c caches` = **1**（唯一命中是 **注释** `* fetch handler 只转发，一个 caches 都不碰。`）。真调用层面：`grep -c 'caches\.'` = 0、`grep -c 'caches\['` = 0、剥注释后 `code-only contains caches: false` / `CacheStorage: false` / `cache.addAll: false` | ⚠️ 见 §4-记账-4 |
 | D3 | 公网 `https://www.<USER_DOMAIN>/sw.js` | 200 + 合理 Content-Type + 内容一致 | `HTTP/2 200`，`content-type: application/javascript`，`content-length: 6389`，`cache-control: no-cache, must-revalidate`，sha256 与本地相同（重试 0 次） | ✅ |
 | D4 | n0 公网 `sw.js` | 同上 | `HTTP/2 200`，`application/javascript`，6389，sha256 相同（重试 0 次） | ✅ |
@@ -235,7 +248,40 @@ FAIL 而且那唯一一处就是带调用括号的真调用（不是被注释掉
 
 也就是说：把判据放宽成 `name="dangerous-version"` 在当前源码上**不会产生任何行为差异** —— 三种写法注入结果完全相同（都是 1 条、都在 `<head>`）。所以「没有断言变红」是对的。
 
+#### B4 追加：用**真实构建**把这条钉死（因为「绿」有两个方向会骗人）
+
+「全绿」既可能是「判据抓不住真回归」，也可能是「变异压根没落地」。为排除后者，按「先打印、再判读、最后复原也打印」的做法重做了一遍，并跑**真的 `npx vite build`**：
+
+```
+$ sed -n '35p' web/vite.config.ts            # 变异落地确认
+        if (html.indexOf('name="dangerous-version"') >= 0) {
+$ git diff --stat web/vite.config.ts
+ web/vite.config.ts | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+$ git diff web/vite.config.ts | grep -E '^[-+].*indexOf'
+-        if (html.indexOf('<meta name="dangerous-version" content') >= 0) {
++        if (html.indexOf('name="dangerous-version"') >= 0) {
+
+$ npx vite build                              # 真的构建，不是模拟
+✓ built in 3.76s        (BUILD_EXIT=0)
+
+$ grep -c '<meta name="dangerous-version"' dist/index.html
+1
+$ grep -o '<meta name="dangerous-version"[^>]*>' dist/index.html
+<meta name="dangerous-version" content="v0.44.0" />
+$ shasum -a 256 dist/index.html | cut -c1-16
+ceb0f23a1a0b2776        ← 与未变异时的产物 sha256 完全相同
+$ node --experimental-strip-types scripts/version-meta.selftest.ts
+11 项断言，0 项失败
+```
+
+复原也打印确认：`sed -n '35p'` 回到带 ` content` 的原判据，`git diff --stat` 为空，`dist` 从备份还原（22 文件、`index.html` sha256 仍为 `ceb0f23a…`），`git status --porcelain | wc -l` = **0**。
+
+**结论（可复现）**：这条变异是**行为等价**的，不是「逃过门禁的真回归」。`engineer-2` 曾判断「改回裸标签名 → dist 里一条 meta 都没有、dist meta 11 条会红 2 条」，**这个判断对当前 `index.html` 不成立**（真实构建产物 sha256 一字未变、11 条全绿）；它成立的前提是「`index.html` 注释里出现字面标签形状」，而 `887-888` 行明确说刻意不写。我已把这份证据同步给 `engineer-2`。
+
 **真正的问题在注释，不在代码**：`vite.config.ts:31-34` 声称「index.html 的说明性注释里就写着 `<meta name="dangerous-version">`，只匹配标签名会让插件误以为已经注入过」—— 这句话与 `index.html:887-888` 的现状**直接矛盾**。这条注释描述的是「第一版踩的坑」，但 `index.html` 后来已经把字面量删掉了，注释没跟着改。记账见 §4-3。
+
+> 顺带一条交叉验证：`deploy/check-frontend-version.sh` 的注释里**已经把同类风险写全了**（注释里出现字面标签形状 `<!-- <meta name="dangerous-version" content="v0.11.1"> -->` 时，grep 与 HTML 解析器不可分辨；它的处置是「带 content 的候选优先」，宁可假红不要假绿）。也就是说：注入侧（`vite.config.ts` 注释）还停留在旧说法，读取侧（`check-frontend-version.sh`）已经按最坏情况设防 —— 两侧认知不同步，这正是记账-3 的实质。
 
 ---
 
@@ -289,6 +335,21 @@ FAIL 而且那唯一一处就是带调用括号的真调用（不是被注释掉
 
 ---
 
+### 已知假红面（按设计如此，**不计为缺陷**）
+
+`software-engineer-2` 主动摊开了门禁的「假红面」。我认同这是**权衡而非缺陷**（假红有出口、假绿没有），本次验收**没有触发**其中任何一条，记录在此以免日后被当成新缺陷：
+
+1. `swCodeOnly()` **不剥行内尾注释** —— 在某行代码**尾部**写含 `caches` 的注释会假红。剥尾注释要用 `//.*$`，会把 `"https://…"` 截断成 `"https:`、把真代码藏掉，那是假绿。
+2. `install.selftest.ts` F 段是**精确 CSS 子串断言**（横幅 `top` 值、宽屏媒体查询整行）—— 纯排版改动（换行/空格/属性顺序）会假红。理由同上：横幅遮顶栏没有任何运行时信号。
+3. `version-meta.selftest.ts` 要求 dist 里 meta **恰好 1 条** —— 若有人在 `index.html` 注释里写出**完整的标签字面形状**，会假红。
+4. `push-entry.ts` C 段要求权限申请位于 `enablePush` 与 `disablePush` **之间** —— 往这两个函数之间插新导出函数会假红。
+
+**交叉验证（两人独立得同一结论）**：我做 B2（把 `respondWith(fetch(req))` 改成 `new Response('')`）期间，工程师在共享 worktree 里看到了这个中间态并独立判断「`respondWith 里就是原样 fetch(req)` 那条会红」。两人独立得出同一结论 —— 该断言是活的。**那是我的实验，不是未授权改动**；已按流程 `git checkout --` 恢复，四个实验文件 sha256 与实验前逐字节一致。
+
+**另一条竞态（不是缺陷）**：`npm run build` 会重写 `web/dist`。若新门禁恰好在构建写入的那几百毫秒里跑，可能 `exit 2`（文件不存在）或 `exit 3`（读到 0 字节半成品），重跑即可。本次我的 `npx vite build` 与任何人的构建都没有重叠（构建窗口内无人跑门禁），且 `dist` 是用**备份还原**而非二次构建复原，`index.html` sha256 与构建前逐字节相同，不存在把产物搅浑的残留。
+
+
+
 ## 5. 未验证项（逐条说明为什么验不了）
 
 | 项 | 为什么无法验证 |
@@ -331,7 +392,9 @@ FAIL 而且那唯一一处就是带调用括号的真调用（不是被注释掉
 
 ## 7. 这份报告对应哪个提交
 
-验收起点（`HEAD` 与 tag 一致时）：
+**验收对象是 `v0.44.0` = `2a3a42f`；报告的基准树是冻结点 `d222e08`（我的报告提交的父提交）。** 我跑验收期间 HEAD 移动过两次，所以这里把三个时刻的原始输出都留下。
+
+① 验收起点（`HEAD` 与 tag 一致）：
 
 ```
 $ git rev-list -n1 v0.44.0
@@ -341,25 +404,39 @@ $ git log --oneline -1        # 验收开始时
 2a3a42f (HEAD -> main, tag: v0.44.0) docs(web): 剥注释函数说清它剥不干净（尾注释不剥，且有代价）
 ```
 
-验收过程中（并发 teammate 提交 v0.45.0 deploy 改动后）`HEAD` 前移，**tag 未动**：
+② 期间 teammate 提交三个 `deploy/` 改动，HEAD 前移到冻结点（**tag 未动**）：
 
 ```
-$ git log --oneline -1        # 提交本报告之前
+$ git log --oneline -1        # 冻结时
 d222e08 (HEAD -> main) feat(deploy): 前端产物门加「public/** ↔ dist/** 内容一致」（退出码 6，v0.45.0）
 
 $ git rev-list -n1 v0.44.0    # 仍然是
 2a3a42f345f1e9807032acfe3bae512e4fb9c793
 
-$ git diff --stat 2a3a42f..HEAD
+$ git diff --stat 2a3a42f..d222e08
  deploy/check-frontend-version.sh | 101 ++++++++++++++++++++
  deploy/check-live.sh             |   2 +-
  deploy/make-release.sh           | 158 ++++++++++++++++++++++++++++++++++-----
  3 files changed, 242 insertions(+), 19 deletions(-)
 ```
 
-我的四处变异实验文件在该区间内**零改动**（`git log 2a3a42f..HEAD -- web/src/install.ts web/public/sw.js web/src/push.ts web/vite.config.ts` 输出为空），且恢复后 sha256 与实验前一致，不存在覆盖他人工作的情况。
+③ 提交本报告后：
 
-> 本报告只用 `git commit --only docs/QA-v0.44.0.md` 提交这一个文件，未 staging 任何其它路径（`git status --porcelain` 在实验期间恒为 0 行 —— 唯一的非零项是 teammate 的 `deploy/*` 改动，我从未触碰）。
+```
+$ git log --oneline -2
+5bbe86c (HEAD -> main) docs(qa): v0.44.0 对抗性验收报告（A~H 实测 + 4 处变异证伪 + 线上三链）
+d222e08 feat(deploy): 前端产物门加「public/** ↔ dist/** 内容一致」（退出码 6，v0.45.0）
+
+$ git rev-parse 5bbe86c^          # 报告提交的父 = 冻结点
+d222e089f1aceb048a36b4d3d5fe7417e6a378dc
+
+$ git status --porcelain | wc -l
+0
+```
+
+我的四处变异实验文件在该区间内**零改动**（`git log 2a3a42f..d222e08 -- web/src/install.ts web/public/sw.js web/src/push.ts web/vite.config.ts` 输出为空），且全部实验结束后四个文件 sha256 与实验前逐字节一致（`install.ts c2e29920…` / `sw.js 889c8ed4…` / `push.ts 172786a0…` / `vite.config.ts 88be985c…`），不存在覆盖他人工作的情况。`web/dist` 是 gitignore 产物，B4 的真实构建后**用备份还原**（而非二次构建），`dist/index.html` sha256 与构建前相同、22 个文件齐全。
+
+> 本报告只用 `git commit --only docs/QA-v0.44.0.md` 提交这一个文件（先 `git add` 该单一显式路径，未 staging 任何其它路径；从未用 `git add -A`）。实验期间 `git status --porcelain` 唯一的非零项是 teammate 的 `deploy/*` 改动，我从未触碰。
 
 ---
 
@@ -397,4 +474,16 @@ ssh <node> 'bash <release>/deploy/verify-release.sh <release>'
 
 # H
 cd server && go test ./internal/httpapi -run TestBrowserCompat -count=1
+
+# 冻结后（d222e08）按新版 deploy 门禁重跑
+./deploy/check-frontend-version.sh web/dist/index.html v0.44.0        # 期望 v0.44.0 / exit 0
+printf '\n// qa-probe\n' >> web/dist/sw.js                            # 反向验证退出码 6
+./deploy/check-frontend-version.sh web/dist/index.html v0.44.0        # 期望 exit 6（public↔dist 内容不符）
+cp /tmp/sw.js.distbak web/dist/sw.js && ./deploy/check-frontend-version.sh web/dist/index.html v0.44.0   # 回到 exit 0
+
+# B4 真实构建（先 sed -n 打印变异落地，构建后从备份还原 dist）
+cp -R web/dist /tmp/dist.bak
+sed -n '35p' web/vite.config.ts && git diff --stat web/vite.config.ts   # 确认变异落地
+cd web && npx vite build && grep -c '<meta name="dangerous-version"' dist/index.html && shasum -a 256 dist/index.html
+cd .. && git checkout -- web/vite.config.ts && rm -rf web/dist && cp -R /tmp/dist.bak web/dist && git status --porcelain | wc -l   # 期望 0
 ```

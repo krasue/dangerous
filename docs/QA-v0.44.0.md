@@ -23,6 +23,8 @@
 
 **另外，B4「没有任何断言能抓住」这条已被真实构建钉死**：我用变异后的 `vite.config.ts` 真的跑了一次 `npx vite build`，`dist/index.html` 仍然注入恰好 1 条 meta、sha256 与未变异时**逐字节相同**（`ceb0f23a…`）、`version-meta` 11 条全绿 → 该变异是**行为等价**的，不是「逃过门禁的真回归」。`engineer-2` 曾判断这条会让 dist 丢 meta、红 2 条，对当前 `index.html` **不成立**（真实构建产物一字未变），证据见 §3-B4。
 
+**追加的第 5 条变异（B5）找到了一个真洞，并已闭环**：保留 `fetch(req)` 子串、只在后面链一个 `.then` 把响应换掉（「顺手加个离线兜底」的真实写法），**修前的门禁 96 条全绿、`exit=0`** —— 即同源 GET 全部被改成错误响应而门禁一声不响。`efd5359` 修掉之后同一变异 **1 条红、`exit=1`**。同一变异在两版门禁下的 `exit 0 → exit 1`，才证明「修的是那个洞」而不是「改了个让测试变红的东西」（§3-B5）。同时更正了本报告初稿一处错例：`fetch(req).then(r=>r)` **不改变行为**，不能当危险形态举例（§3-B2）。
+
 ---
 
 ## 2. 验收矩阵
@@ -60,8 +62,9 @@ ok  github.com/qclaw/dangerous/internal/store      3.870s
 | B2 | `sw.js`：`respondWith(fetch(req)…)` → `respondWith(new Response(''))` | 静态门禁红 | `96 项断言，1 项失败`；`FAIL respondWith 里就是原样 fetch(req) —— 纯透传，不构造自定义响应` | ✅ 真红 |
 | B3 | `push.ts` 在 `enablePush()` 外再插一处 `Notification.requestPermission()` | 「全仓只有一处」红 | `48 项断言，3 项失败`；`FAIL push.ts 里只有一处（第二处往往就是「顺手在别处再问一次」的开始）`、`FAIL 剥掉注释后，push.ts 里 requestPermission 只出现 1 次…`（`实际 2 次`）、`FAIL 而且那唯一一处就是带调用括号的真调用…` | ✅ 真红 |
 | B4 | `vite.config.ts` 幂等判据改回 `html.indexOf('name="dangerous-version"')` | 应有断言抓 | **403 条全绿**（`test:fed` 392 + `version-meta` 11 全过）→ 没有断言能抓。**且重跑真实 `npx vite build` 证明了这条变异根本不会改变产物**：dist 仍注入恰好 1 条 meta，`dist/index.html` sha256 与未变异时**逐字节相同**（`ceb0f23a…`）。所以「抓不住」是对的，清单给的前提不成立 | ⚠️ 抓不住，但**不是回归**（见 §3-B4） |
+| B5（追加，非清单要求） | `sw.js` 保留 `fetch(req)` 但链 `.then` 把响应换掉 | 修前应「静默放行」 | **修前（`5bbe86c` 版门禁）：`96 项断言，0 项失败` / `exit=0`** → 洞是真的；**修后（`efd5359` 版）：`96 项断言，1 项失败` / `exit=1`**。同一变异前后对照，证明修的是那个洞 | ✅ 见 §3-B5 |
 
-> 四处变异均已 `git checkout --` 恢复；恢复后 sha256 与实验前逐字节一致（`install.ts c2e29920…`、`sw.js 889c8ed4…`、`push.ts 172786a0…`、`vite.config.ts 88be985c…`）。
+> 五处变异均已 `git checkout --` 恢复；恢复后 sha256 与实验前逐字节一致（`install.ts c2e29920…`、`sw.js 889c8ed4…`、`push.ts 172786a0…`、`vite.config.ts 88be985c…`），`web/scripts/_qa_b5_prefix.ts` 临时脚本已删，收尾 `git status --porcelain` = **0 行**。B4 那次为跑真实构建不得不在工作区变异，曾对旁人产生一个几十秒的假信号，已核实为采样窗口而非残留（§8.1）。
 
 ### C. 线上版本三链一致性（真打接口）
 
@@ -198,7 +201,14 @@ FAIL respondWith 里就是原样 fetch(req) —— 纯透传，不构造自定�
 96 项断言，1 项失败
 ```
 
-**结论：不是装饰**，但它抓的是「静态文本形态」。它能挡住「改成自定义响应」，**挡不住**语义等价但写法不同的破坏（例如 `respondWith(fetch(event.request))` 会被判成「不含 `fetch(req)`」→ **假红**；反之 `respondWith(fetch(req).then(r=>r))` 仍绿但行为已变）。这是文本门禁的固有上限，见 §5 无法验证项。
+**结论：不是装饰**，但它抓的是「静态文本形态」。它能挡住「整段换成自定义响应」，**挡不住**两类东西：
+
+1. **语义等价但写法不同 → 假红**：`respondWith(fetch(event.request))` 会被判成「不含 `fetch(req)`」而报红，其实行为与原来逐字节相同。
+2. **保留 `fetch(req)` 子串、但在其后改写响应 → 假绿**：这是真正危险的形态，已在 B5 实测证明（下面第 201 行原例已更正）。
+
+> **更正（原例不成立）**：本报告初稿此处曾写「`respondWith(fetch(req).then(r=>r))` 仍绿但**行为已变**」——**这句是错的**。`.then(r => r)` 原样返回同一个 `Response` 对象，没有构造任何新响应，行为与纯透传完全相同，所以它「绿」是**正确**的。真正的危险形态是 `.then` 里**替换掉响应**（例如 `fetch(req).then(function () { return new Response(''); })`），那才是「顺手加个离线兜底」的真实写法 —— 详见 §3-B5 的实测。原文举了一个落在安全侧的例子，会让人误以为门禁连安全的都放不过。
+
+这是文本门禁的固有上限，见 §5 无法验证项。
 
 > **后续（锚点之后）**：这条假红面已被 `efd5359` 采纳修掉 —— 判据改成「切出 `respondWith(` 的第一个实参、判它以 `fetch(` 开头」，不再找 `fetch(req)` 子串。我在新判据上做了双向回验：等价写法 `fetch(event.request)` → **96/0 绿（假红消失）**；真破坏 `new Response('')` → **96/1 红**（`FAIL respondWith 的实参是原样 fetch(...) 的纯透传（允许 .catch 兜错误路径；禁止 .then / new Response 改造响应）`）。断言总数仍为 96，故 392/403 的口径不变。详见 §8。
 
@@ -286,6 +296,59 @@ $ node --experimental-strip-types scripts/version-meta.selftest.ts
 > 顺带一条交叉验证：`deploy/check-frontend-version.sh` 的注释里**已经把同类风险写全了**（注释里出现字面标签形状 `<!-- <meta name="dangerous-version" content="v0.11.1"> -->` 时，grep 与 HTML 解析器不可分辨；它的处置是「带 content 的候选优先」，宁可假红不要假绿）。也就是说：注入侧（`vite.config.ts` 注释）还停留在旧说法，读取侧（`check-frontend-version.sh`）已经按最坏情况设防 —— 两侧认知不同步，这正是记账-3 的实质。
 
 ---
+
+### B5 — 保留 `fetch(req)` 子串但在其后改写响应（**真实危险形态**，本条给出「修前/修后」对照）
+
+B2 只证明了「整段换成 `new Response('')` 会红」，但它**没有**证明「改写响应」这一形态能被挡住。B5 补的正是这个洞，并且这是唯一一条我拿到了**同一变异、两种门禁**前后对照的变异 —— 因此它同时是「洞是真的」与「修的是那个洞」的双重证据。
+
+**变异**（比 B2 更隐蔽：`fetch(req)` 子串仍在，只是链了一个 `.then` 把响应换掉）：
+
+```js
+// 原
+event.respondWith(
+  fetch(req).catch(function () { ... return Response.error(); })
+);
+// 变异：在 catch 之前插 .then，且 return 一个替换过的响应
+event.respondWith(
+  fetch(req).then(function () { return Response.error(); }).catch(function () { ... })
+);
+```
+
+**先证明变异真的落地**（打印两遍 + sha256 + diff，避免「没落地也是绿的」）：
+
+```
+=== 变异前 ===
+    event.respondWith(
+      fetch(req).catch(function () {
+        return Response.error();
+      })
+    );
+sw.js sha（变异前）= 889c8ed46ced4c3b
+
+=== 变异后 ===
+    event.respondWith(
+      fetch(req).then(function () { return Response.error(); }).catch(function () {
+        return Response.error();
+      })
+    );
+$ git diff web/public/sw.js | grep -E '^[-+][^-+]'
+-      fetch(req).catch(function () {
++      fetch(req).then(function () { return Response.error(); }).catch(function () {
+sw.js sha（变异后）= 18ddffa21d419edc
+```
+
+**同一变异，跑两版门禁**（「修前」用 `git show 5bbe86c:web/scripts/install.selftest.ts` 取出 5bbe86c 版断言跑到 `web/scripts/` 下，工作区相对路径不变；跑完即删）：
+
+| 门禁版本 | 结果 | 退出码 |
+|---|---|---|
+| **修前**（`5bbe86c` 版，只查 `fetch(req)` 子串） | `96 项断言，0 项失败` / `结论：全部通过` | **exit=0** |
+| **修后**（`efd5359` 版，判实参 + 禁 `.then`/`new Response`） | `FAIL respondWith 的实参是原样 fetch(...) 的纯透传（允许 .catch 兜错误路径；禁止 .then / new Response 改造响应）` / `96 项断言，1 项失败` | **exit=1** |
+
+**结论**：修前这道门禁对「同源 GET 全部被改成错误响应」是**全绿放行**的（96 条一条不响），洞是真的；修后同一变异 1 条红、退出码 1 —— **修的是那个洞，不是「改了个让测试变红的东西」**。
+
+复原：`git checkout -- web/public/sw.js` → sha 回到 `889c8ed4…`，临时脚本已删，`git status --porcelain` **0 行**。断言总数前后都是 96，故 §A 的 392/403 口径不变。
+
+
 
 ## 4. 发现的问题
 
@@ -457,17 +520,40 @@ $ git show --stat --oneline efd5359
 
 改动原因（该提交注释原文）：`respondWith(...)` 里 `fetch(req)` 与 `fetch(event.request)` 是同一件事，用子串 `fetch(req)` 判会让后者假红 —— **正是本报告 §3-B2 指出的那一面**。新判据改为「切出 `respondWith(` 的第一个实参、判它以 `fetch(` 开头」，并明确「取不到实参一律判红，不能当成跳过」。
 
-我对**新判据**做了双向回验（每次先 `git diff` 打印变异行确认落地，跑完从备份还原并复核 sha256）：
+我对**新判据**做了三向回验（每次先 `git diff` 打印变异行确认落地，跑完还原并复核 sha256）：
 
 | 方向 | 改法 | 期望 | 实测 |
 |---|---|---|---|
-| 假红是否消除 | `fetch(req).catch` → `fetch(event.request).catch`（语义完全等价） | 绿 | `96 项断言，0 项失败` / `结论：全部通过` ✅ |
-| 真破坏是否仍被抓 | 整个 `respondWith(...)` → `respondWith(new Response(''))` | 红 | `96 项断言，1 项失败` / `FAIL respondWith 的实参是原样 fetch(...) 的纯透传（…禁止 .then / new Response 改造响应）` ✅ |
 | 基线 | 未改动 | 96/0 | `96 项断言，0 项失败` ✅ |
+| 假红是否消除 | `fetch(req).catch` → `fetch(event.request).catch`（语义完全等价） | 绿 | `96 项断言，0 项失败` / `结论：全部通过` ✅ |
+| 真破坏是否仍被抓（丑形态） | 整个 `respondWith(...)` → `respondWith(new Response(''))` | 红 | `96 项断言，1 项失败` ✅ |
+| 真破坏是否仍被抓（**隐蔽形态**） | 保留 `fetch(req)`、链一个 `.then` 换掉响应（§3-B5） | 红 | `96 项断言，1 项失败` / `exit=1` ✅ |
 
-**断言总数仍为 96**（一条换成一条），所以本报告 §A 的 392 / 403 口径在当前 `HEAD` 上仍然成立；`web/public/sw.js` 的 sha256 复原后仍为 `889c8ed4…`，`git diff` 为空。换句话说：**§3-B2 的「固有上限」在 v0.45.0 里被收窄了，没有留下空洞**。
+**断言总数仍为 96**（一条换成一条），所以本报告 §A 的 392 / 403 口径在当前 `HEAD` 上仍然成立；`web/public/sw.js` 的 sha256 复原后仍为 `889c8ed4…`，`git diff` 为空。换句话说：**§3-B2 的「固有上限」在 v0.45.0 里被收窄了，没有留下空洞** —— 而且这一条不是靠"读代码觉得修好了"，是靠**同一变异在两版门禁下的 exit 0 → exit 1** 证出来的（§3-B5）。
 
-`deploy/check-frontend-version.sh` 在我收尾时仍有未提交改动（不是我的，我未触碰）。本报告对它的引用一律按 `d222e08` 那版语义（`0/2/3/4/5/6`），实测行为见 §D-D1b。
+### 8.1 关于「工作区里有未恢复的变异」这条告警（已核实：采样窗口，非残留）
+
+`engineer-2` 曾独立核验并报「`web/vite.config.ts` 工作区是 `3c9f253f`，与 HEAD 的 `88be985c` 不符，B4 变异没恢复」。**该告警是在我第二次 B4（真实 `vite build`）的变异窗口内采到的**，不是残留。核实方式是不信自述、直接比哈希：
+
+```
+$ git log --oneline -1
+8916e47 (HEAD -> main) docs(qa): 后记 efd5359 采纳 B2 假红修复…
+
+$ for f in web/src/install.ts web/public/sw.js web/src/push.ts web/vite.config.ts web/scripts/install.selftest.ts; do
+    printf "%-32s work=%s head=%s\n" "$f" "$(shasum -a 256 $f|cut -c1-8)" "$(git show HEAD:$f|shasum -a 256|cut -c1-8)"; done
+web/src/install.ts               work=c2e29920  head=c2e29920
+web/public/sw.js                 work=889c8ed4  head=889c8ed4
+web/src/push.ts                  work=172786a0  head=172786a0
+web/vite.config.ts               work=88be985c  head=88be985c   ← 与 HEAD 一致，无残留
+web/scripts/install.selftest.ts  work=6c2e5364  head=6c2e5364
+
+$ git status --porcelain | wc -l
+0
+```
+
+**结论**：告警的机制是对的（工作区被污染确实会进产物、会毒化发布），但这一次是**误报**，根因是「变异窗口内被他人采样」。这也正说明「变异必须在 `/tmp` 副本上做」的必要性 —— 我第二次 B4 为了跑真实 `vite build` 不得不在工作区改（vite 只认 `web/vite.config.ts` 这个路径），代价就是给旁人留下了一个几十秒的假信号。**后续同类实验改为：先 `cp -R web /tmp/…` 在副本里构建，只在副本里变异。**
+
+另：`deploy/check-frontend-version.sh` 与 `web/scripts/install.selftest.ts` 在我写这段时都已由各自负责人收尾/提交，工作区为 **0 行**。本报告对 `deploy/check-frontend-version.sh` 的引用一律按 `d222e08` 那版语义（`0/2/3/4/5/6`），实测行为见 §D-D1b。
 
 ---
 
@@ -517,4 +603,15 @@ cp -R web/dist /tmp/dist.bak
 sed -n '35p' web/vite.config.ts && git diff --stat web/vite.config.ts   # 确认变异落地
 cd web && npx vite build && grep -c '<meta name="dangerous-version"' dist/index.html && shasum -a 256 dist/index.html
 cd .. && git checkout -- web/vite.config.ts && rm -rf web/dist && cp -R /tmp/dist.bak web/dist && git status --porcelain | wc -l   # 期望 0
+
+# B5：保留 fetch(req)、用 .then 换掉响应（修前/修后对照）
+sed -n '/event.respondWith(/,/^    );/p' web/public/sw.js        # 变异前打印
+# 把 fetch(req).catch → fetch(req).then(function () { return Response.error(); }).catch
+sed -n '/event.respondWith(/,/^    );/p' web/public/sw.js        # 变异后打印
+shasum -a 256 web/public/sw.js                                    # 变异后 sha 应变化
+git show 5bbe86c:web/scripts/install.selftest.ts > web/scripts/_qa_b5_prefix.ts
+node --experimental-strip-types web/scripts/_qa_b5_prefix.ts      # 修前：96/0 exit 0
+node --experimental-strip-types web/scripts/install.selftest.ts   # 修后：96/1 exit 1
+git checkout -- web/public/sw.js && rm -f web/scripts/_qa_b5_prefix.ts
+git status --porcelain | wc -l                                    # 期望 0
 ```

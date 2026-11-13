@@ -10,7 +10,8 @@
 # 退出码（调用方按码分叉，不要靠解析文案）:
 #   0  读到版本，且（给了期望版本时）与期望一致
 #   2  参数错误 / 文件不存在
-#   3  没有 `<meta name="dangerous-version" ...>` —— dist 是用旧 vite.config 构建的
+#   3  没有 `<meta name="dangerous-version" ...>` —— 可能是 dist 用旧 vite.config
+#      构建的，也可能是读到了正在被构建写入的半成品（见下），脚本分辨不出，只说现象
 #   4  meta 存在但没有 content —— 标签形状不对
 #   5  读到了，但与期望版本不一致
 #
@@ -56,6 +57,19 @@
 #    万一最后一条候选是注释，就会读出一个**恰好等于期望版本**的假值，把一次真错配
 #    判成绿（假绿比假红糟得多）。宁可假红、也不要假绿。
 #
+# 🔴 还有一条**不是判据问题**的坑，实测撞到过，务必别照着 exit 3 的文案去改
+#    vite.config：本脚本是「读文件」，不负责「等文件写完」。如果它恰好在
+#    `npm run build` 正在写 dist/index.html 的那几百毫秒里跑，会读到半成品
+#    （插件还没把 meta 注进去），于是 exit 3 —— 和「dist 是用旧 vite.config
+#    构建的」完全同一个出口。
+#    实测（v0.44.0）：17:50:01 构建落盘，此前读是旧的 v0.43.0，紧接着读一次是
+#    exit 3，同一命令几秒后重读是 v0.44.0 / exit 0。三次调用之间没有任何代码变更。
+#    所以：**别在有构建在跑的时候手工跑它**；真要排查就用退出码 + `stat` 看 mtime。
+#    两处自动调用点都没有这个竞态（make-release.sh 是 `npm run build` **之后**才调，
+#    check-live.sh 跑的是已定格的 release 快照），所以不为它加「等文件稳定」的
+#    轮询分支：那会让「真·旧构建」也变成要等一会儿才判红，把确定性判据换成时序判据。
+#    这里的取舍和前文一致：宁可假红（多看一眼 mtime 就能解释），不要假绿。
+#
 #    「取最后一条候选」到底会错成什么样，有一个很现实的形态（发版备忘写法）：
 #        真 meta 是旧的 v0.43.0（**忘了重建 dist**），而正文注释里写着目标版本：
 #
@@ -98,7 +112,9 @@ META_FRAG="$(printf '%s\n' "$CANDIDATES" | grep -F 'content="' | head -n 1 || tr
 if [[ -z "$META_FRAG" ]]; then
   BARE_FRAG="$(printf '%s\n' "$CANDIDATES" | head -n 1 || true)"
   if [[ -z "$BARE_FRAG" ]]; then
-    echo "没有 <meta name=\"dangerous-version\" ...>：前端版本哨兵会静默不工作" >&2
+    echo "读不到 <meta name=\"dangerous-version\" ...>：产物里没有这条标签" >&2
+    echo "后果：前端版本哨兵会静默不工作，用户永远看不到「有新版本」横幅" >&2
+    echo "（可能是旧 vite.config 构建的 dist，也可能只是文件正在被构建写入；脚本只报现象，不下结论）" >&2
     exit 3
   fi
   echo "命中的标签里读不到 content=\"...\"：${BARE_FRAG}" >&2

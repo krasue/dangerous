@@ -201,6 +201,41 @@
         color: #776769;
       }
     </style>
+    <!-- 版本横幅的样式（v0.44.0）。与救援样式同理，必须内联：它要在
+         「index.html 拿到了新版哨兵、但 bundle 还是旧的」这种情况下也能显示。
+         选择器只以 #dangerous-version-banner 开头，不碰页面内任何元素。
+         不使用 inset 简写（iOS 14.5 / Chrome 87 才有），四边逐条写。 -->
+    <style id="dangerous-version-style">
+      #dangerous-version-banner {
+        position: fixed;
+        top: 0;
+        right: 0;
+        left: 0;
+        z-index: 1500;
+        padding: 8px 12px;
+        padding-top: calc(8px + env(safe-area-inset-top, 0px));
+        background: #07c160;
+        color: #ffffff;
+        font-family: -apple-system, BlinkMacSystemFont, 'Helvetica Neue', 'PingFang SC',
+          'Hiragino Sans GB', 'Microsoft YaHei', sans-serif;
+        font-size: 13px;
+        line-height: 1.5;
+        text-align: center;
+        box-shadow: 0 1px 6px rgba(0, 0, 0, 0.16);
+        -webkit-text-size-adjust: 100%;
+      }
+      #dangerous-version-banner button {
+        display: block;
+        width: 100%;
+        min-height: 24px;
+        padding: 0;
+        border: 0;
+        background: none;
+        color: inherit;
+        font: inherit;
+        cursor: pointer;
+      }
+    </style>
   </head>
   <body>
     <div id="root"></div>
@@ -832,6 +867,188 @@
         }
       })();
       /* @dangerous:rescue:end */
+    </script>
+
+    <!-- ══ 版本哨兵（v0.44.0）══════════════════════════════════════════
+         解决的问题很具体：`APP_VERSION` 是**编译进 bundle 的常量**。一个还在跑旧
+         bundle 的用户，他的代码里压根没有「我 → 检查更新」那一页 —— 于是「有新版本」
+         这个功能对「第一次升级」完全无效，他永远不知道自己落后了。
+
+         而 index.html 每次导航都会被浏览器重新取一次。所以：构建期由 vite 往 <head>
+         里注入一条 meta（name 是 dangerous-version，content 是仓库根 VERSION 的值，
+         见 vite.config.ts 的 versionMetaPlugin），页面加载后由下面这段内联 ES5 拿它
+         跟 /api/v1/version 比，不一致就在顶部横一条「有新版本，点此刷新」。
+         （这里刻意不写出那条标签的字面形状：scripts/version-meta.selftest.ts 要数
+           `dist/index.html` 里真实注入的条数，注释里的同样文本会被算进去。）
+
+         🔴 诚实的能力边界：**这个哨兵只对「装了含哨兵的这一版之后」的升级有效。**
+            当前已经在跑 v0.43.0 的用户，他们那份 index.html 里没有这段代码，
+            这次的更新提示对他们毫无作用。对那批人唯一能触达的手段是推送。
+            （也就是说：v0.44.0 的哨兵，是从 v0.44.0 → v0.45.0 才开始生效的。）
+
+         三条共存规则：
+           1. 救援层优先。救援层已经显示（连不上服务器）就不显示版本横幅 ——
+              用户连都连不上，谈什么更新；两条横幅叠在一起也没法看。
+           2. 新版 bundle 自带全局更新横幅（src/components/UpdateBanner.tsx 在模块
+              求值时会置 window.__dangerousVersionBanner）。它一旦在场，本哨兵完全
+              沉默 —— 同一条消息不该出现两次。旧 bundle 里没有这个标记，所以这条
+              判据对「我们要救的那批人」恒为假。
+           3. 全程 try/catch，任何一步失败都静默；放在 load 之后，不进首屏关键路径。
+
+         语法必须是 ES5（var / 普通函数 / 无模板字符串 / 无 Promise / 用 XHR 不用 fetch）：
+         最低支持线是 iOS 11 Safari 与微信 X5，更老的内核遇到 ES6 语法是**硬错误**
+         （整段不执行），不是降级。这条由 web/scripts/version-sentinel.selftest.ts 扫描守住，
+         服务端还有 TestBrowserCompatInlineScript 兜一层。 -->
+    <script>
+      /* @dangerous:version:begin */
+      (function () {
+        'use strict';
+
+        var META_NAME = 'dangerous-version';
+        var VERSION_PATH = '/api/v1/version';
+        var BANNER_ID = 'dangerous-version-banner';
+        var XHR_TIMEOUT_MS = 8000;
+        var START_DELAY_MS = 600;
+
+        function byId(id) {
+          return document.getElementById(id);
+        }
+
+        function trimText(raw) {
+          return String(raw === null || raw === undefined ? '' : raw).replace(/^\s+|\s+$/g, '');
+        }
+
+        // 构建期注入的版本号。取不到 = 开发态（dev 服务器不注入 meta），整段静默退出。
+        function localVersion() {
+          try {
+            var metas = document.getElementsByTagName('meta');
+            for (var i = 0; i < metas.length; i++) {
+              var el = metas[i];
+              if (el && el.getAttribute && el.getAttribute('name') === META_NAME) {
+                return trimText(el.getAttribute('content'));
+              }
+            }
+          } catch (e) {
+            return '';
+          }
+          return '';
+        }
+
+        // 救援层优先。判不出来就当「已打开」：宁可少提示，也不要压在救援界面上。
+        function rescueOpen() {
+          try {
+            var panel = byId('dangerous-rescue');
+            return !!(panel && panel.getAttribute('data-open') === '1');
+          } catch (e) {
+            return true;
+          }
+        }
+
+        // 新版 bundle 自带横幅时，这里什么都不做（见文件头共存规则 2）。
+        function bannerOwnedByApp() {
+          try {
+            return window.__dangerousVersionBanner === true;
+          } catch (e) {
+            return false;
+          }
+        }
+
+        function showBanner() {
+          try {
+            if (byId(BANNER_ID)) {
+              return;
+            }
+            var bar = document.createElement('div');
+            bar.id = BANNER_ID;
+            bar.setAttribute('role', 'status');
+            var btn = document.createElement('button');
+            btn.type = 'button';
+            btn.appendChild(document.createTextNode('有新版本，点此刷新'));
+            btn.onclick = function () {
+              try {
+                location.reload();
+              } catch (e) {
+                location.href = location.href;
+              }
+            };
+            bar.appendChild(btn);
+            document.body.appendChild(bar);
+          } catch (e) {
+            // 任何一步失败都静默：版本提示永远不能影响页面本身
+          }
+        }
+
+        function check() {
+          try {
+            if (bannerOwnedByApp()) {
+              return;
+            }
+            var mine = localVersion();
+            if (mine === '') {
+              return;
+            }
+            if (rescueOpen()) {
+              return;
+            }
+
+            var xhr = new XMLHttpRequest();
+            // 加 ?t= 时间戳：服务端已经给了 no-store，但中间层（CDN / 运营商缓存）
+            // 不认响应头的情况现实中存在，多一个查询参数是最便宜的保险。
+            xhr.open('GET', VERSION_PATH + '?t=' + (new Date()).getTime(), true);
+            xhr.timeout = XHR_TIMEOUT_MS;
+            xhr.onload = function () {
+              try {
+                if (!(xhr.status >= 200 && xhr.status < 300)) {
+                  return;
+                }
+                var data = JSON.parse(xhr.responseText);
+                if (!data || typeof data.version !== 'string') {
+                  return;
+                }
+                var server = trimText(data.version);
+                if (server === '' || server === mine) {
+                  return;
+                }
+                // 这 8 秒里救援层可能已经起来了、bundle 也可能已经挂上：再判一次。
+                if (bannerOwnedByApp() || rescueOpen()) {
+                  return;
+                }
+                showBanner();
+              } catch (e) {
+                // 解析失败 / 结构不对：静默
+              }
+            };
+            xhr.onerror = function () {
+              // 断网、超时、后端没起：静默，绝不影响页面
+            };
+            xhr.ontimeout = function () {};
+            xhr.onabort = function () {};
+            xhr.send();
+          } catch (e) {
+            // XHR 都建不出来（极老 WebView）：放弃，页面照常
+          }
+        }
+
+        function start() {
+          try {
+            setTimeout(check, START_DELAY_MS);
+          } catch (e) {
+            // 连 setTimeout 都没有的宿主：放弃
+          }
+        }
+
+        // 刻意延后到 load：版本检查不进首屏关键路径，也不跟 bundle / 图片抢带宽。
+        try {
+          if (document.readyState === 'complete') {
+            start();
+          } else {
+            window.addEventListener('load', start);
+          }
+        } catch (e) {
+          // 静默
+        }
+      })();
+      /* @dangerous:version:end */
     </script>
   </body>
 </html>

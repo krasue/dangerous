@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # 生成一次「可独立部署」的版本快照，并打 annotated Git tag。
-# 用法: ./deploy/make-release.sh v0.2.0
+# 用法: ./deploy/make-release.sh <vX.Y.Z> [--allow-unverified-bin]
 #
 # 前置：VERSION 与 CHANGELOG.md 已更新并提交、工作区干净。
 # 产物：releases/<tag>_<时间戳>/，并维护 CURRENT / PREVIOUS 指针。
@@ -9,9 +9,43 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
-VERSION="${1:-}"
+# ── 参数（v0.45.0 起才有开关）──────────────────────────────────────
+# 位置参数是版本号，且必须与 `VERSION` 文件一致（下面几行就查）—— 两套来源互校，
+# 谁也不能悄悄输掉。
+# 🔴 老调用方式（`./deploy/make-release.sh v0.44.0`，DEPLOY.md 与 PI-DEV.md 都这么教）
+#    必须继续可用：为了加一个逃生门去改所有人的发布命令，是拿正确性换不必要的不兼容。
+ALLOW_UNVERIFIED=0
+VERSION=""
+usage() {
+  cat >&2 <<'USAGE'
+用法: ./deploy/make-release.sh <vX.Y.Z> [--allow-unverified-bin]
+
+  <vX.Y.Z>                要发布的版本，必须与仓库根的 VERSION 文件一致。
+  --allow-unverified-bin  本机没有 Go 工具链、无法核验已有二进制是否与 HEAD 同源时，
+                          显式放行。会在快照的 MANIFEST.json 里记 bin_verified=false。
+                          只认命令行显式传入：**不读环境变量、不读配置文件**
+                          （export 会跟着 shell 走，命令行会留在历史与调用记录里）。
+                          注意：它只放行**本脚本**。快照本身仍然「未验收」——
+                          必须在一台有 Go 工具链的机器上跑
+                          deploy/check-version.sh <快照目录> 并 exit 0，才算验收通过。
+  -h, --help              打印本说明。
+USAGE
+}
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --allow-unverified-bin) ALLOW_UNVERIFIED=1 ;;
+    -h|--help) usage; exit 0 ;;
+    v[0-9]*) VERSION="$1" ;;
+    *)
+      echo "🔴 未知参数：$1" >&2
+      usage
+      exit 2 ;;
+  esac
+  shift
+done
 if [[ -z "$VERSION" ]]; then
-  echo "用法: make-release.sh <vX.Y.Z>" >&2
+  echo "🔴 缺少版本号。" >&2
+  usage
   exit 1
 fi
 if [[ ! "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
@@ -148,42 +182,146 @@ fi
 #    而 MANIFEST 记的是 **tag 的 commit**。两者必须同源。这是**必然**关系，
 #    不是偶发 —— 只要复用旧产物，两个 commit 迟早不一致，而屏幕上一切正常。
 #
-#  所以判据从「文件在不在」换成「文件是不是从 HEAD 构建的」。验三件事：
+#  所以判据从「文件在不在」换成「文件是不是从 HEAD 构建的」。验四件事：
 #    ① 读得到 vcs.revision（读不到 = 不是本仓库构建的，或根本不是 Go 二进制）；
 #    ② 它等于 `git rev-parse HEAD`；
-#    ③ 二进制里有版本串 $VERSION（`-X` 注入生效的旁证，路径写错是静默忽略）。
-#  任一不满足 → 删掉重建，而不是警告。重建后**再核一次**：工作树若在构建期间
-#  被改动（vcs.modified=true 或 revision 变了），宁可不发。
+#    ③ `vcs.modified=false`（脏工作区构建出来的二进制**必然**与 tag 不同源）；
+#    ④ 二进制里有版本串 $VERSION（`-X` 注入生效的旁证，路径写错是静默忽略）。
+#  任一不满足 → 删掉重建，而不是警告。重建后**再核一次**，且这次不再重建第二次：
+#  刚构完还不对（revision 变了 / modified=true），说明构建过程本身有问题，宁可不发。
+#  ③ 是 v0.45.0 补上的：此前只比 ②，于是「改文件不提交 → 编 → 复原工作区」这条路上
+#  revision 相等而二进制是脏的。**注释里出现「或」的时候，就是去代码里找第二个条件
+#  的时候** —— 上一版注释写着「vcs.modified=true 或 revision 变了」，实现只比了后者。
+# ── buildinfo 的「解析」与「取数」是两件事（v0.45.0）─────────────────
+# 拆开的理由只有一个，但是决定性的：**错误分支必须可测**。
+# 原来是一行 `_rev="$(go version -m … | sed … | head -1 || true)"`，于是
+# 「读不到」「读到空值」「读到两个值里的第一个」三种状态在测试里无法分别喂入，
+# 而 `head -n 1` 正是「取值通道」那种骗人方式 —— 输入里有两处 vcs.revision 时
+# 它静默取第一个，不告警。
+#
+# 纯函数 _stamp_parse 的三条规约：
+#   A. **入口先清空出参。** 否则拿一段截断文本再调一次，会拿到上一次的 revision，
+#      而调用方无从分辨 —— 「缺席被读成上一次的值」，和「public/ 缺失被读成通过」
+#      是同一个病，只是载体从文件变成了变量。
+#   B. **只允许 `return 1`，禁止 `exit`。** 解析函数一旦 exit，它所有错误分支都
+#      不可测：测一条就等于杀掉测试进程。判定由薄壳负责。
+#   C. **只吃 stdout。** 错误信息在 stderr，不属于被解析的契约；混进来就会拿一段
+#      错误信息去解析，解析出空值后报「没有 vcs.revision」——诊断指向错的因。
+#   D. **失败时不留半成品。** 下面四条错误分支统一走 _stamp_fail：它把
+#      STAMP_REV / STAMP_MOD 一起清空。否则「revision 读到了、modified 没通过」
+#      会留下一个 REV，而调用方看到 return 1 时不会去读它 —— 那是给下一个人
+#      埋的陷阱（「缺席可被读成值」的又一次）。
+_stamp_fail() { STAMP_REV=""; STAMP_MOD=""; STAMP_ERR="$1"; return 1; }
+
+_stamp_parse() { # <go version -m 的输出文本>
+  STAMP_REV=""; STAMP_MOD=""; STAMP_ERR=""
+  local txt="$1" n
+  n="$(printf '%s\n' "$txt" | grep -c 'vcs\.revision=' || true)"
+  case "$n" in
+    0) _stamp_fail "文本里没有 vcs.revision（-buildvcs=false，或根本不是 Go 二进制）" ;;
+    1) STAMP_REV="$(printf '%s\n' "$txt" | sed -n 's/.*vcs\.revision=\([^[:space:]]*\).*/\1/p')" ;;
+    *) _stamp_fail "文本里有 ${n} 处 vcs.revision，取哪一个都是猜" ;;
+  esac || return 1
+  n="$(printf '%s\n' "$txt" | grep -c 'vcs\.modified=' || true)"
+  case "$n" in
+    0) _stamp_fail "读到 vcs.revision 却没有 vcs.modified，无法判断工作区是否干净" ;;
+    1) STAMP_MOD="$(printf '%s\n' "$txt" | sed -n 's/.*vcs\.modified=\([^[:space:]]*\).*/\1/p')" ;;
+    *) _stamp_fail "文本里有 ${n} 处 vcs.modified，取哪一个都是猜" ;;
+  esac || return 1
+  case "$STAMP_MOD" in
+    true|false) return 0 ;;
+    *) _stamp_fail "vcs.modified 的值既不是 true 也不是 false：'${STAMP_MOD}'" ;;
+  esac
+}
+
+# 薄壳：只负责取数（两条流分开收）与把失败变成一句人话。
+# 🔴 `if ! out="$(…)"` 的上下文本身豁免 `set -e`，所以这里**不需要也不该**用
+#    `|| true` —— `|| true` 会把「go 二进制损坏 / 没权限」这类真故障也吃成静默。
+#    要退出码就用 `if !`，这条规则今天已经踩过一次。
+_stamp() { # <二进制路径>
+  local _bin="$1" _out _errf _why _rc
+  _errf="$(mktemp)"
+  if _out="$(go version -m "$_bin" 2>"$_errf")"; then
+    _stamp_parse "$_out"
+    _rc=$?
+    rm -f "$_errf"
+    return "$_rc"
+  fi
+  _why="$(tr '\n' ' ' <"$_errf" 2>/dev/null || true)"
+  rm -f "$_errf"
+  STAMP_REV=""; STAMP_MOD=""
+  STAMP_ERR="go version -m 读不了 $(basename "$_bin")：${_why:-无 stderr 输出}"
+  return 1
+}
+
 BUILD_DIR="build/${VERSION}"
 NEED_BUILD=0
 BUILD_WHY=""
 HAVE_GO=0
 if command -v go >/dev/null 2>&1; then HAVE_GO=1; fi
+# 快照自称「二进制已核验」的唯一来源。总是写进 MANIFEST（v0.45.0）：
+# 「字段不在」必须只能意味着「快照太老」，不能同时兼容「核过了所以没写」——
+# 那种「缺席可被读成通过」的结构，本轮已经杀过一次（public/ 缺失的 ○）。
+BIN_VERIFIED_JSON="true"
+BIN_VERIFIED_NOTE=""
 
-if [[ ! -f "$BUILD_DIR/dangerous-server-arm64" || ! -f "$BUILD_DIR/dangerous-server-amd64" ]]; then
+BINS_PRESENT=1
+for _arch in arm64 amd64; do
+  [[ -f "$BUILD_DIR/dangerous-server-${_arch}" ]] || BINS_PRESENT=0
+done
+
+if [[ "$BINS_PRESENT" == "0" ]]; then
   NEED_BUILD=1
   BUILD_WHY="build/${VERSION} 缺二进制"
 elif [[ "$HAVE_GO" == "1" ]]; then
   WANT_REV="$(git rev-parse HEAD)"
   for _arch in arm64 amd64; do
     _bin="$BUILD_DIR/dangerous-server-${_arch}"
-    # 🔴 `|| true` 不是装饰：`go version -m` 对一个**不是 Go 二进制**的文件返回 1，
-    #    而本脚本是 `set -euo pipefail` —— 这行赋值会直接终止整个脚本，屏幕上只剩
-    #    前端那条 ⚠，看起来像「什么都没发生」。判据报错时不能把自己变成静默；
-    #    读不到就交给下面 `-z "$_rev"` 分支去说人话。实测踩到过（喂一个 txt 当二进制）。
-    _rev="$(go version -m "$_bin" 2>/dev/null | sed -n 's/.*vcs\.revision=//p' | head -n 1 || true)"
-    if [[ -z "$_rev" ]]; then
-      NEED_BUILD=1; BUILD_WHY="在 ${_bin} 里读不到 vcs.revision（不是本仓库构建的产物）"; break
-    elif [[ "$_rev" != "$WANT_REV" ]]; then
-      NEED_BUILD=1; BUILD_WHY="${_bin} 构建自 ${_rev:0:12}，与 HEAD ${WANT_REV:0:12} 不一致"; break
-    elif ! grep -aqF "$VERSION" "$_bin"; then
+    if ! _stamp "$_bin"; then
+      NEED_BUILD=1; BUILD_WHY="${_bin}：${STAMP_ERR}"; break
+    fi
+    if [[ "$STAMP_REV" != "$WANT_REV" ]]; then
+      NEED_BUILD=1; BUILD_WHY="${_bin} 构建自 ${STAMP_REV:0:12}，与 HEAD ${WANT_REV:0:12} 不一致"; break
+    fi
+    if [[ "$STAMP_MOD" == "true" ]]; then
+      # v0.45.0：脏工作区构建的二进制**必然**与 tag 不同源，这不是「可能要重建」，
+      # 是「一定要重建」。此前只比 revision，于是「改了文件不提交、编出来、
+      # 再复原工作区」这条路上 revision 相等而二进制是脏的 —— 事后核不出来。
+      NEED_BUILD=1; BUILD_WHY="${_bin} 是脏工作区构建的（vcs.modified=true），与 tag 不同源"; break
+    fi
+    if ! grep -aqF "$VERSION" "$_bin"; then
       NEED_BUILD=1; BUILD_WHY="${_bin} 里找不到版本串 ${VERSION}（-X 注入没生效）"; break
     fi
   done
-else
-  echo "⚠ build/${VERSION} 里有二进制，但本机没有 go，无法核对它是从哪个 commit 构建的：" >&2
-  echo "  若它不是从 HEAD 构建的，MANIFEST 的 commit 与二进制的 vcs.revision 会不一致，" >&2
-  echo "  快照过不了 check-version.sh。要做到确定性，请在有 go 的机器上重跑本脚本。" >&2
+fi
+
+# ── 没有 Go 时：默认硬红，显式开关才放行（v0.45.0）────────────────────
+# 🔴 「这个仓库的发布机一直有 go」是真的，但「一直有」不是「一定有」：
+#    换台机器、PATH 没带上 ~/.local/bin、go 升版装在别处，都会让人以为自己有。
+#    默认硬红挡的正是「我以为它在」，而不是「有产物没 go」这个罕见场景。
+#    放行时必须留痕：MANIFEST 里写 bin_verified=false —— 将来有人拿这份快照排查
+#    「线上版本和 tag 为什么对不上」，MANIFEST 是唯一能回答的地方。
+if [[ "$HAVE_GO" == "0" ]]; then
+  if [[ "$ALLOW_UNVERIFIED" == "1" ]]; then
+    BIN_VERIFIED_JSON="false"
+    BIN_VERIFIED_NOTE="no go toolchain on release host; released via --allow-unverified-bin"
+    echo "⚠ 本机没有 Go 工具链：${BUILD_DIR} 里的二进制**未核验**（--allow-unverified-bin）。" >&2
+    echo "  MANIFEST 会记 bin_verified=false。若它不是从 HEAD 构建的，快照的 commit" >&2
+    echo "  与二进制的 vcs.revision 会不一致，check-version.sh 当场红。" >&2
+    echo "  注意：这只放行**本脚本**。快照本身仍然「未验收」——必须在一台有 Go 工具链" >&2
+    echo "  的机器上跑 deploy/check-version.sh <快照目录> 并 exit 0，才算验收通过。" >&2
+    if [[ "$BINS_PRESENT" == "0" ]]; then
+      echo "⚠ 而且 ${BUILD_DIR} 里缺二进制、本机又编不出来：快照将不自包含。" >&2
+    fi
+  else
+    echo "🔴 没有 Go 工具链，无法核验 ${BUILD_DIR} 里的二进制是否与 HEAD 同源。" >&2
+    echo "   默认拒绝发布，因为「本机没 go 所以跳过」在发布路径上等价于「这一项永远绿灯」，" >&2
+    echo "   而它保护的正是最要紧的事：线上跑的是不是 tag 里那份代码。" >&2
+    echo "   ⇒ 换一台有 Go 的机器重跑；" >&2
+    echo "   ⇒ 或显式加 --allow-unverified-bin（会在 MANIFEST 里记 bin_verified=false，" >&2
+    echo "      且快照仍需在有 Go 的机器上跑 check-version.sh 才算验收通过）。" >&2
+    exit 1
+  fi
 fi
 
 if [[ "$NEED_BUILD" == "1" && "$HAVE_GO" == "1" ]]; then
@@ -200,17 +338,26 @@ if [[ "$NEED_BUILD" == "1" && "$HAVE_GO" == "1" ]]; then
   WANT_REV="$(git rev-parse HEAD)"
   for _arch in arm64 amd64; do
     _bin="$BUILD_DIR/dangerous-server-${_arch}"
-    _rev="$(go version -m "$_bin" 2>/dev/null | sed -n 's/.*vcs\.revision=//p' | head -n 1 || true)"
-    if [[ "$_rev" != "$WANT_REV" ]]; then
-      echo "🔴 刚构建出来的 ${_bin} 的 commit 是 ${_rev:-（读不到）}，不等于 HEAD ${WANT_REV}" >&2
+    if ! _stamp "$_bin"; then
+      echo "🔴 刚构建出来的 ${_bin} 读不出 vcs 信息：${STAMP_ERR}" >&2
+      echo "   ⇒ 先确认 build-backend.sh 里的 go build 没加 -buildvcs=false。" >&2
+      exit 1
+    fi
+    if [[ "$STAMP_REV" != "$WANT_REV" ]]; then
+      echo "🔴 刚构建出来的 ${_bin} 的 commit 是 ${STAMP_REV:0:12}，不等于 HEAD ${WANT_REV:0:12}" >&2
       echo "   ⇒ 构建期间工作树被改过？先确认 git status 干净，再重跑。" >&2
       exit 1
     fi
+    if [[ "$STAMP_MOD" == "true" ]]; then
+      echo "🔴 刚构建出来的 ${_bin} 是脏工作区构建的（vcs.modified=true）。" >&2
+      echo "   刚构完就脏，说明**构建过程本身**改了工作树（生成文件、格式化、" >&2
+      echo "   build-backend.sh 里的某一步写回了 tracked 文件）—— 那份二进制与 tag 不同源。" >&2
+      echo "   ⇒ 别发。先找出是哪个文件被写回（git status 在构建后立刻跑一次），" >&2
+      echo "     再决定是把它入库、还是从构建步骤里去掉。" >&2
+      exit 1
+    fi
   done
-  echo "✓ 二进制与 HEAD 同源：vcs.revision=${WANT_REV:0:12}"
-elif [[ "$NEED_BUILD" == "1" ]]; then
-  echo "⚠ ${BUILD_WHY}，且本机没有 go：快照将不自包含，" >&2
-  echo "  且这两个二进制不会带 build_version（部署自检会跳过一致性检查）。" >&2
+  echo "✓ 二进制与 HEAD 同源：vcs.revision=${WANT_REV:0:12}（vcs.modified=false）"
 fi
 
 git tag -a "$VERSION" -m "release $VERSION"
@@ -269,6 +416,8 @@ cat > "$SNAP/MANIFEST.json" <<EOF
   "version": "${VERSION}",
   "tag": "${VERSION}",
   "commit": "${COMMIT}",
+  "bin_verified": ${BIN_VERIFIED_JSON},
+  "bin_verified_note": "${BIN_VERIFIED_NOTE}",
   "created_at": "${CREATED}",
   "source": "git archive ${VERSION}",
   "latest_migration": "${LATEST_MIGRATION}",
@@ -278,6 +427,17 @@ cat > "$SNAP/MANIFEST.json" <<EOF
   "credentials": "none; inject via environment variables on the target host"
 }
 EOF
+
+# 🔴 写元信息的那一步也要有断言 ——「门禁自身没有门禁」在 MANIFEST 上的最小落地：
+#    本脚本是 shell 拼 JSON，开关在开头解析、MANIFEST 在末尾写；中间任何一条
+#    exit 1 都会产出「没有该字段的快照」。而缺 `bin_verified` 不是格式小瑕疵：
+#    这份快照的**自述不完整**，将来任何人问「它说的是真的吗」都问不下去。
+if ! grep -q '"bin_verified"' "$SNAP/MANIFEST.json"; then
+  echo "🔴 MANIFEST.json 缺少 bin_verified 字段 —— 这份快照的自述不完整，快照不可用。" >&2
+  echo "   ⇒ 删掉 ${SNAP}，修好本脚本的 MANIFEST 片段后重跑。" >&2
+  echo "     （tag ${VERSION} 已经打好：先 git tag -d ${VERSION}）" >&2
+  exit 1
+fi
 
 cat > "$SNAP/DEPLOY.md" <<EOF
 # ${VERSION} 部署说明

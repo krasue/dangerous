@@ -506,8 +506,24 @@ func (f *fakeBroadcastStore) ListPushSubscriptionPage(_ context.Context, afterID
 
 // TestAnnounceBatchesAndRespectsConcurrency 订阅数远超批大小时：
 // 分页次数正确、每条订阅恰好收到一次、并发不超过上限。
+//
+// 🔴 这里的三个数字**故意写死**（237 / 3 页 / 上限 8），不从常量推导：
+// 用 `announceBatchSize*2+37` 算出来的 total 在批大小被改成 50 时仍然"是 3 页"，
+// 于是「分批 + 限流」这条最重要的行为会在阈值被悄悄放宽后**照样绿**。
+// 写死之后，改常量必须同时改这里并说明理由 —— 那正是我们想要的摩擦。
 func TestAnnounceBatchesAndRespectsConcurrency(t *testing.T) {
-	const total = announceBatchSize*2 + 37 // 3 页：100 / 100 / 37
+	const (
+		total             = 237 // 按每批 100 条 → 100 / 100 / 37
+		wantPages         = 3
+		wantParallelLimit = 8
+	)
+	if announceBatchSize != 100 {
+		t.Fatalf("批大小被改成 %d（测试锁定的是 100 条/批）：先确认内存与推送服务限流都受得住", announceBatchSize)
+	}
+	if announceParallel != wantParallelLimit {
+		t.Fatalf("并发上限被改成 %d（测试锁定的是 %d）：放宽前先说明为什么 Pi 4 吃得住",
+			announceParallel, wantParallelLimit)
+	}
 
 	var (
 		hits     int32
@@ -550,20 +566,20 @@ func TestAnnounceBatchesAndRespectsConcurrency(t *testing.T) {
 	if got := atomic.LoadInt32(&hits); got != total {
 		t.Fatalf("每条订阅应恰好收到 1 次，实际 %d 次（共 %d 条）", got, total)
 	}
-	wantPages := int32(3)
-	if got := atomic.LoadInt32(&st.pages); got != wantPages {
-		t.Fatalf("分页次数 = %d，期望 %d（%d 条 / 每批 %d）", got, wantPages, total, announceBatchSize)
+	wantPagesInt32 := int32(wantPages)
+	if got := atomic.LoadInt32(&st.pages); got != wantPagesInt32 {
+		t.Fatalf("分页次数 = %d，期望 %d（%d 条 / 每批 %d）", got, wantPagesInt32, total, announceBatchSize)
 	}
-	if got := atomic.LoadInt32(&maxSeen); got > int32(announceParallel) {
-		t.Fatalf("并发峰值 %d 超过上限 %d", got, announceParallel)
+	if got := atomic.LoadInt32(&maxSeen); got > int32(wantParallelLimit) {
+		t.Fatalf("并发峰值 %d 超过上限 %d", got, wantParallelLimit)
 	} else if got < 2 {
 		// 峰值只有 1 说明「限并发」这条根本没被走到：要么串行发了（慢），
 		// 要么测试服务端太快看不出并发。前者是性能 bug，后者是测试无效 ——
 		// 两种都必须让人看见，不能静默通过。
-		t.Fatalf("并发峰值只有 %d，限流未被真正触发（期望 2..%d）", got, announceParallel)
+		t.Fatalf("并发峰值只有 %d，限流未被真正触发（期望 2..%d）", got, wantParallelLimit)
 	}
 	t.Logf("%d 条订阅：分 %d 批、共发 %d 次、并发峰值 %d（上限 %d）",
-		total, wantPages, hits, maxSeen, announceParallel)
+		total, wantPages, hits, maxSeen, wantParallelLimit)
 }
 
 // TestAnnounceCleansGoneSubscriptions 410 的订阅必须在播报过程中被清掉，

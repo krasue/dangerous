@@ -23,6 +23,7 @@
 // 失败时退出码为 1。想确认这个测试真的会红：把 src/federation.ts 里
 // `lines.push('authority=' + ...)` 那两行注释掉再跑一次。
 import { readFileSync, existsSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import {
@@ -115,6 +116,9 @@ interface GoldenVector {
   name?: string;
   manifest: unknown;
   canonical: string;
+  /** 规范串的**字节数**（按 UTF-8 算，中文节点名是多字节）。 */
+  canonical_length?: number;
+  canonical_sha256_hex?: string;
 }
 
 function loadGolden(): GoldenVector[] | null {
@@ -161,7 +165,28 @@ function checkGolden(): void {
       typeof v.manifest === 'string'
         ? (JSON.parse(v.manifest) as FedManifest)
         : (v.manifest as FedManifest);
-    sameBytes(`golden ${label}`, canonicalManifest(manifest), v.canonical);
+    const got = canonicalManifest(manifest);
+    sameBytes(`golden ${label}`, got, v.canonical);
+
+    // 再独立核一遍「字节数」与「sha256」：这两项由 Go 侧算出，
+    // 与 canonical 字段互为交叉校验 —— 万一 canonical 被编辑器改了换行风格，
+    // 长度和摘要仍然会把它抓出来。
+    const bytes = Buffer.from(got, 'utf8');
+    if (typeof v.canonical_length === 'number') {
+      check(
+        bytes.length === v.canonical_length,
+        `golden ${label}：UTF-8 字节数 = ${v.canonical_length}`,
+        `实际 ${bytes.length}`,
+      );
+    }
+    if (typeof v.canonical_sha256_hex === 'string') {
+      const sha = createHash('sha256').update(bytes).digest('hex');
+      check(
+        sha === v.canonical_sha256_hex,
+        `golden ${label}：sha256 与 Go 侧一致`,
+        `实际 ${sha}\n期望 ${v.canonical_sha256_hex}`,
+      );
+    }
   }
 }
 
@@ -245,6 +270,20 @@ function checkPinned(): void {
   );
   check(gotMulti.indexOf('id=n0') < gotMulti.indexOf('id=n1'), '多节点：节点行按切片顺序，n0 在 n1 之前');
   check(gotMulti.indexOf('revoked=n7,n9\n') > 0, '吊销名单：逗号拼接且以换行结尾');
+
+  // (e2) api 结尾的斜杠**不许**被规范化掉（服务端签的是原文；我们只压换行）。
+  const slash = baseManifest();
+  slash.nodes[0].api = 'https://n0.example.net/';
+  check(
+    canonicalManifest(slash).indexOf('api=https://n0.example.net/;') > 0,
+    'api 尾斜杠原样保留（不许规范化）',
+    canonicalManifest(slash),
+  );
+
+  // (e3) roles 空数组 → 空串（输出 `roles=`），不是 `roles=[]`、也不是省略。
+  const noRoles = baseManifest();
+  noRoles.nodes[0].roles = [];
+  check(canonicalManifest(noRoles).indexOf(';roles=;') > 0, '空 roles → `roles=`（空串）', canonicalManifest(noRoles));
 
   // (f) 名字里的换行不得破坏「一行一节点」（Go 的 oneLine：\r\n → \r → \n 顺序不可换）。
   const nl = baseManifest();

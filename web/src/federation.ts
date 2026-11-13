@@ -503,6 +503,229 @@ export async function loadStatus(
   }
 }
 
+/**
+ * 节点花名册里的一行（`GET /api/v1/federation/nodes` 的 `nodes[]`）。
+ *
+ * 🔴 三条与「探测不到的节点」有关的约定，任何一条理解错都会让选点把用户带到黑洞：
+ *   1. **探测不到的节点不会被省略**：它会保留这一行，`status` 是 `"unreachable"`，
+ *      运行时字段是 **`null`**。所以这些字段的类型必须是 `number | null`，
+ *      不能用「有默认值」的写法 —— **`null` 不是 0**。把 `null` 当 0 会让一台
+ *      完全挂掉的机器拿到「负载 0、库延迟 0」的满分，直接排到第一位。
+ *   2. `retired` 是**后端算好的**（`节点号在 manifest.revoked 里 || api 为空`），
+ *      客户端直接用，不要自己再拼一遍条件 —— 两处判断早晚会分叉，而分叉的表现是
+ *      「有些客户端还能看到已下线的节点」。
+ *   3. `node_id` 在 JSON 里是**字符串**（`"n0"`），不是数字。这里仍然兼容数字
+ *      （写成 `0` 时按 `n0` 理解），因为协议早期版本和手写文件都可能给数字。
+ */
+export interface FedRosterNode {
+  node_id: string;
+  name: string;
+  /** 对外基址，可能为空串（= 这个节点没有配对外地址）。 */
+  api_base: string;
+  realm: string;
+  weight: number;
+  accept_new: boolean;
+  /** 后端算好的「已退出」标记。true 表示不再作为选点候选。 */
+  retired: boolean;
+  /** `"online"` / `"unreachable"`（将来可能加值，未知值一律按不可用处理）。 */
+  status: string;
+  online_users: number | null;
+  load1: number | null;
+  mem_used_ratio: number | null;
+  db_ping_ms: number | null;
+  observed_at: string | null;
+}
+
+/** `GET /api/v1/federation/nodes` 的整份响应。 */
+export interface FedNodeRoster {
+  generated_at: string;
+  /** 这份花名册是基于哪一版清单算出来的（与 manifest.rev 对应）。 */
+  manifest_rev: number;
+  manifest_issued_at: string;
+  nodes: FedRosterNode[];
+}
+
+/** 与 Go 的 federation.DefaultPolicy() 同值（缺省选点参数）。 */
+export const DEFAULT_POLICY: FedPolicy = {
+  probe_timeout_ms: 800,
+  probe_replicas: 6,
+  sticky_minutes: 30,
+  max_load_bp: 8500,
+  ticket_ttl_hours: 720,
+};
+
+/** 数字字段归一化：非有限值一律变 null（**不当 0**），见 FedRosterNode 的注释。 */
+function numOrNull(v: unknown): number | null {
+  return typeof v === 'number' && isFinite(v) ? v : null;
+}
+
+function nodeIdOf(v: unknown): string {
+  if (typeof v === 'string') {
+    return v;
+  }
+  // 数字 0 → "n0"：协议写的是字符串，但早期/手写的花名册里出现过数字。
+  if (typeof v === 'number' && isFinite(v) && v >= 0) {
+    return 'n' + Math.floor(v);
+  }
+  return '';
+}
+
+/**
+ * 把响应体归一化成 `FedNodeRoster`；形状不对返回 null（宁可当「拉不到」，
+ * 也不要把一段垃圾当成花名册喂给选点）。
+ */
+export function normalizeRoster(raw: unknown): FedNodeRoster | null {
+  const r = raw as {
+    generated_at?: unknown;
+    manifest_rev?: unknown;
+    manifest_issued_at?: unknown;
+    nodes?: unknown;
+  };
+  if (!r || typeof r !== 'object' || !Array.isArray(r.nodes)) {
+    return null;
+  }
+  const nodes: FedRosterNode[] = [];
+  for (let i = 0; i < r.nodes.length; i++) {
+    const n = r.nodes[i] as Record<string, unknown>;
+    if (!n || typeof n !== 'object') {
+      continue;
+    }
+    const id = nodeIdOf(n.node_id);
+    if (id === '') {
+      // 没有节点号的行无法与清单对上，直接丢弃（清单才是身份的权威）。
+      continue;
+    }
+    nodes.push({
+      node_id: id,
+      name: typeof n.name === 'string' ? n.name : '',
+      api_base: typeof n.api_base === 'string' ? n.api_base : '',
+      realm: typeof n.realm === 'string' ? n.realm : '',
+      weight: typeof n.weight === 'number' && isFinite(n.weight) ? n.weight : 50,
+      // accept_new 缺省时按「接新用户」处理，与 Go 的零值语义相反但更安全：
+      // 全网络都 draining 时 rankNodes 本来就会退回全集。
+      accept_new: n.accept_new !== false,
+      retired: n.retired === true,
+      status: typeof n.status === 'string' ? n.status : '',
+      online_users: numOrNull(n.online_users),
+      load1: numOrNull(n.load1),
+      mem_used_ratio: numOrNull(n.mem_used_ratio),
+      db_ping_ms: numOrNull(n.db_ping_ms),
+      observed_at: typeof n.observed_at === 'string' ? n.observed_at : null,
+    });
+  }
+  return {
+    generated_at: typeof r.generated_at === 'string' ? r.generated_at : '',
+    manifest_rev: typeof r.manifest_rev === 'number' && isFinite(r.manifest_rev) ? r.manifest_rev : 0,
+    manifest_issued_at: typeof r.manifest_issued_at === 'string' ? r.manifest_issued_at : '',
+    nodes,
+  };
+}
+
+/**
+ * 拉一份节点花名册（匿名、`no-store`、CORS `*`，**不需要 token**）。
+ *
+ * 为什么用它而不是逐台探 `/federation/status`：一台机器一次请求就能拿到全网络
+ * 的负载，5 台节点的网络从「5 次跨源往返」变成 1 次；而且它天然知道
+ * 「哪些节点探不到」（status=unreachable），不需要我们自己推断。
+ * 拉不到就返回 null，调用方退回逐台探测 —— 服务端可能是旧版本（没有这个接口）。
+ */
+export async function loadNodeRoster(
+  base: string,
+  timeoutMs: number = DEFAULT_PROBE_TIMEOUT_MS,
+): Promise<FedNodeRoster | null> {
+  const root = (base || '').replace(/\/+$/, '');
+  const res = await fetchWithTimeout(root + '/api/v1/federation/nodes', timeoutMs, {
+    Accept: 'application/json',
+  });
+  if (!res || !res.ok) {
+    return null;
+  }
+  try {
+    return normalizeRoster(await res.json());
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 把花名册翻译成「节点号 → 负载」，供 `rankNodes` 打分；同时给出「应当跳过」的名单。
+ *
+ * 只有当 `status === 'online'` **且**三个打分要用的指标全都有值时才给 status，
+ * 否则一律给 null（= 不参与打分、排在有数据的后面）。
+ * 这一条是「不要把 null 当成 0」的具体落点：`load1: null` 若被当成 0，
+ * 一台连不上的机器会算出满分。
+ */
+export function rosterToStatuses(roster: FedNodeRoster): {
+  statuses: Record<string, FedStatus | null>;
+  skip: Record<string, boolean>;
+} {
+  const statuses: Record<string, FedStatus | null> = {};
+  const skip: Record<string, boolean> = {};
+  for (let i = 0; i < roster.nodes.length; i++) {
+    const n = roster.nodes[i];
+    if (n.retired) {
+      skip[n.node_id] = true;
+      continue;
+    }
+    if (n.status !== 'online' || n.load1 === null || n.mem_used_ratio === null || n.db_ping_ms === null) {
+      statuses[n.node_id] = null;
+      continue;
+    }
+    statuses[n.node_id] = {
+      node_id: n.node_id,
+      realm: n.realm,
+      rev: roster.manifest_rev,
+      accept_new: n.accept_new,
+      online_users: n.online_users === null ? 0 : n.online_users,
+      // 花名册里没有「每分钟消息数」和协议版本，给中性值：
+      // 这两个字段不参与打分（见 rankNodes），留空比编一个数字诚实。
+      msg_per_min: 0,
+      fed_version: '',
+      load1: n.load1,
+      mem_used_ratio: n.mem_used_ratio,
+      db_ping_ms: n.db_ping_ms,
+      server_time: n.observed_at === null ? '' : n.observed_at,
+    };
+  }
+  return { statuses, skip };
+}
+
+/**
+ * 把花名册当成一份「清单」用（**没有公钥、没有签名**）。
+ *
+ * 用途只有一个：用户把 `/api/v1/federation/nodes` 的响应存成文件、或直接粘进来时，
+ * 我们仍然能列出节点让人点选。它**永远验不过签**（没有 signatures），
+ * 所以上层只会走「展示 + 人工点选」那条路，不可能被自动跳转 —— 这正是我们要的。
+ */
+export function rosterToManifest(r: FedNodeRoster): FedManifest {
+  const nodes: FedNode[] = [];
+  for (let i = 0; i < r.nodes.length; i++) {
+    const n = r.nodes[i];
+    nodes.push({
+      id: n.node_id,
+      name: n.name !== '' ? n.name : n.node_id,
+      api: n.api_base,
+      pubkey: '',
+      realm: n.realm,
+      realm_mode: '',
+      roles: [],
+      weight: n.weight,
+      accept_new: n.accept_new,
+    });
+  }
+  return {
+    schema: 1,
+    network: 'dangerous',
+    rev: r.manifest_rev,
+    issued_at: r.manifest_issued_at,
+    issued_by: '',
+    nodes,
+    policy: DEFAULT_POLICY,
+    revoked: [],
+    signatures: [],
+  };
+}
+
 // ────────────────────────── 选点 ──────────────────────────
 
 /** 打分用的中间结构，导出是为了单测能直接看分数。 */
@@ -513,22 +736,37 @@ export interface NodeScore {
 }
 
 /**
+ * 没有负载数据的节点固定拿这个分（见 rankNodes 的注释：必须低于任何有数据节点的最低分）。
+ * 抽成常量是为了让「改分数」这件事只有一处、且能被单测直接引用。
+ */
+export const NO_STATUS_SCORE = -1000;
+
+/**
  * 给候选节点打分（分数越高越优先）。纯函数，不发请求。
  *
  * 打分不是一个「越忙越靠后」的线性排序，因为现实里有几种情况必须一票否决：
  *   - api 为空 → 直接出局（unreachable，配置文件里本来就没给地址）；
  *   - revoked 名单里的 → 直接出局（被踢出网络的节点可能还在应答，但不能再导流给它）；
+ *   - `opts.skip[id]` 为真 → 直接出局（花名册里 `retired=true` 的节点，
+ *     后端已经算好了「已退出」，这里直接用，不再自己拼一遍条件）；
  *   - accept_new=false → 出局**除非**名单里已经没有别人接新用户（那是排空中的节点，
  *     宁可慢也不要 502）。
  * 剩下的按「负载越低越高分、权重越大越高分、库延迟越低越高分」加权。
+ *
+ * 🔴 没有负载数据（含花名册里 `status=unreachable`、运行时字段为 null 的节点）
+ * 给的是 **-1000 分**，不是一个「小正数」。原因：有数据的节点在极端情况下会算出
+ * 负分（负载打满 -60、内存 -20、库延迟 -30），如果无数据只给 1 分，一台**完全连不上**
+ * 的机器就会排在一台「很忙但活着」的机器前面 —— 首开用户会被送到黑洞里。
+ * -1000 低于任何有数据节点的最低分（约 -60），保证「有数据的永远在前」。
  */
 export function rankNodes(
   manifest: FedManifest,
   statuses: Record<string, FedStatus | null>,
-  opts?: { forNewUser?: boolean; preferRealm?: string },
+  opts?: { forNewUser?: boolean; preferRealm?: string; skip?: Record<string, boolean> },
 ): NodeScore[] {
   const forNewUser = !!(opts && opts.forNewUser);
   const preferRealm = (opts && opts.preferRealm) || '';
+  const skip = (opts && opts.skip) || {};
   const revoked = manifest.revoked || [];
   const maxLoadBP = (manifest.policy && manifest.policy.max_load_bp) || 8500;
 
@@ -539,6 +777,9 @@ export function rankNodes(
       continue;
     }
     if (revoked.indexOf(n.id) >= 0) {
+      continue;
+    }
+    if (skip[n.id]) {
       continue;
     }
     usable.push(n);
@@ -558,7 +799,7 @@ export function rankNodes(
     if (!st) {
       // 拉不到 status：可以选，但排在有数据的后面。完全排除会让
       // 「/federation/status 被防火墙拦了」这种局部故障变成整网不可用。
-      out.push({ node: n, score: 1, reason: 'no-status' });
+      out.push({ node: n, score: NO_STATUS_SCORE, reason: 'no-status' });
       continue;
     }
     let score = 100;

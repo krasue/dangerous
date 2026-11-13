@@ -20,11 +20,16 @@
 import {
   DEFAULT_PROBE_TIMEOUT_MS,
   loadManifest,
+  loadNodeRoster,
   loadStatus,
+  normalizeRoster,
   rankNodes,
+  rosterToManifest,
+  rosterToStatuses,
   verifyManifest,
   type FedManifest,
   type FedNode,
+  type FedNodeRoster,
   type FedStatus,
   type VerifyResult,
 } from './federation';
@@ -258,12 +263,38 @@ function withTimeout<T>(p: Promise<T>, ms: number): Promise<T | null> {
 /**
  * 探测全部节点并排序。
  *
- * 并发而不是串行：网络里有 5 个节点时，串行探测在「每个都超时」的情况下
- * 要等 5 倍超时，登录页会白等十几秒。并发探测最坏只等一个超时。
+ * 两条取数路径，优先用第一条：
+ *   1. **节点花名册** `GET /api/v1/federation/nodes`（匿名、no-store、CORS `*`）：
+ *      一次请求拿到全网络的负载，而且它天然知道哪些节点探不到
+ *      （`status=unreachable` + 运行时字段 null）。`opts.base` 给出「去哪台拉」，
+ *      同源场景传空串。拉不到（旧版服务端 / 跨源被拦）就自动落到第 2 条。
+ *   2. **逐台探测** `/api/v1/federation/status`：并发而不是串行 —— 5 个节点时
+ *      串行在「每个都超时」的情况下要等 5 倍超时，登录页会白等十几秒。
+ *
+ * 为什么两条都留着：花名册省往返，但它是**新接口**；导入的目录文件也没有
+ * 「该问哪台」这个信息。逐台探测是老路径，也是最不依赖对端实现的一条。
  */
-export async function survey(m: FedManifest, timeoutMs?: number): Promise<Candidate[]> {
-  const t = (m.policy && m.policy.probe_timeout_ms) || timeoutMs || DEFAULT_PROBE_TIMEOUT_MS;
+export async function survey(
+  m: FedManifest,
+  opts?: { base?: string; roster?: FedNodeRoster | null; skip?: Record<string, boolean> },
+): Promise<Candidate[]> {
+  const t = (m.policy && m.policy.probe_timeout_ms) || DEFAULT_PROBE_TIMEOUT_MS;
   const nodes = m.nodes || [];
+
+  let roster = (opts && opts.roster) || null;
+  if (!roster && opts && typeof opts.base === 'string') {
+    // 花名册最多等一个缺省探测超时：它只是「省一次往返」的优化，
+    // 不能比逐台探测更慢，否则优化变成负优化。
+    roster = await loadNodeRoster(opts.base, Math.min(t, DEFAULT_PROBE_TIMEOUT_MS));
+  }
+
+  const extraSkip = (opts && opts.skip) || {};
+
+  if (roster) {
+    const mapped = rosterToStatuses(roster);
+    return toCandidates(m, mapped.statuses, {}, mergeSkip(mapped.skip, extraSkip));
+  }
+
   const statuses: Record<string, FedStatus | null> = {};
   const rtts: Record<string, number> = {};
 
@@ -280,7 +311,33 @@ export async function survey(m: FedManifest, timeoutMs?: number): Promise<Candid
   });
   await Promise.all(probes);
 
-  const ranked = rankNodes(m, statuses, { forNewUser: false });
+  return toCandidates(m, statuses, rtts, extraSkip);
+}
+
+/** 两份「跳过名单」合并（就近翻一倍，都是几十项的小对象）。 */
+function mergeSkip(a: Record<string, boolean>, b: Record<string, boolean>): Record<string, boolean> {
+  const out: Record<string, boolean> = {};
+  for (const k in a) {
+    if (Object.prototype.hasOwnProperty.call(a, k)) {
+      out[k] = true;
+    }
+  }
+  for (const k in b) {
+    if (Object.prototype.hasOwnProperty.call(b, k)) {
+      out[k] = true;
+    }
+  }
+  return out;
+}
+
+/** 把「节点号 → 负载」翻成界面用的列表（两条取数路径共用，避免排序规则分叉）。 */
+function toCandidates(
+  m: FedManifest,
+  statuses: Record<string, FedStatus | null>,
+  rtts: Record<string, number>,
+  skip: Record<string, boolean>,
+): Candidate[] {
+  const ranked = rankNodes(m, statuses, { forNewUser: false, skip });
   return ranked.map((r) => ({
     node: r.node,
     score: r.score,
@@ -456,20 +513,40 @@ export function rememberManualNode(origin: string): string[] {
 
 // ══════════════════════ 目录文件导入 ══════════════════════
 //
-// 文件长这样（服务端 `GET /api/v1/federation/directory?download=1` 的产物）：
-//   { "kind":"dangerous-node-directory", "schema":1, "exported_at":"...",
-//     "heartbeat_s":15, "manifest":{ ...原样签名清单... }, "health":[...] }
+// 认三种形状，都是「别人通过微信/群公告/邮件递过来的一段 JSON」：
+//   1. 导出文件（人工导出的那份）：
+//        { "kind":"dangerous-node-directory", "schema":1, "exported_at":"...",
+//          "heartbeat_s":15, "manifest":{ ...原样签名清单... }, "health":[...] }
+//   2. 裸清单：直接就是 `GET /api/v1/federation/manifest` 的响应体
+//      （有人会把接口响应存成文件，这很正常）
+//   3. 节点花名册：直接就是 `GET /api/v1/federation/nodes` 的响应体
+//      （{ generated_at, manifest_rev, manifest_issued_at, nodes[] }）
+//      它**没有签名**，所以永远验不过 —— 只会走「展示 + 人工点选」，这正是我们要的。
+//
+// 🔴 注意不要把它和老的 `/api/v1/federation/directory` 混为一谈：那条是
+//    **节点间账号目录同步**（要 S2S 验签、响应体里是全部账号的密码哈希），
+//    与「给客户端看的服务器花名册」是两件完全不同的事，客户端绝不能碰。
 //
 // 为了兼容「有人直接把 /api/v1/federation/manifest 的响应存成文件」，
 // 裸清单（顶层就有 schema/network/nodes）也接受。
 
+/** 导入内容的来源形状，决定提示文案（三者都**只展示**，验签失败时绝不跳转）。 */
+export type ImportedKind = 'directory' | 'manifest' | 'roster';
+
 /** 解析出来的一份目录。 */
 export interface ImportedDirectory {
+  kind: ImportedKind;
   manifest: FedManifest;
   /** 文件的导出时间（裸清单导入时为空串）。 */
   exportedAt: string;
   /** 导出时间距现在多少天（<1 记 0；没有 exported_at 或解析不了记 -1）。 */
   ageDays: number;
+  /**
+   * 花名册形状导入时后端算好的「已退出」名单。
+   * 花名册没有签名、也把 retired 一起给了，这里顺手带出来，
+   * 免得 `survey` 只按清单的 revoked 过滤时又把已下线的节点列回来。
+   */
+  retired?: Record<string, boolean>;
 }
 
 export type ImportResult =
@@ -512,12 +589,16 @@ export async function importDirectory(text: string): Promise<ImportResult> {
   }
 
   const wrapper = raw as { kind?: unknown; schema?: unknown; exported_at?: unknown; manifest?: unknown };
+  let kind: ImportedKind = 'manifest';
   let exportedAt = '';
   let manifest: FedManifest | null;
+  let retired: Record<string, boolean> | undefined;
+
   if (wrapper.kind === 'dangerous-node-directory') {
     if (wrapper.schema !== 1) {
       return { ok: false, error: '目录文件的格式版本不是 1，请用新版客户端' };
     }
+    kind = 'directory';
     manifest = asManifest(wrapper.manifest);
     if (!manifest) {
       return { ok: false, error: '目录文件里的清单不完整（不是「危险」的节点清单）' };
@@ -526,7 +607,19 @@ export async function importDirectory(text: string): Promise<ImportResult> {
       exportedAt = wrapper.exported_at;
     }
   } else {
-    manifest = asManifest(raw);
+    // 裸清单（有 schema/network）或节点花名册（有 manifest_rev + nodes[]）。
+    // 先认花名册：它的顶层也带 nodes，但**没有** schema/network，
+    // 顺序反了会走进「这不是一份节点目录文件」。
+    const roster = normalizeRoster(raw);
+    if (roster && roster.nodes.length > 0) {
+      kind = 'roster';
+      manifest = rosterToManifest(roster);
+      exportedAt = roster.generated_at;
+      const mapped = rosterToStatuses(roster);
+      retired = mapped.skip;
+    } else {
+      manifest = asManifest(raw);
+    }
     if (!manifest) {
       return { ok: false, error: '这不是一份节点目录文件' };
     }
@@ -548,12 +641,11 @@ export async function importDirectory(text: string): Promise<ImportResult> {
   }
 
   const verdict = await verifyManifest(manifest);
-  return {
-    ok: true,
-    dir: { manifest, exportedAt, ageDays },
-    trusted: verdict.trusted,
-    verify: verdict.verify,
-  };
+  const dir: ImportedDirectory = { kind, manifest, exportedAt, ageDays };
+  if (retired) {
+    dir.retired = retired;
+  }
+  return { ok: true, dir, trusted: verdict.trusted, verify: verdict.verify };
 }
 
 // ────────────────────────── 内置种子节点 ──────────────────────────

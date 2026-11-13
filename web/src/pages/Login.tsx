@@ -115,7 +115,8 @@ export default function Login() {
       if (!found || cancelled) {
         return;
       }
-      const list = await survey(found.manifest);
+      // 同源优先问节点花名册（一次请求拿到全网络负载）；拉不到会自动退回逐台探测。
+      const list = await survey(found.manifest, { base: '' });
       if (cancelled) {
         return;
       }
@@ -232,16 +233,19 @@ export default function Login() {
         setExtra(null);
         return;
       }
-      const list = await survey(parsed.dir.manifest);
+      // 花名册形状的文件里，retired 是后端算好的；直接透传，别自己再拼一遍条件。
+      const list = await survey(parsed.dir.manifest, { skip: parsed.dir.retired });
       setExtra({ title: '来自目录文件', candidates: list, trusted: parsed.trusted });
 
       if (!parsed.trusted) {
         // 🔴 绝不自动跳：自动跳到一份未验签文件指定的地址，等于把钓鱼入口
         // 做成了功能。这里只列表 + 标「未校验」，让用户自己点。
         setExtraErr(
-          parsed.verify === 'unsupported'
-            ? '这个浏览器没有 Ed25519，无法校验这份文件。下面的地址标着「未校验」，请确认文件来源后再点选。'
-            : '这份文件没有通过校验（内容可能被改过，或不是同一个网络）。下面的地址标着「未校验」，请确认来源后再点选。',
+          parsed.dir.kind === 'roster'
+            ? '这是一份「节点花名册」——它本来就不带签名（只有服务器自己的清单才签名）。下面的地址标着「未校验」，请确认来源后再点选。'
+            : parsed.verify === 'unsupported'
+              ? '这个浏览器没有 Ed25519，无法校验这份文件。下面的地址标着「未校验」，请确认文件来源后再点选。'
+              : '这份文件没有通过校验（内容可能被改过，或不是同一个网络）。下面的地址标着「未校验」，请确认来源后再点选。',
         );
         return;
       }
@@ -307,7 +311,7 @@ export default function Login() {
       if (!manifest) {
         return;
       }
-      const list = await survey(manifest);
+      const list = await survey(manifest, { base: first.seed });
       setExtra({
         title: `来自种子节点（${first.trusted ? '已校验' : '未校验'}）`,
         candidates: list,

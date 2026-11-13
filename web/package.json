@@ -13,7 +13,7 @@
     "build": "npm run test:av && npm run test:fed && tsc --noEmit && vite build",
     "preview": "vite preview",
     "test:av": "node --experimental-strip-types scripts/av-pipeline.selftest.ts && node --experimental-strip-types scripts/av-callmachine.selftest.ts && node --experimental-strip-types scripts/av-ice.selftest.ts && node --experimental-strip-types scripts/av-voice.selftest.ts && node --experimental-strip-types scripts/av-logic-qa.selftest.ts && node --experimental-strip-types scripts/av-coverage.selftest.ts",
-    "test:fed": "node --experimental-strip-types scripts/federation-canonical.selftest.ts && node --experimental-strip-types scripts/rescue-inline.selftest.ts"
+    "test:fed": "node --experimental-strip-types scripts/federation-canonical.selftest.ts && node --experimental-strip-types scripts/federation-roster.selftest.ts && node --experimental-strip-types scripts/rescue-inline.selftest.ts"
   },
   "devDependencies": {
     "@types/qrcode": "^1.5.5",

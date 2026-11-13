@@ -263,6 +263,10 @@ interface HarnessOptions {
   metaVersion?: string | null;
   /** 接口返回的 version；null = 响应体里没有 version 字段。 */
   serverVersion?: string | null;
+  /** true = 把 version 塞成数字（畸形响应 / 将来改型）→ 必须静默退出。 */
+  versionNotString?: boolean;
+  /** 响应体里 build_version 的值（v0.44.0 新增字段，哨兵不读它）。 */
+  buildVersion?: string;
   xhr?: 'ok' | 'error' | 'status500' | 'badjson';
   /** 救援层已经显示（data-open="1"）。 */
   rescueOpen?: boolean;
@@ -340,16 +344,24 @@ function makeHarness(opts: HarnessOptions = {}): Harness {
         if (this.onload) this.onload();
         return;
       }
+      // 桩响应刻意与真服务端**同形状**（v0.44.0 起 /api/v1/version 多了
+      // build_version 字段）：哨兵只读 version，多出来的字段必须被忽略。
+      // 如果哪天有人把哨兵写成「字段全对得上才提示」，这里会立刻红。
       const v = opts.serverVersion;
-      this.responseText =
-        v === null || v === undefined
-          ? JSON.stringify({ build_time: '2026-11-13T00:00:00Z', min_client: null, fed_version: '1' })
-          : JSON.stringify({
-              version: v,
-              build_time: '2026-11-13T00:00:00Z',
-              min_client: null,
-              fed_version: '1',
-            });
+      const body = {
+        build_time: '2026-11-13T00:00:00Z',
+        build_version: opts.buildVersion ?? 'v0.44.0',
+        min_client: null,
+        fed_version: '1',
+      };
+      if (opts.versionNotString === true) {
+        // 畸形 / 未来改型：version 不是字符串 → 必须走 typeof 守卫静默退出。
+        this.responseText = JSON.stringify({ ...body, version: 44 });
+      } else if (v === null || v === undefined) {
+        this.responseText = JSON.stringify(body);
+      } else {
+        this.responseText = JSON.stringify({ ...body, version: v });
+      }
       if (this.onload) this.onload();
     }
   }
@@ -460,6 +472,33 @@ function checkBehavior(): void {
   empty.triggerLoad();
   empty.runTimers();
   check(empty.banner() === null, '服务端版本是空白 → 不显示横幅（不谎报有新版本）');
+
+  // D5 跨端契约：/api/v1/version 在 v0.44.0 追加了 build_version（部署自检用），
+  //    哨兵**只认 version**。这里用与真服务端同形状的响应体锁住这条依赖：
+  //      · 多一个字段不能影响判定（否则服务端每加一个字段，前端就得跟着改）；
+  //      · version 不是字符串时必须静默退出（typeof 守卫），不能拿它去做字符串比较。
+  const extraField = makeHarness({ metaVersion: 'v0.43.0', serverVersion: 'v0.44.0', buildVersion: '' });
+  extraField.triggerLoad();
+  extraField.runTimers();
+  check(
+    extraField.banner() !== null,
+    '响应体多出 build_version 字段（未注入时为空串）→ 照常按 version 判定，不受影响',
+  );
+  const mismatchedBuild = makeHarness({
+    metaVersion: 'v0.43.0',
+    serverVersion: 'v0.44.0',
+    buildVersion: 'v0.41.0',
+  });
+  mismatchedBuild.triggerLoad();
+  mismatchedBuild.runTimers();
+  check(
+    mismatchedBuild.banner() !== null,
+    'build_version 与 version 不一致时哨兵仍只看 version（部署错配由服务端自检负责，前端不替它判断）',
+  );
+  const notString = makeHarness({ metaVersion: 'v0.43.0', versionNotString: true });
+  notString.triggerLoad();
+  notString.runTimers();
+  check(notString.banner() === null, 'version 不是字符串（畸形响应 / 将来改型）→ 静默不显示');
 
   console.log('\n── D′. 失败路径必须静默 ──');
 

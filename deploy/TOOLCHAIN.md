@@ -61,10 +61,53 @@ curl -s http://127.0.0.1:8081/readyz       # 200
 # /readyz   → database=down 时 503，供流量摘挂
 ```
 
+## 真库用例（默认 SKIP，手动触发）
+
+`go test ./...` 全绿**不包含**这几条：没有 `DANGEROUS_TEST_DATABASE_URL` 时整组 SKIP。
+必须单独跑，因为它们的判据不是 Go 分支，而是 PostgreSQL 对
+`INSERT … ON CONFLICT DO NOTHING RETURNING version` 的**并发语义** ——
+单测里的假存储只是复刻「我以为的语义」。
+
+```bash
+# 1) 建一个**独立**测试库（不要用 dangerous；跑完 drop）
+createdb -h 127.0.0.1 -U <role> dangerous_test
+
+# 2) 跑（迁移由用例自己执行：openRecallTestStore 会调 st.Migrate）
+cd server
+DANGEROUS_TEST_DATABASE_URL='postgres://<user>:<pass>@127.0.0.1:5432/dangerous_test?sslmode=disable' \
+  go test ./internal/store/ \
+  -run 'TestVersionAnnouncement|TestListPushSubscriptionPageIsKeysetPaged' -count=1 -v
+
+# 3) 清理
+dropdb -h 127.0.0.1 -U <role> dangerous_test
+```
+
+覆盖：`TestVersionAnnouncementClaimIsAtomic`（8 个 goroutine 同一版本，只有一个赢）、
+`TestVersionAnnouncementRecordsRecipients`、`TestListPushSubscriptionPageIsKeysetPaged`。
+
+三条注意事项：
+
+- **不要改成默认跑。** 默认跑会让没装 PG 的机器全红，而红的原因与代码无关。
+  目标是「想跑的人知道怎么跑」，不是「所有人都被迫跑」。
+- DSN 只从部署机 600 权限的 env 文件取：`set -a; . /etc/dangerous/server.env; set +a`。
+  **不要写进仓库、日志或会话回显。**
+- 跑完确认生产库没被动过：
+  `psql "$DSN" -tAc "select count(*) from version_announcements"`。
+
 ## 踩坑登记
 
+- **`grep` 的 BRE 交替（`\|`）不可假定可用**：某些环境（含 WorkBuddy 自带的 shim）
+  对 `grep -c 'a\|b'` 返回 **0 个匹配且不报错**，`grep -cE 'a|b'` 才对。
+  后果不是「报错」而是「看起来没有」—— 本轮据此误判过一次「脚本里没有位置参数」。
+  写判据/自测一律用 `grep -E`（或 `-F` 单串），并保留一个正控（同一文件里
+  grep 一个必定存在的串）来证明 pattern 本身没写坏。
+- **zsh 没有 `PIPESTATUS`**：本机默认 shell 是 zsh，`${PIPESTATUS[0]}` 取到空串
+  （zsh 用 `${pipestatus[1]}`）。自证输出里出现空退出码时，先怀疑这一条；
+  稳妥写法是 `rc=$?`（在管道**之前**取，见 `pitfalls.md` 第 8 条）。
 - **macOS bash 3.2**：heredoc 中变量紧跟中文标点（如 `$VERSION。`）会把多字节字节吞进变量名，触发 `unbound variable`。
   `deploy/make-release.sh` 内所有 heredoc 变量一律写 `${VAR}`。
+  （全角括号同理：`echo "目录：$DIR（默认）"` 会让脚本第一行就 `DIR（: unbound variable`，
+  实测于 `deploy/check-version.sh`；那一行现在写 `${DIR}`。）
 - **TS strict**：异步闭包内会丢失 DOM 查询结果的空值收窄（TS18047），用返回非 null 类型的 `requireEl<T>()` 解决。
 - **Pi sudo**：`sudo -n` 依赖 15 分钟时间戳缓存，过期后非交互会话会报 `a password is required`；装系统包需先在设备上刷新缓存或由用户提供一次性授权。口令只经 stdin 传给 `sudo -S -p ""`，不落到文件、日志或仓库。
 - **`ss -lntp` 判断监听范围**：须取第 4 列 Local Address；直接 `grep 0.0.0.0` 会命中 Foreign Address 的 `0.0.0.0:*`，把「仅回环」误报成「全网卡监听」。

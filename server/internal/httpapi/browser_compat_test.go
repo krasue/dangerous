@@ -50,7 +50,9 @@ func TestBrowserCompatNoUnpolyfilledAPIs(t *testing.T) {
 		if d.IsDir() || !(strings.HasSuffix(path, ".ts") || strings.HasSuffix(path, ".tsx")) {
 			return nil
 		}
-		// 兼容层自身必须调用这些 API，跳过。
+		// 兼容层自身必须调用这些 API，跳过本文件。
+		// ⚠️ 这个豁免不是无条件的：本测试后半段对它另做结构约束
+		// （调用只能有一处、且必须在 typeof 守卫之后），见 K9-5。
 		if filepath.Base(path) == "uuid.ts" {
 			return nil
 		}
@@ -83,6 +85,58 @@ func TestBrowserCompatNoUnpolyfilledAPIs(t *testing.T) {
 	} {
 		if !strings.Contains(u, want) {
 			t.Errorf("uuid.ts 缺少降级步骤 %q，旧内核会拿不到 client_msg_id", want)
+		}
+	}
+
+	// 上面那三条只是**子串存在性**：字符串在文件里就算过。这挡不住真正的故障
+	// 形态 —— 把 randomUUID 的调用挪到 typeof 守卫**之外**、守卫那行原样留着，
+	// 三条断言全绿，而 iOS 15.4 以下一点「发送」就是
+	// `crypto.randomUUID is not a function`，整个发送链路挂掉。
+	// 所以豁免还要加两条结构与数量约束（K9-5）。
+	//
+	// 🔴 扫的是**去掉注释后**的代码，不是原文。uuid.ts 第 4 行的文档注释里就写着
+	// `crypto.randomUUID()`（讲清楚为什么不能直接用），如果按原文数，
+	// 次数会是 2、首次出现位置还在守卫之前 —— 门禁会在**完全正确的代码**上变红。
+	// 这正是「加门禁」最容易踩的坑：判据写成了「文本里有这个词」，而意图是
+	// 「代码里有一次这样的调用，且在守卫之后」。
+	uCode := stripJSComments(u)
+	const guard = `typeof crypto.randomUUID === 'function'`
+	const call = "crypto.randomUUID("
+	guardAt := strings.Index(uCode, guard)
+	callAt := strings.Index(uCode, call)
+
+	// ① 次数：只能有一处调用。多一处就意味着有人绕过守卫加了第二个调用点。
+	if n := strings.Count(uCode, call); n != 1 {
+		t.Errorf("uuid.ts 里 crypto.randomUUID 的调用点有 %d 处（应为 1）；"+
+			"多出来的那处很可能没包在 typeof 守卫里，旧内核上会直接抛错", n)
+	}
+	// ② 位置：调用必须在守卫**之后**。
+	switch {
+	case guardAt < 0:
+		t.Errorf("uuid.ts 找不到 typeof 守卫 %q；没有特性检测就不能直接碰 randomUUID", guard)
+	case callAt < 0:
+		t.Errorf("uuid.ts 找不到 crypto.randomUUID 的调用（降级链第 2/3 级还在吗？）")
+	case callAt < guardAt:
+		t.Errorf("uuid.ts 的 crypto.randomUUID 调用（字节偏移 %d）出现在 typeof 守卫"+
+			"（偏移 %d）之前；守卫形同虚设，iOS 15.4 / Chromium 92 以下会 "+
+			"`crypto.randomUUID is not a function`，发送按钮整体失效", callAt, guardAt)
+	}
+
+	// ③ 归属：调用必须在守卫**那个代码块**里面。
+	//
+	// ② 只比字节偏移，挡不住最容易被写出来的那种变体：守卫原样留着、把调用挪到
+	// if 块**后面**——此时 callAt > guardAt，② 通过，但调用照样在守卫外。
+	// 纯文本判据里，只有真的找到守卫的 {} 边界才能判断「在不在里面」。
+	if callAt >= 0 && guardAt >= 0 && callAt > guardAt {
+		open, close, ok := braceBlockAfter(uCode, guardAt+len(guard))
+		if !ok {
+			t.Errorf("uuid.ts 的 typeof 守卫后面找不到配平的 { }（偏移 %d 起）；"+
+				"判据无法确认调用在守卫内，请人工复核 newId() 的形态", guardAt)
+		} else if callAt < open || callAt > close {
+			t.Errorf("uuid.ts 的 crypto.randomUUID 调用不在 typeof 守卫的代码块内"+
+				"（守卫块 %d..%d，调用在 %d）；守卫字符串还在，但它已经管不住这次调用了 —— "+
+				"iOS 15.4 / Chromium 92 以下直接抛 SecurityError / TypeError，发送整体失效",
+				open, close, callAt)
 		}
 	}
 
@@ -345,4 +399,68 @@ func snippet(code string, offset, width int) string {
 		s = strings.ReplaceAll(s, "  ", " ")
 	}
 	return strings.TrimSpace(s)
+}
+
+// stringEnd 返回从 i 开始的字符串字面量结束后的下一个位置；i 不是引号时返回 i+1。
+//
+// 认 ' " ` 三种。uuid.ts 目前没有模板串，但将来加了也不会被当成代码扫 ——
+// 引号里的 { } ( ) 都不算结构，这是找配平边界的前提。
+func stringEnd(code string, i int) int {
+	q := code[i]
+	if q != '\'' && q != '"' && q != '`' {
+		return i + 1
+	}
+	for j := i + 1; j < len(code); j++ {
+		if code[j] == '\\' {
+			j++
+			continue
+		}
+		if code[j] == q {
+			return j + 1
+		}
+	}
+	return len(code)
+}
+
+// braceBlockAfter 找 from 之后第一个 { 及其配对的 }，返回两者下标。
+//
+// 用「第一个 { 就是块开头」而不是先配平括号：这里的 from 总是
+// `typeof crypto.randomUUID === 'function'` 之后，剩下的只有 `) {`，
+// 条件表达式里不会出现花括号。少一层括号状态机就少一处能写错的地方。
+func braceBlockAfter(code string, from int) (open, close int, ok bool) {
+	open = -1
+	for i := from; i < len(code); {
+		c := code[i]
+		if c == '\'' || c == '"' || c == '`' {
+			i = stringEnd(code, i)
+			continue
+		}
+		if c == '{' {
+			open = i
+			break
+		}
+		i++
+	}
+	if open < 0 {
+		return 0, 0, false
+	}
+	depth := 0
+	for i := open; i < len(code); {
+		c := code[i]
+		if c == '\'' || c == '"' || c == '`' {
+			i = stringEnd(code, i)
+			continue
+		}
+		switch c {
+		case '{':
+			depth++
+		case '}':
+			depth--
+			if depth == 0 {
+				return open, i, true
+			}
+		}
+		i++
+	}
+	return open, len(code), false
 }

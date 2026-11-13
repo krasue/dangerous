@@ -200,6 +200,8 @@ FAIL respondWith 里就是原样 fetch(req) —— 纯透传，不构造自定�
 
 **结论：不是装饰**，但它抓的是「静态文本形态」。它能挡住「改成自定义响应」，**挡不住**语义等价但写法不同的破坏（例如 `respondWith(fetch(event.request))` 会被判成「不含 `fetch(req)`」→ **假红**；反之 `respondWith(fetch(req).then(r=>r))` 仍绿但行为已变）。这是文本门禁的固有上限，见 §5 无法验证项。
 
+> **后续（锚点之后）**：这条假红面已被 `efd5359` 采纳修掉 —— 判据改成「切出 `respondWith(` 的第一个实参、判它以 `fetch(` 开头」，不再找 `fetch(req)` 子串。我在新判据上做了双向回验：等价写法 `fetch(event.request)` → **96/0 绿（假红消失）**；真破坏 `new Response('')` → **96/1 红**（`FAIL respondWith 的实参是原样 fetch(...) 的纯透传（允许 .catch 兜错误路径；禁止 .then / new Response 改造响应）`）。断言总数仍为 96，故 392/403 的口径不变。详见 §8。
+
 ### B3 — 在 `enablePush()` 外面再插一处权限申请
 
 改动：`web/src/push.ts` 尾部追加
@@ -437,6 +439,35 @@ $ git status --porcelain | wc -l
 我的四处变异实验文件在该区间内**零改动**（`git log 2a3a42f..d222e08 -- web/src/install.ts web/public/sw.js web/src/push.ts web/vite.config.ts` 输出为空），且全部实验结束后四个文件 sha256 与实验前逐字节一致（`install.ts c2e29920…` / `sw.js 889c8ed4…` / `push.ts 172786a0…` / `vite.config.ts 88be985c…`），不存在覆盖他人工作的情况。`web/dist` 是 gitignore 产物，B4 的真实构建后**用备份还原**（而非二次构建），`dist/index.html` sha256 与构建前相同、22 个文件齐全。
 
 > 本报告只用 `git commit --only docs/QA-v0.44.0.md` 提交这一个文件（先 `git add` 该单一显式路径，未 staging 任何其它路径；从未用 `git add -A`）。实验期间 `git status --porcelain` 唯一的非零项是 teammate 的 `deploy/*` 改动，我从未触碰。
+
+---
+
+## 8. 后记（验收锚点之后的变动，供日后核对时区分）
+
+本报告全部数值取自 **`d222e08`**（§7 锚点）。落报告之后 `HEAD` 又前进了一笔，且**恰好改的是报告里点过的那条断言**，因此在此单独记录，避免日后拿报告去核当前代码时对不上：
+
+```
+$ git log --oneline -1
+efd5359 (HEAD -> main) fix(web): sw.js 透传判据改判属性，不再找 fetch(req) 子串（v0.45.0）
+
+$ git show --stat --oneline efd5359
+ web/scripts/install.selftest.ts | 84 ++++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 83 insertions(+), 1 deletion(-)
+```
+
+改动原因（该提交注释原文）：`respondWith(...)` 里 `fetch(req)` 与 `fetch(event.request)` 是同一件事，用子串 `fetch(req)` 判会让后者假红 —— **正是本报告 §3-B2 指出的那一面**。新判据改为「切出 `respondWith(` 的第一个实参、判它以 `fetch(` 开头」，并明确「取不到实参一律判红，不能当成跳过」。
+
+我对**新判据**做了双向回验（每次先 `git diff` 打印变异行确认落地，跑完从备份还原并复核 sha256）：
+
+| 方向 | 改法 | 期望 | 实测 |
+|---|---|---|---|
+| 假红是否消除 | `fetch(req).catch` → `fetch(event.request).catch`（语义完全等价） | 绿 | `96 项断言，0 项失败` / `结论：全部通过` ✅ |
+| 真破坏是否仍被抓 | 整个 `respondWith(...)` → `respondWith(new Response(''))` | 红 | `96 项断言，1 项失败` / `FAIL respondWith 的实参是原样 fetch(...) 的纯透传（…禁止 .then / new Response 改造响应）` ✅ |
+| 基线 | 未改动 | 96/0 | `96 项断言，0 项失败` ✅ |
+
+**断言总数仍为 96**（一条换成一条），所以本报告 §A 的 392 / 403 口径在当前 `HEAD` 上仍然成立；`web/public/sw.js` 的 sha256 复原后仍为 `889c8ed4…`，`git diff` 为空。换句话说：**§3-B2 的「固有上限」在 v0.45.0 里被收窄了，没有留下空洞**。
+
+`deploy/check-frontend-version.sh` 在我收尾时仍有未提交改动（不是我的，我未触碰）。本报告对它的引用一律按 `d222e08` 那版语义（`0/2/3/4/5/6`），实测行为见 §D-D1b。
 
 ---
 

@@ -35,7 +35,15 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --allow-unverified-bin) ALLOW_UNVERIFIED=1 ;;
     -h|--help) usage; exit 0 ;;
-    v[0-9]*) VERSION="$1" ;;
+    v[0-9]*)
+      # 重复的位置参数必须报错：`make-release.sh v0.44.0 v0.45.0` 会让后者静默覆盖前者。
+      # 这是「两套版本来源，一套悄悄输掉」的微观版本 —— 后面的版本号与 VERSION 文件
+      # 互校保住了大版本，别在参数解析这一层把同样的事重新犯一遍。
+      if [[ -n "$VERSION" ]]; then
+        echo "🔴 传了两个版本号：${VERSION} 和 $1。只允许一个 —— 我不知道你要发哪个，所以不发。" >&2
+        exit 2
+      fi
+      VERSION="$1" ;;
     *)
       echo "🔴 未知参数：$1" >&2
       usage

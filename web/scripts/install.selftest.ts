@@ -464,6 +464,55 @@ function swCodeOnly(source: string): string {
     .join('\n');
 }
 
+/**
+ * 取出某个调用第一个实参的**原文**（括号内部，已去首尾空白）。
+ *
+ * 为什么需要它：`respondWith(...)` 里 `fetch(req)` 与 `fetch(event.request)` 是同一件事
+ * ——都是「原样转发这个请求」。用子串 `fetch(req)` 去判会让后者**假红**（QA 报告
+ * §3-B2 独立抓到的正是这一面），所以判据必须先把实参切出来，再判它「以 fetch( 开头」。
+ *
+ * 只做括号配平 + 跳过字符串字面量（`'` `"` `` ` ``，含 `\` 转义）。`sw.js` 里没有正则
+ * 字面量；注释由调用方先用 `swCodeOnly()` 剥掉（行内尾注释不影响配平）。
+ *
+ * 取不到就返回 `''`（调用不存在 / 括号不配平 / 字符串没闭合）—— 调用方必须把空串
+ * 当成**红**，不能当成「跳过」：缺席不是通过。
+ *
+ * @param source 已剥注释的源码。
+ * @param callToken 调用前缀，必须以 `(` 结尾，例如 `event.respondWith(`。
+ * @return 第一个实参原文；取不到返回空串。
+ */
+function extractFirstArg(source: string, callToken: string): string {
+  const at = source.indexOf(callToken);
+  if (at < 0) return '';
+  const start = at + callToken.length; // 指向 '(' 之后
+  let depth = 0;
+  let quote = '';
+  for (let i = start - 1; i < source.length; i += 1) {
+    const ch = source[i];
+    if (quote !== '') {
+      if (ch === '\\') {
+        i += 1;
+      } else if (ch === quote) {
+        quote = '';
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === '`') {
+      quote = ch;
+      continue;
+    }
+    if (ch === '(') {
+      depth += 1;
+      continue;
+    }
+    if (ch === ')') {
+      depth -= 1;
+      if (depth === 0) return source.substring(start, i).trim();
+    }
+  }
+  return '';
+}
+
 const swCode = swCodeOnly(SW);
 
 check(SW.indexOf("self.addEventListener('fetch'") >= 0, "sw.js 注册了 'fetch' 事件（beforeinstallprompt 的前提）");
@@ -478,7 +527,40 @@ check(
   'handler 真的调了 respondWith（Chrome 112 起会**忽略空的 fetch handler**，空函数体等于没写）',
   fetchBlock.split('\n').slice(0, 6).join('\n'),
 );
-check(fetchBlock.indexOf('fetch(req)') >= 0, 'respondWith 里就是原样 fetch(req) —— 纯透传，不构造自定义响应');
+// 🔴 这一条判的是**属性**，不是「某个 token 在不在」：
+//    「respondWith 的实参 = 原样转发这个请求，没有任何一处改造它的响应」。
+//
+//    为什么允许 `.catch(` 而禁止 `.then(`：
+//      · `.catch(function () { return Response.error(); })` 是错误路径兜底，行为等价于
+//        「没有 SW」（请求按失败处理）——**线上代码现在就长这样**，禁了会假红；
+//      · `.then(` 是**改造响应内容**的入口（`.then(function () { return new Response(''); })`
+//        等于让所有同源 GET 返回空响应），正是 v0.14.0 明确拒绝的缓存/兜底诱惑的第一次敲门。
+//        它在 96 条里曾经全绿：变异实测「96 项断言，0 项失败、exit 0」，见下。
+//
+//    为什么不判 `indexOf('fetch(req)')`：`fetch(event.request)` 是同一件事的另一种写法，
+//    子串判据会把它判红（假红）。子串判据的毛病是「代理被属性的近亲满足」：`fetch(req)`
+//    后面接 `.then(...)` 依旧命中原 token —— 今天的变异 B 就是这么混过去的。
+//
+//    推翻条件（什么时候该改这条判据）：只有当「SW 必须参与响应」（例如离线壳成为需求）时
+//    才需要放宽 —— 那属于改 v0.14.0 的决定，先改文档再改这里，不要在代码里单方面松。
+const respondArg = extractFirstArg(swCode, 'event.respondWith(');
+const respondArgIsFetch = respondArg.indexOf('fetch(') === 0;
+const respondArgNoThen = respondArg.indexOf('.then(') < 0;
+const fetchAtCode = swCode.indexOf("self.addEventListener('fetch'");
+const fetchEndCode = fetchAtCode >= 0 ? swCode.indexOf('\n});', fetchAtCode) : -1;
+const fetchBlockCode =
+  fetchAtCode >= 0 && fetchEndCode > fetchAtCode ? swCode.substring(fetchAtCode, fetchEndCode) : '';
+const noNewResponse = fetchBlockCode.indexOf('new Response(') < 0;
+check(
+  respondArgIsFetch && respondArgNoThen && noNewResponse,
+  'respondWith 的实参是原样 fetch(...) 的纯透传（允许 .catch 兜错误路径；禁止 .then / new Response 改造响应）',
+  [
+    `实参=${JSON.stringify(respondArg)}`,
+    `以 fetch( 开头=${respondArgIsFetch}`,
+    `不含 .then(=${respondArgNoThen}`,
+    `handler 内不含 new Response(=${noNewResponse}`,
+  ].join(' | '),
+);
 check(
   fetchBlock.indexOf("req.method !== 'GET'") >= 0,
   '只拦 GET：非 GET 被 SW 包一层可能丢 body / 改变 redirect 语义，且与安装能力无关',

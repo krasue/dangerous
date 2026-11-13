@@ -78,6 +78,11 @@ func (app *App) handleFederationManifest(w http.ResponseWriter, r *http.Request)
 // 而客户端启动流程马上就要拉它。如果这里返回 404，前端就得为「首次启动」
 // 写一条特殊分支 —— 而那条分支永远不会被再次测试到。
 func (app *App) currentManifest(ctx context.Context) (federation.Manifest, error) {
+	// 单测注入点（见 App.manifestSource 的说明）。生产路径下永远为 nil，
+	// 因此这一行不改变任何线上行为。
+	if app.manifestSource != nil {
+		return app.manifestSource(ctx)
+	}
 	if app.Store != nil {
 		m, err := app.Store.LoadLatestManifest(ctx)
 		switch {

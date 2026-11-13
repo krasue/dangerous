@@ -90,6 +90,21 @@ type App struct {
 	loginPullAt   time.Time
 	loginPullBusy bool
 
+	// v0.42.0：节点花名册的进程内缓存（15 秒 + singleflight）。
+	// 零值可直接用；NewRouter 不需要初始化它。放这里而不是包级变量，
+	// 是为了让单测各自拿到干净的缓存（包级缓存会让测试互相污染，
+	// 表现为「单独跑过、一起跑挂」）。
+	nodeDirCache nodeDirectoryCache
+
+	// manifestSource 是**仅单测使用**的清单注入点：非 nil 时 currentManifest
+	// 直接用它，绕开 store。
+	//
+	// 为什么需要它：花名册要按「多节点、部分不可达、含除名节点」来验证，
+	// 而无 DB 运行时只能现场生成单节点清单。没有这个缝，那张最重要的
+	// 降级行为（探测失败保留节点）就只能靠人工看日志确认。
+	// 生产路径永远是 nil。
+	manifestSource func(ctx context.Context) (federation.Manifest, error)
+
 	// v0.39.0：通话编排。为 nil（AvEnabled=false / 无 DB）时 7 条通话接口
 	// 一律 503 av_disabled，其余功能完全不受影响。
 	//
@@ -139,6 +154,21 @@ func NewRouter(app *App) http.Handler {
 	// 选点探测的预检（跨源 GET 本不该预检，但自定义头一出现就会，见 handler 注释）。
 	mux.HandleFunc("OPTIONS /api/v1/federation/manifest", app.handleFederationPreflight)
 	mux.HandleFunc("OPTIONS /api/v1/federation/status", app.handleFederationPreflight)
+
+	// v0.42.0：**节点**花名册（匿名只读）。签名清单里的节点列表 + 现场探测到的
+	// 运行时状态，客户端「加载配置自动选点」与服务端「导出配置分发」共用这一个出口。
+	//
+	// 🔴 路径不是 /federation/directory —— 那个名字在本项目里已经固定指下面那条
+	// **账号**目录同步接口（响应体含密码哈希，必须验签）。两条接口一个匿名一个
+	// 必须签名，共用一个 URL 只有「覆盖注册」和「按请求头分派两种响应体」两种结局，
+	// 前者丢功能、后者让配错头的对端静默解析失败。名字难听好过语义打架。
+	mux.HandleFunc("GET /api/v1/federation/nodes", app.handleFederationNodes)
+	mux.HandleFunc("OPTIONS /api/v1/federation/nodes", app.handleFederationPreflight)
+
+	// v0.42.0：版本信息（匿名、no-store），客户端「检查更新」用。
+	// 🔴 只做提示，任何鉴权路径都不得依据 min_client 拒绝服务（详见 version.go）。
+	mux.HandleFunc("GET /api/v1/version", app.handleVersion)
+	mux.HandleFunc("OPTIONS /api/v1/version", app.handleFederationPreflight)
 
 	// v0.23.0：节点间目录同步。🔴 **必须签名**：响应体里含全部账号的密码哈希。
 	// 匿名化它等于把整站的离线爆破素材放到公网上。

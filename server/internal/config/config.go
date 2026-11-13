@@ -36,6 +36,13 @@ type Config struct {
 	DBMinConns int32
 	DBTimeout  time.Duration
 
+	// MinClient 是「建议的最低客户端版本」（DANGEROUS_MIN_CLIENT，可为空）。
+	//
+	// 🔴 只用于提示，**绝不可用于拒绝服务**：客户端是网页，服务端把它挡在门外
+	// 等于强制升级，而网页客户端无法自我更新 —— 用户清缓存也救不回来。
+	// 读取方只有 GET /api/v1/version，它把这个值原样返回给前端弹提示。
+	MinClient string
+
 	// 手机号加密 master KEK（32 字节 hex）。未配置时注册/审批的手机号功能不可用。
 	PhoneKEK string
 	// 初始管理员账号（D21：部署时注入，首登强制改密）。仅在 DB 无管理员时 seed 一次。
@@ -182,8 +189,11 @@ func Load() Config {
 	objectDirDefaulted := strings.TrimSpace(os.Getenv("DANGEROUS_OBJECT_DIR")) == ""
 	peerAPIRaw := strings.TrimSpace(env("DANGEROUS_PEER_API", ""))
 	return Config{
-		Addr:       env("DANGEROUS_ADDR", "127.0.0.1:8081"),
-		Version:    env("DANGEROUS_VERSION", "dev"),
+		Addr:    env("DANGEROUS_ADDR", "127.0.0.1:8081"),
+		Version: env("DANGEROUS_VERSION", "dev"),
+		// 空 = 不提示升级。留空是默认，因为绝大多数部署没有这个需求，
+		// 而一个误填的值会让所有客户端弹更新条。
+		MinClient:  strings.TrimSpace(env("DANGEROUS_MIN_CLIENT", "")),
 		LogLevel:   parseLevel(env("DANGEROUS_LOG_LEVEL", "INFO")),
 		DBDSN:      env("DANGEROUS_DB_DSN", ""),
 		DBMaxConns: maxConns,

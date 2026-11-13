@@ -98,15 +98,29 @@ fi
 # 🔴 不能直接调 check-version.sh：它要求快照布局（$DIR/bin/dangerous-server-*），
 #    在工作区根上会因「没有 bin/」直接判红 —— 那是拿一个为快照设计的脚本去判工作区。
 if [[ -f web/dist/index.html ]]; then
-  if FE_V="$(bash "$ROOT/deploy/check-frontend-version.sh" web/dist/index.html "$VERSION" 2>&1)"; then
+  # stdout 是版本号（成功时要它）；失败原因全在 stderr。两条流**分开收**：
+  # 合起来收（2>&1）会把成功路径下的 "v0.44.0" 混进失败详情里，读的人会以为
+  # 那行也是诊断的一部分 —— 实测过，很难看。
+  FE_ERR_FILE="$(mktemp)"
+  if FE_V="$(bash "$ROOT/deploy/check-frontend-version.sh" web/dist/index.html "$VERSION" 2>"$FE_ERR_FILE")"; then
+    rm -f "$FE_ERR_FILE"
     echo "✓ 前端产物版本与 VERSION 一致：${FE_V}"
   else
     FE_RC=$?
-    echo "🔴 前端产物与 VERSION=${VERSION} 对不上（退出码 ${FE_RC}）：" >&2
-    echo "$FE_V" | sed 's/^/    /' >&2
-    echo "  先 (cd web && npm ci && npm run build) 再发布 ——" >&2
-    echo "  否则用户会看到一条点刷新也消不掉的「有新版本」横幅（每次都判不等，刷新还是同一份 JS）。" >&2
-    echo "  症状还有第二种：dist 由旧 vite.config 构建时 meta 根本不存在，哨兵静默失效（退出码 3）。" >&2
+    # v0.45.0：这里不再断言「对不上」——脚本有 3/4/5/6 四种失败事实，把某一种的
+    # 因果写进通用首句，就是「文案替退出码下结论」（本轮已修过三次）。具体事实与
+    # 修法由脚本自己的 stderr 一字不改地带出来，本脚本不复制那份文案（只留下面
+    # 这张「码 → 事实」的对照，避免运维去翻脚本源码）。
+    echo "🔴 前端产物自检未通过（退出码 ${FE_RC}）：" >&2
+    if [[ -s "$FE_ERR_FILE" ]]; then
+      sed 's/^/    /' "$FE_ERR_FILE" >&2
+    else
+      echo "    （判据没有输出诊断信息，这本身就不正常：看看 check-frontend-version.sh 是否可执行）" >&2
+    fi
+    rm -f "$FE_ERR_FILE"
+    echo "  码 → 事实：3 = dist 里没有 meta（旧 vite.config 构建，哨兵静默失效）" >&2
+    echo "             5 = meta 与 VERSION 不符（dist 没跟着重建，用户会看到消不掉的横幅）" >&2
+    echo "             6 = public/ 与 dist/ 的静态资源不符（sw.js / manifest.json / 图标）" >&2
     exit 1
   fi
 else

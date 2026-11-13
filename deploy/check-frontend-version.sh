@@ -14,6 +14,12 @@
 #      构建的，也可能是读到了正在被构建写入的半成品（见下），脚本分辨不出，只说现象
 #   4  meta 存在但没有 content —— 标签形状不对
 #   5  读到了，但与期望版本不一致
+#   6  版本这侧没问题，但**产物与源不符 / 源不可复现**：
+#      · `public/**` 与 `dist/**` 的文件清单或内容不一致（改了源没重建、dist 被手改、
+#        或源删了而 dist 残留）；
+#      · `public/**` 里有未入库文件（它不会进 git archive，快照里根本没有 ——
+#        本地能跑、目标机不能，等于「不可复现」）。
+#      与 5 是两个不同事实：5 是 index.html 里的版本号，6 是文件树本身。
 #
 # ── 为什么单独成一个脚本 ────────────────────────────────────────────
 # 同一份判据要跑在**三个**地方，而它们各自的时间点决定了能救回什么：
@@ -135,4 +141,99 @@ if [[ -n "$EXPECT" && "$META_V" != "$EXPECT" ]]; then
   echo "前端产物版本=${META_V} ≠ 期望=${EXPECT}" >&2
   exit 5
 fi
+
+# ── 产物里的静态资源必须与源一致（v0.45.0，退出码 6）────────────────────
+# 背景：`web/public/**` 里的每一份文件，构建期都会被原样拷进 `dist/**`
+# （vite 的 publicDir 默认行为）。此前**没有任何判据**比对这两棵树，于是
+# 「改了 public 却没重建」只能靠人记得 —— v0.44.0 的 sw.js 就是这样：那次恰好
+# 记得重建了，靠的是人，不是门禁。
+#
+# 🔴 为什么这条必须在**这里**、而不是构建链里（`version-meta.selftest.ts`）：
+#    那个脚本跑在 `vite build` **之后**，`dist` 刚由 vite 从 `public` 拷出来，
+#    此刻比对 `dist/sw.js == public/sw.js` **恒为真** —— 它测的是「vite 会不会
+#    拷文件」，不是「两份有没有漂移」。一条永远绿的判据比没有更糟：它占着一个
+#    「有人看着」的位置。
+#    能红的时机只有一个：**dist 已冻结、但源码变了**，也就是打 tag 之前这一刻。
+#    判据要能红，前提是存在一个「该做但可能没做」的时刻 —— 构建链里没有那个时刻。
+#
+# 判据分两段，缺一段就会漏：
+#   ① 路径集合相等：`dist` 去掉 `index.html` 与 `assets/` 之后，应恰好等于
+#      `public` 的全集。只做 ② 会漏「从 public 删了一个文件、但 dist 没重建」——
+#      那个多出来的产物文件**没有源对手**，逐文件循环根本不会经过它。
+#   ② 逐字节相等。**禁止用字节数代替**：`（v0.14.0）`→`（v0.44.0）` 都是 6 字节，
+#      长度保持型改动是这里最高危的输入（版本号恰好就是这种改动）。
+#
+# 前置条件（team-lead 定）：源文件本身必须都入库，否则「产物可复现」不成立。
+#   在仓库里（有 .git）先查这个；快照里没有 .git（git archive 不带），此时无法
+#   判「有没有入库」，打一行 ○ 说明后**跳过那一半**，但内容比对照做。
+WEB_ROOT="$(cd "$(dirname "$HTML")/.." 2>/dev/null && pwd || true)"
+SW_PUB="${WEB_ROOT}/public"
+SW_DIST="${WEB_ROOT}/dist"
+
+# 一句话诊断构造器：**退出码 6 的字面量只在这里出现一次**，调用方不要抄。
+_res_mismatch() { # <明细>
+  echo "产物里的静态资源与源不符（public/** ↔ dist/**）：$1" >&2
+  echo "后果：用户拿到的是旧 sw.js / 旧 manifest.json —— 安装入口可能消失、" >&2
+  echo "      可安装性判据读到错的图标，而页面不会有任何报错。" >&2
+  echo "修法：先 (cd web && npm ci && npm run build)，**别手改 dist**。" >&2
+  exit 6
+}
+
+if [[ -z "$WEB_ROOT" || ! -d "$SW_PUB" ]]; then
+  echo "○ 没有 web/public/（源码不在这次比对里），跳过静态资源一致性" >&2
+elif [[ ! -d "$SW_DIST" ]]; then
+  echo "○ 没有 web/dist/（产物不在这次比对里），跳过静态资源一致性" >&2
+else
+  PUB_LIST="$(cd "$SW_PUB" && find . -type f | sed 's|^\./||' | LC_ALL=C sort)"
+  DIST_STATIC="$(cd "$SW_DIST" && find . -type f | sed 's|^\./||' \
+    | grep -v '^index\.html$' | grep -v '^assets/' | LC_ALL=C sort)"
+
+  # ── 前置：源文件是否都入库（只在仓库里判）──
+  REPO_TOP="$(cd "${WEB_ROOT}/.." 2>/dev/null && pwd || true)"
+  if [[ -n "$REPO_TOP" && -d "${REPO_TOP}/.git" ]] && command -v git >/dev/null 2>&1; then
+    UNTRACKED=""
+    while IFS= read -r _rel; do
+      [[ -z "$_rel" ]] && continue
+      if ! git -C "$REPO_TOP" ls-files --error-unmatch -- "web/public/${_rel}" >/dev/null 2>&1; then
+        UNTRACKED="${UNTRACKED}${_rel}"$'\n'
+      fi
+    done < <(printf '%s\n' "$PUB_LIST")
+    if [[ -n "$UNTRACKED" ]]; then
+      echo "public/ 里有未入库文件，产物不可复现：" >&2
+      printf '%s' "$UNTRACKED" | sed 's/^/    /' >&2
+      echo "⇒ 未入库的源文件不会进 git archive，快照里就没有它，而本地 dist 里有 ——" >&2
+      echo "  这台机器上和目标机上的产物不是同一份。先 git add 并提交。" >&2
+      exit 6
+    fi
+  else
+    echo "○ 没有 .git（快照形态）或没有 git：跳过「源文件是否入库」那一半，仍比对内容" >&2
+  fi
+
+  # ── ① 路径集合 ──
+  if [[ "$PUB_LIST" != "$DIST_STATIC" ]]; then
+    _detail=""
+    _only_pub="$(comm -23 <(printf '%s\n' "$PUB_LIST") <(printf '%s\n' "$DIST_STATIC") 2>/dev/null || true)"
+    _only_dist="$(comm -13 <(printf '%s\n' "$PUB_LIST") <(printf '%s\n' "$DIST_STATIC") 2>/dev/null || true)"
+    if [[ -n "$_only_pub" ]]; then
+      _detail="${_detail}dist 里缺：$(printf '%s' "$_only_pub" | tr '\n' ' ')"
+    fi
+    if [[ -n "$_only_dist" ]]; then
+      _detail="${_detail}dist 里多：$(printf '%s' "$_only_dist" | tr '\n' ' ')"
+    fi
+    _res_mismatch "${_detail:-文件清单对不上}"
+  fi
+
+  # ── ② 逐字节 ──
+  DIFF_LIST=""
+  while IFS= read -r _rel; do
+    [[ -z "$_rel" ]] && continue
+    if ! cmp -s "${SW_PUB}/${_rel}" "${SW_DIST}/${_rel}"; then
+      DIFF_LIST="${DIFF_LIST}${_rel}"$'\n'
+    fi
+  done < <(printf '%s\n' "$PUB_LIST")
+  if [[ -n "$DIFF_LIST" ]]; then
+    _res_mismatch "内容不同：$(printf '%s' "$DIFF_LIST" | tr '\n' ' ')"
+  fi
+fi
+
 exit 0

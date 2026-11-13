@@ -179,7 +179,7 @@ else
       ;;
     *)
       FVER_ERR="$(bash "$FVER_TOOL" "$DEPLOY_HTML" "$FILE_V" 2>&1 >/dev/null || true)"
-      bad "读取前端产物版本失败（退出码 ${FVER_RC}）：${FVER_ERR}"
+      bad "前端产物自检未通过（退出码 ${FVER_RC}）：${FVER_ERR}"
       ;;
   esac
 fi

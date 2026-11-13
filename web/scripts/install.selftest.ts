@@ -445,7 +445,17 @@ console.log('\n── G. sw.js：必须有透传 fetch handler，且一个 cache
 
 const SW = readFileSync(join(dirname(fileURLToPath(import.meta.url)), '..', 'public', 'sw.js'), 'utf8');
 
-/** 去掉块注释与整行注释（sw.js 里注释很多，且注释里会引用 `async/await` 这些词）。 */
+/**
+ * 去掉**块注释**（`/* … *\/`）与**行首 `//` 的整行注释**。
+ *
+ * ⚠ 它剥不干净：**行内尾注释原样保留**（`var a = 1; // caches` 剥后仍含 `caches`）。
+ * 这是刻意的，不是漏做 —— 要正确剥行内尾注释必须先懂字符串字面量，而手写的
+ * `//.*$` 会把 `var u = "https://x/y"` 截成 `var u = "https:`，也就是**把真代码藏起来**
+ * → 判据变假绿。假红有出口（把注释挪到行首即可），假绿没有。
+ *
+ * 已知代价：将来若有人在某行代码尾部写一句含 `caches` 的注释，下面那条断言会假红。
+ * 遇到时**不要**改这里去剥尾注释，把注释挪成行首整行注释就行。
+ */
 function swCodeOnly(source: string): string {
   const noBlock = source.replace(/\/\*[\s\S]*?\*\//g, '');
   return noBlock
@@ -481,8 +491,10 @@ check(
 );
 
 // 零缓存：v0.14.0 的决定没变。fetch handler 只转发，一个 caches 都不碰。
-// 判据只看**剥掉注释的代码** —— 注释里反复写着「一个 caches 都不碰」，那是承诺，
-// 不是用法（这也是全套自测里反复踩的同一个坑：别让注释参与匹配）。
+// 判据扫的是 swCodeOnly() 的输出：**块注释 + 行首 // 已剥，行内尾注释没剥**
+// （为什么不剥见该函数的注释 —— 剥尾注释会把 "https://…" 截断成假绿）。
+// 也就是说：注释里反复写着的「一个 caches 都不碰」不会误伤，因为它们是行首或块注释；
+// 但若将来有人写出含 caches 的**行内尾注释**，这里会假红 —— 把注释挪到行首即可。
 check(swCode.indexOf('caches') < 0, 'sw.js 代码里不出现 caches（没有缓存层，行为与「没有 SW」一致）');
 check(swCode.indexOf('CacheStorage') < 0 && swCode.indexOf('cache.addAll') < 0, '也没有用 CacheStorage / cache.addAll 之类绕过 caches 的写法');
 

@@ -122,20 +122,81 @@ fi
 # 而 v0.44.0 起错配会让每个用户看到一条点刷新也消不掉的假更新横幅。
 #
 # 🔴 位置在 `git tag` **之前**：构建失败时不能留下一个已经打好的 tag。
-if [[ ! -f "build/${VERSION}/dangerous-server-arm64" || ! -f "build/${VERSION}/dangerous-server-amd64" ]]; then
-  if command -v go >/dev/null 2>&1; then
-    echo "── build/${VERSION} 缺二进制，先交叉编译并注入版本 ──"
-    "$ROOT/deploy/build-backend.sh" "$VERSION"
-    if [[ -n "$(git status --porcelain)" ]]; then
-      # 构建本身不该产生 tracked 改动；出现了说明前面某步动了工作区，宁可不发。
-      echo "交叉编译后工作区不干净，请先核对：" >&2
-      git status --short >&2
+#
+# ── v0.45.0：文件在也要验，不能「在就跳过」────────────────────────────
+# v0.44.0 的判据是「两个二进制都在 → 不构建」，而它被自己的缓存坑了一次：
+# 有人在打 tag 前 5 分钟构建过一份，那份二进制里 `vcs.revision` 是他构建时的
+# HEAD（52484a5），而 tag 打在 565a639 —— MANIFEST 写 565a639、二进制里是
+# 52484a5，check-version.sh 当场红，整版重发。
+#
+# 🔴 为什么「缓存」这件事在别的脚本里无害、在这里致命：
+#    Go 会把**构建那一刻的 commit** 编进二进制（`vcs.revision` / `vcs.time`），
+#    而 MANIFEST 记的是 **tag 的 commit**。两者必须同源。这是**必然**关系，
+#    不是偶发 —— 只要复用旧产物，两个 commit 迟早不一致，而屏幕上一切正常。
+#
+#  所以判据从「文件在不在」换成「文件是不是从 HEAD 构建的」。验三件事：
+#    ① 读得到 vcs.revision（读不到 = 不是本仓库构建的，或根本不是 Go 二进制）；
+#    ② 它等于 `git rev-parse HEAD`；
+#    ③ 二进制里有版本串 $VERSION（`-X` 注入生效的旁证，路径写错是静默忽略）。
+#  任一不满足 → 删掉重建，而不是警告。重建后**再核一次**：工作树若在构建期间
+#  被改动（vcs.modified=true 或 revision 变了），宁可不发。
+BUILD_DIR="build/${VERSION}"
+NEED_BUILD=0
+BUILD_WHY=""
+HAVE_GO=0
+if command -v go >/dev/null 2>&1; then HAVE_GO=1; fi
+
+if [[ ! -f "$BUILD_DIR/dangerous-server-arm64" || ! -f "$BUILD_DIR/dangerous-server-amd64" ]]; then
+  NEED_BUILD=1
+  BUILD_WHY="build/${VERSION} 缺二进制"
+elif [[ "$HAVE_GO" == "1" ]]; then
+  WANT_REV="$(git rev-parse HEAD)"
+  for _arch in arm64 amd64; do
+    _bin="$BUILD_DIR/dangerous-server-${_arch}"
+    # 🔴 `|| true` 不是装饰：`go version -m` 对一个**不是 Go 二进制**的文件返回 1，
+    #    而本脚本是 `set -euo pipefail` —— 这行赋值会直接终止整个脚本，屏幕上只剩
+    #    前端那条 ⚠，看起来像「什么都没发生」。判据报错时不能把自己变成静默；
+    #    读不到就交给下面 `-z "$_rev"` 分支去说人话。实测踩到过（喂一个 txt 当二进制）。
+    _rev="$(go version -m "$_bin" 2>/dev/null | sed -n 's/.*vcs\.revision=//p' | head -n 1 || true)"
+    if [[ -z "$_rev" ]]; then
+      NEED_BUILD=1; BUILD_WHY="在 ${_bin} 里读不到 vcs.revision（不是本仓库构建的产物）"; break
+    elif [[ "$_rev" != "$WANT_REV" ]]; then
+      NEED_BUILD=1; BUILD_WHY="${_bin} 构建自 ${_rev:0:12}，与 HEAD ${WANT_REV:0:12} 不一致"; break
+    elif ! grep -aqF "$VERSION" "$_bin"; then
+      NEED_BUILD=1; BUILD_WHY="${_bin} 里找不到版本串 ${VERSION}（-X 注入没生效）"; break
+    fi
+  done
+else
+  echo "⚠ build/${VERSION} 里有二进制，但本机没有 go，无法核对它是从哪个 commit 构建的：" >&2
+  echo "  若它不是从 HEAD 构建的，MANIFEST 的 commit 与二进制的 vcs.revision 会不一致，" >&2
+  echo "  快照过不了 check-version.sh。要做到确定性，请在有 go 的机器上重跑本脚本。" >&2
+fi
+
+if [[ "$NEED_BUILD" == "1" && "$HAVE_GO" == "1" ]]; then
+  echo "── ${BUILD_WHY} → 交叉编译并注入版本 ──"
+  rm -rf "$BUILD_DIR"
+  "$ROOT/deploy/build-backend.sh" "$VERSION"
+  if [[ -n "$(git status --porcelain)" ]]; then
+    # 构建本身不该产生 tracked 改动；出现了说明前面某步动了工作区，宁可不发。
+    echo "交叉编译后工作区不干净，请先核对：" >&2
+    git status --short >&2
+    exit 1
+  fi
+  # 重建后复核：构建期间工作树若被改过，stamp 就不是 HEAD 了。
+  WANT_REV="$(git rev-parse HEAD)"
+  for _arch in arm64 amd64; do
+    _bin="$BUILD_DIR/dangerous-server-${_arch}"
+    _rev="$(go version -m "$_bin" 2>/dev/null | sed -n 's/.*vcs\.revision=//p' | head -n 1 || true)"
+    if [[ "$_rev" != "$WANT_REV" ]]; then
+      echo "🔴 刚构建出来的 ${_bin} 的 commit 是 ${_rev:-（读不到）}，不等于 HEAD ${WANT_REV}" >&2
+      echo "   ⇒ 构建期间工作树被改过？先确认 git status 干净，再重跑。" >&2
       exit 1
     fi
-  else
-    echo "⚠ build/${VERSION} 缺二进制且本机没有 go：快照将不自包含，" >&2
-    echo "  且这两个二进制不会带 build_version（部署自检会跳过一致性检查）。" >&2
-  fi
+  done
+  echo "✓ 二进制与 HEAD 同源：vcs.revision=${WANT_REV:0:12}"
+elif [[ "$NEED_BUILD" == "1" ]]; then
+  echo "⚠ ${BUILD_WHY}，且本机没有 go：快照将不自包含，" >&2
+  echo "  且这两个二进制不会带 build_version（部署自检会跳过一致性检查）。" >&2
 fi
 
 git tag -a "$VERSION" -m "release $VERSION"

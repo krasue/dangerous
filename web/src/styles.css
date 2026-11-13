@@ -4205,3 +4205,33 @@ textarea.ui-input { height: auto; min-height: 84px; padding: 11px 12px; line-hei
   border-radius: var(--radius);
   border-left: 3px solid var(--green);
 }
+
+/* ── 说明文字里的就地展开按钮（v0.44.0） ─────────────────────
+   设置页「iPhone / iPad 的推送要先安装」那段下面的「查看步骤」。
+   它是**就地展开**，不跳转 —— 设置页已经是二级页，再跳「我 → 安装到桌面」
+   会把页面栈搅乱，用户的问题也没解决。所以用 button 不用 <a>：
+   没有 href、不产生历史记录、不触发路由。 */
+.hint-link {
+  margin-left: 6px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--green);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  text-decoration: underline;
+  cursor: pointer;
+}
+.hint-link:active { opacity: 0.72; }
+
+/* 就地展开的步骤文字：与「我」页的 .me-install-tip 同一视觉语言
+   （panel 底 + 绿色左边框），两处看起来是同一件事，用户不会以为是两套说明。 */
+.settings-steps {
+  margin: -4px 16px 12px;
+  padding: 10px 12px;
+  background: var(--panel);
+  border-radius: var(--radius);
+  border-left: 3px solid var(--green);
+  color: var(--text-2);
+}

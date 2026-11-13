@@ -9,6 +9,8 @@
 //   - 只用同步风格的 `register` + `await`，不用 async/await 之外的语法糖；
 //     这里没有用任何 es2017 之后的内置方法（没有 .at / replaceAll / randomUUID）。
 import { api, getDeviceKey } from './api';
+import { detectPlatform, isStandalone } from './install';
+import type { PushNoticeFacts } from './push-entry';
 
 export interface PushConfig {
   enabled: boolean;
@@ -191,4 +193,63 @@ export async function resolvePushStatus(cfg: PushConfig): Promise<PushStatus> {
   if (Notification.permission === 'denied') return 'denied';
   const sub = await getSubscription();
   return sub ? 'on' : 'off';
+}
+
+// ─────────────────── 「要不要提醒用户开通知」的事实收集（v0.44.0）───────────────────
+
+/**
+ * 当前通知权限。读不到（宿主冻结 / 属性被代理）时返回 'default'。
+ *
+ * 刻意**不返回** 'denied' 兜底：把「读不到」谎报成「已拒绝」，会让本来能开的
+ * 用户看到一条「你去设置里改」的死说明。返回 'default' 最多多问一次，
+ * 而且 requestPermission 只会在用户点击时发生 —— 多问一次不打扰。
+ */
+function notifyPermission(): PushNoticeFacts['permission'] {
+  try {
+    const state = Notification.permission;
+    if (state === 'granted' || state === 'denied') return state;
+    return 'default';
+  } catch {
+    return 'default';
+  }
+}
+
+/**
+ * 收集「要不要在「我」页放一条开通知的提醒」所需的全部事实。
+ *
+ * 决策本身在 `push-entry.ts` 的 `pushNoticeState()`（纯函数，有向量表），
+ * 这里只负责把真实宿主读出来 —— 判据与读取分开，才能让 node 自测逐格跑五态。
+ *
+ * 失败方向一律「不提醒」：服务端能力拿不到（网络错、老服务端 404）就当作没启用。
+ * 理由与哨兵、安装入口同一条：**宁可少提醒一次，也不摆一个点了必然失败的按钮**。
+ * 提醒是拉新手段，不值得为它牺牲「点了就有反应」这条底线。
+ */
+export async function readPushNoticeFacts(): Promise<PushNoticeFacts> {
+  const facts: PushNoticeFacts = {
+    supported: pushSupported(),
+    platform: detectPlatform(),
+    standalone: isStandalone(),
+    permission: notifyPermission(),
+    subscribed: false,
+    serverEnabled: false,
+  };
+
+  // 三件套不全时后面的网络与订阅查询都没有意义（也不该为它发请求）。
+  if (!facts.supported) return facts;
+
+  try {
+    const cfg = await getPushConfig();
+    // 只有 public_key 也算数：没公钥时 subscribe() 必然抛 InvalidAccessError。
+    facts.serverEnabled = cfg.enabled && typeof cfg.public_key === 'string' && cfg.public_key.length > 0;
+  } catch {
+    // 拿不到服务端能力 → serverEnabled 保持 false → 提醒不出现（不谎报「可以开」）
+    return facts;
+  }
+
+  if (!facts.serverEnabled) return facts;
+
+  // 本机已有订阅 = 已经在收推送。判定用本地 getSubscription()：与设置页
+  // resolvePushStatus() 同一判据，两处不会给出相反结论。
+  facts.subscribed = (await getSubscription()) !== null;
+  return facts;
 }

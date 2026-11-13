@@ -807,8 +807,15 @@ func TestQAMeTabHasNoDeadButtonsAndLayoutContract(t *testing.T) {
 	//   · handleInstall() —— 「安装到桌面」。它是一次**动作**（Chromium 上弹系统
 	//     安装框；iOS / 微信下只展开本地文字步骤），不跳转、不进页面栈，
 	//     所以没有 SubPageKey 可映射。这不是「假按钮」，是契约需要扩展的一条新类别。
+	//
+	// 新增一条（v0.44.0）：handleEnablePush() —— 「开启通知」。它同样是一次**动作**：
+	// 注册 Service Worker、在用户手势里申请通知权限、subscribe、上报服务端。
+	// 它**必须**是 onClick 而不是 useEffect —— 没有用户手势的 Notification.requestPermission
+	// 会被 Chrome 静默降级甚至把域名拉黑。所以这一行不是「宽限期」而是红线：
+	// 谁把它挪进 effect，web/scripts/push-entry.selftest.ts 的 C 段会先报红，这里也不该放宽。
 	meNonNavActions := []string{
 		`onClick=\{\(\) => void handleInstall\(\)\}`,
+		`onClick=\{\(\) => void handleEnablePush\(\)\}`,
 	}
 	navHits := len(onClickRe.FindAllStringSubmatch(meCode.String(), -1))
 	actionHits := 0

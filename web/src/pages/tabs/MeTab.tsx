@@ -8,11 +8,25 @@ import { useAuth } from '../../auth';
 import { statusLabel } from '../../types';
 import { APP_VERSION } from '../../version';
 import {
+  INSTALL_TIPS,
+  detectPlatform,
   installEntryState,
   promptInstall,
   subscribeInstallPrompt,
 } from '../../install';
 import type { InstallEntryState } from '../../install';
+import { enablePush, readPushNoticeFacts } from '../../push';
+import {
+  PUSH_NOTICE_DENIED_LABEL,
+  PUSH_NOTICE_DENIED_VALUE,
+  PUSH_NOTICE_DONE,
+  PUSH_NOTICE_HINT,
+  PUSH_NOTICE_LABEL,
+  PUSH_NOTICE_VALUE,
+  pushDeniedFixHint,
+  pushNoticeState,
+} from '../../push-entry';
+import type { PushNoticeFacts } from '../../push-entry';
 import type { SubPageKey } from '../SubPage';
 
 interface MeTabProps {
@@ -112,17 +126,21 @@ function InstallIcon() {
   );
 }
 
-/** 展开后的安装说明。三种来源各一句话，都是系统菜单里的真实路径。 */
-const INSTALL_TIPS: Record<'ios' | 'wechat' | 'chromium', string> = {
-  // 🔴 iOS 上「装到主屏幕」不只是好不好看的问题：iOS 16.4 的网页推送**只在
-  // 主屏幕应用里**可用，Safari 标签页里连权限都拿不到。不写这句，用户会以为推送坏了。
-  ios: '点底部「分享」→「添加到主屏幕」→「添加」。装好后从桌面的「危险」图标打开，就是全屏 App；iPhone 上也只有这样装好之后，才能收到新消息通知（iOS 16.4 以上）。',
-  // 安卓微信的菜单叫「在浏览器打开」，iOS 微信叫「在 Safari 中打开」——两个名字都写出来，
-  // 否则 iPhone 用户会去菜单里找一个不存在的那一项。
-  wechat:
-    '微信内置浏览器不允许添加到主屏幕。请点右上角「…」，选「在浏览器打开」（iPhone 上是「在 Safari 中打开」），打开后再用底部「分享」→「添加到主屏幕」→「添加」。iPhone 上装到主屏幕后，新消息通知才能收到。',
-  chromium: '这个浏览器这次没有提供一键安装入口。可以从浏览器菜单里选「安装应用 / 添加到主屏幕」；桌面 Chrome 还可以点地址栏右侧的安装图标。',
-};
+/**
+ * 「开启通知」用的铃铛：与 RefreshIcon / InstallIcon 同一套语言
+ * （24 视框、1.9 笔画、圆头圆角），不另立风格。
+ */
+function BellIcon() {
+  return (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M12 3.4a5.6 5.6 0 0 1 5.6 5.6c0 3.1.7 4.6 1.5 5.6H4.9c.8-1 1.5-2.5 1.5-5.6A5.6 5.6 0 0 1 12 3.4z" />
+      <path d="M9.8 17.8a2.2 2.2 0 0 0 4.4 0" />
+    </svg>
+  );
+}
+
+// 安装步骤文案在 install.ts 里（INSTALL_TIPS）—— 设置页就地展开的步骤用的是同一份，
+// 不允许在这里再写一份（两份必然漂移，用户在两个页面会看到两套说法）。
 
 export default function MeTab({ onOpen, updateAvailable = false }: MeTabProps) {
   const { account } = useAuth();
@@ -152,6 +170,60 @@ export default function MeTab({ onOpen, updateAvailable = false }: MeTabProps) {
 
   const showInstallRow = entry !== 'hidden' || menuOnly;
 
+  // ── 开启通知的入口提醒（v0.44.0）──────────────────────────
+  // 生产库里订阅数是 0：推送功能做好了但没人开。这条提醒的目的就一个 ——
+  // 让人知道有这么个开关。所以它必须**不打扰**：
+  //
+  //   · facts 为 null（还没读完）→ 什么都不显示。宁可晚半秒出现，也不先闪一下再消失。
+  //   · 判据全在 push-entry.ts 的 pushNoticeState() 里（纯函数，五态各有向量），
+  //     本组件只负责「读事实 → 算状态 → 排版」。
+  //   · 🔴 权限申请只发生在 handleEnablePush 里，也就是用户点那一下的时候。
+  //     绝不能放进 useEffect：没有用户手势的 requestPermission 会被 Chrome
+  //     静默降级，甚至把域名拉进黑名单，那是**永久性**的伤害。
+  const [noticeFacts, setNoticeFacts] = useState<PushNoticeFacts | null>(null);
+  const [noticeBusy, setNoticeBusy] = useState(false);
+  const [noticeHint, setNoticeHint] = useState('');
+  const notice = noticeFacts ? pushNoticeState(noticeFacts) : 'hidden';
+
+  useEffect(() => {
+    let alive = true;
+    void (async () => {
+      const facts = await readPushNoticeFacts();
+      if (alive) setNoticeFacts(facts);
+    })();
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  /**
+   * 点「开启通知」。这是**唯一**会申请权限的路径。
+   *
+   * 复用 push.ts 的 enablePush()：注册 SW、申请权限、subscribe、上报服务端都在里面，
+   * 它抛出的错误文案本身就是给人看的（「通知权限被拒绝，请在浏览器设置里允许本站通知」），
+   * 直接显示，不改写、不美化 —— 失败要如实说。
+   */
+  async function handleEnablePush() {
+    if (noticeBusy) return;
+    setNoticeBusy(true);
+    setNoticeHint('');
+    try {
+      await enablePush();
+      // 成功之后重算一次：本机已有订阅 → pushNoticeState 第 4 格 → hidden，
+      // 提醒**立刻消失**（产品要求），只留一句一次性回执。
+      setNoticeFacts(await readPushNoticeFacts());
+      setNoticeHint(PUSH_NOTICE_DONE);
+    } catch (e) {
+      // 失败如实说：把 enablePush 抛出的原话贴出来。同时重算一次状态 ——
+      // 用户刚在系统弹框里点了「拒绝」，permission 会翻成 denied，
+      // 那一行会从「可点」变成静态说明（不给点了没用的按钮）。
+      setNoticeHint(e instanceof Error ? e.message : '开启失败，请稍后再试');
+      setNoticeFacts(await readPushNoticeFacts());
+    } finally {
+      setNoticeBusy(false);
+    }
+  }
+
   async function handleInstall() {
     if (entry === 'prompt') {
       // 事件一次性：promptInstall 内部会先清空再 await，连点两下第二次返回 unavailable。
@@ -177,6 +249,15 @@ export default function MeTab({ onOpen, updateAvailable = false }: MeTabProps) {
 
   const displayName = account.nickname || account.username;
   const hasTools = account.is_admin || account.role === 'approver';
+
+  // 提醒下方那一行小字：**优先**显示本次操作的结果或错误（失败如实说），
+  // 没有操作过时按状态给说明 —— 可点就讲清楚「点了会发生什么」，被拒就讲怎么改。
+  const noticeTip = (() => {
+    if (noticeHint !== '') return noticeHint;
+    if (notice === 'denied') return pushDeniedFixHint(detectPlatform());
+    if (notice === 'enable') return PUSH_NOTICE_HINT;
+    return '';
+  })();
 
   return (
     <>
@@ -249,6 +330,34 @@ export default function MeTab({ onOpen, updateAvailable = false }: MeTabProps) {
           </button>
         )}
       </div>
+
+      {/* v0.44.0：开启通知的入口提醒。独立成组 —— 它不是「设置」（点它不跳转），
+          而是把藏在设置页里的推送开关搬到门口。整组只在 pushNoticeState 说「该提醒」
+          或「有结果要说」时渲染；已订阅 / 微信 / 不支持时它整个不存在，不占位置。 */}
+      {(notice !== 'hidden' || noticeTip !== '') && (
+        <>
+          {notice !== 'hidden' && (
+            <div className="menu me-menu">
+              {notice === 'enable' ? (
+                <button type="button" className="menu-row" onClick={() => void handleEnablePush()} disabled={noticeBusy}>
+                  <MenuIcon tone="orange"><BellIcon /></MenuIcon>
+                  <span className="label">{PUSH_NOTICE_LABEL}</span>
+                  <span className="val">{noticeBusy ? '处理中…' : PUSH_NOTICE_VALUE}</span>
+                  <span className="chev">›</span>
+                </button>
+              ) : (
+                // 被浏览器拒绝：静态行。给按钮等于给一个点了必然失败的东西。
+                <div className="menu-row menu-row--static">
+                  <MenuIcon tone="gray"><BellIcon /></MenuIcon>
+                  <span className="label">{PUSH_NOTICE_DENIED_LABEL}</span>
+                  <span className="val">{PUSH_NOTICE_DENIED_VALUE}</span>
+                </div>
+              )}
+            </div>
+          )}
+          {noticeTip !== '' && <p className="me-install-tip">{noticeTip}</p>}
+        </>
+      )}
 
       {/* v0.44.0：安装到桌面。独立成组放在最后 —— 它是「把这个网站装成 App」，
           与上面的账号/设置不是一类东西；而且三种平台的展开说明要贴着它显示。

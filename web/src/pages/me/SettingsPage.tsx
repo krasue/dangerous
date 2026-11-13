@@ -22,7 +22,7 @@ import {
 } from '../../push';
 import type { PushStatus } from '../../push';
 import { inAndroidApp, nativeOpenSettings } from '../../native';
-import { detectPlatform, needsHomeScreenInstallForPush } from '../../install';
+import { INSTALL_TIPS, detectPlatform, needsHomeScreenInstallForPush } from '../../install';
 import { useSubNav } from '../SubPage';
 import SubPage from '../SubPage';
 
@@ -62,6 +62,9 @@ export default function SettingsPage({ onBack }: { onBack: () => void }) {
   const [pushBusy, setPushBusy] = useState(false);
   const [pushHint, setPushHint] = useState('');
   const [testResult, setTestResult] = useState('');
+  // v0.44.0：iOS「先装到主屏幕」那段说明的就地展开。**不跳转**到「我 → 安装到桌面」
+  // —— 二级页跳二级页会把页面栈搅乱，用户在设置页解决推送问题也不该被送去别处。
+  const [iosSteps, setIosSteps] = useState(false);
 
   function chooseTheme(value: ThemePreference) {
     setThemePreference(value);
@@ -245,11 +248,19 @@ export default function SettingsPage({ onBack }: { onBack: () => void }) {
       </div>
       {/* v0.44.0：iOS 且不在「主屏幕应用」里运行时，这条是解释「为什么开关点了没反应」
           的唯一提示（iOS 16.4 起网页推送只在主屏幕应用里可用）。放在通用提示**之前**，
-          先讲原因再讲状态。安卓 / 桌面不会渲染它。 */}
+          先讲原因再讲状态。安卓 / 桌面不会渲染它。
+          步骤文字与「我 → 安装到桌面」共用 install.ts 的 INSTALL_TIPS.ios —— 同一份文案，
+          不做第二份，也不做跨页跳转按钮（就地展开）。 */}
       {iosNeedsInstall && (
-        <p className="settings-hint">
-          iPhone / iPad 的推送要先「安装」：在 Safari 点底部「分享」→「添加到主屏幕」，从桌面的「危险」图标打开后再开启这个开关（需要 iOS 16.4 以上）。现在这样在浏览器标签页里，系统不会给本站通知权限。
-        </p>
+        <>
+          <p className="settings-hint">
+            iPhone / iPad 的推送要先「安装」：在 Safari 点底部「分享」→「添加到主屏幕」，从桌面的「危险」图标打开后再开启这个开关（需要 iOS 16.4 以上）。现在这样在浏览器标签页里，系统不会给本站通知权限。
+            <button type="button" className="hint-link" onClick={() => setIosSteps((open) => !open)}>
+              {iosSteps ? '收起步骤' : '查看步骤'}
+            </button>
+          </p>
+          {iosSteps && <p className="settings-hint settings-steps">{INSTALL_TIPS.ios}</p>}
+        </>
       )}
       <p className="settings-hint">{pushHint || pushHintDefault}</p>
       {testResult && <p className="settings-hint">{testResult}</p>}

@@ -232,6 +232,27 @@ func main() {
 
 		// v0.22.0：本节点签名私钥。为 nil 时 /federation/manifest 返回 503。
 		NodePriv: nodePriv,
+
+		// v0.46.0：/dl/ 静态分发目录（安卓安装包 + latest.json）。
+		// 为空时 handleDownload 一律 404 —— 这里不做「猜一个目录」的兜底。
+		APKDir: cfg.APKDir,
+	}
+
+	// v0.46.0：APK 分发目录必须**在日志里说清在不在**。
+	//
+	// 为什么非要单独打一行：目录不存在时 /dl/latest.json 是 404，而客户端对
+	// 这个 404 的处理是**静默降级**（PRD 要求「查不到更新不弹窗」）。于是
+	// 「忘了 mkdir / 忘了 scp」的表现是「更新功能好像没做」，日志里一条错都没有。
+	// 这条日志是把那个静默故障变成可见故障的唯一成本极低的办法。
+	if cfg.APKDir == "" {
+		slog.Warn("APK 分发目录未配置（DANGEROUS_APK_DIR 为空），/dl/ 全部返回 404：应用内更新将不可用")
+	} else if st, statErr := os.Stat(cfg.APKDir); statErr == nil && st.IsDir() {
+		slog.Info("APK 分发目录：存在", "dir", cfg.APKDir)
+	} else if statErr == nil {
+		slog.Warn("APK 分发目录：不是目录（同名文件占位？），/dl/ 全部返回 404", "dir", cfg.APKDir)
+	} else {
+		slog.Warn("APK 分发目录：不存在（放安装包与 latest.json 前需先建目录），/dl/ 全部返回 404",
+			"dir", cfg.APKDir, "err", statErr)
 	}
 
 	// B6：上线补推器实现冻结的 ws.EventHandler；buildMessageViews 由 httpapi 注入，

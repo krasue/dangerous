@@ -61,6 +61,13 @@ type Config struct {
 	// ObjectDirDefaulted 为 true 表示未显式配置 DANGEROUS_OBJECT_DIR，
 	// 当前落在临时目录；生产必须显式设置，否则重启后对象可能丢失。
 	ObjectDirDefaulted bool
+	// APKDir 是 /dl/ 静态分发目录（安卓安装包 + latest.json）。
+	//
+	// v0.46.0：缺省值是「数据目录下的 dl」，而数据目录按 ObjectDir 的父目录取
+	// （生产 ObjectDir=/var/lib/dangerous/objects → APKDir=/var/lib/dangerous/dl）。
+	// 这样它与对象目录同处一棵已被 systemd ReadWritePaths 覆盖的树，
+	// 不必为一个新目录再改一次单元文件。
+	APKDir string
 	// WS 心跳间隔（秒），与 nginx proxy_read_timeout 3600s 配合。
 	WsHeartbeatSeconds int
 	// WS 一次性 ticket 有效期（秒）。
@@ -187,6 +194,10 @@ func Load() Config {
 	}
 	objectDir := env("DANGEROUS_OBJECT_DIR", defaultObjectDir())
 	objectDirDefaulted := strings.TrimSpace(os.Getenv("DANGEROUS_OBJECT_DIR")) == ""
+	// v0.46.0：/dl/ 分发目录。默认跟着对象目录走，绝不落到 /tmp ——
+	// 安装包落在临时目录意味着「重启后更新接口开始 404」，而 404 在客户端是
+	// 静默降级，症状是「有的人能更新、有的人不能」，极难定位。
+	apkDir := strings.TrimSpace(env("DANGEROUS_APK_DIR", defaultAPKDir(objectDir)))
 	peerAPIRaw := strings.TrimSpace(env("DANGEROUS_PEER_API", ""))
 	return Config{
 		Addr:    env("DANGEROUS_ADDR", "127.0.0.1:8081"),
@@ -209,6 +220,7 @@ func Load() Config {
 		MessageKEKOld:      env("DANGEROUS_MESSAGE_KEK_OLD", ""),
 		ObjectDir:          objectDir,
 		ObjectDirDefaulted: objectDirDefaulted,
+		APKDir:             apkDir,
 		WsHeartbeatSeconds: envInt("DANGEROUS_WS_HEARTBEAT_SECONDS", 25, 5, 300),
 		WsTicketTTLSeconds: envInt("DANGEROUS_WS_TICKET_TTL_SECONDS", 30, 5, 300),
 		SyncWindowDays:     envInt("DANGEROUS_SYNC_WINDOW_DAYS", 30, 1, 365),
@@ -336,6 +348,21 @@ func envBool(key string, fallback bool) bool {
 // defaultObjectDir 给出开发用的缺省对象目录；生产由 DANGEROUS_OBJECT_DIR 显式注入。
 func defaultObjectDir() string {
 	return filepath.Join(os.TempDir(), "dangerous-objects")
+}
+
+// defaultAPKDir 给出 /dl/ 分发目录的缺省值：「数据目录」下的 dl。
+//
+// 「数据目录」按对象目录的父目录取，与对象目录同树 —— 生产显式配了
+// /var/lib/dangerous/objects 就自动得到 /var/lib/dangerous/dl。
+// 仍然可以用 DANGEROUS_APK_DIR 整个覆盖（例如希望安装包放在 web 根下由 nginx 直出）。
+func defaultAPKDir(objectDir string) string {
+	if strings.TrimSpace(objectDir) == "" {
+		// 防御：正常不会发生（ObjectDir 永远有值），但空路径会让
+		// filepath.Dir 返回 "."，于是分发目录变成当前工作目录 —— 那是把
+		// 整个进程 cwd 暴露给 /dl/ 的第一步。宁可退回一个明确的名字。
+		return filepath.Join(os.TempDir(), "dangerous-dl")
+	}
+	return filepath.Join(filepath.Dir(filepath.Clean(objectDir)), "dl")
 }
 
 // realmRe 与 0021 迁移里的 CHECK 保持一致：小写字母数字开头，其余可含 _ 与 -。

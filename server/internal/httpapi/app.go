@@ -116,6 +116,13 @@ type App struct {
 	// 用具体类型而不是接口：avcall 不依赖 httpapi，引用它不会成环；
 	// 而 nil 接口值的坑（存了 nil 指针但接口不等于 nil）不值得踩一次。
 	Calls *avcall.Service
+
+	// APKDir 是 /dl/ 的静态分发目录（安卓安装包 + 版本清单 latest.json）。
+	//
+	// v0.46.0：/dl/ 静态分发目录。为空表示未配置（通常是 env 漏了）——
+	// 此时 handleDownload 一律 404 并打 Warn 日志，绝不退回「当前工作目录」，
+	// 否则一个漏配的 env 会把进程 cwd 变成可下载目录。
+	APKDir string
 }
 
 // loginPullMinGap 是兜底拉取的最小间隔。
@@ -174,6 +181,24 @@ func NewRouter(app *App) http.Handler {
 	// 🔴 只做提示，任何鉴权路径都不得依据 min_client 拒绝服务（详见 version.go）。
 	mux.HandleFunc("GET /api/v1/version", app.handleVersion)
 	mux.HandleFunc("OPTIONS /api/v1/version", app.handleFederationPreflight)
+
+	// v0.46.0：安卓安装包与版本清单的静态分发（见 dl.go）。
+	//
+	// 🔴 这里的**位置**是功能的一部分，不是风格问题：
+	// 生产入口是 nginx，`location /dl/` 必须代理到本进程；而 nginx 里
+	// `location /` 带着 `try_files $uri $uri/ /index.html`（SPA fallback）。
+	// 只要 /dl/ 落进那个 location，`GET /dl/latest.json` 就会拿到 index.html
+	// —— 客户端把它当「非法 JSON」静默降级，症状是「更新永远查不到」，
+	// 而后端日志里一条请求都没有。所以：
+	//   1) 本进程这一侧：/dl/ 必须是**显式路由**（这里），不能依赖任何兜底；
+	//   2) nginx 那一侧：`location ^~ /dl/` 必须排在 `location /` 前面
+	//      （^~ 前缀匹配胜过长前缀竞争，且不参与静态文件尝试）。
+	// 两道任意一道缺失，都会退回「被 SPA fallback 接住」。
+	//
+	// HEAD 也要显式注册：下载器与部分 WebView 会先发 HEAD 探体积，
+	// 只注册 GET 时 HEAD 会被 mux 判成 405，客户端据此认为「包不可用」。
+	mux.HandleFunc("GET /dl/{file}", app.handleDownload)
+	mux.HandleFunc("HEAD /dl/{file}", app.handleDownload)
 
 	// v0.23.0：节点间目录同步。🔴 **必须签名**：响应体里含全部账号的密码哈希。
 	// 匿名化它等于把整站的离线爆破素材放到公网上。

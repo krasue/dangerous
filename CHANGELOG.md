@@ -2,6 +2,176 @@
 
 > 格式：每个发布版本一节，倒序。版本号真源在 `VERSION`；打 tag 前必须先更新本文件。
 
+## v0.44.0 — 2026-11-13
+
+**性质：结构性补丁 + 能力版。补上「一个不知道自己过期的客户端，怎么知道自己过期了」，以及「用户怎么真的能把它装成一个 App」。**
+
+用户的原话只有一句：**「为什么检查更新没有提示下载新客户端？」**
+
+查下去的事实是：v0.43.0 的「检查更新」页**只有在已经加载了新 bundle 之后才工作**。一个还在跑旧 JS 的用户，他浏览器里的代码里根本没有那一页 —— 这不是漏了一个入口，是网页客户端的结构性问题：**版本检测的代码本身，就在被检测的那份代码里**。「装到桌面」同理：在这之前它根本不存在，所以「像 App 一样」一次也没发生过。
+
+所以这一版的主线不是「加了四个功能」，而是补两条断掉的链：**怎么让一个旧 bundle 知道有新版本**（第二、三、四节），**怎么让用户真的能安装**（第一节）。第五、六节是这两条链落地时的回声：第五节是部署环节 —— 新增的「版本不一致就提示更新」把两个一直睡着的坑放大了；第六节把「做不到的部分」写清楚，它们不许变成对外承诺。
+
+一条横切主线值得放在开头，因为这一版四处判据是各自独立得出同一个结论的：**能力不确定时，默认动作是「什么都不做 + 如实说」**。拿不到版本号就不谎报「有新版本」；拿不到 `beforeinstallprompt` 就不显示安装入口；判据本身失效时宁可假红（卡住发布、有人来看）也不要假绿（错配发出去、无人知道）。四处代码里没有一处选择「猜一个亮绿灯」。
+
+### 一、装到桌面，像 App 一样（0f37bcc、0466c81、3c70c98、d3ec02e）
+
+新增 `web/src/install.ts`：`isStandalone` / `detectPlatform` / `canPromptInstall` / `promptInstall` / `installEntryState` / `subscribeInstallPrompt` / `needsHomeScreenInstallForPush`。零依赖、不 import React，所有读宿主的能力都接受一个可选的 `env` 参数（默认真 `window`）—— 所以自测能在 node 里造出「没有 matchMedia」「matchMedia 直接抛」「UA 伪装成 Mac 的 iPad」这些真机上永远复现不出来的环境（`install.selftest.ts`，74 条）。
+
+「我」页入口的四态（这张表就是这一节的核心，改代码前先对它）：
+
+| 条件 | 呈现 |
+|---|---|
+| 已安装（standalone） | 整行连同展开的步骤一起不渲染 |
+| Chromium 且已捕获 `beforeinstallprompt` | 行标签「安装到桌面」，右侧「像 App 一样」→ 点一下弹系统安装框 |
+| iOS Safari（非 standalone、非微信） | 同上，右侧「查看步骤」→ 展开「分享 → 添加到主屏幕 → 添加」 |
+| 微信 X5 | 「查看步骤」→ 展开「右上角 … → 在浏览器打开」 |
+| 其它（Firefox / UC / 魔改 WebView / 事件还没到） | 不显示 |
+
+三点必须补在表外：
+
+- **iOS 微信那一项叫「在 Safari 中打开」**，不是「在浏览器打开」（`0466c81`）。两个菜单名都写进文案，否则 iPhone 用户会去菜单里找一个不存在的那一项，然后认定这个功能是坏的。
+- 「已安装」有两条判据：`matchMedia('(display-mode: standalone)')`（安卓/桌面 Chromium）与 `navigator.standalone`（iOS 老接口）。**`fullscreen` / `minimal-ui` 刻意不算** —— manifest 只声明了 `standalone`，把别的模式也算进来，会让「装好后又从浏览器打开」误判成已安装、入口消失。
+- 还有第 5 种、只有 UI 才知道的状态（`MeTab` 的 `menuOnly`）：Chromium 上事件被浏览器收走了（`promptInstall` 返回 `unavailable`），入口留着，但换成「从浏览器菜单安装应用 / 桌面 Chrome 点地址栏右侧图标」的说明。理由与表格最后一行同源 —— 摆一个点了没反应的按钮比不显示更糟；而这时「从菜单装」那条路是真的通的。
+
+**`beforeinstallprompt` 的时机是这个模块存在的全部理由。** Chrome 在页面满足可安装条件后**只派发一次**该事件，并顺手弹它自己的 mini-infobar。所以 `main.tsx` 里 `subscribeInstallPrompt()` 写在 `createRoot(...)` **之前** —— 等 React 挂完再挂监听，事件很可能已经发过了，`canPromptInstall()` 永远是 false，入口永不出现，而失败是完全静默的（没有任何报错，只是那一行不见了）。同时它必须能被「我」页在**事件到达之后**重渲染：Chrome 有互动启发式（至少点过一次 + 停留一段时间才派发），事件常常在用户已经打开「我」页之后才到。
+
+平台判定的顺序不能换，三个顺序各挡一个具体的错判：**微信最先**（X5 的 UA 里同时带 Android 和 Chrome，放到后面会被判成 chromium —— 而 X5 里根本装不了）；**iOS 在 chromium 之前**（iOS 上的 Chrome / Edge / 火狐都是 WebKit 壳，UA 带 Chrome/CriOS 但没有 `beforeinstallprompt`，判成 chromium 就会给出一个坏按钮）；**iPadOS 13+ 靠触点数认**（默认「请求桌面网站」时 UA 与 macOS 完全一样，唯一可靠的区分是 `maxTouchPoints`：Mac 触控板不产生触点，iPad 报 5）。
+
+**event 只能用一次。** `promptInstall()` 先把 `deferredPrompt` 清空再 `await`，所以连点两下第二次立刻拿到 `'unavailable'`，而不是抛错或静默卡住；`appinstalled` 之后同样清空，入口随之消失。
+
+🔴 **一条必须诚实写下来的技术前提。** Chrome 从 **108（移动）/ 112（桌面）** 起把「必须注册带 `fetch` 事件的 service worker」从可安装判据里移除了 —— **但只对「从浏览器菜单安装」这条路**。Chrome 官方那篇说明里同时写着：当时负责派发 `beforeinstallprompt` 的启发式**仍然在找 fetch handler**。本项目 `sw.js` 故意没有 fetch 缓存层（v0.14.0 的决定，理由是「加离线缓存只会带来『更新了但页面还是旧的』」），因此：**从菜单安装不受影响（manifest 的 name / start_url / display / 192+512 图标都齐）；一键安装这条路可能永远拿不到事件**，表现为桌面 Chromium 上那一行恒不显示。我们的处置是表格最后一行（不显示），而不是摆一个假按钮。这一点**没有真机验证过**，见第六节。
+
+顺带把「装到桌面」和推送接上：`needsHomeScreenInstallForPush()` 只回答一件事 —— 要不要提示用户「iPhone 上先装到主屏幕再开通知」（`3c70c98`，设置页就地展开）。判据是「平台是 iOS 且不在主屏幕应用里」，**不用 UA 硬猜能力**；安卓/桌面恒为 false，那句话在他们那里纯属噪音。iOS 16.4 的网页推送只在主屏幕应用里可用，不解释这一句，用户只会看到「不支持」并以为推送坏了。
+
+安装步骤的**文案只有一份**（`install.ts` 的 `INSTALL_TIPS`，`d3ec02e` 从 `MeTab` 搬过去）。设置页那条 iOS 说明与「我 → 安装到桌面」共用它、就地展开，**不做跳页** —— 写第二份的后果是必然漂移：一处改了步骤名、另一处没改，用户在两个页面看到两套说法。文案里每一句都是系统菜单里的真实路径，不是概括。
+
+### 二、全局更新横幅（5c8cba5、3c70c98）
+
+`web/src/update-banner.ts`（纯判据）+ `web/src/components/UpdateBanner.tsx`（只负责画）。判据单独成文件，是为了能在 node 里用假 storage 直接测，不必真渲染一棵 React 树，也不必真 await 一次网络检查。
+
+三条硬规矩，都写进了注释，因为它们看起来都可以「优化」，实际都不能：
+
+1. **只是提示。** 不自动跳转、不自动 reload、不抢焦点（不 autofocus、不加 tabIndex）、不改布局高度。用户不点它，就什么都不该发生。用 `position: fixed` 浮层而不是文档流里的元素，就是为了避免「横幅出现在打字中途 → 聊天输入框被顶下去」。
+2. **关闭 = 本次会话不再打扰**，落 sessionStorage（`dangerous.update.banner_dismissed`）。新开标签页/重开浏览器会重新提示一次 —— 这是刻意的：版本还旧着，下次打开仍该看见。
+3. **storage 不可用（隐私模式 / 被策略禁）时照常显示**：宁可多提示一次，也不要在「读不到 storage」时把功能静默关掉。
+
+判据只认「检查成功且版本不一致」这一种情况：`snapshot` 为 null（还没检查 / 检查失败）不显示、`serverVersion` 为空串不显示。**拿不到版本号时谎报「有新版本」，比不报更糟** —— 用户点一下只会重载出一个一模一样的页面。
+
+组件本身两个细节：文案是 `有新版本 vX.Y.Z，点此刷新` + 一个 ✕；`createPortal` 到 `document.body` —— 横幅是 `position: fixed`，而它上层的 `.ptr-body { will-change: transform }` 会为后代 fixed 元素创建包含块，不 portal 的话「页面顶部」会变成「列表栏顶部」，安卓上还会跟着下拉刷新的位移漂。
+
+**位置：`top: calc(var(--safe-top) + var(--topbar-h))` —— 让到顶栏下方，与顶栏重叠 0px。** 理由是顶栏上有搜索和加号两个按钮，被浮层吃掉等于用户点不到（这一节的第一版实现就是 `top: 0`，`3c70c98` 改成让开顶栏 —— 同一版内修掉的真实缺陷）。宽屏（≥1024px）再让开 68px 的竖导航，只横跨「列表 + 详情」两栏 —— 那条竖导航从 `padding-top:18px` 起就是四个可点的 Tab 按钮。
+
+`web/src/update-reload.ts`：把「催 Service Worker + reload」抽成**唯一实现**，`UpdatePage` 与横幅共用（原来是两份）。复制粘贴两份的后果很具体：将来只改了一处（比如加上超时语义），另一处就变成「点了没反应」的老代码，而这种偏差没人会去比对。行为与原实现逐条一致：落「刚点过更新」的标记 → 每个 registration 最多等 3 秒 → reload；**刻意不清 `caches`** —— `sw.js` 没有 fetch 缓存层，清缓存只让下次冷启动更慢。
+
+index.html 里那条内联横幅（旧 bundle 场景）写了两条 `top`，原因值得记：`top: 0` 兜底 + `top: calc(var(--safe-top, 0px) + var(--topbar-h, 48px))`。**Android 5 的 WebView 37 不认识自定义属性**（要 Chromium 49），整条声明会被丢弃，`top` 退回 `auto`，横幅会飘到文档末尾。同理不用 `inset` 简写（iOS 14.5 / Chrome 87 才有），四边逐条写。样式单独放在 `<style id="dangerous-version-style">` 里，选择器**只以 `#dangerous-version-banner` 开头**，不碰页面内任何元素 —— 它与 React 那条 `.upd-banner` 是两套东西，谁在都不该改变别人的样子。
+
+### 三、index.html 版本哨兵（3154025、f96be07）—— 本节最重的一条
+
+这是对「旧 bundle 永远不知道有新版本」这个死结的解法。
+
+- 构建期由 vite 插件（`versionMetaPlugin`，`apply: 'build'`、`order: 'pre'`）用 `transformIndexHtml` 往 `<head>` 注入 `<meta name="dangerous-version" content="vX.Y.Z">`，值读仓库根 `VERSION` —— 与 `__APP_VERSION__` **同一个真源**，不硬编码。dev 服务器不注入，哨兵自己会因为找不到 meta 而静默跳过：本地开发不该被「有新版本」横幅打扰。
+- `index.html` 里一段内联 **ES5** 脚本读这条 meta → XHR 打 `/api/v1/version` → 不一致就在顶部插一条极简横幅「有新版本，点此刷新」。
+- **为什么它能在 bundle 全挂时工作**：它是普通 `<script>`（不是 `type="module"`），不参与 Vite 打包。这一点与救援层同源，也正是它唯一的价值所在 —— 别的通道都在那份可能加载失败的 bundle 里。
+- 语法必须严格 ES5（var / 普通函数 / 无模板字符串 / 无 Promise / 用 XHR 不用 fetch），最低支持线是 iOS 11 Safari 与微信 X5。**更老的内核遇到 ES6 语法是硬错误（整段不执行），不是降级。** 这条由 `version-sentinel.selftest.ts` 扫描守住，服务端 `TestBrowserCompatInlineScript` 再兜一层。
+- 运行时机：`load` 之后 + 600ms 延迟，8 秒超时；请求带 `?t=` 时间戳 —— 服务端已经给了 `no-store`，但中间层（CDN / 运营商缓存）不认响应头的情况现实中存在，多一个查询参数是最便宜的保险。
+
+🔴 **一条诚实的能力边界，必须写进去：这个哨兵只对「装了含哨兵的这一版之后」的升级有效。对当前在跑 v0.43.0 的用户完全无效** —— 他们那份 `index.html` 里没有这段代码。所以 v0.43.0 → v0.44.0 这一次，更新提示只能靠推送（第四节）。也就是说：**v0.44.0 的哨兵，是从 v0.44.0 → v0.45.0 才开始生效的。**
+
+三条共存规则：
+
+1. **救援层优先。** 救援层已显示（连不上服务器）就不显示版本横幅 —— 用户连都连不上，谈什么更新；两条横幅叠在一起也没法看。判据是看 `#dangerous-rescue` 的 `data-open`，**判不出来就当已打开**：宁可少提示，也不要压在救援界面上。
+2. **新版 bundle 在场时哨兵必须彻底沉默。** `UpdateBanner.tsx` 在**模块求值**时置 `window.__dangerousVersionBanner = true`（不是等组件挂载）：即使本次检查没发现新版本、或用户已经关掉过横幅，这个 bundle 也已经「接管」了这件事。否则同一条消息会出现两遍（一条绿色 React 横幅 + 一条内联横幅）。旧 bundle 里没有这个标记，所以这条判据对「我们要救的那批人」恒为假。
+3. **全程 try/catch**，任何一步失败都静默（非 2xx、JSON 解析失败、响应结构不对、XHR 都建不出来）。版本提示永远不能影响页面本身。
+
+**两条横幅的文案有意不一致**：哨兵是固定的「有新版本，点此刷新」（**不带版本号**），React 那条带版本号。理由：哨兵存在的场景是 bundle 可能根本没加载，字越少越不容易出错。（这条是 `f96be07` 里被自己的测试抓出来的：有人假设哨兵文案带版本号，断言立刻红了 —— 结论是改断言，不是改产品。）
+
+`f96be07` 还钉了三件事，都是「跨端契约只靠注释记不住」的地方：
+
+- 哨兵**只认 `version` 字段**（服务端这一版新增了 `build_version`，哨兵不受影响）；
+- `version` 不是字符串时静默退出；
+- `version` 与 `build_version` 不一致时，哨兵**不替部署自检做判断**（那是 `check-live.sh` 的职责，前端多判一次只会多一处会漂的分叉）。
+
+一个构建期的坑顺手记下来：vite 插件的幂等判据必须写成 `index.html.indexOf('<meta name="dangerous-version" content')`（**带上 ` content`**）。只匹配标签名的话，`index.html` 里那句解释「这条 meta 从哪来」的注释会让插件误以为「已经注入过」，于是静默什么都不做、哨兵拿不到版本号 —— 这是本功能第一版踩的坑，由 `version-meta.selftest.ts` 抓住。该自测同时要求产物里 `<meta name="dangerous-version"` 恰好出现 1 次，所以「注释里再写一次字面标签」在构建期就红了：**标签形状的唯一性由前端构建期保证，部署脚本只负责读**。
+
+### 四、发版主动推送（b16152d、7bdd455、64f8a16）
+
+新增 `server/internal/push/announce.go`：`AnnounceVersion(ctx, version) (sent, failed int, err error)`。这是第六节那条边界的工程处置 —— 对 v0.43.0 及更早的用户，推送是唯一能触达的手段，那就把它做成一件自动的事。
+
+**复用 `Dispatcher` 的 sender 与 `deliverOne`，但绝不复用 `Job`。** 三条理由，每条都对应一个会静默出错的地方：
+
+1. `Job.ConversationKey` 会触发免打扰查询 → 系统公告被「这个群我设了免打扰」压掉。
+2. `Job` 走**有界队列，队列满直接丢弃**（只打一行 Warn）。会话消息丢了有上线补推兜底；发版通知丢一次，就永远没人知道有新版本。
+3. `Job` 是「扔进队列就不管」，而管理员点完要看到 `sent / failed`。
+
+`deliver` 拆成 `deliverOne`（带返回值），会话路径用 `deliver` 包一层，**行为逐字不变**（既有测试全绿）；「发送测试通知」`DeliverAccount` 也顺带复用了它。`deliverOne` 里那段「410 就删订阅、其它只累加失败次数」最不该重写 —— 410 不删，下次推进会再白跑一次网络请求。
+
+**不跳过在线设备**（会话路径会跳过）。在线设备的窗口常在后台，此时 `sw.js` 的 `hasVisibleClient()` 返回 false、会正常弹通知；服务端若替它先滤掉，这批人就彻底看不到发版消息。真正「正在看着页面」的情况由 `hasVisibleClient` 兜住，不需要双重过滤。
+
+文案一句话说完，不塞营销话术 —— 这是锁屏上的一行字：标题 `危险`，正文 `新版本 vX.Y.Z 已发布，点按刷新`，`tag` 是 `version-<版本>`（同一个版本多次播报互相替换，而不是在同一块锁屏上叠成一列）。**刻意不发 `conv`**：发版公告不属于任何会话，`sw.js` 拿不到 `conv` 时点开就是 `clients.openWindow('/')` —— 正好是「打开站点首页，进去就能拿到新版」。
+
+分批限流：`announceBatchSize=100` / `announceParallel=8` / 批间退让 200ms，keyset 分页（`id > afterID`）。订阅数再多也是常数内存 —— 任意时刻只有一批在手。常量旁边都写了依据（一批约 4 秒，落在 HTTP 客户端 10s 超时内；8 路能吃满一条家用上行，再高会被 FCM / autopush 按来源限流 429，反而更慢）。
+
+新迁移 `0038_version_announcements.sql`：主键 `version`，`INSERT ... ON CONFLICT DO NOTHING RETURNING version` —— 一条语句压住判重 + 抢占。**不要写成「先 SELECT 再 INSERT」**：并发下两个进程必然都读到「没有」，于是两边各播一次，用户在锁屏上看到两条一模一样的通知。
+
+🔴 **这张表的定位必须写清：它是「重启幂等」，不是分布式锁。** n0 与 n1 各用各的 PostgreSQL（都是本地 `127.0.0.1:5432/dangerous`，物理上是两个库），所以它只能保证「同一版本第二次启动不再播」，管不了跨机。当前跨机重复的问题不存在 —— **n1 的 `push_subscriptions` 是 0 条、0 个账号**。真要跨机精确一次，得走联邦通道把「某版本已播报」同步过去；那是另一件事，不该塞进发版功能里偷偷做。
+
+顺带记一笔同一次迁移里的老坑：`admin_audit.action` 白名单 **53 → 54**（新增 `version_announce`）。这是本项目最贵的坑（`0004` 建，`0016/0018/0020/0021/0032/0033` 各扩一次），漏加的后果只在**真库**上暴露：`23514` → 事务整体回滚 → 接口 500 且什么都没做，fake DB 的单测不校验 CHECK。回归用例 `TestMigration0038AuditWhitelistKeepsAllPreviousValues` 逐个比对前 53 个值。
+
+`DANGEROUS_VERSION` 是 `dev` / 空串 / 两段版本（`v0.44`）/ 预发布后缀时**一律不播报**（判据 `^v\d+\.\d+\.\d+$` 整串匹配）。否则本地开发每启动一次，就把全站订阅者骚扰一遍。判据函数 `AnnounceableVersion` 导出、管理员接口与启动路径共用 —— 两处各写一遍，必然有一天分叉（一个拒、一个放）。
+
+管理员接口 `POST /api/v1/admin/announce-version`：`withAdmin` + handler 内二次 `IsAdmin()` 判定（这个接口能给全站飘通知，任何一次「顺手把它挂到别的权限层下面」的改动都不该静默提权）；`already_announced=true` 时**照样真发** —— 这是「重推」的唯一途径（上一次可能抢到了播报权但一条都没发出去）；连点第二次返回 409 `announce_in_flight`。用 `TryLock` 而不是 `Lock`：并发进来的那一轮应当**立刻**得到「已经有一轮在跑」，而不是排队等前一轮发完再发一遍。
+
+广播跑在 `context.WithoutCancel` + 5 分钟超时上。理由值得写：`http.Server` 的 `WriteTimeout` 是 15s，nginx 也可能先断；如果广播跟着请求 ctx 一起取消，结果是「一部分人收到、一部分没收到，而且没法续传」（重推会给前面那批人发第二遍）。
+
+`sent == 0` 时打 **WARN** 而不是 INFO：「发版播报完成，但本次发给了 0 个订阅者（推送链路本身可用，只是没人订阅）」。INFO 在生产日志级别下会混进一堆「一切正常」里 —— 而「播报成功」与「一个订阅者都没有」在日志里长得一模一样，以后排障的人会以为推送在工作。
+
+一处取舍：抢占成功但广播整体失败时，留痕行**保留**，不自动重试。宁可漏一次（有可执行的补救动作 + Error 日志指明管理员接口），也不要每次重启都重试一遍全站推送。
+
+启动路径的时序（`main.go`）：独立 goroutine（同步做会把启动拖成几十秒 → nginx 直接 502）、等 5 秒（用可取消的等待而不是裸 `time.Sleep`，运维刚发版就回滚时进程该立刻退出）、失败重试 2 次间隔 2 秒（DB 刚就绪时的偶发错误基本秒级自愈；超过三次的失败基本不是抖动）。关停时先 `announceWG.Wait()` 再 `webPush.Close()` —— 否则它可能拿着已经关闭的连接池去发推送。
+
+**最后一块拼图：把开关摆到门口（`d3ec02e`）。** 上面的链路全做完了，而 `push_subscriptions` 在 n1 上是 0 条 / 0 个账号 —— 根本原因是开关藏在「设置 → 新消息推送」这个二级页里，没人点过。所以「我」页新增独立一组的「开启通知」行：`web/src/push-entry.ts` 的 `pushNoticeState()` 把七格判据收成三个状态（微信 X5 / 三件套缺项 / 服务端未启用 / 已订阅 / iOS 未装到主屏幕 → `hidden`；`permission=denied` → `denied`，只给改法不给按钮；其余 → `enable`，可点），页面只负责读事实与排版。三条红线：**绝不自动请求权限**（`Notification.requestPermission` 全仓库只有 `push.ts` 一处，且只被两个 onClick 触发 —— 自测里有静态断言盯着）；订阅只复用既有的 `enablePush()`，不另写一条；失败就把 `enablePush` 抛出的原话贴出来，不包装成「网络繁忙」。拿不到服务端能力时一律按「不提醒」处理 —— 宁可少提醒一次，也不摆一个点了必然失败的按钮（与第一节同一条原则）。
+
+### 五、版本一致性三道判据（64f8a16、0d16621、fa73168、e40c257、2aaa3f8、04621f2、fc9fafe）
+
+这一节的价值不在功能，在于**这一版新增的「版本不一致就提示更新」把两个老坑放大了**。
+
+`DANGEROUS_VERSION` 是 `server.env` 里的环境变量，而前端 `APP_VERSION` 是构建期读 `VERSION` 文件注入的 —— **两个来源不同**。部署时 env 忘了改，用户看到的是一条**点刷新也消不掉的假横幅**（每次都判不等，刷新还是同一份 JS）。所以后端必须能说出「我这个二进制里到底编的是哪一版」：
+
+- `/api/v1/version` 新增 `build_version`（`-ldflags -X` 注入的编译期版本）。语义：`version` = 环境变量（对外声称的版本），`build_version` = 这个二进制里真实编进去的版本。**它只是事实，不是门禁** —— 不一致时接口照常 200，否则「env 忘了改」会被升级成「站点打不开」。
+- 🔴 **一个必须写进去的发现**：`server/internal/httpapi/version.go` 的注释一直写着「由 `-ldflags` 注入」，但**全仓没有任何一处真的注入过**。`build/<ver>/dangerous-server-<arch>` 一直是人手工敲 `go build` 打出来的，所以 `buildTime` 从来是空串、版本信息从没进过二进制 —— 判据即使写了也永远跳过，等于没有。新增 `deploy/build-backend.sh` 补上这件事（`-s -w` 与历史产物一致：strip 后 14.1MB / 不 strip 20.4MB，树莓派走 cpolar 隧道上行很窄），并在构建后 `grep` 二进制里的版本串 —— **`-X` 包路径写错时 Go 是静默忽略的**，只验证「构建成功」等于没验证。
+- `make-release.sh` 现在：**前端门 → 后端构建 → `git tag`**。构建失败绝不能留下一个已存在的 tag。前端门补的是一个更早的不对称：后端缺产物会被自动构建，前端缺产物只打一行 ⚠（v0.38.5 加自包含产物时留下的），于是「dist 是旧的」在打 tag 之前没有任何自动校验。
+- `check-live.sh` 现在有三条版本判据：`4` = `VERSION == healthz(env)`、`4b` = `env == 二进制 build_version`、`4c` = `meta == VERSION`。三条合起来才传递出「meta == 接口 version」，也就是用户实际看到的那一对。单条都只比最近的那一对，不会各自漂。
+
+**4b 的洞与修法（`0d16621`）**：原来是「`build_version` 空串 → 跳过」。但「发布时忘了走 `build-backend.sh`、裸 `go build`」产生的也是空串 —— 于是这条判据整段失效，而脚本看起来全绿。改成按「快照里有没有后端二进制」分叉：带二进制却没有 `build_version` → 🔴 红 + 给出重做步骤；没有二进制 → ○ 跳过（本地 `go run` 形态）。**部署环节的缺陷不该靠下一次事故来发现。**
+
+**4c 的独有价值（`fa73168`）**：`check-version.sh` 会扫 `web/dist/assets/*.js` 里的版本常量，所以「dist 是旧的」它抓得到；但它抓不到「dist 里缺 `dangerous-version` meta（用旧 `vite.config` 构建）」—— 那种情况 js 常量是对的、判绿，而哨兵已经静默死掉、页面上没有任何信号。4c 是唯一能抓这条的判据，而且**不依赖网络**（离线、后端没起也能跑，比 4b 强）。
+
+**判据只有一份实现（`e40c257`）**：`deploy/check-frontend-version.sh`，三个调用方（`make-release.sh` 打 tag 前、`check-live.sh` 4c、手工排查「这个 dist 是哪一版构建的」），用退出码区分 `3` 没有 meta / `4` 有标签但读不到 content / `5` 版本不等。判据抄两份必然分叉（本项目已经因为「两套判据」返工过多次），所以只保留这一处实现，两边的文案各自写。
+
+`2aaa3f8` 修的是一个真会发生的**假失败**：vite 插件把真 meta 注在 `</head>` 之前（head 末尾），只要有人在 head 里写一句带字面标签的注释，注释必然排在前面被抢走 → 一次完全合法的发布被判红。改成「带 `content=` 的候选优先」再取第一条：属性顺序变了、多了别的属性都不受影响，注释里的字面标签也抢不到前面。
+
+**一条方向性原则，值得单独写一段（`2aaa3f8` / `04621f2` / `fc9fafe`）**：判据读 meta 候选时用 `head -n 1`，而不是看起来更聪明的 `tail -n 1`。因为「真 meta 是旧的 v0.43.0（忘了重建 dist）、正文注释里写着目标版本 v0.44.0、期望值 v0.44.0」这种发版备忘写法下，`tail` 会读到注释判绿 —— **恰好放过最该拦的那一种错配**。结论：**宁可假红，不要假绿。假红有出口（卡发布、有人来看脚本），假绿没有出口（错配发出去，用户端就是「点了刷新横幅还在」且无任何信号）。**
+
+### 六、能力边界（不许当产品承诺写进任何对外文案）
+
+- **微信 X5 内不可能安装成 App**，这是平台限制。我们只能给「在浏览器打开 / 在 Safari 中打开」的说明文字；微信里也收不到推送。
+- **Chromium 一键安装与 iOS 添加到主屏幕都未经真机验证**，是「查文档 + 读代码」得出的。附带一条更硬的风险：Chrome 官方说明里 `beforeinstallprompt` 的启发式当时仍要求 fetch handler，而本项目 `sw.js` 没有（v0.14.0 的刻意决定），**一键安装可能永远拿不到事件**；从浏览器菜单安装这条路不受影响。
+- **iOS 的 Web Push 只有「已添加到主屏幕」且 iOS 16.4+ 才可用。** 所以「装到桌面」和「收到推送」在 iPhone 上是同一个用户动作的两半 —— 不装，通知权限都申请不到。
+- **版本哨兵对 v0.43.0 及更早的用户无效**（他们那份 `index.html` 里没有哨兵）。v0.43.0 → v0.44.0 这一次只能靠推送。
+- **推送需要用户手动开通知开关**；当前订阅数是 0（n1 的 `push_subscriptions` 是 0 条、0 个账号 —— 这个「当前」是发版时的手工核对，不是监控指标）。这一版已经把入口提醒摆到「我」页（第四节末），但**「摆出来了」不等于「有人点了」** —— 发版后第一件事应该是看订阅数有没有动。今天跑一次发版播报，它会走到「发给了 0 个订阅者」那个 WARN 分支：这是事实陈述，不是失败。
+- **iOS 主屏图标的数字角标做不到**，只有系统红点。
+- **跨节点播报不做精确一次**（n0 / n1 各推自己库里的订阅者）。
+
+### 七、工程数据与门禁
+
+- **零新依赖**：`web/package.json` 只改了 `scripts`（新增 `install` / `version-sentinel` / `push-entry` 三个自测，`version-meta` 挂在 `vite build` 之后 —— 它要数 dist 里的条数），`dependencies` / `devDependencies` 一个字符没改；`server/go.mod`、`server/go.sum` 零改动。
+- **迁移只有一条（`0038`）**，属于本版；没有别的新表。
+- 前端自测从 186 条涨到 **380 条**：`install` 74、`version-sentinel` 62、`version-meta`（dist 产物）11、`push-entry` 47，加上原有三组 186（`federation-canonical` 37 / `federation-roster` 40 / `rescue-inline` 109）。
+- `go test ./... -count=1` 全绿，`go vet` 干净。本版新增的 3 条真库用例仍 SKIP（本机无 PostgreSQL）：`TestVersionAnnouncementClaimIsAtomic` / `TestVersionAnnouncementRecordsRecipients` / `TestListPushSubscriptionPageIsKeysetPaged`（另有 2 条 media 侧的历史 SKIP，与本版无关）。
+- 提交区间 `v0.43.0..HEAD`：**19 个**提交 —— 8 个功能（`0f37bcc`、`5c8cba5`、`3154025`、`b16152d`、`64f8a16`、`fa73168`、`e40c257`、`d3ec02e`）、4 个修复（`0466c81`、`3c70c98`、`0d16621`、`2aaa3f8`）、3 个测试（`7bdd455`、`abc7cd2`、`f96be07`）、4 个文档（`d802cdb`、`e0fff22`、`04621f2`、`fc9fafe`）。**只改本文件的 docs 提交、以及随后的 `VERSION` bump 都不计入** —— 后者由发版流程产生，写进来这个数字每 bump 一次就变一次。
+- 顺带一条门禁调整（`abc7cd2` + `d3ec02e`）：MeTab 的 `onClick` 契约分成「导航」与「已登记动作」两类 —— 「安装到桌面」与「开启通知」点了都不跳页（弹系统框 / 展开步骤 / 就地订阅），原来的契约只认「必须跳到某个 SubPageKey」，会把它们判成非法入口。改成显式登记后**没有放宽「总数必须对得上」那条等式**：新加一个非导航动作，仍然要有人去改一处声明。从源码推导「哪些 onClick 合法」会变成同义反复 —— 源码把入口删了测试照样绿。
+
 ## v0.43.0 — 2026-11-13
 
 **性质：特性版。节点花名册与客户端选点第一次真正跑通；新增「检查更新」与未读标记。**

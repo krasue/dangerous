@@ -65,10 +65,47 @@ class PushService : Service() {
     companion object {
         private const val TAG = "DangerousPush"
         private const val CHANNEL_SERVICE = "dangerous_service"
-        private const val CHANNEL_MESSAGES = "dangerous_messages"
+
+        /**
+         * 「新消息」渠道 id。
+         *
+         * v0.46.0 起不再是 private：`UpdateManager` 的「下载完成」通知要复用它。
+         * 🔴 复用的是**同一个 id**，不是新建一个「应用更新」渠道 —— 通知设置里
+         * 多出一个平行分类，用户会以为自己开了两个开关，而我们两个渠道都发过东西时
+         * 他会以为消息重复了。
+         */
+        const val CHANNEL_MESSAGES = "dangerous_messages"
+
         private const val NOTIF_SERVICE_ID = 9001
         private const val NOTIF_MESSAGE_ID = 9002
         const val ACTION_STOP = "com.dangerous.app.STOP_PUSH"
+
+        /**
+         * 建通知渠道。幂等，可任意次数调用。
+         *
+         * 单独抽成 static 的理由：渠道只在 `onCreate` 里建，于是**从没启动过推送**
+         * 的用户（没开通知开关）根本没有渠道，而 API 26+ 往不存在的渠道发通知是
+         * 静默丢弃 —— 表现为「下载完成的通知有时有、有时没有」，且只在一部分用户
+         * 身上复现。现在推送服务与更新通知都走这一个函数建。
+         */
+        fun ensureChannels(context: Context) {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+            val nm = context.getSystemService(NotificationManager::class.java) ?: return
+            nm.createNotificationChannel(
+                NotificationChannel(
+                    CHANNEL_SERVICE,
+                    "后台连接",
+                    NotificationManager.IMPORTANCE_LOW,
+                ).apply { description = "保持连接以便接收新消息提醒" }
+            )
+            nm.createNotificationChannel(
+                NotificationChannel(
+                    CHANNEL_MESSAGES,
+                    "新消息",
+                    NotificationManager.IMPORTANCE_HIGH,
+                ).apply { description = "聊天消息提醒" }
+            )
+        }
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -346,22 +383,8 @@ class PushService : Service() {
     // ── 通知 ────────────────────────────────────────────────────────────
 
     private fun createChannels() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
-        val nm = getSystemService(NotificationManager::class.java)
-        nm.createNotificationChannel(
-            NotificationChannel(
-                CHANNEL_SERVICE,
-                "后台连接",
-                NotificationManager.IMPORTANCE_LOW,
-            ).apply { description = "保持连接以便接收新消息提醒" }
-        )
-        nm.createNotificationChannel(
-            NotificationChannel(
-                CHANNEL_MESSAGES,
-                "新消息",
-                NotificationManager.IMPORTANCE_HIGH,
-            ).apply { description = "聊天消息提醒" }
-        )
+        // 实现只有一份，见 companion 的 ensureChannels（更新通知也调它）。
+        ensureChannels(this)
     }
 
     private fun buildServiceNotification() = NotificationCompat.Builder(this, CHANNEL_SERVICE)

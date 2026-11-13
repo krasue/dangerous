@@ -16,6 +16,19 @@ object Prefs {
     private const val KEY_PUSH_ENABLED = "push_enabled"
     private const val KEY_NEED_RESTART = "need_restart"
 
+    /**
+     * v0.46.0：等用户去系统设置里开「安装未知应用」的那个 APK 的路径。
+     *
+     * 为什么要落盘而不是只放内存：用户去设置页的那一趟，App 进程完全可能被
+     * 系统回收（低内存机型上很常见）。回来时如果这个状态只活在内存里，
+     * 用户就会看到一个停在「待安装」的界面，而点下去没有任何反应 ——
+     * PRD P0-5 要求「回来后自动续上」，所以状态必须能跨进程存活。
+     *
+     * 空串 = 没有待装任务（不是 null：SharedPreferences 的 String 缺省值就是 null，
+     * 用空串可以让「键不存在」与「已清空」在调用侧统一成一次 isNullOrBlank 判断）。
+     */
+    private const val KEY_PENDING_APK = "pending_install_apk"
+
     /** 首次启动的占位提示值，不是硬编码依赖：用户随时可改。 */
     const val DEFAULT_BASE_URL = "https://<N0_PUBLIC_HOST>"
 
@@ -44,6 +57,14 @@ object Prefs {
 
     fun setNeedRestart(context: Context, value: Boolean) {
         sp(context).edit().putBoolean(KEY_NEED_RESTART, value).apply()
+    }
+
+    /** 待安装 APK 的绝对路径；空串表示没有待装任务。 */
+    fun pendingApk(context: Context): String =
+        sp(context).getString(KEY_PENDING_APK, "").orEmpty()
+
+    fun setPendingApk(context: Context, path: String) {
+        sp(context).edit().putString(KEY_PENDING_APK, path).apply()
     }
 
     /**

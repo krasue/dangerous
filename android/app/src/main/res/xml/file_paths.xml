@@ -4,4 +4,10 @@
     <!-- v0.20.4：选中的图片先复制到 picked/ 再做校验，交给 WebView 的是本地副本 -->
     <cache-path name="picked" path="picked/" />
     <cache-path name="exports" path="exports/" />
+    <!--
+        v0.46.0：应用内更新下载的安装包（getExternalFilesDir("apk")）。
+        少这一行，FileProvider.getUriForFile 会抛 IllegalArgumentException，
+        表现为「点了安装没反应」—— 与老壳那个 bug 一模一样的外观。
+    -->
+    <external-files-path name="apk" path="apk/" />
 </paths>

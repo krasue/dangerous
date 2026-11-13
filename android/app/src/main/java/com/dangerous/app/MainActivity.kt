@@ -13,6 +13,7 @@ import android.os.Build
 import android.os.Bundle
 import android.provider.MediaStore
 import android.util.Base64
+import android.util.Log
 import android.view.View
 import android.webkit.MimeTypeMap
 import android.webkit.SslErrorHandler
@@ -60,6 +61,19 @@ class MainActivity : AppCompatActivity() {
     private lateinit var progress: ProgressBar
     private lateinit var errorView: View
     private lateinit var errorText: TextView
+
+    /**
+     * v0.46.0：应用内更新的状态机与桥出口。
+     *
+     * 由本 Activity 持有（而不是全局单例）：状态里含「等用户回来续装」这类
+     * 与当前界面强相关的字段，进程内多实例共享会让两个界面互相覆盖。
+     * 需要跨进程存活的部分（待装 APK 路径）落在 [Prefs]。
+     */
+    lateinit var updates: UpdateManager
+        private set
+
+    /** 启动时的静默检查只做一次（SPA 内部导航会反复触发 onPageFinished）。 */
+    private var startupUpdateChecked = false
 
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
     private var cameraUri: Uri? = null
@@ -330,6 +344,11 @@ class MainActivity : AppCompatActivity() {
             startActivity(Intent(this, SetupActivity::class.java))
         }
 
+        // v0.46.0：更新状态机必须在 setupWebView 之前就位 —— NativeBridge 是
+        // 在 setupWebView 里注入的，网页一拿到 DangerousNative 就可能调
+        // getClientInfo()，那时 updates 不能还是未初始化状态。
+        updates = UpdateManager(this)
+
         setupWebView()
         loadPage(intent)
     }
@@ -355,6 +374,31 @@ class MainActivity : AppCompatActivity() {
         // 读出来是空的，绝不能据此清掉已保存的 token 并停掉推送服务。
         syncTokenFromStorage(allowClear = false)
         if (Prefs.needRestart(this) || Prefs.pushEnabled(this)) maybeStartPush()
+        // v0.46.0：从「安装未知应用」设置页 / 系统安装器回来时续上待装任务。
+        if (::updates.isInitialized) updates.onResume()
+    }
+
+    override fun onDestroy() {
+        // 取消在途下载与非主线程引用，避免一个指向已销毁 Activity 的协程继续跑。
+        if (::updates.isInitialized) updates.detach()
+        super.onDestroy()
+    }
+
+    /**
+     * 把更新事件推给网页（`window.__dangerousUpdate`）。
+     *
+     * 🔴 `json` 必须由 [UpdateManager] 用 kotlinx.serialization 构造，
+     *    本方法只负责把已序列化好的串塞进脚本 —— 这里**不做任何字符串拼接**。
+     *    版本说明里一个引号就能让手拼的 JSON 变成语法错误，而
+     *    `evaluateJavascript` 对语法错误是静默的（回调里才看得到 null），
+     *    表现就是「点了检查更新什么都没发生」。
+     */
+    fun emitUpdateEvent(json: String) {
+        if (!::webView.isInitialized) return
+        webView.evaluateJavascript(
+            "window.__dangerousUpdate && window.__dangerousUpdate($json)",
+            null,
+        )
     }
 
     private fun loadPage(source: Intent?) {
@@ -436,6 +480,15 @@ class MainActivity : AppCompatActivity() {
                 injectFallbacks()
                 syncTokenFromStorage()
                 maybeStartPush()
+                // v0.46.0：网页就绪后**静默**查一次更新。
+                // 为什么放在 onPageFinished 而不是 onCreate：网页要先能接收
+                // window.__dangerousUpdate 回调，太早推过去会掉在空处。
+                // 为什么只做一次：SPA 内部导航会反复触发 onPageFinished。
+                // 为什么必须静默：断网打开 App 不许出现任何错误提示（PRD P0-3）。
+                if (!startupUpdateChecked) {
+                    startupUpdateChecked = true
+                    if (::updates.isInitialized) updates.checkUpdate(silent = true)
+                }
             }
 
             override fun onReceivedError(
@@ -516,6 +569,15 @@ class MainActivity : AppCompatActivity() {
             // blob: + a.download 在 WebView 不触发下载，已在 injectFallbacks 里 hook；
             // 这里只处理普通的 http(s) 下载。
             if (url.startsWith("blob:")) return@setDownloadListener
+            // 🔴 这是一条**遗留**路径：应用内更新走 DangerousNative.startUpdate()
+            //    （自有目录 + sha256 校验 + FileProvider），不经过这里。
+            //    留它是为了网页里其他普通文件下载（导出 / 附件）还能用。
+            //
+            // 🔴 这里原来是 `catch (ignored: Exception) {}`。Android 7–9 上
+            //    DownloadManager 需要 WRITE_EXTERNAL_STORAGE 才能落盘，而本 app
+            //    **刻意不声明**这个权限（更新不用它），于是 enqueue 抛异常被吞掉，
+            //    用户看到的是「点了下载没反应」—— 老壳那个 bug 的原文。
+            //    现在至少让它说出来。
             try {
                 val req = DownloadManager.Request(Uri.parse(url))
                 req.setNotificationVisibility(
@@ -523,7 +585,13 @@ class MainActivity : AppCompatActivity() {
                 )
                 val dm = getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
                 dm.enqueue(req)
-            } catch (ignored: Exception) {
+            } catch (e: Exception) {
+                Log.w(TAG, "系统下载失败：${e.javaClass.simpleName}: ${e.message}")
+                Toast.makeText(
+                    this,
+                    "系统下载失败（${e.javaClass.simpleName}），请用浏览器打开该链接",
+                    Toast.LENGTH_LONG,
+                ).show()
             }
         }
     }

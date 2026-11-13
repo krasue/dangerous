@@ -55,4 +55,35 @@ class NativeBridge(private val activity: MainActivity) {
     fun saveFile(base64: String, filename: String) {
         activity.runOnUiThread { activity.saveBase64File(base64, filename) }
     }
+
+    // ── v0.46.0：应用内更新（网页靠这四个方法判断「我是不是新壳」）─────────
+    //
+    // 🔴 老壳（0.20.4）里**没有**这四个方法，所以网页的判据必须是
+    //    `typeof DangerousNative.getClientInfo !== 'function'`，
+    //    不能靠版本号猜 —— 版本号可以伪造，方法存不存在是硬事实。
+    //
+    // 这四个方法都立刻返回（void 或字符串快照），真正的结果通过
+    // window.__dangerousUpdate(<json>) 推给网页。为什么不做成返回值：
+    // 检查更新与下载是几秒到几分钟的事，@JavascriptInterface 是同步调用，
+    // 卡在里面会让 JS 主线程一起僵住。
+
+    /** `{"versionCode":4600,"versionName":"0.46.0","canSelfUpdate":true}` */
+    @JavascriptInterface
+    fun getClientInfo(): String = activity.updates.clientInfoJson()
+
+    /** 触发一次检查更新；结果走回调。失败会以 state=failed + error 说明。 */
+    @JavascriptInterface
+    fun checkUpdate() {
+        activity.updates.checkUpdate(silent = false)
+    }
+
+    /** 下载 → 校验 → 安装，一路走状态机；结果走回调。 */
+    @JavascriptInterface
+    fun startUpdate() {
+        activity.updates.startUpdate()
+    }
+
+    /** 当前状态快照（网页初始化时读一次，之后靠回调）。 */
+    @JavascriptInterface
+    fun getUpdateState(): String = activity.updates.stateJson()
 }

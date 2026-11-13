@@ -9,6 +9,18 @@
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.VIBRATE" />
 
+    <!--
+        v0.46.0 应用内更新。
+        🔴 这是本版**唯一**新增的权限：没有它 startActivity(ACTION_VIEW + apk)
+             会被系统直接拒绝（Android 8.0 起按应用逐个授权）。
+        🔴 刻意**不**声明 WRITE_EXTERNAL_STORAGE / READ_EXTERNAL_STORAGE：
+             APK 落在 getExternalFilesDir("apk")（应用私有外部目录，天然可写），
+             通过 FileProvider 以 content:// 交给系统安装器。
+             老壳之所以「点了没反应」，正是因为 DownloadManager 那条路需要这个
+             权限而 manifest 没声明、异常又被空 catch 吞了。不要把它加回来。
+    -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+
     <application
         android:name=".DangerousApp"
         android:allowBackup="false"

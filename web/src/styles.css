@@ -4109,3 +4109,83 @@ textarea.ui-input { height: auto; min-height: 84px; padding: 11px 12px; line-hei
   background: #2e2513;
   border-color: #4a3a12;
 }
+
+/* ── 全局更新横幅（v0.44.0） ─────────────────────────────
+   一条固定在页面顶部的窄条：「有新版本 vX.Y.Z，点此刷新」+ ✕。
+
+   为什么不放进文档流：横幅是在页面加载后一两秒才出现的（要等版本接口回来）。
+   如果它占文档流、出现在打字中途，聊天输入框会被顶下去 —— 那正是用户说的
+   「输入框跳动」。所以 fixed 浮层，代价是盖住顶栏一条的高度（约 36px + 安全区），
+   点 ✕ 就消失。放底部更糟：那里是聊天输入框。
+
+   z-index 1500：高于 toast(100)、sheet(90)、dialog(80)，低于通话全屏(2000) ——
+   来电界面必须盖住一切。禁 inset 简写（iOS 14.5 / Chrome 87 之前不认），
+   四边逐条写。 */
+.upd-banner {
+  position: fixed;
+  top: 0;
+  right: 0;
+  left: 0;
+  z-index: 1500;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 6px 8px 6px 12px;
+  padding-top: calc(6px + var(--safe-top));
+  background: var(--green);
+  color: #ffffff;
+  font-size: 13px;
+  line-height: 1.5;
+  box-shadow: 0 1px 6px rgba(0, 0, 0, 0.16);
+}
+/* 深色主题：微信绿保持品牌色不变（与 .tab-badge / .btn-primary 同口径），
+   只把阴影加重一点，否则深色底上浮层边界看不清。 */
+:root[data-theme="dark"] .upd-banner {
+  box-shadow: 0 1px 8px rgba(0, 0, 0, 0.5);
+}
+.upd-banner-hit {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 24px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  /* 长版本号 / 窄屏不换行成两条：横幅一旦变高，盖住顶栏的就更多。 */
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.upd-banner-hit:disabled { opacity: 0.7; cursor: default; }
+.upd-banner-x {
+  flex: 0 0 auto;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+}
+.upd-banner-x svg { display: block; width: 16px; height: 16px; }
+.upd-banner-x:active { background: rgba(255, 255, 255, 0.18); }
+
+/* ── 「我 → 安装到桌面」展开后的说明（v0.44.0） ─────────────
+   三种来源（iOS 分享菜单 / 微信「在浏览器打开」/ Chromium 菜单）各一句话，
+   贴在菜单组下面。用 panel 底色而不是灰字直排，视觉上属于上面那一行。 */
+.me-install-tip {
+  margin: -8px 12px 12px;
+  padding: 10px 12px;
+  font-size: 12px;
+  line-height: 1.7;
+  color: var(--text-2);
+  background: var(--panel);
+  border-radius: var(--radius);
+  border-left: 3px solid var(--green);
+}

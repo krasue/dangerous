@@ -34,6 +34,7 @@ import { CallProvider } from '../av/CallProvider';
 import { CallOverlay } from '../av/CallOverlay';
 import { useWideLayout } from '../useViewport';
 import { PullToRefresh } from '../components/PullToRefresh';
+import { UpdateBanner } from '../components/UpdateBanner';
 import { applyUnreadBadge } from '../badge';
 import { checkVersion, shouldAutoCheck } from '../version';
 import type { VersionSnapshot } from '../version';
@@ -523,6 +524,12 @@ function MainShell() {
         )}
 
         {shownToast && <div className="toast" role="status">{shownToast}</div>}
+
+        {/* v0.44.0：全局更新横幅。自己 portal 到 body（.ptr-body 的 will-change
+            会为 fixed 后代建包含块），且只在本机确实落后于服务端时才渲染。
+            点击走与「检查更新 → 立即更新」同一份实现；关闭后本次会话不再出现。
+            它不自动跳转、不自动 reload、不抢焦点、不改变布局高度。 */}
+        <UpdateBanner snapshot={versionSnapshot} />
       </div>
     </SubNavContext.Provider>
   );

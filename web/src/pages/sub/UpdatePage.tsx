@@ -17,61 +17,14 @@ import {
   checkVersion,
   clearReloadAttempt,
   isBelowMinClient,
-  markReloadAttempted,
   readReloadAttemptedAt,
 } from '../../version';
 import type { VersionSnapshot } from '../../version';
-
-/** Service Worker 查更新的最长等待：3 秒。超时也要往下走，不能把用户钉在这页。 */
-const SW_UPDATE_TIMEOUT_MS = 3000;
+// v0.44.0：「立即更新」的实现抽到 update-reload.ts —— 全局更新横幅点一下走的是
+// 同一份代码。这里不再自己写 Service Worker 催更 + reload。
+import { applyUpdateAndReload } from '../../update-reload';
 
 type CheckStatus = 'checking' | 'done' | 'failed';
-
-/**
- * 等 promise 落定，但最多等 ms 毫秒；成功、失败、超时都 resolve，**永不 reject**。
- * 用 Promise.race 也行，但那样还得给超时那一路补 catch，这里写清楚更省事。
- */
-function settleWithin(promise: Promise<unknown>, ms: number): Promise<void> {
-  return new Promise<void>((resolve) => {
-    let settled = false;
-    const finish = () => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      resolve();
-    };
-    const timer = setTimeout(finish, ms);
-    promise.then(finish, finish);
-  });
-}
-
-/**
- * 让所有已注册的 Service Worker 去查一次更新。
- * 本项目的 sw.js 故意没有 fetch 缓存层（web/public/sw.js:4-6），所以这里
- * **不去清 caches** —— 清缓存只会让下次冷启动更慢，解决不了「index.html 被 CDN 缓存」。
- */
-async function refreshServiceWorkers(): Promise<void> {
-  try {
-    if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) return;
-    let registrations: readonly ServiceWorkerRegistration[] = [];
-    try {
-      registrations = await navigator.serviceWorker.getRegistrations();
-    } catch {
-      return;
-    }
-    for (let i = 0; i < registrations.length; i++) {
-      let pending: Promise<unknown>;
-      try {
-        pending = registrations[i].update();
-      } catch {
-        continue; // 单个 registration 出错不影响其它，也不影响后面的 reload
-      }
-      await settleWithin(pending, SW_UPDATE_TIMEOUT_MS);
-    }
-  } catch {
-    // 整个分支都失败也照样重载：SW 只是顺手催一下
-  }
-}
 
 export default function UpdatePage() {
   const nav = useSubNav();
@@ -106,20 +59,10 @@ export default function UpdatePage() {
   async function handleUpdate() {
     if (busy) return;
     setBusy(true);
-    // 先落标记再重载：重载后本页（或这个标签页）要据此判断「刷过了还是旧版本」。
-    markReloadAttempted();
-    try {
-      await refreshServiceWorkers();
-    } catch {
-      // refreshServiceWorkers 自己已经兜底了，这里只是双保险
-    }
-    try {
-      window.location.reload();
-      // reload 之后通常不会再往下走；万一是被内核拦下的（极少数 WebView），
-      // 至少把按钮恢复成可点，用户可以再试一次。
-    } catch {
-      // 忽略
-    }
+    // 落标记 → 催 Service Worker（每步最多 3 秒）→ reload，全部在 update-reload.ts 里，
+    // 与全局更新横幅共用同一份实现。它永不 reject。
+    await applyUpdateAndReload();
+    // reload 被内核拦下时才会走到这里：把按钮恢复成可点，用户可以再试一次。
     setBusy(false);
   }
 

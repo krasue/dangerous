@@ -59,6 +59,36 @@ else
   bad "版本不一致：VERSION=${FILE_V} / healthz=${HEALTH_V}（多半是 env 里的 DANGEROUS_VERSION 没跟着改）"
 fi
 
+# 4b. 二进制里编进去的版本 vs env 声称的版本（v0.44.0）
+#
+# 🔴 第 4 条**不够**：healthz 的 version 取自 DANGEROUS_VERSION 环境变量，它证明
+#    的是「server.env 改了」，不能证明「二进制换了」。半新半旧的组合（新二进制 +
+#    旧 env，或旧二进制 + 新 env）在第 4 条下照样全绿。
+#
+#    以前这只影响页脚与 healthz 的显示；v0.44.0 起后果升级：客户端拿服务端版本与
+#    前端内联的 __APP_VERSION__ 比对，不一致就弹「有新版本，点此刷新」，
+#    而用户点刷新拿到的还是同一份 JS —— **横幅永远消不掉**，用户会一直以为更新失败。
+#
+#    所以把这条判据挡在部署这一步。build_version 为空表示二进制没注入版本
+#    （本地 go run / 手工 go build），此时跳过并说明，绝不因此报红。
+VER_BODY="$(curl -fsS -m 5 "http://127.0.0.1:${PORT}/api/v1/version" 2>/dev/null || true)"
+ENV_V="$(printf '%s' "$VER_BODY" | sed -n 's/.*"version":"\([^"]*\)".*/\1/p')"
+BIN_V="$(printf '%s' "$VER_BODY" | sed -n 's/.*"build_version":"\([^"]*\)".*/\1/p')"
+if [ -z "$VER_BODY" ]; then
+  bad "取不到 /api/v1/version —— env 与二进制是否错配无从核对（这条接口应当匿名可访问）"
+elif [ -z "$ENV_V" ]; then
+  bad "/api/v1/version 的 version 为空 —— 响应体不像预期：${VER_BODY}"
+elif [ -z "$BIN_V" ]; then
+  printf '  ○ 二进制未注入 build_version（本地 go run / 手工 go build），跳过 env↔二进制一致性检查\n'
+  printf '    ⇒ 正式发布请用 ./deploy/build-backend.sh 构建，否则这一条永远查不出错配\n'
+elif [ "$BIN_V" = "$ENV_V" ]; then
+  ok "env 与二进制版本一致：${BIN_V}"
+else
+  bad "env 版本=${ENV_V} ≠ 二进制里编进去的 build_version=${BIN_V}"
+  printf '    ⇒ 二进制与 server.env 不是同一次发布：改了 env 没换二进制，或换了二进制没改 env\n'
+  printf '    ⇒ 后果：客户端会弹一条**点刷新也消不掉**的假更新横幅（版本比对永远不等）\n'
+fi
+
 # 5. 前端首页真的能取到（走 nginx，不走后端）
 #
 # 🔴 端口**不写死**。原来这里是 `http://127.0.0.1:8080/` —— 那是树莓派的形态

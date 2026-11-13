@@ -68,6 +68,79 @@ func TestVersionEndpoint(t *testing.T) {
 	}
 }
 
+// TestVersionEndpointBuildVersion 编译期版本要如实下发，且**不与 env 版本对齐**。
+//
+// 这个字段的全部价值就是暴露「env 说的」与「二进制里的」不一致。一旦某天有人
+// 为了「让部署自检好看」在两个值不一致时把 build_version 改成 version，
+// 那条自检就永远绿灯 —— 而用户会看到一条点刷新也消不掉的假更新横幅。
+// 所以这里刻意用两个不同的值，并断言它们都原样出现。
+func TestVersionEndpointBuildVersion(t *testing.T) {
+	prev := buildVersion
+	t.Cleanup(func() { buildVersion = prev })
+	buildVersion = "v0.43.0" // 二进制是旧版
+
+	app := newFederationApp(t)
+	app.Version = "v0.44.0" // env 声称是新版
+
+	root := decodeVersion(t, getJSON(t, app, "/api/v1/version", nil).Body.Bytes())
+	if root["version"] != "v0.44.0" {
+		t.Fatalf("version = %v，期望 v0.44.0（env 值）", root["version"])
+	}
+	if root["build_version"] != "v0.43.0" {
+		t.Fatalf("build_version = %v，期望 v0.43.0（二进制值，不得被 version 覆盖）",
+			root["build_version"])
+	}
+}
+
+// TestVersionEndpointBuildVersionEmptyWhenNotInjected 未注入时必须是**空串**，
+// 而不是 null、也不是被填成 env 的值。
+//
+// 部署自检（deploy/check-live.sh）靠「空/非空」决定要不要比 —— 所以这里不能是
+// null（会多一套判据），也不能填 env（会让本地 go run 假装通过了自检）。
+func TestVersionEndpointBuildVersionEmptyWhenNotInjected(t *testing.T) {
+	prev := buildVersion
+	t.Cleanup(func() { buildVersion = prev })
+	buildVersion = ""
+
+	app := newFederationApp(t)
+	app.Version = "v0.44.0"
+
+	root := decodeVersion(t, getJSON(t, app, "/api/v1/version", nil).Body.Bytes())
+	v, present := root["build_version"]
+	if !present {
+		t.Fatalf("缺 build_version 字段（必须显式存在，哪怕是空串），body=%v", root)
+	}
+	if v != "" {
+		t.Fatalf("未注入时 build_version = %v，期望空串（不得回填成 env 版本）", v)
+	}
+	// version 不受影响。
+	if root["version"] != "v0.44.0" {
+		t.Fatalf("version = %v，期望 v0.44.0", root["version"])
+	}
+}
+
+// TestVersionEndpointBuildVersionIsNotAGate 两处版本不一致**不得**影响任何
+// 匿名接口的可用性：它只是一个事实，由部署脚本报错，不该让服务拒绝工作。
+func TestVersionEndpointBuildVersionIsNotAGate(t *testing.T) {
+	prev := buildVersion
+	t.Cleanup(func() { buildVersion = prev })
+	buildVersion = "v0.1.0"
+
+	app := newFederationApp(t)
+	app.Version = "v0.44.0"
+	for _, path := range []string{
+		"/api/v1/version",
+		"/healthz",
+		"/api/v1/federation/manifest",
+		"/api/v1/site/filing",
+	} {
+		if rec := getJSON(t, app, path, nil); rec.Code != http.StatusOK {
+			t.Fatalf("版本错配时 %s 状态码 = %d，期望 200（build_version 不得成为门禁）",
+				path, rec.Code)
+		}
+	}
+}
+
 // TestVersionEndpointMinClient 配置了最低版本时原样返回，且**不影响任何鉴权路径**。
 func TestVersionEndpointMinClient(t *testing.T) {
 	app := newFederationApp(t)

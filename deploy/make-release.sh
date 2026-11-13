@@ -38,6 +38,30 @@ if git rev-parse -q --verify "refs/tags/$VERSION" >/dev/null; then
   exit 1
 fi
 
+# ── 二进制产物（v0.44.0）───────────────────────────────────────────
+# 缺产物就先交叉编译一遍，且**必须走 build-backend.sh**：它把版本注入二进制
+# （-X ...httpapi.buildVersion），这是 /api/v1/version 的 build_version 字段的
+# 唯一来源。以前这段命令只活在人的 shell 历史里，于是线上二进制没有版本信息，
+# 部署自检也就查不出「server.env 的 DANGEROUS_VERSION 与二进制错配」——
+# 而 v0.44.0 起错配会让每个用户看到一条点刷新也消不掉的假更新横幅。
+#
+# 🔴 位置在 `git tag` **之前**：构建失败时不能留下一个已经打好的 tag。
+if [[ ! -f "build/${VERSION}/dangerous-server-arm64" || ! -f "build/${VERSION}/dangerous-server-amd64" ]]; then
+  if command -v go >/dev/null 2>&1; then
+    echo "── build/${VERSION} 缺二进制，先交叉编译并注入版本 ──"
+    "$ROOT/deploy/build-backend.sh" "$VERSION"
+    if [[ -n "$(git status --porcelain)" ]]; then
+      # 构建本身不该产生 tracked 改动；出现了说明前面某步动了工作区，宁可不发。
+      echo "交叉编译后工作区不干净，请先核对：" >&2
+      git status --short >&2
+      exit 1
+    fi
+  else
+    echo "⚠ build/${VERSION} 缺二进制且本机没有 go：快照将不自包含，" >&2
+    echo "  且这两个二进制不会带 build_version（部署自检会跳过一致性检查）。" >&2
+  fi
+fi
+
 git tag -a "$VERSION" -m "release $VERSION"
 COMMIT="$(git rev-parse --short HEAD)"
 STAMP="$(date +%Y%m%d_%H%M%S)"
@@ -116,7 +140,8 @@ cat > "$SNAP/DEPLOY.md" <<EOF
 2. 同步：./deploy/sync-to-server.sh user@host /opt/dangerous/releases/${SNAP_NAME} <本快照目录>
 3. 配置：按 deploy/config/*.example 在目标机生成真实配置（/etc/dangerous/server.env，权限 600）；
    凭据由环境变量注入，不随快照分发。
-4. 构建（vendor 已随快照，无需外网）：后端 mkdir -p bin && (cd server && go build -mod=vendor -o ../bin/dangerous-server ./cmd/dangerous-server)；
+4. 构建（vendor 已随快照，无需外网）：后端 ./deploy/build-backend.sh ${VERSION}（**不要**手写 go build：
+   它负责把版本注入二进制，缺了这一步 /api/v1/version 的 build_version 会一直是空的）；
    前端 (cd web && npm ci && npm run build)。服务启动时自动执行数据库迁移。
    ⚠ v0.38.5 起快照里若已带 bin/dangerous-server-<arch> 与 web/dist/（见 MANIFEST 的 artifacts），
    这一步可以整段跳过 —— 那两份就是发布时构建好的产物，直接切软链即可。
@@ -125,7 +150,10 @@ cat > "$SNAP/DEPLOY.md" <<EOF
    sync-to-server.sh 在同步完成后自动建好（bin/dangerous-server -> dangerous-server-<arch>）；
    只有手工搬快照时才需要自己补：ln -sfn dangerous-server-<arch> bin/dangerous-server
 5. 切换：ln -sfn /opt/dangerous/releases/${SNAP_NAME} /opt/dangerous/current && sudo systemctl restart dangerous
-6. 验收：curl -fsS http://127.0.0.1:8081/healthz 返回的 version 应为 ${VERSION}。
+6. 验收：./deploy/check-live.sh
+   · healthz 返回的 version 应为 ${VERSION}；
+   · v0.44.0 起第 4b 条还会比对「env 声称的版本」与「二进制里编进去的 build_version」，
+     不一致直接报红 —— 那种错配会让用户看到一条点刷新也消不掉的假更新横幅。
 
 ## 回滚
 见仓库 ROLLBACK.md 路径 B；上一版快照由 releases/PREVIOUS 指向。

@@ -1,10 +1,13 @@
 package push
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -217,6 +220,41 @@ func TestAnnounceStartupSkippedVersionDoesNotPanic(t *testing.T) {
 	case <-done:
 	case <-time.After(2 * time.Second):
 		t.Fatal("dev 版本应当立刻跳过，不该等待启动延迟")
+	}
+}
+
+// TestAnnounceZeroRecipientsIsLoggedLoudly 0 个订阅者时日志必须说清「发给了 0 个」。
+//
+// 现实形态：n1 的 push_subscriptions 现在是 0 条。如果「播报成功」和
+// 「一个订阅者都没有」在日志里长得一样，以后排障的人会以为推送在工作 ——
+// 而用户从没收到过任何通知。断言的是日志文本，因为这条需求本身就是可观测性。
+func TestAnnounceZeroRecipientsIsLoggedLoudly(t *testing.T) {
+	run := func(sent int) string {
+		var buf bytes.Buffer
+		logger := slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+		a := NewAnnouncer(newFakeAnnounceStore(), &fakeBroadcaster{sent: sent}, logger)
+		a.startupDelay = 0
+		a.retryGap = 0
+		a.retries = 0
+		a.AnnounceOnStartup(context.Background(), "v0.44.0")
+		return buf.String()
+	}
+
+	zero := run(0)
+	if !strings.Contains(zero, "0 个订阅者") {
+		t.Fatalf("sent=0 时日志必须明确写出「发给了 0 个订阅者」，实际：%s", zero)
+	}
+	// 必须带 level=WARN：INFO 会在生产日志级别下与其他「一切正常」混在一起。
+	if !strings.Contains(zero, "level=WARN") {
+		t.Fatalf("sent=0 应当是 WARN 级别，实际：%s", zero)
+	}
+
+	normal := run(5)
+	if strings.Contains(normal, "0 个订阅者") {
+		t.Fatalf("sent=5 时不该出现「0 个订阅者」的文案，实际：%s", normal)
+	}
+	if !strings.Contains(normal, "sent=5") {
+		t.Fatalf("sent=5 时日志应带上实际条数，实际：%s", normal)
 	}
 }
 

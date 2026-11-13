@@ -386,6 +386,15 @@ func (a *Announcer) AnnounceOnStartup(ctx context.Context, version string) {
 		a.logger.Info("本版本已播报过，跳过", "version", version)
 		return
 	}
+	if res.Sent == 0 {
+		// 🔴 sent=0 必须单独说清楚，不能和「正常播报完成」用同一句话。
+		// 真实形态：n1 的 push_subscriptions 现在是 0 条，「播报成功、发给了 0 个
+		// 订阅者」与「推送链路正常」在日志里长得一模一样 —— 以后有人排障时
+		// 会以为推送在工作，而其实一个浏览器都没订阅。
+		a.logger.Warn("发版播报完成，但本次发给了 0 个订阅者（推送链路本身可用，只是没人订阅）",
+			"version", version, "sent", 0, "failed", res.Failed)
+		return
+	}
 	a.logger.Info("发版播报完成",
 		"version", version, "sent", res.Sent, "failed", res.Failed)
 }

@@ -38,6 +38,35 @@ if git rev-parse -q --verify "refs/tags/$VERSION" >/dev/null; then
   exit 1
 fi
 
+# ── 前端产物必须先与 VERSION 对齐（v0.44.0）────────────────────────
+# 与下面后端那段**同一个位置（git tag 之前）、同一个理由**：错配一旦被 tag 固定，
+# 补救只能是再发一版。而在此之前，前端产物在手上前**没有任何自动校验**：
+#   · 本脚本的 add_artifact 只是 cp，web/dist 缺失只打一行 ⚠；
+#   · verify-release.sh（快照期）只查 web/dist/index.html 存在 + SHA256SUMS，不比版本值；
+#   · check-version.sh 会比，但**没有任何脚本调用它**（DEPLOY.md 只用散文提了一句）；
+#   · check-live.sh 的 4c 也在，但那已经在**切软链之后**了。
+# 这就是 v0.38.5 加「自包含产物」时留下的不对称：后端缺产物会被构建，前端缺产物只警告。
+#
+# 判据本身在 deploy/check-frontend-version.sh（check-live.sh 4c 用的是同一份实现）。
+# 🔴 不能直接调 check-version.sh：它要求快照布局（$DIR/bin/dangerous-server-*），
+#    在工作区根上会因「没有 bin/」直接判红 —— 那是拿一个为快照设计的脚本去判工作区。
+if [[ -f web/dist/index.html ]]; then
+  if FE_V="$(bash "$ROOT/deploy/check-frontend-version.sh" web/dist/index.html "$VERSION" 2>&1)"; then
+    echo "✓ 前端产物版本与 VERSION 一致：${FE_V}"
+  else
+    FE_RC=$?
+    echo "🔴 前端产物与 VERSION=${VERSION} 对不上（退出码 ${FE_RC}）：" >&2
+    echo "$FE_V" | sed 's/^/    /' >&2
+    echo "  先 (cd web && npm ci && npm run build) 再发布 ——" >&2
+    echo "  否则用户会看到一条点刷新也消不掉的「有新版本」横幅（每次都判不等，刷新还是同一份 JS）。" >&2
+    echo "  症状还有第二种：dist 由旧 vite.config 构建时 meta 根本不存在，哨兵静默失效（退出码 3）。" >&2
+    exit 1
+  fi
+else
+  echo "⚠ web/dist/index.html 不存在：这份快照不自包含，前端版本哨兵也无从校验" >&2
+  echo "  （部署后 check-live.sh 4c 会红；要自包含请先 (cd web && npm ci && npm run build)）" >&2
+fi
+
 # ── 二进制产物（v0.44.0）───────────────────────────────────────────
 # 缺产物就先交叉编译一遍，且**必须走 build-backend.sh**：它把版本注入二进制
 # （-X ...httpapi.buildVersion），这是 /api/v1/version 的 build_version 字段的
@@ -143,6 +172,8 @@ cat > "$SNAP/DEPLOY.md" <<EOF
 4. 构建（vendor 已随快照，无需外网）：后端 ./deploy/build-backend.sh ${VERSION}（**不要**手写 go build：
    它负责把版本注入二进制，缺了这一步 /api/v1/version 的 build_version 会一直是空的）；
    前端 (cd web && npm ci && npm run build)。服务启动时自动执行数据库迁移。
+   ⚠ make-release.sh 在**打 tag 之前**就会校验 web/dist/index.html 里的版本哨兵 meta 与 VERSION
+   一致，不一致直接退出（避免打出一个让用户永远看到假横幅的快照）；web/dist 不存在时只警告。
    ⚠ v0.38.5 起快照里若已带 bin/dangerous-server-<arch> 与 web/dist/（见 MANIFEST 的 artifacts），
    这一步可以整段跳过 —— 那两份就是发布时构建好的产物，直接切软链即可。
    用 ./deploy/check-version.sh <本快照目录> 核对三处版本号是否一致。缺产物时本脚本会打警告。

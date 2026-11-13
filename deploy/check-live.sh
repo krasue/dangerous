@@ -143,32 +143,39 @@ fi
 #
 # 📌 只在「dist 存在」时才判：dist 缺失由第 2 条报红，这里不重复刷红。
 DEPLOY_HTML="$ROOT/current/web/dist/index.html"
+# 判据的唯一实现在 deploy/check-frontend-version.sh（make-release.sh 打 tag 之前也调它）。
+# 🔴 脚本目录 ≠ 部署根目录：$ROOT 是「部署根」（含 current/），这里要的是「本脚本所在
+#    目录」，所以用 BASH_SOURCE 定位 —— 无论从仓库里跑还是从快照里跑都指向正确那份。
+DEPLOY_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd || echo "")"
+FVER_TOOL="${DEPLOY_DIR}/check-frontend-version.sh"
 if [ -z "$TARGET" ] || [ ! -f "$DEPLOY_HTML" ]; then
   printf '  ○ 没有 current/web/dist/index.html（第 2 条已报红），跳过前端产物版本比对\n'
 elif [ -z "$FILE_V" ] || [ "$FILE_V" = "?" ]; then
   printf '  ○ VERSION 文件不可读，无从比对前端产物版本\n'
+elif [ ! -f "$FVER_TOOL" ]; then
+  bad "找不到 deploy/check-frontend-version.sh —— 部署脚本目录不完整，无法校验前端产物版本"
+  printf '    ⇒ 快照应当包含完整 deploy/（git archive 会带上）；缺了说明这份快照被裁剪过\n'
+elif META_V="$(bash "$FVER_TOOL" "$DEPLOY_HTML" "$FILE_V" 2>/dev/null)"; then
+  ok "前端哨兵 meta 与 VERSION 一致：${META_V}"
 else
-  # 取第一条 `<meta ... name="dangerous-version" ...>` 里的 content。
-  # 🔴 必须锚在整条 meta 上，不能用 `grep dangerous-version`：dist/index.html 里
-  #    还有 `#dangerous-version-banner` 的 CSS、以及解释这条 meta 从哪来的注释，
-  #    按裸关键词取会先命中它们（vite 插件自己就踩过这个坑：它的幂等判据必须带上
-  #    ` content`，否则会被说明性注释骗过去）。
-  META_FRAG="$(grep -oE '<meta[^>]*name="dangerous-version"[^>]*>' "$DEPLOY_HTML" 2>/dev/null | head -n 1)"
-  META_V="$(printf '%s' "$META_FRAG" | sed -n 's/.*content="\([^"]*\)".*/\1/p')"
-  if [ -z "$META_FRAG" ]; then
-    bad "web/dist/index.html 里没有 dangerous-version meta —— 前端版本哨兵会静默不工作"
-    printf '    ⇒ dist 是用旧 vite.config 构建的（版本哨兵插件 v0.44.0 才加），或者 dist 根本没重建\n'
-    printf '    ⇒ 后果：用户永远不会被提示「有新版本」，而且没有任何报错\n'
-    printf '    ⇒ 重做：(cd web && npm ci && npm run build)，再把新的 dist 打进快照\n'
-  elif [ -z "$META_V" ]; then
-    bad "web/dist/index.html 的 dangerous-version meta 没有 content（形状不对）：${META_FRAG}"
-  elif [ "$META_V" != "$FILE_V" ]; then
-    bad "前端产物版本=${META_V} ≠ VERSION=${FILE_V}（dist 没跟着重建）"
-    printf '    ⇒ 用户会看到一条**点刷新也消不掉**的「有新版本」横幅：每次都判不等，刷新后还是同一份 JS\n'
-    printf '    ⇒ 重做：(cd web && npm ci && npm run build) 后重打快照\n'
-  else
-    ok "前端哨兵 meta 与 VERSION 一致：${META_V}"
-  fi
+  FVER_RC=$?
+  case "$FVER_RC" in
+    3)
+      bad "web/dist/index.html 里没有 dangerous-version meta —— 前端版本哨兵会静默不工作"
+      printf '    ⇒ dist 是用旧 vite.config 构建的（版本哨兵插件 v0.44.0 才加），或者 dist 根本没重建\n'
+      printf '    ⇒ 后果：用户永远不会被提示「有新版本」，而且没有任何报错\n'
+      printf '    ⇒ 重做：(cd web && npm ci && npm run build)，再把新的 dist 打进快照\n'
+      ;;
+    5)
+      bad "前端产物版本=${META_V} ≠ VERSION=${FILE_V}（dist 没跟着重建）"
+      printf '    ⇒ 用户会看到一条**点刷新也消不掉**的「有新版本」横幅：每次都判不等，刷新后还是同一份 JS\n'
+      printf '    ⇒ 重做：(cd web && npm ci && npm run build) 后重打快照\n'
+      ;;
+    *)
+      FVER_ERR="$(bash "$FVER_TOOL" "$DEPLOY_HTML" "$FILE_V" 2>&1 >/dev/null || true)"
+      bad "读取前端产物版本失败（退出码 ${FVER_RC}）：${FVER_ERR}"
+      ;;
+  esac
 fi
 
 # 5. 前端首页真的能取到（走 nginx，不走后端）

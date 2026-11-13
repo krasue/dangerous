@@ -112,8 +112,16 @@ golden 向量，Go 与 JS **读同一个文件**（`canonical` / `canonical_leng
 
 - 用 **`XMLHttpRequest`** 不用 `fetch`：微信 X5 里 fetch 的 polyfill 行为不一致，XHR 在
   iOS 11 上就在。
-- **必须严格 ES5**：非 module 脚本里一个 ES6 语法就是**整个脚本不执行**，不是优雅降级；
-  由 `rescue-inline.selftest.ts` 的语法扫描守住。
+- **必须严格 ES5**：非 module 脚本里一个 ES6 语法就是**整个脚本不执行**，不是优雅降级。
+  两侧独立守：前端 `rescue-inline.selftest.ts` 的语法扫描，加 Go 侧
+  `TestBrowserCompatInlineScript`（`529fb70`，扫 `web/index.html` 的全部内联脚本）——
+  两套判据各自独立，任何一边发现违规都会红。
+  - 那条 Go 门禁自带**两道「扫了个空」守卫**：提取到的内联块合计不足 4096 字节、
+    或找不到 `@dangerous:rescue:begin` 标记，都直接 `t.Fatalf`。理由是「提取器一失效，
+    循环一条不跑，测试反而变绿 —— 比没有门禁更坏，因为让人以为有」。
+  - 两个口径**刻意不同**：禁用 API 扫**原文（含注释）**，与 `.ts` 那套一致；ES6 语法扫
+    **剥掉注释后的代码** —— 因为 `const` / `let` / `class` / `Promise` 这些词在日常中文
+    注释里会正常出现（「不要用 const」），不剥注释的话第一句人话就把全队构建搞红。
 - 只有**全都不应答**才显示救援层，给三条路：手填地址、导入配置文件、**粘贴目录内容**
   （微信里文件选择不可靠，粘贴是必须的）。
 - React 若在 **8 秒**内挂上（盯 `#root` 子节点数，400ms 一步，`index.html:299-300`）自动

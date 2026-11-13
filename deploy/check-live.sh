@@ -217,6 +217,50 @@ else
   bad "首页 HTTP ${HOME_CODE} —— 预期端口 ${NGINX_PORT}、80、443 都没给出 200，nginx 的 root 多半没有文件，用户看到的是 404"
 fi
 
+# 5b. /dl/ 的版本清单必须真的能被**对外的那个端口**吐出来（v0.46.1 新增）。
+#
+# 🔴 这一条存在的理由是一次「全套自检全绿、而功能对用户完全不可用」的事故
+#    （2026-11-13 v0.46.0 上线，n0 树莓派）：
+#    nginx 只把 /api/、/healthz、/readyz 代理给后端，其余落进
+#    `location / { try_files $uri $uri/ /index.html; }`。缺 `location ^~ /dl/` 时，
+#    /dl/latest.json 被 try_files 兜到 index.html —— **状态码 200**、
+#    第 5 条「首页 200」照样绿，而后端日志里一条请求都没有（请求没到后端）。
+#    客户端把那整页 HTML 当版本清单解析 → 失败 → 静默降级 →
+#    用户看到「暂时取不到下载地址」。**症状与「这个功能没做」完全同形。**
+#
+# 所以判据不能是「文件在不在」（在不在都能 200），必须是
+# **「对外端口返回的 Content-Type 是不是 application/json」**。
+DL_AT=""
+DL_CT=""
+for p in "$NGINX_PORT" 80 443; do
+  extra=""
+  scheme=http
+  [ "$p" = "443" ] && { extra="-k"; scheme=https; }
+  ct="$(curl -s $extra -o /dev/null -w '%{content_type}' -m 5 "$scheme://127.0.0.1:${p}/dl/latest.json" 2>/dev/null || echo '')"
+  case "$ct" in
+    application/json*) DL_AT="$p"; DL_CT="$ct"; break ;;
+  esac
+  [ -z "$DL_CT" ] && DL_CT="$ct"
+done
+if [ -n "$DL_AT" ]; then
+  ok "/dl/latest.json 对外可用（端口 ${DL_AT}，application/json）"
+else
+  # 分清「nginx 没代理」与「后端没实现」——两者的修法完全不同。
+  BCT="$(curl -s -o /dev/null -w '%{content_type}' -m 5 "http://127.0.0.1:${PORT}/dl/latest.json" 2>/dev/null || echo '')"
+  case "$BCT" in
+    application/json*)
+      bad "/dl/latest.json 只有后端端口 ${PORT} 能吐 JSON；对外端口（${NGINX_PORT}/80/443）给的是「${DL_CT:-空}」"
+      printf '      ⇒ 缺的就是一段 nginx 代理：location ^~ /dl/ → 127.0.0.1:%s\n' "$PORT"
+      printf '      ⇒ 模板见 deploy/config/nginx.pi-dev.conf；改完必须 nginx -t && reload\n'
+      printf '      ⇒ 不加的症状：客户端把 index.html 当清单解析 → 「暂时取不到下载地址」，状态码却是 200\n'
+      ;;
+    *)
+      bad "/dl/latest.json 完全取不到（后端「${BCT:-空}」/ 对外「${DL_CT:-空}」）"
+      printf '      ⇒ 查两件事：DANGEROUS_APK_DIR 是否配置、该目录里是否真的有 latest.json 与 apk\n'
+      ;;
+  esac
+fi
+
 # 6. 公网隧道（2026-11-10 15:15 事故后加）。
 #
 # 🔴 这一条**只警告、不计失败**，理由要说清：

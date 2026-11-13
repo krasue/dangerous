@@ -465,25 +465,26 @@ function swCodeOnly(source: string): string {
 }
 
 /**
- * 取出某个调用第一个实参的**原文**（括号内部，已去首尾空白）。
+ * 定位某个调用的第一个括号组，返回**实参原文**与**右括号之后的下标**。
  *
- * 为什么需要它：`respondWith(...)` 里 `fetch(req)` 与 `fetch(event.request)` 是同一件事
- * ——都是「原样转发这个请求」。用子串 `fetch(req)` 去判会让后者**假红**（QA 报告
- * §3-B2 独立抓到的正是这一面），所以判据必须先把实参切出来，再判它「以 fetch( 开头」。
+ * 为什么需要它：`respondWith(...)` 里 `fetch(req)`、`fetch(event.request)`、
+ * `fetch(new Request(req))` 是同一件事（原样转发这个请求）。用子串 `fetch(req)` 去判会让
+ * 后两种**假红**（QA 报告 §3-B2 独立抓到了这一面），所以判据必须先把实参切出来再判形态。
+ * 返回 `end` 是为了让调用方还能看到「括号之后还链了什么」——链尾同样是契约的一部分。
  *
  * 只做括号配平 + 跳过字符串字面量（`'` `"` `` ` ``，含 `\` 转义）。`sw.js` 里没有正则
  * 字面量；注释由调用方先用 `swCodeOnly()` 剥掉（行内尾注释不影响配平）。
  *
- * 取不到就返回 `''`（调用不存在 / 括号不配平 / 字符串没闭合）—— 调用方必须把空串
- * 当成**红**，不能当成「跳过」：缺席不是通过。
+ * 取不到时返回 `{ inner: '', end: -1 }`（调用不存在 / 括号不配平 / 字符串没闭合）——
+ * 调用方必须把 `end < 0` 当成**红**，不能当成「跳过」：缺席不是通过。
  *
  * @param source 已剥注释的源码。
  * @param callToken 调用前缀，必须以 `(` 结尾，例如 `event.respondWith(`。
- * @return 第一个实参原文；取不到返回空串。
+ * @return 实参原文（已 trim）与右括号之后的下标；取不到时 inner 为空串、end 为 -1。
  */
-function extractFirstArg(source: string, callToken: string): string {
+function extractCallSpan(source: string, callToken: string): { inner: string; end: number } {
   const at = source.indexOf(callToken);
-  if (at < 0) return '';
+  if (at < 0) return { inner: '', end: -1 };
   const start = at + callToken.length; // 指向 '(' 之后
   let depth = 0;
   let quote = '';
@@ -507,10 +508,10 @@ function extractFirstArg(source: string, callToken: string): string {
     }
     if (ch === ')') {
       depth -= 1;
-      if (depth === 0) return source.substring(start, i).trim();
+      if (depth === 0) return { inner: source.substring(start, i).trim(), end: i + 1 };
     }
   }
-  return '';
+  return { inner: '', end: -1 };
 }
 
 const swCode = swCodeOnly(SW);
@@ -527,43 +528,52 @@ check(
   'handler 真的调了 respondWith（Chrome 112 起会**忽略空的 fetch handler**，空函数体等于没写）',
   fetchBlock.split('\n').slice(0, 6).join('\n'),
 );
-// 🔴 这一条判的是**属性**，不是「某个 token 在不在」：
-//    「respondWith 的实参 = 原样转发这个请求，没有任何一处改造它的响应」。
+// 🔴 这一条判的是**契约**：「respondWith 的实参 = 原样转发这个请求，不改响应、不加选项」。
 //
-//    为什么允许 `.catch(` 而禁止 `.then(`：
-//      · `.catch(function () { return Response.error(); })` 是错误路径兜底，行为等价于
-//        「没有 SW」（请求按失败处理）——**线上代码现在就长这样**，禁了会假红；
-//      · `.then(` 是**改造响应内容**的入口（`.then(function () { return new Response(''); })`
-//        等于让所有同源 GET 返回空响应），正是 v0.14.0 明确拒绝的缓存/兜底诱惑的第一次敲门。
-//        它在 96 条里曾经全绿：变异实测「96 项断言，0 项失败、exit 0」，见下。
+//    形态用**白名单**，不用黑名单：`fetch(...)` 的括号内容（空白归一化后）必须整串等于
+//    下面四种之一。理由——黑名单要求写判据的人预先想到所有坏写法，白名单要求写代码的人
+//    证明自己的写法在名单里：**未知形态默认红，而不是默认绿**。
+//      req                        ← 线上写法
+//      event.request              ← 等价写法（旧判据的假红面，QA §3-B2 抓到的）
+//      new Request(req)           ← 等价写法
+//      new Request(event.request)
+//    `fetch(req, { cache: 'no-store' })` 与 `new Request(req, { cache: 'no-store' })`
+//    **都是红**：后者逗号在嵌套括号里，「禁止顶层逗号」这种黑名单写法会放它过去，
+//    而它同样改变行为（每条同源 GET 绕过 HTTP 缓存）。
 //
-//    为什么不判 `indexOf('fetch(req)')`：`fetch(event.request)` 是同一件事的另一种写法，
-//    子串判据会把它判红（假红）。子串判据的毛病是「代理被属性的近亲满足」：`fetch(req)`
-//    后面接 `.then(...)` 依旧命中原 token —— 今天的变异 B 就是这么混过去的。
+//    链尾规则：`fetch(...)` 之后**只允许** `.catch(`。它是错误路径兜底
+//    （`return Response.error()` 等价于「没有 SW」），**线上代码现在就长这样**；
+//    `.then(` 是改造响应内容的入口 —— 恒等的 `.then(function (r) { return r; })` 也禁，
+//    因为判据挡的是入口不是这一次的用法。遇到这条假红时删掉那个 `.then`，别放宽判据。
 //
-//    ⚠ 已知代价（假红）：恒等的 `.then(function (r) { return r; })` 也会被判红（变异 D 实测
-//    exit 1），而它并不改变行为。**这不是判据写错，是判据挡入口**：`.then` 是「改造响应」
-//    的入口，恒等 `.then` 是那个入口的**空壳** —— 它通常是「有人想加逻辑、先写了恒等」的
-//    中间态，而下一步就是 `return new Response('')`。所以遇到这条假红时，正确处理是**删掉
-//    那个 `.then`**，不是放宽判据。若有人把这里改成「允许恒等 .then」，等于把入口重新打开。
+//    ⚠ 已知代价（假红）：将来有人写出一种**等价但不在名单里**的新形态（例如
+//    `fetch(request.clone())`）会判红。处置是「往名单里加一条并说明为什么等价」——
+//    这是一次有价值的评审，不是噪声；这是白名单唯一能被接受的原因。
 //
-//    推翻条件（什么时候该改这条判据）：只有当「SW 必须参与响应」（例如离线壳成为需求）时
-//    才需要放宽 —— 那属于改 v0.14.0 的决定，先改文档再改这里，不要在代码里单方面松。
-const respondArg = extractFirstArg(swCode, 'event.respondWith(');
-const respondArgIsFetch = respondArg.indexOf('fetch(') === 0;
-const respondArgNoThen = respondArg.indexOf('.then(') < 0;
+//    推翻条件：只有当「SW 必须参与响应」（离线壳成为需求）时才需要放宽 —— 那属于改
+//    v0.14.0 的决定，先改文档再改这里，不要在代码里单方面松。
+const FETCH_PASSTHROUGH_ARGS = ['req', 'event.request', 'newRequest(req)', 'newRequest(event.request)'];
+const respondSpan = extractCallSpan(swCode, 'event.respondWith(');
+const respondArg = respondSpan.inner;
+const fetchSpan = extractCallSpan(respondArg, 'fetch(');
+const fetchArgCanonical = fetchSpan.inner.replace(/\s+/g, '');
+const fetchArgWhitelisted = FETCH_PASSTHROUGH_ARGS.indexOf(fetchArgCanonical) >= 0;
+// fetch(...) 之后剩下的部分：必须是空串，或以 .catch( 开头（别的链尾都是「改造」的入口）
+const fetchTail = fetchSpan.end >= 0 ? respondArg.slice(fetchSpan.end).trim() : '(取不到 fetch 调用)';
+const fetchTailOk = fetchSpan.end >= 0 && (fetchTail === '' || fetchTail.indexOf('.catch(') === 0);
 const fetchAtCode = swCode.indexOf("self.addEventListener('fetch'");
 const fetchEndCode = fetchAtCode >= 0 ? swCode.indexOf('\n});', fetchAtCode) : -1;
 const fetchBlockCode =
   fetchAtCode >= 0 && fetchEndCode > fetchAtCode ? swCode.substring(fetchAtCode, fetchEndCode) : '';
 const noNewResponse = fetchBlockCode.indexOf('new Response(') < 0;
 check(
-  respondArgIsFetch && respondArgNoThen && noNewResponse,
-  'respondWith 的实参是原样 fetch(...) 的纯透传（允许 .catch 兜错误路径；禁止 .then / new Response 改造响应）',
+  fetchArgWhitelisted && fetchTailOk && noNewResponse,
+  'respondWith 的实参是原样 fetch(<白名单>) 的纯透传（允许 .catch 兜错误路径；禁止 .then / 选项参数 / new Response 改造响应）',
   [
     `实参=${JSON.stringify(respondArg)}`,
-    `以 fetch( 开头=${respondArgIsFetch}`,
-    `不含 .then(=${respondArgNoThen}`,
+    `fetch 实参（归一化后）=${JSON.stringify(fetchArgCanonical)}`,
+    `在白名单=${fetchArgWhitelisted}`,
+    `链尾只允许 .catch=(${fetchTailOk}) tail=${JSON.stringify(fetchTail)}`,
     `handler 内不含 new Response(=${noNewResponse}`,
   ].join(' | '),
 );

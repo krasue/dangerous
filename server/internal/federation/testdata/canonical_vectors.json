@@ -1,0 +1,217 @@
+{
+  "note": "CanonicalString 的跨语言 golden 向量。Go 侧见 canonical_vectors_test.go，JS 侧读同一份文件。canonical 为规范串原文（JSON 内的 \\n 即真实换行），任何字节不同都视为不一致。不要手改本文件，改完 CanonicalString 后用 UPDATE_CANONICAL_VECTORS=1 go test ./internal/federation -run TestCanonicalVectors 重新生成。",
+  "schema": 1,
+  "format": "dangerous-manifest-v1",
+  "vectors": [
+    {
+      "name": "single_node_with_authority",
+      "note": "单节点部署的常态形态：清单自带签发权，节点数 1。",
+      "manifest": {
+        "schema": 1,
+        "network": "dangerous",
+        "rev": 1,
+        "issued_at": "2026-11-09T15:15:00Z",
+        "issued_by": "n0",
+        "authority": {
+          "node": "n0",
+          "pubkey": "9Zk3mQ0hV0m8kO0i1s7B8p1yq3xW2e5r7t9u1iO3pQ4="
+        },
+        "nodes": [
+          {
+            "id": "n0",
+            "name": "主节点",
+            "api": "https://chat.example.com",
+            "pubkey": "9Zk3mQ0hV0m8kO0i1s7B8p1yq3xW2e5r7t9u1iO3pQ4=",
+            "realm": "main",
+            "realm_mode": "owner",
+            "roles": [
+              "relay"
+            ],
+            "weight": 50,
+            "accept_new": true
+          }
+        ],
+        "policy": {
+          "probe_timeout_ms": 800,
+          "probe_replicas": 6,
+          "sticky_minutes": 30,
+          "max_load_bp": 8500,
+          "ticket_ttl_hours": 720
+        },
+        "revoked": [],
+        "signatures": []
+      },
+      "canonical": "dangerous-manifest-v1\nnetwork=dangerous\nrev=1\nissued_at=2026-11-09T15:15:00Z\nissued_by=n0\nauthority=n0;pubkey=9Zk3mQ0hV0m8kO0i1s7B8p1yq3xW2e5r7t9u1iO3pQ4=\npolicy=probe_timeout_ms=800;probe_replicas=6;sticky_minutes=30;max_load_bp=8500;ticket_ttl_hours=720\nnode=id=n0;name=主节点;api=https://chat.example.com;pubkey=9Zk3mQ0hV0m8kO0i1s7B8p1yq3xW2e5r7t9u1iO3pQ4=;realm=main;realm_mode=owner;roles=relay;weight=50;accept_new=true\nrevoked=\n",
+      "canonical_length": 438,
+      "canonical_sha256_hex": "6447f080970c7ceac8bdb33c882aff0434142a57f4347a314fbc6a1aa39b6d28"
+    },
+    {
+      "name": "legacy_without_authority",
+      "note": "v0.30.0 及更早签的清单：没有 authority 字段，规范串里**不能**出现 authority= 那一行，否则老清单全部验签失败。",
+      "manifest": {
+        "schema": 1,
+        "network": "dangerous",
+        "rev": 12,
+        "issued_at": "2026-11-10T15:15:00Z",
+        "issued_by": "n1",
+        "authority": {
+          "node": "",
+          "pubkey": ""
+        },
+        "nodes": [
+          {
+            "id": "n0",
+            "name": "Paris edge",
+            "api": "https://n0.example.net/",
+            "pubkey": "9Zk3mQ0hV0m8kO0i1s7B8p1yq3xW2e5r7t9u1iO3pQ4=",
+            "realm": "main",
+            "realm_mode": "owner",
+            "roles": [
+              "relay",
+              "store"
+            ],
+            "weight": 80,
+            "accept_new": true
+          },
+          {
+            "id": "n1",
+            "name": "Tokyo edge",
+            "api": "https://n1.example.net",
+            "pubkey": "H7d2cN4sV1b6mZ8xQ0wE3rT5yU7iO9pA1sD3fG5hJ7k=",
+            "realm": "main",
+            "realm_mode": "guest",
+            "roles": [
+              "relay"
+            ],
+            "weight": 50,
+            "accept_new": false
+          }
+        ],
+        "policy": {
+          "probe_timeout_ms": 500,
+          "probe_replicas": 3,
+          "sticky_minutes": 0,
+          "max_load_bp": 10000,
+          "ticket_ttl_hours": 24
+        },
+        "revoked": [],
+        "signatures": []
+      },
+      "canonical": "dangerous-manifest-v1\nnetwork=dangerous\nrev=12\nissued_at=2026-11-10T15:15:00Z\nissued_by=n1\npolicy=probe_timeout_ms=500;probe_replicas=3;sticky_minutes=0;max_load_bp=10000;ticket_ttl_hours=24\nnode=id=n0;name=Paris edge;api=https://n0.example.net/;pubkey=9Zk3mQ0hV0m8kO0i1s7B8p1yq3xW2e5r7t9u1iO3pQ4=;realm=main;realm_mode=owner;roles=relay,store;weight=80;accept_new=true\nnode=id=n1;name=Tokyo edge;api=https://n1.example.net;pubkey=H7d2cN4sV1b6mZ8xQ0wE3rT5yU7iO9pA1sD3fG5hJ7k=;realm=main;realm_mode=guest;roles=relay;weight=50;accept_new=false\nrevoked=\n",
+      "canonical_length": 552,
+      "canonical_sha256_hex": "d602c40543ad28b9f069f8df077ade769dcdf30904f1338bcab3b791d5da81e9"
+    },
+    {
+      "name": "revoked_and_retired_nodes",
+      "note": "含除名节点（revoked 非空）、含 api 为空的节点（不承载流量）、以及名字里带换行（由 oneLine 压平成空格）。",
+      "manifest": {
+        "schema": 1,
+        "network": "dangerous",
+        "rev": 37,
+        "issued_at": "2026-11-12T15:15:00Z",
+        "issued_by": "n0",
+        "authority": {
+          "node": "n0",
+          "pubkey": "9Zk3mQ0hV0m8kO0i1s7B8p1yq3xW2e5r7t9u1iO3pQ4="
+        },
+        "nodes": [
+          {
+            "id": "n0",
+            "name": "主节点",
+            "api": "https://chat.example.com",
+            "pubkey": "9Zk3mQ0hV0m8kO0i1s7B8p1yq3xW2e5r7t9u1iO3pQ4=",
+            "realm": "main",
+            "realm_mode": "owner",
+            "roles": [
+              "relay"
+            ],
+            "weight": 50,
+            "accept_new": true
+          },
+          {
+            "id": "n1",
+            "name": "备用\n节点b",
+            "api": "",
+            "pubkey": "H7d2cN4sV1b6mZ8xQ0wE3rT5yU7iO9pA1sD3fG5hJ7k=",
+            "realm": "main",
+            "realm_mode": "guest",
+            "roles": [
+              "relay"
+            ],
+            "weight": 20,
+            "accept_new": false
+          },
+          {
+            "id": "n2",
+            "name": "旧节点",
+            "api": "https://n2.example.net",
+            "pubkey": "L0p9o8i7u6y5t4r3e2w1q0a9s8d7f6g5h4j3k2l1m0n=",
+            "realm": "main",
+            "realm_mode": "guest",
+            "roles": [
+              "relay"
+            ],
+            "weight": 10,
+            "accept_new": false
+          }
+        ],
+        "policy": {
+          "probe_timeout_ms": 800,
+          "probe_replicas": 6,
+          "sticky_minutes": 30,
+          "max_load_bp": 8500,
+          "ticket_ttl_hours": 720
+        },
+        "revoked": [
+          "n2"
+        ],
+        "signatures": []
+      },
+      "canonical": "dangerous-manifest-v1\nnetwork=dangerous\nrev=37\nissued_at=2026-11-12T15:15:00Z\nissued_by=n0\nauthority=n0;pubkey=9Zk3mQ0hV0m8kO0i1s7B8p1yq3xW2e5r7t9u1iO3pQ4=\npolicy=probe_timeout_ms=800;probe_replicas=6;sticky_minutes=30;max_load_bp=8500;ticket_ttl_hours=720\nnode=id=n0;name=主节点;api=https://chat.example.com;pubkey=9Zk3mQ0hV0m8kO0i1s7B8p1yq3xW2e5r7t9u1iO3pQ4=;realm=main;realm_mode=owner;roles=relay;weight=50;accept_new=true\nnode=id=n1;name=备用 节点b;api=;pubkey=H7d2cN4sV1b6mZ8xQ0wE3rT5yU7iO9pA1sD3fG5hJ7k=;realm=main;realm_mode=guest;roles=relay;weight=20;accept_new=false\nnode=id=n2;name=旧节点;api=https://n2.example.net;pubkey=L0p9o8i7u6y5t4r3e2w1q0a9s8d7f6g5h4j3k2l1m0n=;realm=main;realm_mode=guest;roles=relay;weight=10;accept_new=false\nrevoked=n2\n",
+      "canonical_length": 768,
+      "canonical_sha256_hex": "7e1047e703fea8f2a05ff56a7920c38ea5c7d0e1beffe74f29587e73b2763e4a"
+    },
+    {
+      "name": "issued_at_offset_normalized",
+      "note": "issued_at 以 +08:00 给出：规范串里必须换算成 UTC 并截断到秒，所以这里 2026-11-10T07:20:00+08:00 变成 2026-11-09T23:20:00Z。",
+      "manifest": {
+        "schema": 1,
+        "network": "dangerous",
+        "rev": 2,
+        "issued_at": "2026-11-10T07:20:00+08:00",
+        "issued_by": "n0",
+        "authority": {
+          "node": "n0",
+          "pubkey": "9Zk3mQ0hV0m8kO0i1s7B8p1yq3xW2e5r7t9u1iO3pQ4="
+        },
+        "nodes": [
+          {
+            "id": "n0",
+            "name": "主节点",
+            "api": "https://chat.example.com",
+            "pubkey": "9Zk3mQ0hV0m8kO0i1s7B8p1yq3xW2e5r7t9u1iO3pQ4=",
+            "realm": "main",
+            "realm_mode": "owner",
+            "roles": [
+              "relay"
+            ],
+            "weight": 50,
+            "accept_new": true
+          }
+        ],
+        "policy": {
+          "probe_timeout_ms": 800,
+          "probe_replicas": 6,
+          "sticky_minutes": 30,
+          "max_load_bp": 8500,
+          "ticket_ttl_hours": 720
+        },
+        "revoked": [],
+        "signatures": []
+      },
+      "canonical": "dangerous-manifest-v1\nnetwork=dangerous\nrev=2\nissued_at=2026-11-09T23:20:00Z\nissued_by=n0\nauthority=n0;pubkey=9Zk3mQ0hV0m8kO0i1s7B8p1yq3xW2e5r7t9u1iO3pQ4=\npolicy=probe_timeout_ms=800;probe_replicas=6;sticky_minutes=30;max_load_bp=8500;ticket_ttl_hours=720\nnode=id=n0;name=主节点;api=https://chat.example.com;pubkey=9Zk3mQ0hV0m8kO0i1s7B8p1yq3xW2e5r7t9u1iO3pQ4=;realm=main;realm_mode=owner;roles=relay;weight=50;accept_new=true\nrevoked=\n",
+      "canonical_length": 438,
+      "canonical_sha256_hex": "42026894464043b9907526651e19a4d1df87e70713777f2544d4b90f1d4e36f0"
+    }
+  ]
+}

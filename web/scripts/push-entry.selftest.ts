@@ -350,7 +350,7 @@ check(
   meTab.indexOf('INSTALL_TIPS') >= 0 && settings.indexOf('INSTALL_TIPS') >= 0,
   '两个页面都从 install.ts 取文案（MeTab 展开用、设置页就地展开用）',
 );
-// 设置页那条说明必须是**就地展开**，不许跳去「我 → 安装到桌面」。
+// 设置页那条说明必须是**就地展开**，不许跳去「我」页那个安装入口。
 check(
   settings.indexOf('onClick={() => setIosSteps((open) => !open)}') >= 0,
   '设置页的「查看步骤」是就地展开（改 state），不是跳转',

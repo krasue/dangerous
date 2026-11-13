@@ -1,29 +1,57 @@
-// `web/src/install.ts` 与 `web/src/update-banner.ts` 的纯函数自测（v0.44.0）。
+// `web/src/install.ts` / `web/src/app-update.ts` / `web/src/update-banner.ts` 的自测（v0.46.0）。
 //
-// 为什么这两块必须有向量表，而不是「跑一遍 happy path」：
+// 为什么这些必须有向量表，而不是「跑一遍 happy path」：
 //
-//   1. `detectPlatform` 的每一条判据都对应**一类真机**，而本机 Chrome 永远只落在
-//      其中一格。iPadOS 13+ 把 UA 伪装成 Mac、微信 X5 的 UA 同时带 Android 和
-//      Chrome、iOS 上的 Chrome 是 WebKit 壳但 UA 带 Chrome —— 这三条写错任何一条，
-//      呈现给用户的都是一句「做不到的安装说明」。这类错在本机测不出来，只能靠向量表。
-//   2. `promptInstall` 的事件**一次性**。写错的表现是「第二次点安装，什么也没发生」
-//      （Chrome 对第二次 prompt 静默失败，不报错）。所以必须模拟连点两次。
-//   3. 更新横幅的判据（newer / 关闭过 / storage 不可用）决定「会不会打扰用户」。
-//      storage 抛异常时若判成「已关闭」，功能就在隐私模式下永久消失且没有任何报错。
+//   1. 入口六态里每一格都对应**一类真机**，而本机 Chrome 永远只落在其中一格：
+//      在原生壳里（老壳 0.20.4 / 新壳）、手机浏览器、微信 X5、iPhone、伪装成 Mac 的
+//      iPad、桌面。写错任何一格的代价都很具体 —— 微信里给出一句做不到的说明、
+//      老壳用户看到一个点了没反应的按钮、iPhone 用户去下载一个打不开的安装包。
+//   2. 「下载地址与网页同源」这条判据（PRD Q1）是**老壳能不能升级的唯一开关**：
+//      老壳的 shouldOverrideUrlLoading 把同源链接留在 WebView 里，而它没有
+//      DownloadListener —— 同源 .apk 点下去等于「什么都没发生」。这条在本机浏览器上
+//      永远复现不出来（本机 Chrome 会老老实实下载）。
+//   3. 「稍后」的三条规则（本次会话 / 同一自然日 / 跨天）决定「会不会烦到用户」。
+//      写错的方向只有两个：永远不弹（功能等于没有）或者一天弹三次（用户会卸载）。
+//   4. 更新横幅的判据（newer / 关闭过 / storage 不可用）同理：storage 抛异常时若判成
+//      「已关闭」，功能就在隐私模式下永久消失且没有任何报错。
 //
 // 跑法：node --experimental-strip-types web/scripts/install.selftest.ts
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import {
-  canPromptInstall,
+  detectInstallTarget,
   detectPlatform,
+  INSTALL_ENTRY_NOTE,
+  INSTALL_ENTRY_TITLE,
+  INSTALL_ENTRY_VALUE,
   installEntryState,
+  isInAppShell,
   isStandalone,
   needsHomeScreenInstallForPush,
-  promptInstall,
-  subscribeInstallPrompt,
+  normalizeClientInfo,
+  readClientInfo,
+  resolveDownloadPlan,
+  shellVersionName,
 } from '../src/install.ts';
+import {
+  clampPercent,
+  CLIENT_PROMPT_SESSION_KEY,
+  CLIENT_PROMPT_SNOOZE_KEY,
+  dayKey,
+  formatApproxSize,
+  isClientUpdateAvailable,
+  isSessionSnoozed,
+  markSessionSnoozed,
+  normalizeUpdateState,
+  openDownloadUrl,
+  parseLatestRelease,
+  readSnooze,
+  shouldPromptClientUpdate,
+  updateButtonLabel,
+  updateStateHint,
+  writeSnooze,
+} from '../src/app-update.ts';
 import {
   dismissUpdateBanner,
   isUpdateBannerDismissed,
@@ -68,18 +96,31 @@ const UA = {
     'Mozilla/5.0 (Android 13; Mobile; rv:120.0) Gecko/120.0 Firefox/120.0',
   ucAndroid:
     'Mozilla/5.0 (Linux; U; Android 12; zh-CN; V2134A Build/SP1A.210812.003) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/100.0.4896.58 UCBrowser/15.0.2.1217 Mobile Safari/537.36',
+  // 老壳（v0.20.4）给 WebView 追加的标记（PRD F3）。新壳也带，只是版本名不同。
+  shell0204:
+    'Mozilla/5.0 (Linux; Android 10; M2012K11AC Build/QKQ1.200826.002; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/66.0.3359.126 Mobile Safari/537.36 DangerousAndroid/0.20.4',
+  shell046: '',
 };
 
 interface EnvOptions {
   userAgent?: string;
   maxTouchPoints?: number;
   standalone?: boolean;
-  /** 是否提供 `onbeforeinstallprompt`（Chromium 家族的特征）。 */
+  /** 是否提供 `onbeforeinstallprompt`（Chromium 家族的特征，detectPlatform 用）。 */
   hasInstallPromptApi?: boolean;
   /** matchMedia 的行为：正常 / 抛异常 / 不存在。 */
   matchMedia?: 'normal' | 'throws' | 'missing';
   /** matchMedia('(display-mode: standalone)') 的返回值。 */
   standaloneMedia?: boolean;
+  /**
+   * 造一个「有桥」的壳。
+   *   undefined  → 完全没有 window.DangerousNative（老壳 / 浏览器）
+   *   null       → 有对象但**没有** getClientInfo（半残的壳）
+   *   其它       → getClientInfo() 返回这个值（对象或 JSON 字符串都行）
+   */
+  clientInfo?: unknown;
+  origin?: string;
+  protocol?: string;
 }
 
 /** 造一个宿主环境。默认「桌面 Chrome、没装、matchMedia 说不是 standalone」。 */
@@ -88,6 +129,10 @@ function makeEnv(opts: EnvOptions = {}): any {
     navigator: {
       userAgent: opts.userAgent ?? UA.chromeDesktop,
       maxTouchPoints: opts.maxTouchPoints ?? 0,
+    },
+    location: {
+      origin: opts.origin ?? 'https://app.example.com',
+      protocol: opts.protocol ?? 'https:',
     },
   };
   if (opts.standalone) env.navigator.standalone = true;
@@ -101,8 +146,17 @@ function makeEnv(opts: EnvOptions = {}): any {
       env.matchMedia = (query: string) => ({ matches: opts.standaloneMedia === true && query.indexOf('standalone') >= 0 });
     }
   }
+  if (opts.clientInfo !== undefined) {
+    const value = opts.clientInfo;
+    env.DangerousNative = value === null ? {} : { getClientInfo: () => value };
+  }
   return env;
 }
+
+/** 新壳的自报身份（PRD P0-1 的返回形状）。 */
+const CLIENT_NEW = { versionCode: 4600, versionName: '0.46.0', canSelfUpdate: true };
+/** 老壳若真被植入了桥，也只是这个形状（没有下载能力）。 */
+const CLIENT_NO_SELF_UPDATE = { versionCode: 6, versionName: '0.20.4', canSelfUpdate: false };
 
 // ────────────────────── A. isStandalone ──────────────────────
 
@@ -121,9 +175,13 @@ check(
 check(isStandalone(makeEnv({ matchMedia: 'missing' })) === false, 'matchMedia 不存在（极老内核）→ false');
 check(isStandalone(null) === false, '没有 window（node / SSR）→ false');
 
-// ────────────────────── B. detectPlatform ──────────────────────
+// ────────────────────── B. detectPlatform（推送提示用） ──────────────────────
+//
+// 这个函数 v0.46.0 起**不再决定安装入口**（入口看 detectInstallTarget），但推送那条
+// 「权限被拒后去哪里改」还按它给真实路径，所以向量表照旧要全绿 —— 它退化成
+// 「平台分类器」，两个消费方，任何一格错了都会给用户一条走不通的路径。
 
-console.log('\n── B. detectPlatform ──');
+console.log('\n── B. detectPlatform（推送提示用） ──');
 check(detectPlatform(makeEnv()) === 'chromium', '桌面 Chrome → chromium');
 check(detectPlatform(makeEnv({ userAgent: UA.chromeAndroid })) === 'chromium', '安卓 Chrome → chromium');
 check(
@@ -141,60 +199,159 @@ check(
 );
 check(
   detectPlatform(makeEnv({ userAgent: UA.ipadAsMac, maxTouchPoints: 0, hasInstallPromptApi: false })) === 'other',
-  'Mac + 无安装 API（Safari 桌面）→ other（不显示入口，也不乱给步骤）',
+  'Mac + 无安装 API（Safari 桌面）→ other',
 );
-check(detectPlatform(makeEnv({ userAgent: UA.wechatAndroid, maxTouchPoints: 5, hasInstallPromptApi: false })) === 'wechat', '微信 X5 安卓 → wechat（优先于 chromium）');
+check(
+  detectPlatform(makeEnv({ userAgent: UA.wechatAndroid, maxTouchPoints: 5, hasInstallPromptApi: false })) === 'wechat',
+  '微信 X5 安卓 → wechat（优先于 chromium）',
+);
 check(detectPlatform(makeEnv({ userAgent: UA.wechatIos, maxTouchPoints: 5, hasInstallPromptApi: false })) === 'wechat', '微信 iOS → wechat（优先于 ios）');
-check(detectPlatform(makeEnv({ userAgent: UA.firefoxAndroid, maxTouchPoints: 5, hasInstallPromptApi: false })) === 'other', '安卓火狐（无 beforeinstallprompt）→ other');
+check(detectPlatform(makeEnv({ userAgent: UA.firefoxAndroid, maxTouchPoints: 5, hasInstallPromptApi: false })) === 'other', '安卓火狐 → other');
 check(detectPlatform(makeEnv({ userAgent: UA.ucAndroid, maxTouchPoints: 5, hasInstallPromptApi: false })) === 'other', 'UC 浏览器 → other');
 check(detectPlatform(null) === 'other', '没有 window → other');
 
-// ────────────────────── C. installEntryState（事件尚未捕获时） ──────────────────────
+// ────────────────────── B′. detectInstallTarget（入口六态用） ──────────────────────
 
-console.log('\n── C. installEntryState：事件未到达 / 已安装 ──');
+console.log('\n── B′. detectInstallTarget ──');
+check(detectInstallTarget(makeEnv({ userAgent: UA.chromeAndroid })) === 'android', '安卓 Chrome → android');
+check(detectInstallTarget(makeEnv({ userAgent: UA.firefoxAndroid })) === 'android', '安卓火狐 → android（也能下 APK）');
+check(detectInstallTarget(makeEnv({ userAgent: UA.ucAndroid })) === 'android', 'UC → android');
+check(detectInstallTarget(makeEnv({ userAgent: UA.wechatAndroid })) === 'wechat', '微信安卓 → wechat（早于 android）');
+check(detectInstallTarget(makeEnv({ userAgent: UA.wechatIos })) === 'wechat', '微信 iOS → wechat（早于 ios）');
+check(detectInstallTarget(makeEnv({ userAgent: UA.iosSafari })) === 'ios', 'iOS Safari → ios');
+check(detectInstallTarget(makeEnv({ userAgent: UA.ipadAsMac, maxTouchPoints: 5 })) === 'ios', 'iPad 伪装成 Mac → ios');
+check(detectInstallTarget(makeEnv({ userAgent: UA.ipadAsMac, maxTouchPoints: 0 })) === 'desktop', '真 Mac → desktop');
+check(detectInstallTarget(makeEnv()) === 'desktop', '桌面 Chrome → desktop');
+check(detectInstallTarget(null) === 'desktop', '没有 window → desktop（服务端渲染时按桌面处理）');
+
+// ────────────────────── C. 入口六态（v0.46.0 的核心） ──────────────────────
+
+console.log('\n── C. installEntryState：六态 ──');
+
+// 1) 新壳：UA 带壳标记 + getClientInfo 说 canSelfUpdate → 不显示「安装应用程序」
 check(
-  installEntryState(makeEnv({ standaloneMedia: true, userAgent: UA.chromeAndroid })) === 'hidden',
-  '已安装（standalone）→ hidden（整行不显示）',
+  installEntryState(makeEnv({ userAgent: UA.shell0204, clientInfo: CLIENT_NEW })) === 'newShell',
+  '在壳里 + canSelfUpdate=true → newShell（入口换成「检查更新」）',
+  String(installEntryState(makeEnv({ userAgent: UA.shell0204, clientInfo: CLIENT_NEW }))),
 );
-check(installEntryState(makeEnv({ userAgent: UA.wechatAndroid })) === 'wechat', '微信 → wechat');
+check(
+  installEntryState(makeEnv({ userAgent: UA.shell0204, clientInfo: JSON.stringify(CLIENT_NEW) })) === 'newShell',
+  'getClientInfo 回 JSON 字符串也认（Android 侧常回字符串）',
+);
+
+// 2) 老壳：UA 带壳标记但没有任何桥
+check(
+  installEntryState(makeEnv({ userAgent: UA.shell0204 })) === 'oldShell',
+  '在壳里但没有 getClientInfo（0.20.4）→ oldShell',
+);
+check(
+  installEntryState(makeEnv({ userAgent: UA.shell0204, clientInfo: null })) === 'oldShell',
+  '有 DangerousNative 对象但没有 getClientInfo → oldShell（半残的壳不当作新壳）',
+);
+check(
+  installEntryState(makeEnv({ userAgent: UA.shell0204, clientInfo: CLIENT_NO_SELF_UPDATE })) === 'oldShell',
+  'canSelfUpdate=false → oldShell（宁可让用户多下一次，也不给死按钮）',
+);
+check(
+  installEntryState(makeEnv({ userAgent: UA.shell0204, clientInfo: { versionCode: 4600, versionName: '0.46.0' } })) === 'oldShell',
+  'canSelfUpdate 字段缺失 → oldShell（缺字段按不能自更新处理）',
+);
+check(
+  installEntryState(makeEnv({ userAgent: UA.shell0204, clientInfo: { versionCode: 0, versionName: '', canSelfUpdate: true } })) === 'oldShell',
+  'getClientInfo 返回垃圾（versionCode=0 / 空版本名）→ oldShell',
+);
+check(
+  installEntryState(makeEnv({ userAgent: UA.shell0204, clientInfo: 'not-json' })) === 'oldShell',
+  'getClientInfo 返回非 JSON 垃圾 → oldShell（解析失败不能崩、也不能当成新壳）',
+);
+
+// 3) 安卓浏览器
+check(
+  installEntryState(makeEnv({ userAgent: UA.chromeAndroid })) === 'androidBrowser',
+  '非壳 + 安卓 UA → androidBrowser（点一下下 APK）',
+);
+check(
+  installEntryState(makeEnv({ userAgent: UA.firefoxAndroid, hasInstallPromptApi: false })) === 'androidBrowser',
+  '安卓火狐 → androidBrowser（以前是 hidden，现在也能下 APK）',
+);
+
+// 4) iOS
 check(installEntryState(makeEnv({ userAgent: UA.iosSafari, hasInstallPromptApi: false })) === 'ios', 'iOS Safari → ios');
+check(installEntryState(makeEnv({ userAgent: UA.ipadReal, maxTouchPoints: 5 })) === 'ios', 'iPad → ios');
+check(
+  installEntryState(makeEnv({ userAgent: UA.ipadAsMac, maxTouchPoints: 5, hasInstallPromptApi: false })) === 'ios',
+  'iPadOS 伪装成 Mac → ios（否则会给一个装不上的下载）',
+);
+check(
+  installEntryState(makeEnv({ userAgent: UA.iosSafari, standalone: true })) === 'ios',
+  'iOS 已添加到主屏幕（standalone）仍 → ios（PWA 兜底不许抢走 iOS 的正确说明）',
+);
 
-// 🔴 v0.44.0 修的那个 bug：`beforeinstallprompt` 的派发受「互动启发式」约束，而且
-// 每次页面加载最多只派发一次；旧逻辑「拿不到事件就 hidden」= 绝大多数 Chromium 用户
-// 第一次进「我」页看到的是空白。
-// 现在拿不到事件走 menuOnly（教从浏览器菜单安装）。这一格变回 hidden 就是功能再次消失。
-check(
-  installEntryState(makeEnv({ userAgent: UA.chromeAndroid })) === 'menuOnly',
-  '安卓 Chrome 事件还没到 → menuOnly（教「从菜单安装」，不是整行消失）',
-  String(installEntryState(makeEnv({ userAgent: UA.chromeAndroid }))),
-);
-check(installEntryState(makeEnv()) === 'menuOnly', '桌面 Chrome 事件还没到 → menuOnly');
-check(
-  installEntryState(makeEnv({ userAgent: UA.ipadAsMac, maxTouchPoints: 0 })) === 'menuOnly',
-  '真 Mac 上的 Chrome（触点数 0）→ menuOnly',
-);
-check(
-  installEntryState(makeEnv({ userAgent: UA.firefoxAndroid, hasInstallPromptApi: false })) === 'hidden',
-  'Firefox 等无 API 环境 → hidden（那边确实没有可执行路径）',
-);
-check(installEntryState(null) === 'hidden', '没有 window（node / SSR）→ hidden');
+// 5) 微信
+check(installEntryState(makeEnv({ userAgent: UA.wechatAndroid })) === 'wechat', '微信安卓 → wechat');
+check(installEntryState(makeEnv({ userAgent: UA.wechatIos })) === 'wechat', '微信 iOS → wechat（优先于 ios）');
 
-// 穷举：把所有「平台判成 chromium」的 UA 都过一遍 —— 只要没装、没刚装完，就**绝不**允许
-// hidden。这条不变量比逐个向量更难被将来的改动悄悄破坏。
-const CHROMIUM_VECTORS = [
-  { name: '桌面 Chrome', userAgent: UA.chromeDesktop },
-  { name: '安卓 Chrome', userAgent: UA.chromeAndroid },
-  { name: 'Mac 触点数 0（真 Mac）', userAgent: UA.ipadAsMac },
+// 6) 桌面
+check(installEntryState(makeEnv()) === 'desktop', '桌面 Chrome → desktop');
+check(
+  installEntryState(makeEnv({ userAgent: UA.ipadAsMac, maxTouchPoints: 0 })) === 'desktop',
+  '真 Mac → desktop（不会被当成 iPad）',
+);
+
+// 7) 边界：安卓上的 PWA 独立窗口 = 已经在「App」里，但不带桥 → oldShell
+check(
+  installEntryState(makeEnv({ userAgent: UA.chromeAndroid, standaloneMedia: true })) === 'oldShell',
+  '安卓 PWA 独立窗口（无壳标记）→ oldShell（该去装真客户端，而不是再看一遍安装入口）',
+);
+check(
+  isInAppShell(makeEnv({ userAgent: UA.chromeAndroid, standaloneMedia: true })) === true,
+  'isInAppShell 认得安卓 PWA 独立窗口',
+);
+check(isInAppShell(makeEnv({ userAgent: UA.chromeAndroid })) === false, '安卓普通标签页不算「在 App 里」');
+check(shellVersionName(makeEnv({ userAgent: UA.shell0204 })) === '0.20.4', '从 UA 里取出壳版本名 0.20.4');
+check(shellVersionName(makeEnv({ userAgent: UA.chromeAndroid })) === '', '不在壳里时壳版本名为空');
+check(installEntryState(null) === 'desktop', '没有 window（node / SSR）→ desktop（不抛异常）');
+
+// 六态穷举：每个状态都必须能被造出来，且**没有** hidden 这种「整行消失」的结果。
+const SIX_STATES = [
+  installEntryState(makeEnv({ userAgent: UA.shell0204, clientInfo: CLIENT_NEW })),
+  installEntryState(makeEnv({ userAgent: UA.shell0204 })),
+  installEntryState(makeEnv({ userAgent: UA.chromeAndroid })),
+  installEntryState(makeEnv({ userAgent: UA.iosSafari, hasInstallPromptApi: false })),
+  installEntryState(makeEnv({ userAgent: UA.wechatAndroid })),
+  installEntryState(makeEnv()),
 ];
-let chromiumHidden = 0;
-for (const v of CHROMIUM_VECTORS) {
-  const state = installEntryState(makeEnv({ userAgent: v.userAgent }));
-  if (state === 'hidden') chromiumHidden += 1;
-}
 check(
-  chromiumHidden === 0,
-  `穷举 ${CHROMIUM_VECTORS.length} 个 Chromium 向量：拿不到事件时一个都不许 hidden`,
-  CHROMIUM_VECTORS.map((v) => `${v.name} → ${installEntryState(makeEnv({ userAgent: v.userAgent }))}`).join('\n'),
+  SIX_STATES.join(',') === 'newShell,oldShell,androidBrowser,ios,wechat,desktop',
+  '六态各有一个向量，且顺序与 PRD §8.1 一致',
+  SIX_STATES.join(','),
+);
+
+// 文案表：每一格都必须有值（空标题 = 界面上出现一个没有文字的入口）。
+let missingCopy = 0;
+for (const key of ['newShell', 'oldShell', 'androidBrowser', 'ios', 'wechat', 'desktop'] as const) {
+  if (INSTALL_ENTRY_TITLE[key] === '') missingCopy += 1;
+  if (INSTALL_ENTRY_VALUE[key] === '' && key !== 'newShell') missingCopy += 1;
+}
+check(missingCopy === 0, '六态的标题与右侧值都有文案（newShell 除外：它不渲染安装行）', `缺 ${missingCopy} 条`);
+check(INSTALL_ENTRY_TITLE.androidBrowser === '安装应用程序', '安卓浏览器的标题是「安装应用程序」（PRD §9.1 逐字）');
+check(INSTALL_ENTRY_TITLE.desktop === '安装应用程序（安卓）', '桌面端的标题是「安装应用程序（安卓）」');
+check(INSTALL_ENTRY_TITLE.oldShell === '更新到新版本', '老壳的标题是「更新到新版本」');
+check(INSTALL_ENTRY_VALUE.androidBrowser === '下载' && INSTALL_ENTRY_VALUE.oldShell === '去下载', '安卓=下载 / 老壳=去下载');
+check(INSTALL_ENTRY_VALUE.ios === '查看' && INSTALL_ENTRY_VALUE.wechat === '查看', 'iOS / 微信 的右侧值是「查看」');
+check(
+  INSTALL_ENTRY_NOTE.ios === 'iPhone 暂不支持安卓安装包',
+  'iOS 的副说明是「iPhone 暂不支持安卓安装包」',
+  INSTALL_ENTRY_NOTE.ios,
+);
+check(
+  INSTALL_ENTRY_NOTE.wechat.indexOf('在浏览器打开') > 0,
+  '微信的副说明教「在浏览器打开」',
+  INSTALL_ENTRY_NOTE.wechat,
+);
+check(
+  INSTALL_ENTRY_NOTE.oldShell === '当前是旧版客户端，请用浏览器下载新版',
+  '老壳的副说明是「当前是旧版客户端，请用浏览器下载新版」',
 );
 
 // ────────────────────── C′. 设置页「iOS 推送要先装到主屏幕」的判据 ──────────────────────
@@ -227,119 +384,286 @@ check(
 );
 check(needsHomeScreenInstallForPush(null) === false, '没有 window → false');
 
-// ────────────────────── D. beforeinstallprompt 生命周期 ──────────────────────
+// ────────────────────── D. 客户端身份（normalizeClientInfo / readClientInfo） ──────────────────────
 
-console.log('\n── D. subscribeInstallPrompt / promptInstall ──');
-
-/** 一个能派发事件的假 window。全程只用它一个：install.ts 的监听是进程级单例。 */
-function makePromptWindow(): any {
-  const handlers: Record<string, Array<(e: unknown) => void>> = {};
-  return {
-    handlers,
-    addEventListener(type: string, fn: (e: unknown) => void) {
-      if (!handlers[type]) handlers[type] = [];
-      handlers[type].push(fn);
-    },
-    removeEventListener() {},
-    navigator: { userAgent: UA.chromeAndroid, maxTouchPoints: 5 },
-    onbeforeinstallprompt: null,
-    dispatch(type: string, event: unknown) {
-      const list = handlers[type] ?? [];
-      for (const fn of list) fn(event);
-    },
-  };
-}
-
-function makePromptEvent(opts: { outcome?: 'accepted' | 'dismissed'; promptThrows?: boolean } = {}): any {
-  const state = { prevented: 0, prompted: 0 };
-  const evt = {
-    state,
-    preventDefault() {
-      state.prevented += 1;
-    },
-    prompt() {
-      state.prompted += 1;
-      if (opts.promptThrows) return Promise.reject(new Error('prompt rejected'));
-      return Promise.resolve();
-    },
-    userChoice: Promise.resolve({ outcome: opts.outcome ?? 'accepted', platform: 'web' }),
-  };
-  return evt;
-}
-
-const promptWin = makePromptWindow();
-check(canPromptInstall() === false, '订阅之前 canPromptInstall() 为 false');
-
-// 两个订阅者：验证「多订阅者都会收到通知」，且单个订阅者抛错不影响别人。
-let notifyCountA = 0;
-let notifyCountB = 0;
-subscribeInstallPrompt(() => {
-  notifyCountA += 1;
-}, promptWin);
-subscribeInstallPrompt(() => {
-  notifyCountB += 1;
-  throw new Error('subscriber 自己的错，必须被吞掉');
-}, promptWin);
-
-check(Object.keys(promptWin.handlers).length >= 1, 'app 里挂上了 beforeinstallprompt 监听', JSON.stringify(Object.keys(promptWin.handlers)));
-
-const evt1 = makePromptEvent({ outcome: 'accepted' });
-promptWin.dispatch('beforeinstallprompt', evt1);
-check(evt1.state.prevented === 1, '捕获事件时调了 preventDefault（避免 Chrome 自己弹 mini-infobar）');
-check(canPromptInstall() === true, '捕获后 canPromptInstall() 为 true');
-check(notifyCountA === 1 && notifyCountB === 1, '两个订阅者各收到一次通知', `A=${notifyCountA} B=${notifyCountB}`);
+console.log('\n── D. 客户端身份：老壳必须被判成老壳 ──');
+check(normalizeClientInfo(CLIENT_NEW) !== null, '合法对象 → 规范化成功');
 check(
-  installEntryState(promptWin) === 'prompt',
-  '事件到达后 installEntryState 翻成 prompt（入口从 hidden 变成可点）',
+  JSON.stringify(normalizeClientInfo({ versionCode: '4600', versionName: ' 0.46.0 ', canSelfUpdate: true })) ===
+    JSON.stringify({ versionCode: 4600, versionName: '0.46.0', canSelfUpdate: true }),
+  'versionCode 是字符串、versionName 带空格 → 都规范化掉',
+);
+check(normalizeClientInfo(null) === null, 'null → null（老壳）');
+check(normalizeClientInfo(undefined) === null, 'undefined → null');
+check(normalizeClientInfo({}) === null, '空对象 → null');
+check(normalizeClientInfo({ versionName: '0.46.0' }) === null, '缺 versionCode → null（没法比较版本）');
+check(normalizeClientInfo({ versionCode: 4600 }) === null, '缺 versionName → null（界面上没法显示版本）');
+check(normalizeClientInfo({ versionCode: -1, versionName: '0.46.0' }) === null, 'versionCode 非正 → null');
+check(normalizeClientInfo('{') === null, '坏 JSON → null（不能抛）');
+check(normalizeClientInfo(42) === null, '数字 → null');
+
+check(readClientInfo(makeEnv({ userAgent: UA.shell0204, clientInfo: CLIENT_NEW })) !== null, '新壳 → 读到身份');
+check(readClientInfo(makeEnv({ userAgent: UA.shell0204 })) === null, '老壳（没有桥）→ null');
+check(readClientInfo(null) === null, '没有 window → null');
+check(
+  readClientInfo({
+    DangerousNative: {
+      getClientInfo: () => {
+        throw new Error('native boom');
+      },
+    },
+  }) === null,
+  '桥抛异常 → null（异常不能漏到渲染里）',
 );
 
-// 真正的安装流程（async，顶层 await）。
-const first = await promptInstall();
-check(first === 'accepted', 'promptInstall() 接受 → accepted', String(first));
-check(canPromptInstall() === false, 'accept 之后能力被清空');
-check(installEntryState(promptWin) === 'hidden', '装好之后入口消失 —— hidden');
+// ────────────────────── E. 下载地址：同源判定与兜底（PRD Q1） ──────────────────────
+//
+// 🔴 这几种「地址形态」是老壳用户能不能升级的唯一开关。老壳的
+//    shouldOverrideUrlLoading 只对异源放行到系统浏览器；同源链接留在 WebView 里，
+//    而它没有 DownloadListener —— 表现为「点了没反应」。所以同源必须走可复制地址。
 
-// 🔴 连点两次：第二次必须返回 unavailable，而不是抛错或静默挂着。
-const evt2 = makePromptEvent({ outcome: 'dismissed' });
-promptWin.dispatch('beforeinstallprompt', evt2);
-const a = await promptInstall();
-const b = await promptInstall();
-check(a === 'dismissed', '用户取消 → dismissed', String(a));
-check(b === 'unavailable', '同一个事件第二次使用 → unavailable（事件只能用一次）', String(b));
-check(evt2.state.prompted === 1, '第二次点击根本没有再调 prompt()', `prompted=${evt2.state.prompted}`);
+console.log('\n── E. resolveDownloadPlan：下载地址怎么用 ──');
 
-// prompt() 抛错：不能把异常漏给调用方（调用方在渲染里 click handler 里，抛出去就是页面报错）。
-const evt3 = makePromptEvent({ promptThrows: true });
-promptWin.dispatch('beforeinstallprompt', evt3);
-const c = await promptInstall();
-check(c === 'unavailable', 'prompt() reject → unavailable（永不 reject）', String(c));
-check(canPromptInstall() === false, '失败后能力同样被清空，不会反复失败');
+const ORIGIN = 'https://app.example.com';
 
-// 没有事件时直接调用。
-const d = await promptInstall();
-check(d === 'unavailable', '从来没有事件 → unavailable', String(d));
+const planDifferentHost = resolveDownloadPlan('https://dl.example.net/dangerous-0.46.0.apk', ORIGIN);
+check(
+  planDifferentHost.kind === 'direct' && planDifferentHost.url === 'https://dl.example.net/dangerous-0.46.0.apk',
+  '异源地址 → direct（老壳会 ACTION_VIEW 交给系统浏览器）',
+  JSON.stringify(planDifferentHost),
+);
 
-// appinstalled：来自浏览器自己的通知，入口应立刻消失。
-promptWin.dispatch('beforeinstallprompt', makePromptEvent());
-check(canPromptInstall() === true, '重新捕获到一个事件');
-promptWin.dispatch('appinstalled', {});
-check(canPromptInstall() === false, 'appinstalled 之后能力清空');
-check(notifyCountA >= 4, '订阅者在 appinstalled 时也被通知了一次', `A=${notifyCountA}`);
+const planDifferentPort = resolveDownloadPlan('https://app.example.com:8443/dl/app.apk', ORIGIN);
+check(planDifferentPort.kind === 'direct', '同 host 不同 port → direct（老壳判的是 scheme+host+port）', JSON.stringify(planDifferentPort));
 
-// 退订：「我」页每次挂载都订阅，切 Tab 会卸载重挂 —— 没有退订就是一路累积死回调。
-let unsubCount = 0;
-const unsubscribe = subscribeInstallPrompt(() => {
-  unsubCount += 1;
-}, promptWin);
-promptWin.dispatch('beforeinstallprompt', makePromptEvent());
-check(unsubCount === 1, '新订阅者收到通知');
-unsubscribe();
-promptWin.dispatch('beforeinstallprompt', makePromptEvent());
-check(unsubCount === 1, '退订之后不再收到通知（卸载的组件不会留着死回调）');
+const planSameOrigin = resolveDownloadPlan('https://app.example.com/dl/app.apk', ORIGIN);
+check(
+  planSameOrigin.kind === 'copy' && planSameOrigin.url === 'https://app.example.com/dl/app.apk',
+  '同源地址 → copy（老壳里点了没反应，必须改成可复制地址）',
+  JSON.stringify(planSameOrigin),
+);
 
-// ────────────────────── E. 更新横幅判据 ──────────────────────
+const planRelative = resolveDownloadPlan('/dl/app.apk', ORIGIN);
+check(planRelative.kind === 'copy' && planRelative.url === '/dl/app.apk', '相对地址 = 同源 → copy', JSON.stringify(planRelative));
 
-console.log('\n── E. 更新横幅判据（update-banner.ts） ──');
+const planProtocolRelative = resolveDownloadPlan('//dl.example.net/app.apk', ORIGIN, 'https:');
+check(
+  planProtocolRelative.kind === 'direct' && planProtocolRelative.url === 'https://dl.example.net/app.apk',
+  '协议相对地址（//host/x）→ 按页面协议补全后判异源 → direct',
+  JSON.stringify(planProtocolRelative),
+);
+
+const planHttpVsHttps = resolveDownloadPlan('http://app.example.com/dl/app.apk', ORIGIN);
+check(planHttpVsHttps.kind === 'direct', 'scheme 不同（http vs https）→ direct（origin 不同）', JSON.stringify(planHttpVsHttps));
+
+const planMissing = resolveDownloadPlan('', ORIGIN);
+check(planMissing.kind === 'missing' && planMissing.url === '', '地址为空（清单里没给 url）→ missing（展开兜底面板 + 重试）');
+
+const planBlank = resolveDownloadPlan('   ', ORIGIN);
+check(planBlank.kind === 'missing', '地址是空白 → missing');
+
+const planUnparsable = resolveDownloadPlan('https://app.example.com/dl/app.apk', '');
+check(planUnparsable.kind === 'copy', '判不出页面 origin → copy（保守：给地址让人复制，绝不跳一个可能被吞掉的链接）');
+
+check(openDownloadUrl('https://dl.example.net/app.apk') === false, 'node 里没有 document → openDownloadUrl 返回 false（调用方退成兜底面板）');
+check(openDownloadUrl('') === false, '空地址 → false');
+
+// ────────────────────── F. latest.json：解析与「取不到就静默降级」 ──────────────────────
+
+console.log('\n── F. latest.json 解析（取不到一律降级，绝不谎报） ──');
+
+const RELEASE_RAW = {
+  versionCode: 4600,
+  versionName: '0.46.0',
+  size: 12582912,
+  sha256: 'abc123',
+  url: 'https://dl.example.net/dangerous-0.46.0.apk',
+  notes: '修了安卓更新',
+  minSupportedVersionCode: 6,
+};
+
+const release = parseLatestRelease(RELEASE_RAW);
+check(release !== null, '完整清单 → 解析成功');
+check(release !== null && release.versionCode === 4600 && release.versionName === '0.46.0', '版本号解析正确');
+check(release !== null && release.sizeBytes === 12582912, 'size → sizeBytes');
+check(release !== null && release.url === 'https://dl.example.net/dangerous-0.46.0.apk', 'url 原样保留');
+check(release !== null && release.minSupportedVersionCode === 6, '最低支持版本号解析出来');
+
+const releaseFromString = parseLatestRelease(JSON.stringify(RELEASE_RAW));
+check(releaseFromString !== null && releaseFromString.versionCode === 4600, 'JSON 字符串也认');
+
+check(parseLatestRelease(null) === null, 'null（请求失败）→ null');
+check(parseLatestRelease('') === null, '空串（404 拿到空 body）→ null');
+check(parseLatestRelease('{') === null, '坏 JSON → null（不能抛）');
+check(parseLatestRelease({}) === null, '空对象 → null');
+check(parseLatestRelease({ versionName: '0.46.0' }) === null, '缺 versionCode → null（没法比较就别说有新版本）');
+check(parseLatestRelease({ versionCode: 4600 }) === null, '缺 versionName → null');
+check(parseLatestRelease({ versionCode: 4600, versionName: '0.46.0' }) !== null, '只有版本号也能解析（url 为空 → 稍后走兜底面板）');
+
+const noUrl = parseLatestRelease({ versionCode: 4600, versionName: '0.46.0' });
+check(noUrl !== null && noUrl.url === '', '清单没给 url 时 url 是空串');
+check(
+  noUrl !== null && resolveDownloadPlan(noUrl.url, ORIGIN).kind === 'missing',
+  '「清单在但没有 url」→ missing 兜底路径（不是死按钮）',
+);
+
+check(isClientUpdateAvailable(release, 4400) === true, '清单 4600 > 本机 4400 → 有新版本');
+check(isClientUpdateAvailable(release, 4600) === false, '同版本 → 没有新版本（不弹窗）');
+check(isClientUpdateAvailable(release, 4700) === false, '本机更高（服务端回滚）→ 不提示');
+check(isClientUpdateAvailable(release, 0) === false, '拿不到本机版本号 → 不提示（不谎报）');
+check(isClientUpdateAvailable(null, 4400) === false, '清单取不到 → 不提示');
+
+check(formatApproxSize(12582912) === '约 12 MB', '12582912 字节 → 约 12 MB', formatApproxSize(12582912));
+check(formatApproxSize(0) === '', '没给体积 → 空串（不编数字）');
+check(formatApproxSize(819200) === '约 800 KB', '819200 字节 → 约 800 KB', formatApproxSize(819200));
+
+// ────────────────────── G. 原生上报的状态 → 七态按钮文案 ──────────────────────
+
+console.log('\n── G. 更新状态机与「七态」按钮文案（PRD §9.2 逐字） ──');
+
+const stateDownloading = normalizeUpdateState({ phase: 'downloading', percent: 62, versionCode: 4600 });
+check(stateDownloading.phase === 'downloading' && stateDownloading.percent === 62, '对象入参 → 规范化');
+check(
+  normalizeUpdateState(JSON.stringify({ phase: 'paused', percent: 30 })).phase === 'paused',
+  'JSON 字符串入参 → 规范化',
+);
+check(normalizeUpdateState('downloading').phase === 'downloading', '只回一个状态名（裸字符串）也认');
+check(normalizeUpdateState('what-is-this').phase === 'unknown', '表外的状态名 → unknown（不猜）');
+check(normalizeUpdateState(null).phase === 'unknown', 'null → unknown');
+check(normalizeUpdateState({ status: 'verify_failed' }).phase === 'verifyFailed', 'status 字段 + 别名也认');
+check(normalizeUpdateState({ state: 'ready' }).phase === 'downloaded', 'state 字段 + ready 别名 → downloaded');
+check(normalizeUpdateState({ phase: 'failed', error: '写入失败' }).message === '写入失败', '错误原文透出来');
+
+const LABEL_VECTORS: Array<[string, string]> = [
+  [updateButtonLabel('checking'), '检查中…'],
+  [updateButtonLabel('upToDate'), '已是最新'],
+  [updateButtonLabel('available'), '下载并安装'],
+  [updateButtonLabel('downloading', 62), '下载中 62%'],
+  [updateButtonLabel('paused'), '继续后台下载'],
+  [updateButtonLabel('failed'), '下载失败，重试'],
+  [updateButtonLabel('verifyFailed'), '安装包校验失败，重新下载'],
+  [updateButtonLabel('downloaded'), '立即安装'],
+  [updateButtonLabel('unknown'), '未获取到版本信息'],
+];
+for (const [actual, expected] of LABEL_VECTORS) {
+  check(actual === expected, `按钮文案「${expected}」`, actual);
+}
+check(updateButtonLabel('idle') === '检查更新', '初始态按钮是「检查更新」');
+check(updateButtonLabel('downloading', 150) === '下载中 100%', '百分比越界按 100 夹住');
+check(updateButtonLabel('downloading', -5) === '下载中 0%', '百分比负数按 0 夹住');
+check(clampPercent(62.4) === 62 && clampPercent(-1) === 0 && clampPercent(101) === 100, 'clampPercent 三档');
+check(updateStateHint('downloading', 62).indexOf('62%') >= 0, '下载中的说明里带着同一个百分比（两处数字必须一致）');
+check(updateStateHint('unknown') !== '', '「未获取到版本信息」也有解释，不是干瞪眼');
+
+// ────────────────────── H. 「稍后」之后什么时候再弹（PRD §6） ──────────────────────
+
+console.log('\n── H. 「稍后」规则：本次会话 / 同一自然日 / 跨天 ──');
+
+/** 造一个假 storage（与 update-banner 自测同一形状，抛错行为可配置）。 */
+function makeStore(opts: { throwOnRead?: boolean; throwOnWrite?: boolean } = {}): any {
+  const map: Record<string, string> = {};
+  return {
+    map,
+    getItem(k: string) {
+      if (opts.throwOnRead) throw new Error('access denied');
+      return k in map ? map[k] : null;
+    },
+    setItem(k: string, v: string) {
+      if (opts.throwOnWrite) throw new Error('QuotaExceededError');
+      map[k] = v;
+    },
+  };
+}
+
+// 固定时刻：本地时间 2026-02-14 10:00。用 Date 构造而不是写死毫秒，
+// 这样在任何 TZ 下这条断言都在验「本地自然日」这件事本身。
+const NOW = new Date(2026, 1, 14, 10, 0, 0).getTime();
+const SAME_DAY_LATER = new Date(2026, 1, 14, 23, 30, 0).getTime();
+const NEXT_DAY = new Date(2026, 1, 15, 8, 0, 0).getTime();
+
+check(dayKey(NOW) === '2026-02-14', 'dayKey 用本地自然日（2026-02-14）', dayKey(NOW));
+check(dayKey(NEXT_DAY) === '2026-02-15', '跨天后是另一个 key');
+check(dayKey(SAME_DAY_LATER) === dayKey(NOW), '同一自然日的 23:30 仍是同一个 key（不能按 UTC 算）');
+
+const local = makeStore();
+const session = makeStore();
+const release46 = parseLatestRelease(RELEASE_RAW);
+
+check(
+  shouldPromptClientUpdate({ release: release46, localVersionCode: 6, now: NOW, local, session }) === true,
+  '全新状态 + 有新版 → 弹',
+);
+check(
+  shouldPromptClientUpdate({ release: null, localVersionCode: 6, now: NOW, local, session }) === false,
+  '清单取不到 → 不弹（P1-6：绝不谎报）',
+);
+check(
+  shouldPromptClientUpdate({ release: release46, localVersionCode: 0, now: NOW, local, session }) === false,
+  '拿不到本机版本号 → 不弹',
+);
+check(
+  shouldPromptClientUpdate({ release: release46, localVersionCode: 4600, now: NOW, local, session }) === false,
+  '版本相同 → 不弹',
+);
+
+// 点「稍后」
+markSessionSnoozed(session);
+writeSnooze(local, 4600, NOW);
+check(session.map[CLIENT_PROMPT_SESSION_KEY] === '1', '「稍后」写进 sessionStorage');
+check(readSnooze(local) !== null && readSnooze(local)!.lastPromptDate === '2026-02-14', '「稍后」记下 versionCode + 自然日', JSON.stringify(readSnooze(local)));
+check(isSessionSnoozed(session) === true, 'sessionStorage 里记着「本次会话别弹」');
+check(
+  shouldPromptClientUpdate({ release: release46, localVersionCode: 6, now: SAME_DAY_LATER, local, session }) === false,
+  '同一会话 / 同一自然日内不再弹（23:30 也不弹）',
+);
+
+// 新的一天 + 新会话（sessionStorage 清空，localStorage 留着）
+const nextSession = makeStore();
+check(
+  shouldPromptClientUpdate({ release: release46, localVersionCode: 6, now: NEXT_DAY, local, session: nextSession }) === true,
+  '跨自然日后的首次启动可以再弹一次',
+);
+
+// 同一天但换了新会话：仍然不弹（跨天规则与会话规则是两条独立的抑制）
+check(
+  shouldPromptClientUpdate({ release: release46, localVersionCode: 6, now: SAME_DAY_LATER, local, session: nextSession }) === false,
+  '同一天里换了新标签页也不弹（自然日规则单独生效）',
+);
+
+// 新版本发布：versionCode 变了 → 视为全新提示
+const release47 = parseLatestRelease({ ...RELEASE_RAW, versionCode: 4700, versionName: '0.47.0' });
+check(
+  shouldPromptClientUpdate({ release: release47, localVersionCode: 6, now: SAME_DAY_LATER, local, session: nextSession }) === true,
+  'versionCode 变了 → 当天也重新提示（新版本是全新的事）',
+);
+
+// storage 不可用（隐私模式）：照常弹，不能把功能静默关掉
+const deniedLocal = makeStore({ throwOnRead: true });
+const deniedSession = makeStore({ throwOnRead: true });
+check(readSnooze(deniedLocal) === null, 'storage 读抛异常 → 当成没记过');
+check(isSessionSnoozed(deniedSession) === false, 'storage 读抛异常 → 当成没抑制');
+check(
+  shouldPromptClientUpdate({ release: release46, localVersionCode: 6, now: NOW, local: deniedLocal, session: deniedSession }) === true,
+  'storage 不可用时照常提示（宁可多提示一次，也别静默关掉）',
+);
+check(
+  shouldPromptClientUpdate({ release: release46, localVersionCode: 6, now: NOW, local: null, session: null }) === true,
+  '没有 storage（null）→ 照常提示',
+);
+
+let snoozeThrew = false;
+try {
+  writeSnooze(makeStore({ throwOnWrite: true }), 4600, NOW);
+  markSessionSnoozed(makeStore({ throwOnWrite: true }));
+} catch {
+  snoozeThrew = true;
+}
+check(snoozeThrew === false, 'storage 写抛异常也不能漏出去（弹窗组件还有内存态兜底）');
+check(CLIENT_PROMPT_SNOOZE_KEY.indexOf('dangerous.') === 0, `「稍后」的键带 dangerous. 前缀（${CLIENT_PROMPT_SNOOZE_KEY}）`);
+
+// ────────────────────── I. 更新横幅判据（本版不动，防回归） ──────────────────────
+
+console.log('\n── I. 更新横幅判据（update-banner.ts，本版不动） ──');
 
 function makeStorage(opts: { throwOnRead?: boolean; throwOnWrite?: boolean } = {}): any {
   const map: Record<string, string> = {};
@@ -368,55 +692,43 @@ check(shouldShowUpdateBanner({ newer: true, serverVersion: '' }, clean) === fals
 check(shouldShowUpdateBanner({ newer: true, serverVersion: 'v0.44.0' }, clean) === true, '真有新版本 → 显示');
 
 // 🔴 v0.45.0：`isVersionNewer` 从「不相等」改成「服务端**高于**本地」。
-//    下面四条向量里，**第三条（回滚）是这次修改存在的全部理由**：旧的 `!==` 实现会让
-//    版本更高的客户端在服务端回滚（v0.45 → v0.44）后看到一条点刷新也消不掉的横幅 ——
-//    刷新后本地版本没变，判据永远成立。第四条证明用的是数字段比较而不是字符串比较
-//    （`v0.9.0` < `v0.10.0`）：少它的话，前三条的期望在字符串比较下也全部成立，
-//    等于没证明「真的用了 compareVersions」。
-//    实测：把实现换回 `!==` 后，只有第三条与第四条红，前两条照样绿 —— 装饰性判据的典型形状。
-check(
-  isVersionNewer('v0.45.0', 'v0.45.0') === false,
-  '版本相同 → 不提示（否则每次检查更新都会横幅）',
-);
-check(
-  isVersionNewer('v0.46.0', 'v0.45.0') === true,
-  '服务端更高 → 提示（这是横幅存在的唯一理由）',
-);
-check(
-  isVersionNewer('v0.44.0', 'v0.45.0') === false,
-  '服务端更低（回滚场景）→ **不提示**：旧实现 `!==` 在这里返回 true，刷新永远消不掉',
-);
-check(
-  isVersionNewer('v0.9.0', 'v0.10.0') === false,
-  '按数字段比较而不是字符串比较（v0.9.0 < v0.10.0）—— 否则「用了 compareVersions」没被证明',
-);
+//    第三条（回滚）是那次修改存在的全部理由：旧的 `!==` 实现会让版本更高的客户端
+//    在服务端回滚后看到一条点刷新也消不掉的横幅。第四条证明用的是数字段比较
+//    而不是字符串比较（v0.9.0 < v0.10.0）。
+check(isVersionNewer('v0.45.0', 'v0.45.0') === false, '版本相同 → 不提示');
+check(isVersionNewer('v0.46.0', 'v0.45.0') === true, '服务端更高 → 提示');
+check(isVersionNewer('v0.44.0', 'v0.45.0') === false, '服务端更低（回滚场景）→ 不提示');
+check(isVersionNewer('v0.9.0', 'v0.10.0') === false, '按数字段比较而不是字符串比较');
 
 dismissUpdateBanner(clean);
 check(clean.map[UPDATE_BANNER_DISMISS_KEY] === '1', '关闭写入 sessionStorage（值为 1）');
 check(isUpdateBannerDismissed(clean) === true, '关闭后 isUpdateBannerDismissed 为 true');
 check(shouldShowUpdateBanner({ newer: true, serverVersion: 'v0.44.0' }, clean) === false, '关闭后同一会话不再显示');
 
-const denied = makeStorage({ throwOnRead: true });
-check(isUpdateBannerDismissed(denied) === false, 'storage 读抛异常 → 当成没关闭');
-check(shouldShowUpdateBanner({ newer: true, serverVersion: 'v0.44.0' }, denied) === true, 'storage 不可用时照常显示（隐私模式不该静默关掉功能）');
+const deniedBanner = makeStorage({ throwOnRead: true });
+check(isUpdateBannerDismissed(deniedBanner) === false, 'storage 读抛异常 → 当成没关闭');
+check(
+  shouldShowUpdateBanner({ newer: true, serverVersion: 'v0.44.0' }, deniedBanner) === true,
+  'storage 不可用时照常显示（隐私模式不该静默关掉功能）',
+);
 
 const quota = makeStorage({ throwOnWrite: true });
-let threw = false;
+let bannerThrew = false;
 try {
   dismissUpdateBanner(quota);
 } catch {
-  threw = true;
+  bannerThrew = true;
 }
-check(threw === false, 'storage 写抛异常也不能把异常漏出去（组件还有内存态兜底）');
+check(bannerThrew === false, 'storage 写抛异常也不能把异常漏出去（组件还有内存态兜底）');
 check(shouldShowUpdateBanner({ newer: true, serverVersion: 'v0.44.0' }, null) === true, '没有 storage（null）→ 照常显示');
 
-// ────────────────────── F. 横幅定位：不许盖住顶栏 ──────────────────────
+// ────────────────────── J. 横幅定位：不许盖住顶栏 ──────────────────────
 //
 // 这条是静态断言（读 CSS 原文），理由：横幅的定位一旦从「顶栏正下方」退回 `top: 0`，
 // 行为上完全看不出来 —— 它照样显示、照样能点、测试照样绿，只是顶栏上的「搜索 / 加号」
 // 两个按钮被浮层吃掉，用户点不到。这种回归没有任何运行时信号，只能钉在这里。
 
-console.log('\n── F. 横幅定位（不许盖住顶栏的可点区域）──');
+console.log('\n── J. 横幅定位（不许盖住顶栏的可点区域）──');
 
 const CSS = readFileSync(join(dirname(fileURLToPath(import.meta.url)), '..', 'src', 'styles.css'), 'utf8');
 
@@ -439,7 +751,6 @@ check(
   CSS.indexOf('@media (min-width: 1024px) {\n  .upd-banner { left: var(--side-w); }') >= 0,
   '宽屏下横幅右移到竖导航右侧（不压 68px 侧栏的四个 Tab 按钮）',
 );
-// 安全区与顶栏高度必须是同一个来源，不能各写一份数字。
 check(CSS.indexOf('--safe-top: env(safe-area-inset-top, 0px);') >= 0, '--safe-top 仍是 env(safe-area-inset-top) 的真源');
 check(CSS.indexOf('--topbar-h: 48px;') >= 0, '--topbar-h 仍是 :root 上的唯一来源');
 check(
@@ -459,14 +770,20 @@ check(
 );
 check(/top:\s*0;/.test(inlineBanner), '内联横幅保留 top: 0 作为旧内核（不支持自定义属性）的兜底');
 
-// ────────────────────── G. sw.js：透传 fetch handler（v0.44.0） ──────────────────────
-//
-// 「安装到桌面」在 Chromium 上成立的前提是 `beforeinstallprompt`，而那个事件的派发
-// 至今仍要求 service worker 存在 fetch handler（Chrome 108/112 移除的是**菜单安装**
-// 的那条要求，不是事件派发的）。所以这段是静态断言：把它删掉，功能就是死的，
-// 而删掉之后**没有任何运行时信号** —— 页面照常工作，只是入口永远停在 menuOnly。
+// v0.46.0：可复制地址面板的样式必须存在（否则同源地址的用户会看到一个没有边框的裸输入框，
+// 或者更糟：什么都没渲染 —— 那条路是老壳用户**唯一**能升级的路径）。
+check(cssBlock(CSS, '.me-install-panel-url').length > 0, 'styles.css 里有 .me-install-panel-url 规则（可复制地址面板）');
+check(cssBlock(CSS, '.me-install-panel-steps').length > 0, 'styles.css 里有 .me-install-panel-steps 规则（三步说明）');
 
-console.log('\n── G. sw.js：必须有透传 fetch handler，且一个 caches 都不许碰 ──');
+// ────────────────────── K. sw.js：透传 fetch handler（v0.44.0 引入，v0.46.0 保留） ──────────────────────
+//
+// v0.46.0 之后，「我」页入口不再依赖 `beforeinstallprompt`（入口改成下载 APK），
+// 但 fetch handler 仍保留：Chrome 108 之前「从浏览器菜单安装」要求它存在，
+// 而它是**纯透传**（不缓存、不改造响应），删掉的收益是零、代价是一次 SW 迁移。
+// 这段判据钉的是「它在，且仍然只是透传」—— 一旦有人在里面加缓存，页面就会
+// 出现「更新了但打开还是旧的」，而那种故障没有任何报错。
+
+console.log('\n── K. sw.js：必须有透传 fetch handler，且一个 caches 都不许碰 ──');
 
 const SW = readFileSync(join(dirname(fileURLToPath(import.meta.url)), '..', 'public', 'sw.js'), 'utf8');
 
@@ -477,9 +794,6 @@ const SW = readFileSync(join(dirname(fileURLToPath(import.meta.url)), '..', 'pub
  * 这是刻意的，不是漏做 —— 要正确剥行内尾注释必须先懂字符串字面量，而手写的
  * `//.*$` 会把 `var u = "https://x/y"` 截成 `var u = "https:`，也就是**把真代码藏起来**
  * → 判据变假绿。假红有出口（把注释挪到行首即可），假绿没有。
- *
- * 已知代价：将来若有人在某行代码尾部写一句含 `caches` 的注释，下面那条断言会假红。
- * 遇到时**不要**改这里去剥尾注释，把注释挪成行首整行注释就行。
  */
 function swCodeOnly(source: string): string {
   const noBlock = source.replace(/\/\*[\s\S]*?\*\//g, '');
@@ -494,18 +808,13 @@ function swCodeOnly(source: string): string {
  *
  * 为什么需要它：`respondWith(...)` 里 `fetch(req)`、`fetch(event.request)`、
  * `fetch(new Request(req))` 是同一件事（原样转发这个请求）。用子串 `fetch(req)` 去判会让
- * 后两种**假红**（QA 报告 §3-B2 独立抓到了这一面），所以判据必须先把实参切出来再判形态。
- * 返回 `end` 是为了让调用方还能看到「括号之后还链了什么」——链尾同样是契约的一部分。
+ * 后两种**假红**。返回 `end` 是为了让调用方还能看到「括号之后还链了什么」——
+ * 链尾同样是契约的一部分。
  *
  * 只做括号配平 + 跳过字符串字面量（`'` `"` `` ` ``，含 `\` 转义）。`sw.js` 里没有正则
  * 字面量；注释由调用方先用 `swCodeOnly()` 剥掉（行内尾注释不影响配平）。
  *
- * 取不到时返回 `{ inner: '', end: -1 }`（调用不存在 / 括号不配平 / 字符串没闭合）——
- * 调用方必须把 `end < 0` 当成**红**，不能当成「跳过」：缺席不是通过。
- *
- * @param source 已剥注释的源码。
- * @param callToken 调用前缀，必须以 `(` 结尾，例如 `event.respondWith(`。
- * @return 实参原文（已 trim）与右括号之后的下标；取不到时 inner 为空串、end 为 -1。
+ * 取不到时返回 `{ inner: '', end: -1 }` —— 调用方必须把 `end < 0` 当成**红**。
  */
 function extractCallSpan(source: string, callToken: string): { inner: string; end: number } {
   const at = source.indexOf(callToken);
@@ -541,7 +850,7 @@ function extractCallSpan(source: string, callToken: string): { inner: string; en
 
 const swCode = swCodeOnly(SW);
 
-check(SW.indexOf("self.addEventListener('fetch'") >= 0, "sw.js 注册了 'fetch' 事件（beforeinstallprompt 的前提）");
+check(SW.indexOf("self.addEventListener('fetch'") >= 0, "sw.js 注册了 'fetch' 事件");
 
 // 取出 fetch handler 的函数体，后面几条都在它身上看。
 const fetchAt = SW.indexOf("self.addEventListener('fetch'");
@@ -554,36 +863,14 @@ check(
   fetchBlock.split('\n').slice(0, 6).join('\n'),
 );
 // 🔴 这一条判的是**契约**：「respondWith 的实参 = 原样转发这个请求，不改响应、不加选项」。
-//
-//    形态用**白名单**，不用黑名单：`fetch(...)` 的括号内容（空白归一化后）必须整串等于
-//    下面四种之一。理由——黑名单要求写判据的人预先想到所有坏写法，白名单要求写代码的人
-//    证明自己的写法在名单里：**未知形态默认红，而不是默认绿**。
-//      req                        ← 线上写法
-//      event.request              ← 等价写法（旧判据的假红面，QA §3-B2 抓到的）
-//      new Request(req)           ← 等价写法
-//      new Request(event.request)
-//    `fetch(req, { cache: 'no-store' })` 与 `new Request(req, { cache: 'no-store' })`
-//    **都是红**：后者逗号在嵌套括号里，「禁止顶层逗号」这种黑名单写法会放它过去，
-//    而它同样改变行为（每条同源 GET 绕过 HTTP 缓存）。
-//
-//    链尾规则：`fetch(...)` 之后**只允许** `.catch(`。它是错误路径兜底
-//    （`return Response.error()` 等价于「没有 SW」），**线上代码现在就长这样**；
-//    `.then(` 是改造响应内容的入口 —— 恒等的 `.then(function (r) { return r; })` 也禁，
-//    因为判据挡的是入口不是这一次的用法。遇到这条假红时删掉那个 `.then`，别放宽判据。
-//
-//    ⚠ 已知代价（假红）：将来有人写出一种**等价但不在名单里**的新形态（例如
-//    `fetch(request.clone())`）会判红。处置是「往名单里加一条并说明为什么等价」——
-//    这是一次有价值的评审，不是噪声；这是白名单唯一能被接受的原因。
-//
-//    推翻条件：只有当「SW 必须参与响应」（离线壳成为需求）时才需要放宽 —— 那属于改
-//    v0.14.0 的决定，先改文档再改这里，不要在代码里单方面松。
+//    形态用**白名单**，不用黑名单：未知形态默认红，而不是默认绿。
+//    链尾规则：`fetch(...)` 之后**只允许** `.catch(`（错误路径兜底）。
 const FETCH_PASSTHROUGH_ARGS = ['req', 'event.request', 'newRequest(req)', 'newRequest(event.request)'];
 const respondSpan = extractCallSpan(swCode, 'event.respondWith(');
 const respondArg = respondSpan.inner;
 const fetchSpan = extractCallSpan(respondArg, 'fetch(');
 const fetchArgCanonical = fetchSpan.inner.replace(/\s+/g, '');
 const fetchArgWhitelisted = FETCH_PASSTHROUGH_ARGS.indexOf(fetchArgCanonical) >= 0;
-// fetch(...) 之后剩下的部分：必须是空串，或以 .catch( 开头（别的链尾都是「改造」的入口）
 const fetchTail = fetchSpan.end >= 0 ? respondArg.slice(fetchSpan.end).trim() : '(取不到 fetch 调用)';
 const fetchTailOk = fetchSpan.end >= 0 && (fetchTail === '' || fetchTail.indexOf('.catch(') === 0);
 const fetchAtCode = swCode.indexOf("self.addEventListener('fetch'");
@@ -614,10 +901,6 @@ check(
 );
 
 // 零缓存：v0.14.0 的决定没变。fetch handler 只转发，一个 caches 都不碰。
-// 判据扫的是 swCodeOnly() 的输出：**块注释 + 行首 // 已剥，行内尾注释没剥**
-// （为什么不剥见该函数的注释 —— 剥尾注释会把 "https://…" 截断成假绿）。
-// 也就是说：注释里反复写着的「一个 caches 都不碰」不会误伤，因为它们是行首或块注释；
-// 但若将来有人写出含 caches 的**行内尾注释**，这里会假红 —— 把注释挪到行首即可。
 check(swCode.indexOf('caches') < 0, 'sw.js 代码里不出现 caches（没有缓存层，行为与「没有 SW」一致）');
 check(swCode.indexOf('CacheStorage') < 0 && swCode.indexOf('cache.addAll') < 0, '也没有用 CacheStorage / cache.addAll 之类绕过 caches 的写法');
 
@@ -635,15 +918,53 @@ for (const eventName of ['install', 'activate', 'push', 'notificationclick']) {
   check(SW.indexOf(`self.addEventListener('${eventName}'`) >= 0, `原有的 '${eventName}' 监听仍在（加 fetch 不改推送行为）`);
 }
 
+// ────────────────────── L. 旧语义不许回潮（v0.46.0 的删除必须有判据钉住） ──────────────────────
+//
+// PWA 安装那套（beforeinstallprompt 捕获 / promptInstall / menuOnly）是被**明确删除**的。
+// 它一旦被「顺手」加回来，「我」页就会出现两个含义不同的安装入口 —— 那种回归
+// 在真机上表现为「用户点了『安装应用程序』结果弹出一个装网页快捷方式的框」，
+// 而所有运行时判据都是绿的。所以按源码原文钉住。
+
+console.log('\n── L. 旧 PWA 安装语义不许回潮 ──');
+
+const SRC = join(dirname(fileURLToPath(import.meta.url)), '..', 'src');
+const installSrc = readFileSync(join(SRC, 'install.ts'), 'utf8');
+const meTabRaw = readFileSync(join(SRC, 'pages', 'tabs', 'MeTab.tsx'), 'utf8');
+const mainSrc = readFileSync(join(SRC, 'main.tsx'), 'utf8');
+
+/**
+ * 只留**代码**：去掉块注释与整行 `//` 注释（与 K 段同一套口径）。
+ *
+ * 为什么「硬编码文案」这条必须剥注释再判：MeTab 的文件头注释里就写着
+ * 「v0.46.0：安装应用程序」讲这次改动，按原文 Contains 会在一份完全正确的代码上变红。
+ * 而这条判据的意图是「JSX 里不许再写一份标题」—— 判据必须对准意图。
+ */
+function codeOnly(source: string): string {
+  const noBlock = source.replace(/\/\*[\s\S]*?\*\//g, '');
+  return noBlock
+    .split('\n')
+    .filter((line) => line.trim().indexOf('//') !== 0)
+    .join('\n');
+}
+
+const meTabSrc = codeOnly(meTabRaw);
+
+check(installSrc.indexOf('export async function promptInstall') < 0, 'install.ts 不再导出 promptInstall()');
+check(installSrc.indexOf('export function canPromptInstall') < 0, 'install.ts 不再导出 canPromptInstall()');
+check(installSrc.indexOf('export function subscribeInstallPrompt') < 0, 'install.ts 不再导出 subscribeInstallPrompt()');
+check(installSrc.indexOf("'menuOnly'") < 0, "install.ts 里不再有 menuOnly 状态");
+check(mainSrc.indexOf('subscribeInstallPrompt') < 0, 'main.tsx 不再挂 beforeinstallprompt 监听');
+check(meTabSrc.indexOf('promptInstall') < 0, 'MeTab 不再调用 promptInstall');
+check(meTabSrc.indexOf('INSTALL_ENTRY_TITLE') >= 0, 'MeTab 的入口标题来自 install.ts 的文案表（不许就地硬编码）');
+check(meTabSrc.indexOf('ApkDownloadPanel') >= 0, 'MeTab 挂上了可复制地址兜底面板');
+check(meTabSrc.indexOf('安装应用程序') < 0, 'MeTab 的代码里没有硬编码的入口标题（唯一真源在 install.ts）');
+
 console.log(`\n${assertions} 项断言，${failed} 项失败`);
 console.log(
   failed === 0
     ? '结论：全部通过'
-    : '结论：有失败 —— 安装入口 / 更新横幅在真机上会出现「点了没反应」「永远不出现」或「盖住顶栏按钮」',
+    : '结论：有失败 —— 安装入口 / 客户端更新 / 更新横幅在真机上会出现「点了没反应」「永远不出现」「一天弹三次」或「盖住顶栏按钮」',
 );
-if (failed > 0) {
-  process.exitCode = 1;
-}
 if (failed > 0) {
   process.exitCode = 1;
 }

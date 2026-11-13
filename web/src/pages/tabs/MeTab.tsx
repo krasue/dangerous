@@ -4,17 +4,31 @@
 import { useEffect, useState } from 'react';
 import type { ReactNode } from 'react';
 import { Avatar } from '../../components/Avatar';
+import { ApkDownloadPanel } from '../../components/ApkDownloadPanel';
 import { useAuth } from '../../auth';
 import { statusLabel } from '../../types';
 import { APP_VERSION } from '../../version';
 import {
+  INSTALL_ENTRY_NOTE,
+  INSTALL_ENTRY_TITLE,
+  INSTALL_ENTRY_VALUE,
+  INSTALL_PERMISSION_NOTE,
   INSTALL_TIPS,
   detectPlatform,
   installEntryState,
-  promptInstall,
-  subscribeInstallPrompt,
+  pageOrigin,
+  pageProtocol,
+  readClientInfo,
+  resolveDownloadPlan,
 } from '../../install';
-import type { InstallEntryState } from '../../install';
+import type { InstallEntryState, NativeClientInfo } from '../../install';
+import {
+  clientVersionCodeOf,
+  isClientUpdateAvailable,
+  loadLatestRelease,
+  openDownloadUrl,
+} from '../../app-update';
+import type { LatestRelease } from '../../app-update';
 import { enablePush, readPushNoticeFacts } from '../../push';
 import {
   PUSH_NOTICE_DENIED_LABEL,
@@ -113,7 +127,7 @@ function RefreshIcon() {
 }
 
 /**
- * 「安装到桌面」用的图标：向下箭头落进托盘 = 「装到本机」。
+ * 「安装应用程序」用的图标：向下箭头落进托盘 = 「装到本机」。
  * 与 RefreshIcon 同一套语言（24 视框、1.9 笔画、圆头圆角），不另立风格。
  */
 function InstallIcon() {
@@ -139,45 +153,134 @@ function BellIcon() {
   );
 }
 
-// 安装步骤文案在 install.ts 里（INSTALL_TIPS）—— 设置页就地展开的步骤用的是同一份，
-// 不允许在这里再写一份（两份必然漂移，用户在两个页面会看到两套说法）。
+// 安装步骤文案在 install.ts 里（INSTALL_TIPS / INSTALL_ENTRY_*）—— 设置页就地展开的
+// 步骤用的是同一份，不允许在这里再写一份（两份必然漂移，用户在两个页面看到两套说法）。
 
 export default function MeTab({ onOpen, updateAvailable = false }: MeTabProps) {
   const { account } = useAuth();
 
-  // ── 安装到桌面（v0.44.0）──────────────────────────────────
-  // entry 是「当前该显示哪种入口」（install.ts 的 installEntryState 算出来的）：
-  //   prompt    Chromium 且已捕获 beforeinstallprompt → 点一下弹系统安装框
-  //   menuOnly  Chromium 但没拿到事件（互动启发式没过 / 事件已用掉）→ 展开「从浏览器菜单安装」
-  //   ios       iOS Safari（非 standalone、非微信）→ 展开分享菜单三步
-  //   wechat    微信 X5 → 展开「在浏览器打开」提示
-  //   hidden    已安装 / 刚装完 / 环境不支持（Firefox、魔改 WebView…）→ 整行不渲染
+  // ── 安装应用程序（v0.46.0）──────────────────────────────────
+  // entry 是「当前该显示哪种入口」，判据全在 install.ts 的 installEntryState()：
+  //   newShell       在原生壳里且能应用内更新 → **不渲染本行**（它就是个 App），
+  //                  「检查更新」那行改为显示客户端版本
+  //   oldShell       在原生壳里但壳太老（0.20.4）→「更新到新版本 / 去下载」
+  //   androidBrowser 手机浏览器 + 安卓 →「安装应用程序 / 下载」，点了下 APK
+  //   ios            iPhone / iPad →「安装应用程序 / 查看」，展开「暂不支持安卓安装包」
+  //   wechat         微信内置浏览器 →「安装应用程序 / 查看」，展开「在浏览器打开」
+  //   desktop        桌面浏览器 →「安装应用程序（安卓）/ 下载」
   //
-  // v0.44.0 之前这里还有第二个本地标志（menuOnly）来表达「prompt() 报错后降级」。
-  // 那个降级与「浏览器从头到尾没派发事件」是**同一件事**，所以两者现在合并成
-  // install.ts 的 menuOnly 一个状态 —— 两套 UI 两套文案必然漂移。
+  // v0.46.0 之前这里是 PWA 语义（beforeinstallprompt / 浏览器菜单安装）的五态，
+  // 那套连同事件监听一起删了 —— 用户要的是「下载安装安卓客户端」，不是网页快捷方式。
   const [entry, setEntry] = useState<InstallEntryState>(() => installEntryState());
-  const [installTip, setInstallTip] = useState<'ios' | 'wechat' | 'chromium' | null>(null);
+  const [client, setClient] = useState<NativeClientInfo | null>(() => readClientInfo());
+  const [release, setRelease] = useState<LatestRelease | null>(null);
+  // 展开的步骤说明（只有 ios / wechat 有「查看 → 展开」这一步）。
+  const [tipOpen, setTipOpen] = useState(false);
+  // 兜底面板的地址：null = 不显示；'' = 取不到地址（面板里给「重新获取」）。
+  const [panelUrl, setPanelUrl] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [retrying, setRetrying] = useState(false);
 
-  // beforeinstallprompt 到达时间不确定（Chromium 会等一小会儿），到了就重新算一次；
-  // appinstalled 之后同样是这条路径（entry 变 hidden）。事件到达意味着「现在能一键装」，
-  // 展开中的菜单步骤已经过时，所以顺手收起。
-  // 必须退订：切 Tab 会让本组件卸载重挂，不退订的话每切一次就多一个死回调。
   useEffect(() => {
-    return subscribeInstallPrompt(() => {
-      setEntry(installEntryState());
-      setInstallTip(null);
+    const state = installEntryState();
+    setEntry(state);
+    const info = readClientInfo();
+    setClient(info);
+
+    // 只有新壳才需要知道「客户端有没有新版本」——入口行右侧那颗红字（PRD P1-1：
+    // 用户点过「稍后」之后，红字仍在，随时可以手动进）。
+    if (state !== 'newShell' || info === null) return;
+
+    let alive = true;
+    void loadLatestRelease().then((rel) => {
+      if (alive) setRelease(rel);
     });
+    return () => {
+      alive = false;
+    };
   }, []);
 
-  const showInstallRow = entry !== 'hidden';
+  const showInstallRow = entry !== 'newShell';
+  const clientNewer = isClientUpdateAvailable(release, clientVersionCodeOf(client));
 
-  /** 把入口状态映射到那一份安装文案上（文案只有 INSTALL_TIPS 一份）。 */
-  function installTipKey(state: InstallEntryState): 'ios' | 'wechat' | 'chromium' | null {
-    if (state === 'ios') return 'ios';
-    if (state === 'wechat') return 'wechat';
-    if (state === 'menuOnly') return 'chromium';
-    return null; // prompt / hidden：没有可展开的步骤
+  /** 入口行右侧的值。动作进行中与展开态各有一个真实状态，不用「加载中」糊过去。 */
+  function entryValue(): string {
+    if (busy) return '准备中…';
+    if ((entry === 'ios' || entry === 'wechat') && tipOpen) return '收起';
+    return INSTALL_ENTRY_VALUE[entry];
+  }
+
+  /**
+   * 入口行下面那行说明。
+   *   · ios / wechat：点了才展开（右侧值是「查看」），所以说明跟着 tipOpen 走；
+   *   · 安卓浏览器 / 老壳：点击就是动作（直接把用户送去下载），说明必须常驻 ——
+   *     否则用户点下去只看到浏览器跳走，不知道刚发生了什么；
+   *   · 桌面：常驻（电脑上要自己把包装到手机，这件事不写清楚会被当成「下载失败」）。
+   */
+  function entryNote(): string {
+    if (!showInstallRow) return '';
+    const base = INSTALL_ENTRY_NOTE[entry];
+    if (entry === 'ios' || entry === 'wechat') {
+      if (!tipOpen) return '';
+      return base + ' ' + INSTALL_TIPS[entry];
+    }
+    if (entry === 'androidBrowser' || entry === 'oldShell') {
+      return base + ' ' + INSTALL_PERMISSION_NOTE;
+    }
+    return base;
+  }
+
+  /**
+   * 按「下载地址」把用户送到能下载的地方。
+   *
+   * 🔴 三种结果都要有出路（install.ts 的 resolveDownloadPlan）：
+   *   direct  → 直接跳（异源链接，老壳会交给系统浏览器）
+   *   copy    → 同源地址在老壳里会「点了没反应」，改为展开可复制地址面板
+   *   missing → 清单取不到，展开面板给「重新获取」
+   */
+  async function goDownload(force: boolean): Promise<void> {
+    const rel = await loadLatestRelease(force);
+    const plan = resolveDownloadPlan(rel !== null ? rel.url : '', pageOrigin(), pageProtocol());
+    if (plan.kind === 'direct') {
+      if (openDownloadUrl(plan.url)) return;
+      // 极老内核上 click() 都可能抛：退化成可复制地址，绝不留下一个没反应的按钮。
+      setPanelUrl(plan.url);
+      return;
+    }
+    setPanelUrl(plan.url);
+  }
+
+  /**
+   * 点入口行。四种分支：
+   *   newShell  不渲染本行（这里只是防御）
+   *   ios/wechat  展开或收起文字步骤（不跳转、不弹窗）
+   *   oldShell/androidBrowser/desktop  取地址 → 下载 or 可复制面板
+   */
+  async function handleInstall() {
+    if (!showInstallRow) return;
+    if (entry === 'ios' || entry === 'wechat') {
+      setTipOpen((cur) => !cur);
+      return;
+    }
+    if (busy) return;
+    setBusy(true);
+    setPanelUrl(null);
+    try {
+      await goDownload(false);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  /** 兜底面板里的「重新获取下载地址」（面板自己触发，MeTab 里没有第二个 onClick）。 */
+  async function handlePanelRetry() {
+    if (retrying) return;
+    setRetrying(true);
+    try {
+      await goDownload(true);
+    } finally {
+      setRetrying(false);
+    }
   }
 
   // ── 开启通知的入口提醒（v0.44.0）──────────────────────────
@@ -234,31 +337,6 @@ export default function MeTab({ onOpen, updateAvailable = false }: MeTabProps) {
     }
   }
 
-  async function handleInstall() {
-    if (entry === 'prompt') {
-      // 事件一次性：promptInstall 内部会先清空再 await，连点两下第二次返回 unavailable。
-      const outcome = await promptInstall();
-      if (outcome === 'unavailable') {
-        // 浏览器把事件收走了（或 prompt() 抛错）：降级成「从菜单安装」的说明。
-        // 重算之后 entry 就是 menuOnly —— 与「从头没收到事件」走同一条路径，
-        // 不再有第二套降级 UI。
-        setEntry(installEntryState());
-        setInstallTip('chromium');
-        return;
-      }
-      // accepted → 已装（entry 变 hidden，整行消失）；
-      // dismissed → 与 Chrome 自己的 mini-inbar 一致，这次访问里不再劝，
-      // 但 Chromium 上入口仍留着（menuOnly），因为「从菜单安装」这条路依然有效。
-      setEntry(installEntryState());
-      setInstallTip(null);
-      return;
-    }
-    // menuOnly / ios / wechat：展开或收起文字步骤（不跳转、不弹窗）。
-    const next = installTipKey(entry);
-    if (!next) return;
-    setInstallTip((cur) => (cur === next ? null : next));
-  }
-
   if (!account) return null; // RequireAuth 保证非空。
 
   const displayName = account.nickname || account.username;
@@ -272,6 +350,11 @@ export default function MeTab({ onOpen, updateAvailable = false }: MeTabProps) {
     if (notice === 'enable') return PUSH_NOTICE_HINT;
     return '';
   })();
+
+  // 「检查更新」行右侧：新壳显示**客户端**版本（PRD §8），浏览器显示网页版本；
+  // 有新版时换红字「有新版本」——客户端新版与网页新版都算，这一行是唯一入口。
+  const updateRowValue = client !== null ? 'App ' + client.versionName : APP_VERSION;
+  const hasNewVersion = clientNewer || updateAvailable;
 
   return (
     <>
@@ -328,12 +411,12 @@ export default function MeTab({ onOpen, updateAvailable = false }: MeTabProps) {
           <span className="label">隐私说明</span>
           <span className="chev">›</span>
         </button>
-        {/* v0.43.0：检查更新。右侧平时显示本机构建版本；服务端版本不一致时换成小红字，
-            不做弹窗、不拦操作 —— 版本号只是提示。 */}
+        {/* v0.43.0：检查更新。右侧平时显示版本号（v0.46.0 起在 App 内显示**客户端**版本），
+            有新版时换成小红字，不做弹窗、不拦操作 —— 版本号只是提示。 */}
         <button type="button" className="menu-row" onClick={() => onOpen('update')}>
           <MenuIcon tone="green"><RefreshIcon /></MenuIcon>
           <span className="label">检查更新</span>
-          {updateAvailable ? <span className="me-new">有新版本</span> : <span className="val">{APP_VERSION}</span>}
+          {hasNewVersion ? <span className="me-new">有新版本</span> : <span className="val">{updateRowValue}</span>}
           <span className="chev">›</span>
         </button>
         {hasTools && (
@@ -373,21 +456,24 @@ export default function MeTab({ onOpen, updateAvailable = false }: MeTabProps) {
         </>
       )}
 
-      {/* v0.44.0：安装到桌面。独立成组放在最后 —— 它是「把这个网站装成 App」，
-          与上面的账号/设置不是一类东西；而且三种平台的展开说明要贴着它显示。
-          已安装（standalone）或本次会话刚装完时 showInstallRow 为 false，
-          整组连同说明一起不渲染。 */}
+      {/* v0.46.0：安装应用程序。独立成组放在最后 —— 它是「把安卓客户端装到这台手机上」，
+          与上面的账号/设置不是一类东西；而且几种环境的展开说明要贴着它显示。
+          newShell（已经是 App 且能自更新）时整组不渲染：那种用户该看的是上面那行
+          「检查更新」，不是「安装应用程序」。 */}
       {showInstallRow && (
         <>
           <div className="menu me-menu">
             <button type="button" className="menu-row" onClick={() => void handleInstall()}>
               <MenuIcon tone="green"><InstallIcon /></MenuIcon>
-              <span className="label">安装到桌面</span>
-              <span className="val">{entry === 'prompt' ? '像 App 一样' : installTip ? '收起步骤' : '查看步骤'}</span>
+              <span className="label">{INSTALL_ENTRY_TITLE[entry]}</span>
+              <span className="val">{entryValue()}</span>
               <span className="chev">›</span>
             </button>
           </div>
-          {installTip && <p className="me-install-tip">{INSTALL_TIPS[installTip]}</p>}
+          {entryNote() !== '' && <p className="me-install-tip">{entryNote()}</p>}
+          {panelUrl !== null && (
+            <ApkDownloadPanel url={panelUrl} onRetry={() => void handlePanelRetry()} retrying={retrying} />
+          )}
         </>
       )}
     </>

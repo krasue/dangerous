@@ -1,62 +1,96 @@
-// 「安装到桌面 / 添加到主屏幕」（v0.44.0）。
+// 「安装应用程序」入口的判据与文案（v0.46.0）。
 //
-// 用户的原话是「能装到桌面/手机，像 App 一样」。这件事**没有一套统一 API**：
+// 背景（用户原话）：「我要的不是把网页快捷方式装到桌面，我要的是安卓客户端程序更新后
+// 能通知用户；把那个入口改成『安装应用程序』，点一下就下载安装包」。
 //
-//   · Chromium（桌面 Chrome / Edge / 安卓 Chrome）：`beforeinstallprompt` 事件 +
-//     `event.prompt()`，能弹系统自己的安装对话框 —— 这是唯一「真·一键」的路径。
-//   · iOS Safari：没有任何提示 API。只能在分享菜单里手动「添加到主屏幕」，
-//     我们唯一能做的是把步骤写清楚。
-//   · 微信 X5（安卓 / iOS 都是）：内嵌浏览器**不允许**安装（没有 beforeinstallprompt，
-//     也没有「添加到主屏幕」），必须先「在浏览器打开」再走上面两条之一。
+// 所以 v0.46.0 把入口的**语义**整体换掉：不再是 PWA（beforeinstallprompt / 添加到
+// 主屏幕 / 浏览器菜单安装），而是「下载安卓安装包 / 更新客户端」。
 //
-// 🔴 `beforeinstallprompt` 的时机是这个模块存在的**全部理由**：Chrome 会在页面加载后
-//    自己弹一条 mini-infobar，并且**每次页面加载最多只派发一次**（下一次导航才有机会再来，
-//    用户多次取消后还会进入冷却期）。如果我们在 React 挂载之后才
-//    挂监听，事件很可能已经发过了 —— 于是 `canPromptInstall()` 永远是 false，
-//    入口永远不出现。所以 main.tsx 在 `createRoot` 之前就调用 subscribeInstallPrompt()。
+// 🔴 原来那套五态（prompt / menuOnly / ios / wechat / hidden）连同
+//    `beforeinstallprompt` 的捕获与 `promptInstall()` 一起**删掉了**，不是并存。
+//    新旧两套同时留在页面上，「我」页就会出现两个含义不同的安装入口 —— 那比少一个
+//    入口更糟（用户点哪个都可能得到不是他要的结果）。删除的依据：除本模块的测试外，
+//    `canPromptInstall` / `promptInstall` / `subscribeInstallPrompt` 在 `web/src` 里
+//    没有第二个消费者（`push.ts` 只用 `detectPlatform` / `isStandalone`）。
 //
-// 本模块刻意不做任何 UI、不 import React：全部是纯函数 + 一份模块级单例状态，
-// 可以被 `web/scripts/install.selftest.ts` 在 node 里直接跑（宿主环境由参数注入）。
+// 现在的**六态**（判据见 installEntryState）：
 //
-// 所有读宿主的函数都接受一个可选的 `env`（默认取真 window），两条理由：
-//   1. node 自测能造出「没有 matchMedia」「matchMedia 抛异常」「UA 是伪装成 Mac 的 iPad」
-//      这些本机浏览器永远复现不出来的环境；
-//   2. 老内核（iOS 11 / X5）上这些 API 有的缺失、有的会抛，必须逐个 try/catch。
+//   newShell       在原生壳里，且壳具备「应用内检查更新 / 下载安装」的能力
+//                  → 不显示安装入口（它本来就是个 App），「我」页改显示客户端版本
+//   oldShell       在原生壳里，但能力缺失（0.20.4 老壳）→「更新到新版本 / 去下载」
+//   androidBrowser 手机浏览器（安卓）→「安装应用程序 / 下载」，点了下 APK
+//   ios            iPhone / iPad →「安装应用程序 / 查看」（说明「暂不支持安卓安装包」）
+//   wechat         微信内置浏览器 →「安装应用程序 / 查看」（教「在浏览器打开」）
+//   desktop        桌面浏览器 →「安装应用程序（安卓）/ 下载」（PRD P2-4 的最低限度）
+//
+// 兼容性红线（PRD §5）：允许用户长期停留在老壳（0.20.4 的 WebView），所以本模块
+// 不使用 `Array.prototype.at` / `Object.hasOwn` / `String.prototype.replaceAll` /
+// `structuredClone` 等未 polyfill 的新 API（browser_compat_test.go 会扫原文，
+// 注释里也不写它们的调用形态），`build.target` 是 es2017。
+//
+// 本模块刻意不 import 任何东西（含 React）：全部是纯函数 + 常量，因此
+// `web/scripts/install.selftest.ts` 能在 node 里直接跑，宿主环境由 `env` 参数注入 ——
+// 真机复现不出来的组合（伪装成 Mac 的 iPad、老壳 UA、甚至没有 `matchMedia` 的内核）
+// 只有这样才测得到。
 
-/** 平台分类。判据优先 feature detect，UA 只做兜底（UA 可以被改、会被冻结）。 */
+/**
+ * 平台分类。**只**服务于推送提醒（`push.ts` / `push-entry.ts`：
+ * 微信里订阅必然失败、iOS 上要主屏幕应用才拿得到通知权限）。
+ *
+ * v0.46.0 起它**不再**决定安装入口 —— 安装入口只按「在不在壳里 / 什么平台」
+ * 走 `detectInstallTarget()`（那边多一个 `android`，与本类型不是一回事）。
+ */
 export type InstallPlatform = 'chromium' | 'ios' | 'wechat' | 'other';
 
 /**
- * 「我」页那个入口的五种呈现。`hidden` 有三种含义：已安装（standalone 或本次会话里
- * 刚装完）、微信、以及当前环境没有任何可执行的安装路径（火狐 / UC / 魔改 WebView）。
- * 宁可不显示，也不摆一个点了没反应的按钮（本项目一贯原则）。
+ * 安装入口面向的**设备类别**（与 `InstallPlatform` 分开，因为用途不同）：
+ * `android` 在这里是「手机浏览器 + 安卓」，而在 `InstallPlatform` 里安卓 Chrome
+ * 属于 `chromium`。把两者合成一个类型会让「推送提示要按平台给真实路径」和
+ * 「安装入口要区分安卓 / 桌面」互相绑死。
  *
- * 🔴 v0.44.0 新增 `menuOnly`：**Chromium 上不再允许 hidden**。
- *    Chrome 会按「互动启发式」（新访客至少点过一次、停留够久）才派发
- *    beforeinstallprompt，而且每次页面加载最多派发一次（下一次导航才可能再来，
- *    用户多次取消后还会冷却一段时间）。押在事件上等于：多数用户第一次
- *    访问时入口是空的。所以拿不到事件时退成「从浏览器菜单安装」的说明，
- *    而不是整行消失 —— 那条路在 Chrome 108（移动）/112（桌面）之后一直可用。
+ * 判定顺序不能换：微信 → iOS（含伪装成 Mac 的 iPad）→ 安卓 → 桌面。
  */
-export type InstallEntryState = 'hidden' | 'prompt' | 'menuOnly' | 'ios' | 'wechat';
-
-
-/** `promptInstall()` 的三态返回值，**永不 reject**（调用方不需要 catch）。 */
-export type InstallPromptOutcome = 'accepted' | 'dismissed' | 'unavailable';
+export type InstallTarget = 'android' | 'ios' | 'wechat' | 'desktop';
 
 /**
- * `beforeinstallprompt` 事件的最小子集。
- *
- * 不写 `BeforeInstallPromptEvent`：那个接口不在 lib.dom 里（TS 至今没有它的类型定义），
- * 而 `@types` 里也没有对应的 polyfill 声明。只声明我们真正用到的三个成员。
+ * 「我」页那个入口该显示成什么样。六态，**没有 hidden**：
+ * 每一种状态都有可执行的动作或一句能照着做的说明（宁可有说明，也不许整行消失）。
  */
-export interface InstallPromptEvent {
-  /** 阻止 Chrome 自己弹那条 mini-infobar —— 否则用户会被两个入口同时打扰。 */
-  preventDefault: () => void;
-  /** 弹出系统安装对话框。事件**只能用一次**，第二次调用会静默失败。 */
-  prompt: () => Promise<void>;
-  /** 用户在系统对话框里点了「安装」还是「取消」。 */
-  userChoice: Promise<{ outcome: 'accepted' | 'dismissed'; platform?: string }>;
+export type InstallEntryState =
+  | 'newShell'
+  | 'oldShell'
+  | 'androidBrowser'
+  | 'ios'
+  | 'wechat'
+  | 'desktop';
+
+/**
+ * 原生壳自报的身份（新壳 `DangerousNative.getClientInfo()` 的返回值规范化之后）。
+ *
+ * 老壳（0.20.4）没有这个方法，`readClientInfo()` 返回 null —— 这就是网页端
+ * 「我这个壳能不能自己更新」的唯一判据，PRD P0-1 / P0-7 都靠它。
+ */
+export interface NativeClientInfo {
+  /** 单调递增的整数；比较「有没有新版本」只认它（versionName 只用于显示）。 */
+  versionCode: number;
+  /** 形如 `0.46.0`（不带 v 前缀）。 */
+  versionName: string;
+  /** 壳是否具备「应用内下载并安装」的能力。false / 缺失 → 按老壳处理。 */
+  canSelfUpdate: boolean;
+}
+
+/**
+ * 新壳注入的桥。老壳上没有这些方法（甚至没有 `DangerousNative` 对象），
+ * 所以每个成员都是可选的，且调用方一律要当作「可能不存在」。
+ *
+ * 这里只声明**我们真正用到的**成员；其它桥接方法（setToken / saveFile / …）
+ * 在 `native.ts` 的 `Window` 声明里，与这里不重复。
+ */
+export interface ClientBridgeLike {
+  getClientInfo?: () => unknown;
+  checkUpdate?: () => unknown;
+  startUpdate?: () => unknown;
+  getUpdateState?: () => unknown;
 }
 
 /** `navigator` 里我们用到的字段（其余一概不碰，方便 node 里造假对象）。 */
@@ -73,18 +107,24 @@ export interface InstallMediaQueryListLike {
   matches: boolean;
 }
 
+/** `location` 里我们用到的字段（下载地址的同源判定要用）。 */
+export interface InstallLocationLike {
+  origin?: string;
+  protocol?: string;
+}
+
 /** 宿主环境最小子集。真窗口天然满足它；自测里用手写对象注入。 */
 export interface InstallWindowLike {
   matchMedia?: (query: string) => InstallMediaQueryListLike | null;
   navigator?: InstallNavigatorLike;
-  addEventListener?: (type: string, listener: (event: unknown) => void) => void;
-  removeEventListener?: (type: string, listener: (event: unknown) => void) => void;
-  /** 只用于 `'onbeforeinstallprompt' in window` 这个 feature detect。 */
+  /** 只用于 `'onbeforeinstallprompt' in window` 这个「像不像 Chromium」的探测。 */
   onbeforeinstallprompt?: unknown;
+  location?: InstallLocationLike;
+  DangerousNative?: ClientBridgeLike;
 }
 
-/** 订阅回调：参数是「现在能不能弹系统安装框」。 */
-export type InstallPromptListener = (available: boolean) => void;
+/** 原生壳给 WebView 追加的 UA 标记：`DangerousAndroid/<versionName>`（PRD F3）。 */
+export const ANDROID_SHELL_UA_TOKEN = 'DangerousAndroid/';
 
 /**
  * 取默认宿主环境。服务端渲染 / node 里没有 window 时返回 null，
@@ -99,53 +139,19 @@ export function defaultInstallEnv(): InstallWindowLike | null {
   }
 }
 
-// ─────────────────────── 模块级单例状态 ───────────────────────
-
-/** 捕获到的 beforeinstallprompt 事件；null = 当前拿不到（没发过 / 已经用掉了）。 */
-let deferredPrompt: InstallPromptEvent | null = null;
-
-/** 是否已经挂过 window 监听（HMR / 重复调用 / StrictMode 下不能挂第二次）。 */
-let listening = false;
-
-/**
- * 本次会话里「用户刚把 App 装好」。
- *
- * 为什么需要这个标志：装好之后 `beforeinstallprompt` 不会再来，而 Chromium 上的
- * 入口现在是「拿不到事件 → menuOnly」（见 installEntryState），如果不记这一笔，
- * 用户刚点完安装就会看到一行「从浏览器菜单安装」的建议 —— 纯误导。
- *
- * 置位时机有两个，取先到的那个：
- *   · `appinstalled`（浏览器给的权威信号）；
- *   · `promptInstall()` 拿到 'accepted'（用户已经在系统弹框里点了「安装」）。
- * 复位时机：再次收到 `beforeinstallprompt` —— 浏览器认为可安装，说明它没装成
- * （或已被卸载），那时入口该回来。
- */
-let installedInThisSession = false;
-
-
-/** 所有订阅者。MeTab 用它来在事件到达时重新渲染。 */
-const listeners: InstallPromptListener[] = [];
-
-/** 通知所有订阅者。单个订阅者抛错不影响其它订阅者（也不能影响 Chrome 的事件派发）。 */
-function notify(available: boolean): void {
-  for (let i = 0; i < listeners.length; i++) {
-    try {
-      listeners[i](available);
-    } catch {
-      // 订阅方自己的错，吞掉：这里在 Chrome 的事件回调里，抛出去会变成页面报错
-    }
-  }
-}
-
 // ─────────────────────── 纯读函数 ───────────────────────
 
 /**
- * 现在是不是「已经装好、正跑在独立窗口里」。
+ * 现在是不是「已经装好、正跑在独立窗口里」（PWA 语义）。
  *
  * 两条判据都要（不同内核对不同的一条有反应）：
  *   · `matchMedia('(display-mode: standalone)')` —— 安卓 / 桌面 Chromium 的 PWA 窗口；
  *     老内核上 matchMedia 本身可能不存在、也可能抛，所以整段包 try/catch。
  *   · `navigator.standalone === true` —— iOS Safari 从主屏图标启动时的老接口。
+ *
+ * v0.46.0 仍然保留它：安装入口改成下载 APK 之后，「我是不是已经在一个独立窗口里」
+ * 这件事反而更重要 —— 安卓上从主屏幕图标启动的 PWA 已经算「在 App 里」，
+ * 该看到的是「更新到新版本」而不是「安装应用程序」（见 isInAppShell）。
  *
  * 注意：`display-mode: fullscreen` / `minimal-ui` 不在此列。本项目的 manifest 只声明
  * 了 `standalone`，把别的模式也算进来反而会让「装好后又从浏览器打开」时误判。
@@ -172,46 +178,83 @@ export function isStandalone(env: InstallWindowLike | null = defaultInstallEnv()
   return false;
 }
 
+/** 读 UA。读不到（navigator 被冻结 / 没有 window）时返回空串。 */
+function readUserAgent(env: InstallWindowLike | null): string {
+  if (!env) return '';
+  try {
+    const nav = env.navigator;
+    if (nav && typeof nav.userAgent === 'string') return nav.userAgent;
+  } catch {
+    // navigator 读不到：当成空 UA，下面自然落到「桌面」
+  }
+  return '';
+}
+
+/** UA 里有没有「我在安卓原生壳里」的标记（老壳也带，PRD F3）。 */
+export function hasAndroidShellUA(env: InstallWindowLike | null = defaultInstallEnv()): boolean {
+  return readUserAgent(env).indexOf(ANDROID_SHELL_UA_TOKEN) >= 0;
+}
+
 /**
- * 有没有「能弹系统安装框」的能力痕迹。
+ * 从 UA 里取出壳的版本名（`0.20.4`）。取不到返回空串。
  *
- * 主判据是 `'onbeforeinstallprompt' in window`（HTML 规范里 Window 的 event handler
- * IDL 属性），次判据是我们**真的**已经捕获到事件。两者都只是「像 Chromium」的旁证 ——
- * 真能不能弹，只有 `canPromptInstall()` 说了算。
+ * 只用于显示与日志。**能不能自更新不看它** —— UA 里的版本名是原生壳自己拼的，
+ * 而「有没有 getClientInfo」是能力本身，后者才是判据（PRD P0-1）。
  */
-function supportsInstallPrompt(env: InstallWindowLike): boolean {
+export function shellVersionName(env: InstallWindowLike | null = defaultInstallEnv()): string {
+  const ua = readUserAgent(env);
+  const at = ua.indexOf(ANDROID_SHELL_UA_TOKEN);
+  if (at < 0) return '';
+  const rest = ua.slice(at + ANDROID_SHELL_UA_TOKEN.length);
+  let end = rest.length;
+  for (let i = 0; i < rest.length; i++) {
+    const ch = rest.charAt(i);
+    const ok = (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch === '.' || ch === '_' || ch === '-';
+    if (!ok) {
+      end = i;
+      break;
+    }
+  }
+  return rest.slice(0, end);
+}
+
+/**
+ * 有没有「这是一颗 Chromium 内核」的痕迹（`'onbeforeinstallprompt' in window`）。
+ *
+ * v0.46.0 起它**不再**决定安装入口（入口只看壳与平台）。留着它是因为
+ * `detectPlatform()` 还被推送提醒用着：权限被拒之后要给**真实存在**的设置路径，
+ * 安卓 Chrome 与桌面 Chrome 的菜单层级不一样，那句提示不能瞎写。
+ */
+function hasChromiumTrace(env: InstallWindowLike): boolean {
   try {
     if ('onbeforeinstallprompt' in env) return true;
   } catch {
     // `in` 在极端宿主上也可能抛（Proxy）：忽略
   }
-  return deferredPrompt !== null;
+  return false;
 }
 
 /**
- * 平台判定。顺序不能换：
+ * 推送提醒用的平台判定。顺序不能换：
  *   1. 微信先判 —— X5 的 UA 里同时带 Android 和 Chrome，放到后面会被误判成 chromium，
- *      而 X5 里**根本装不了**（必须先「在浏览器打开」）。
+ *      而 X5 里**根本订阅不了**推送。
  *   2. iOS 在 chromium 之前 —— iOS 上的 Chrome / Edge / 火狐都是 WebKit 壳，
- *      UA 带 Chrome/CriOS 但没有 beforeinstallprompt，判成 chromium 会给出一个坏按钮。
- *   3. 最后才是 chromium 的 feature detect。
- *   4. 都不是 → 'other'（安卓火狐、UC、各种魔改 WebView…），入口不显示。
+ *      UA 带 Chrome/CriOS，判成 chromium 会给出错误的设置路径。
+ *   3. 最后才是 Chromium 的 feature detect。
+ *   4. 都不是 → 'other'（安卓火狐、UC、各种魔改 WebView…），给最保守的那句提示。
  */
 export function detectPlatform(env: InstallWindowLike | null = defaultInstallEnv()): InstallPlatform {
   if (!env) return 'other';
 
-  let ua = '';
+  const ua = readUserAgent(env);
   let touchPoints = 0;
   try {
     const nav = env.navigator;
-    if (nav) {
-      if (typeof nav.userAgent === 'string') ua = nav.userAgent;
-      if (typeof nav.maxTouchPoints === 'number' && nav.maxTouchPoints > 0) {
-        touchPoints = nav.maxTouchPoints;
-      }
+    if (nav && typeof nav.maxTouchPoints === 'number' && nav.maxTouchPoints > 0) {
+      touchPoints = nav.maxTouchPoints;
     }
   } catch {
-    // navigator 读不到：UA 当空串，下面自然落到 'other'
+    // navigator 读不到：点数当 0
   }
 
   // 微信（安卓 / iOS / 桌面微信内置浏览器）都带这个 token。
@@ -223,171 +266,292 @@ export function detectPlatform(env: InstallWindowLike | null = defaultInstallEnv
   // 唯一可靠的区分信号是触点数：Mac 触控板不产生 touch points，iPad 报 5。
   if (touchPoints > 1 && /Macintosh/.test(ua)) return 'ios';
 
-  if (supportsInstallPrompt(env)) return 'chromium';
+  if (hasChromiumTrace(env)) return 'chromium';
 
   return 'other';
 }
 
-/** 是否已经捕获到 beforeinstallprompt（也就是「现在点一下真能弹框」）。 */
-export function canPromptInstall(): boolean {
-  return deferredPrompt !== null;
+/**
+ * 安装入口用的设备类别判定（六态要区分安卓浏览器与桌面浏览器，`detectPlatform`
+ * 分不出来 —— 它把两者都算 `chromium`）。
+ *
+ * 顺序：微信 → iOS（含伪装成 Mac 的 iPad）→ 安卓 → 桌面。
+ * 微信必须最先：它的 UA 同时带 Android 与 Safari，晚判一步就会给出一句
+ * 在微信里做不到的说明。
+ */
+export function detectInstallTarget(env: InstallWindowLike | null = defaultInstallEnv()): InstallTarget {
+  if (!env) return 'desktop';
+
+  const ua = readUserAgent(env);
+  if (ua.indexOf('MicroMessenger') >= 0) return 'wechat';
+  if (/iPhone|iPad|iPod/.test(ua)) return 'ios';
+
+  let touchPoints = 0;
+  try {
+    const nav = env.navigator;
+    if (nav && typeof nav.maxTouchPoints === 'number' && nav.maxTouchPoints > 0) {
+      touchPoints = nav.maxTouchPoints;
+    }
+  } catch {
+    // 同上
+  }
+  // iPadOS 13+ 请求桌面站点后 UA 与 macOS 一致，只能靠触点数认出来。
+  if (touchPoints > 1 && /Macintosh/.test(ua)) return 'ios';
+
+  if (/Android/.test(ua)) return 'android';
+  return 'desktop';
 }
 
 /**
- * 现在这个入口该显示成什么样。
+ * 现在是不是「已经在 App 里」。两条依据：
+ *   1. UA 里带 `DangerousAndroid/` —— 原生壳（新壳老壳都带，PRD F3）；
+ *   2. 安卓上 PWA 独立窗口（`isStandalone`）—— 从主屏幕图标启动的网页快捷方式。
+ *      它**不是**原生壳（没有桥），所以下面会落到 oldShell：那位用户最该做的事
+ *      就是装上真正的客户端，而不是再看一遍「安装应用程序」。
  *
- * | 条件                                   | 呈现                |
- * |----------------------------------------|---------------------|
- * | 已安装（standalone）+ 本次会话刚装完     | hidden              |
- * | 微信                                    | wechat（教「在浏览器打开」）|
- * | iOS Safari（非 standalone、非微信）      | ios（教分享菜单三步）|
- * | Chromium 且已捕获 beforeinstallprompt    | prompt（一键安装）   |
- * | Chromium 但拿不到事件                    | menuOnly（教从浏览器菜单装）|
- * | 其它（Firefox / 安卓魔改 / UC…）          | hidden              |
- *
- * 最后两行是 v0.44.0 修的那个 bug：`beforeinstallprompt` 的派发受「互动启发式」
- * 约束（新访客要至少点过一次、停留一会儿），且每次页面加载最多一次。押在事件上，
- * 大多数 Chromium 用户第一次进「我」页时看到的是空白 —— 功能等于不存在。
- * 现在 Chromium 有事件就走 prompt、没事件就走 menuOnly，**一秒都不许 hidden**；
- * hidden 只留给「确实没有可执行路径」的那些环境。
+ * 只对安卓启用第 2 条：iPhone 的 PWA 必须继续落到 `ios` 态（那里要给
+ * 「暂不支持安卓安装包」+「添加到主屏幕」的正确说明），桌面的 PWA 则仍按桌面处理
+ * （电脑上装不了 APK）。
  */
-export function installEntryState(env: InstallWindowLike | null = defaultInstallEnv()): InstallEntryState {
-  if (isStandalone(env)) return 'hidden';
-  if (installedInThisSession) return 'hidden';
-
-  const platform = detectPlatform(env);
-  if (platform === 'wechat') return 'wechat';
-  if (platform === 'ios') return 'ios';
-  if (platform === 'chromium') return canPromptInstall() ? 'prompt' : 'menuOnly';
-
-  return 'hidden';
+export function isInAppShell(env: InstallWindowLike | null = defaultInstallEnv()): boolean {
+  if (hasAndroidShellUA(env)) return true;
+  return detectInstallTarget(env) === 'android' && isStandalone(env);
 }
 
-// ─────────────────────── 安装步骤文案（唯一一份） ───────────────────────
-//
-// 🔴 这份文案有**两个**消费方：① 「我 → 安装到桌面」展开的步骤；② 设置页里
-// 「iOS 推送要先装到主屏幕」那条说明的就地展开。两处必须是同一份 —— 写第二份
-// 之后必然漂移（一处改了步骤名、另一处没改，用户在两个页面看到两套说法）。
-// 所以文案放这里（纯常量，node 自测也能读），页面只负责排版。
-//
-// 文案里每一句都是系统菜单里的真实路径，不是概括：「分享」→「添加到主屏幕」→
-// 「添加」是 iOS Safari 的原文；微信的「在浏览器打开」在 iOS 上叫「在 Safari 中打开」。
+/**
+ * 把原生壳自报的信息规范化。**任何一项不成立都返回 null**（= 当成老壳）：
+ * 宁可把新壳误判成老壳（用户多点一次下载，能装），也不要把老壳误判成新壳
+ * （点了「下载并安装」毫无反应，那是死按钮）。
+ *
+ * @param raw 桥的返回值：可能是对象，也可能是 JSON 字符串（Android 侧通常回字符串）。
+ */
+export function normalizeClientInfo(raw: unknown): NativeClientInfo | null {
+  let value: unknown = raw;
+  if (typeof value === 'string') {
+    if (value.trim() === '') return null;
+    try {
+      value = JSON.parse(value);
+    } catch {
+      return null;
+    }
+  }
+  if (!value || typeof value !== 'object') return null;
 
-/** 三种来源的步骤文字。`chromium` 是「浏览器这次没给一键安装」时的退路。 */
-export const INSTALL_TIPS: Record<'ios' | 'wechat' | 'chromium', string> = {
+  const box = value as Record<string, unknown>;
+
+  const rawCode = box.versionCode;
+  const code = typeof rawCode === 'number' ? rawCode : Number(rawCode);
+  if (typeof code !== 'number' || !isFinite(code) || code <= 0) return null;
+
+  const rawName = box.versionName;
+  const name = typeof rawName === 'string' ? rawName.trim() : '';
+  if (name === '') return null;
+
+  return {
+    versionCode: Math.floor(code),
+    versionName: name,
+    canSelfUpdate: box.canSelfUpdate === true,
+  };
+}
+
+/**
+ * 读当前壳自报的身份。老壳 / 普通浏览器 / 桥抛异常 → null。
+ *
+ * 🔴 这是「新壳还是老壳」的唯一判据：**不看 UA 里的版本号**。
+ * UA 是壳自己拼的字符串，而 `getClientInfo` 是能力本身 —— 老壳连这个方法都没有。
+ */
+export function readClientInfo(env: InstallWindowLike | null = defaultInstallEnv()): NativeClientInfo | null {
+  if (!env) return null;
+  try {
+    const bridge = env.DangerousNative;
+    if (!bridge || typeof bridge.getClientInfo !== 'function') return null;
+    return normalizeClientInfo(bridge.getClientInfo());
+  } catch {
+    // 桥抛错（原生侧异常 / 被注入的对象不完整）：当成老壳
+    return null;
+  }
+}
+
+/**
+ * 现在这个入口该显示成什么样（六态，判据见文件头）。
+ *
+ * 逐格说明**为什么这么排**：
+ *   1. 先判「在不在壳里」—— 在壳里的用户要的是**更新客户端**，不是「安装应用程序」。
+ *      在壳里且能自更新 → newShell（入口整行换成「检查更新」，见 MeTab）；
+ *      在壳里但不能自更新（0.20.4）→ oldShell，把人送到浏览器去下载。
+ *   2. 不在壳里才按平台分流。微信必须早于其它判据（X5 的 UA 同时像安卓）。
+ *   3. iOS 早于安卓：iPad 伪装成 Mac 的情况已经在 detectInstallTarget 里收口。
+ *   4. 剩下的非移动端 = 桌面（PRD P2-4：显示入口，标注「安卓」，点击下 APK）。
+ */
+export function installEntryState(env: InstallWindowLike | null = defaultInstallEnv()): InstallEntryState {
+  if (isInAppShell(env)) {
+    const info = readClientInfo(env);
+    return info !== null && info.canSelfUpdate === true ? 'newShell' : 'oldShell';
+  }
+
+  const target = detectInstallTarget(env);
+  if (target === 'wechat') return 'wechat';
+  if (target === 'ios') return 'ios';
+  if (target === 'android') return 'androidBrowser';
+  return 'desktop';
+}
+
+// ─────────────────────── 入口文案（唯一一份） ───────────────────────
+//
+// 文案逐字来自 PRD §9.1，页面只负责排版。放这里而不是写在 JSX 里，是因为
+// `install.selftest.ts` 要能逐条核对「某个状态给的是不是那句话」——
+// 文案写进组件之后就只能靠肉眼看，而看的人永远会看成自己期望的那句。
+
+/** 入口行标题。 */
+export const INSTALL_ENTRY_TITLE: Record<InstallEntryState, string> = {
+  // newShell 不会渲染安装行（它显示的是「检查更新」），这里留原文只为类型完整。
+  newShell: '检查更新',
+  oldShell: '更新到新版本',
+  androidBrowser: '安装应用程序',
+  ios: '安装应用程序',
+  wechat: '安装应用程序',
+  desktop: '安装应用程序（安卓）',
+};
+
+/** 入口行右侧的值。 */
+export const INSTALL_ENTRY_VALUE: Record<InstallEntryState, string> = {
+  newShell: '',
+  oldShell: '去下载',
+  androidBrowser: '下载',
+  ios: '查看',
+  wechat: '查看',
+  desktop: '下载',
+};
+
+/**
+ * 入口行下面那行副说明。空串 = 这个状态不需要副说明。
+ *
+ * `ios` / `wechat` 的副说明是**展开后**才显示的（右侧值是「查看」，点了才展开），
+ * `oldShell` / `androidBrowser` 常驻显示 —— 它们的点击是直接动作，没有「展开」这一步，
+ * 说明必须提前在那里，否则用户点下去只会看到浏览器跳走，不知道发生了什么。
+ */
+export const INSTALL_ENTRY_NOTE: Record<InstallEntryState, string> = {
+  newShell: '',
+  oldShell: '当前是旧版客户端，请用浏览器下载新版',
+  androidBrowser: '下载安卓安装包，装完像 App 一样用',
+  ios: 'iPhone 暂不支持安卓安装包',
+  wechat: '请点右上角「…」→「在浏览器打开」',
+  desktop: '下载安卓安装包，再用数据线或网盘传到手机上安装',
+};
+
+/** 首次安装前的权限提醒（PRD §7 第 1 条：不给提示，用户会以为装坏了）。 */
+export const INSTALL_PERMISSION_NOTE = '首次安装需允许「安装未知应用」';
+
+/**
+ * 两种来源的详细步骤（唯一一份，两个消费方）：
+ *   ① 「我 → 安装应用程序」展开后的步骤；
+ *   ② 设置页里「iOS 推送要先装到主屏幕」那条说明的就地展开。
+ * 写成第二份之后必然漂移（一处改了步骤名、另一处没改，用户在两个页面看到两套说法），
+ * 所以文案放这里（纯常量，node 自测也能读），页面只负责排版。
+ *
+ * 文案里每一句都是系统菜单里的真实路径，不是概括：「分享」→「添加到主屏幕」→
+ * 「添加」是 iOS Safari 的原文；微信的「在浏览器打开」在 iOS 上叫「在 Safari 中打开」。
+ */
+export const INSTALL_TIPS: Record<'ios' | 'wechat', string> = {
   // 🔴 iOS 上「装到主屏幕」不只是好不好看的问题：iOS 16.4 的网页推送**只在
   // 主屏幕应用里**可用，Safari 标签页里连权限都拿不到。不写这句，用户会以为推送坏了。
-  ios: '点底部「分享」→「添加到主屏幕」→「添加」。装好后从桌面的「危险」图标打开，就是全屏 App；iPhone 上也只有这样装好之后，才能收到新消息通知（iOS 16.4 以上）。',
+  ios: '本版没有 iOS 客户端，安卓安装包在 iPhone / iPad 上装不了。想把它当 App 用：点底部「分享」→「添加到主屏幕」→「添加」；装好后从桌面图标打开就是全屏，也只有这样装好之后才能收到新消息通知（iOS 16.4 以上）。',
   // 安卓微信的菜单叫「在浏览器打开」，iOS 微信叫「在 Safari 中打开」——两个名字都写出来，
   // 否则 iPhone 用户会去菜单里找一个不存在的那一项。
   wechat:
-    '微信内置浏览器不允许添加到主屏幕。请点右上角「…」，选「在浏览器打开」（iPhone 上是「在 Safari 中打开」），打开后再用底部「分享」→「添加到主屏幕」→「添加」。iPhone 上装到主屏幕后，新消息通知才能收到。',
-  chromium: '这个浏览器这次没有提供一键安装入口。可以从浏览器菜单里选「安装应用 / 添加到主屏幕」；桌面 Chrome 还可以点地址栏右侧的安装图标。',
+    '微信内置浏览器不允许下载安装安卓应用。请点右上角「…」，选「在浏览器打开」（iPhone 上是「在 Safari 中打开」），在浏览器里再点一次「安装应用程序」就能下载。',
 };
 
-// ─────────────────────── 副作用：捕获事件 ───────────────────────
+// ─────────────────────── 下载地址：同源判定 ───────────────────────
 
 /**
- * 挂 `beforeinstallprompt` / `appinstalled` 监听（window 上全局只挂一次）。
+ * 点「下载」之后该做什么。三种结果，**没有第四种**（不许出现点了没反应的按钮）：
  *
- * 🔴 **必须在 React 挂载之前调用**（见 main.tsx 顶部）。Chrome 在页面满足可安装
- * 条件后**每个页面加载最多派发一次**该事件，并且会顺手弹自己的 mini-infobar；
- * 晚挂监听 = 这一屏永远拿不到。
+ *   direct  跳过去就能下载（异源：老壳会 ACTION_VIEW 交给系统浏览器）
+ *   copy    地址与网页同源 → 不许直接跳，改为展开「可复制地址」面板
+ *   missing 拿不到地址（latest.json 取不到 / 字段为空）→ 展开兜底面板 + 重试
  *
- * @param listener 可选订阅者。事件到达（available=true）或安装成功（false）时回调。
- * @param env      宿主环境，默认真 window；自测里注入假 window。
- * @returns 退订函数。「我」页每次挂载都会订阅一次，没有退订的话每切一次 Tab 就多
- *          一个指向已卸载组件的回调，最终 notify 会一直调一堆死掉的 setState。
+ * 🔴 `copy` 这一格是 PRD Q1 的落点，不是保守设计：老壳的
+ *    `shouldOverrideUrlLoading` 对「同 scheme + host + port」返回 false（留在
+ *    WebView），而它**没有 DownloadListener** —— 于是同源的 .apk 链接点下去
+ *    在老壳里表现为「什么都没发生」（Android 7–9 尤其明显）。
+ *    异源链接才会被 ACTION_VIEW 交给系统浏览器。所以判据必须在运行时做，
+ *    不能假设服务端一定会把下载地址放在别的 host 上。
  */
-export function subscribeInstallPrompt(
-  listener?: InstallPromptListener,
-  env: InstallWindowLike | null = defaultInstallEnv(),
-): () => void {
-  if (typeof listener === 'function') listeners.push(listener);
+export type DownloadPlan =
+  | { kind: 'direct'; url: string }
+  | { kind: 'copy'; url: string }
+  | { kind: 'missing'; url: '' };
 
-  const unsubscribe = (): void => {
-    if (typeof listener !== 'function') return;
-    const at = listeners.indexOf(listener);
-    if (at >= 0) listeners.splice(at, 1);
-  };
+/**
+ * 判定下载地址要怎么用。
+ *
+ * @param url         服务端 `latest.json` 里的 `url`（网页端**不硬编码**下载地址）
+ * @param pageOrigin  当前页面的 origin（`location.origin`）
+ * @param pageProtocol 当前页面的协议，仅用于把协议相对地址（`//host/x.apk`）补全
+ *
+ * 判不出 origin 时（老内核没有 URL 构造器 / 地址本身不合法）返回 `copy`：
+ * 「给一个能复制的地址」在任何环境里都成立，而「跳一个可能被 WebView 吞掉的地址」
+ * 在老壳里就是不成立。
+ */
+export function resolveDownloadPlan(
+  url: string,
+  pageOrigin: string,
+  pageProtocol: string = 'https:',
+): DownloadPlan {
+  const raw = typeof url === 'string' ? url.trim() : '';
+  if (raw === '') return { kind: 'missing', url: '' };
 
-  if (listening) return unsubscribe;
-  if (!env || typeof env.addEventListener !== 'function') return unsubscribe;
+  const absolute = raw.indexOf('//') === 0 ? pageProtocol + raw : raw;
 
-  listening = true;
+  let targetOrigin = '';
   try {
-    env.addEventListener('beforeinstallprompt', (event: unknown) => {
-      const evt = event as InstallPromptEvent;
-      try {
-        // 拦住 Chrome 自己的 mini-infobar：我们有自己的入口，不该出现两套 UI。
-        evt.preventDefault();
-      } catch {
-        // 事件对象不完整（极老内核 / 测试桩）：仍然收下，至少 prompt() 还能试
-      }
-      deferredPrompt = evt;
-      // 浏览器又给了可安装事件：说明它认为当前没装（或已卸载），入口该回来。
-      installedInThisSession = false;
-      notify(true);
-    });
-
-    env.addEventListener('appinstalled', () => {
-      // 装完了：事件已经作废，入口立刻消失。
-      deferredPrompt = null;
-      installedInThisSession = true;
-      notify(false);
-    });
+    targetOrigin = new URL(absolute, pageOrigin + '/').origin;
   } catch {
-    // addEventListener 都挂不上：能力等于没有，把标志退回来以便下次重试
-    listening = false;
+    return { kind: 'copy', url: absolute };
   }
 
-  return unsubscribe;
+  // 同源（含相对地址）：老壳不会外跳，必须走「可复制地址」。
+  if (targetOrigin === pageOrigin) return { kind: 'copy', url: absolute };
+  return { kind: 'direct', url: absolute };
+}
+
+/** 当前页面的 origin（同源判定要用）。取不到返回空串。 */
+export function pageOrigin(env: InstallWindowLike | null = defaultInstallEnv()): string {
+  if (!env) return '';
+  try {
+    const loc = env.location;
+    if (loc && typeof loc.origin === 'string') return loc.origin;
+  } catch {
+    // location 被代理 / 读不到：当成空，调用方会落到「判不出 origin」的保守分支
+  }
+  return '';
+}
+
+/** 当前页面的协议（把协议相对地址补全用）。取不到按 https 处理。 */
+export function pageProtocol(env: InstallWindowLike | null = defaultInstallEnv()): string {
+  if (!env) return 'https:';
+  try {
+    const loc = env.location;
+    if (loc && typeof loc.protocol === 'string' && loc.protocol !== '') return loc.protocol;
+  } catch {
+    // 同上
+  }
+  return 'https:';
 }
 
 /**
- * 「iOS 上，网页推送必须先装到主屏幕」这个前提现在是否成立（v0.44.0）。
+ * 「iOS 上，网页推送必须先装到主屏幕」这个前提现在是否成立。
  *
  * 依据是 WebKit 的规则：iOS / iPadOS 16.4 起有了 Web Push，但**只对主屏幕应用生效** ——
  * 停在 Safari 标签页里的站点连通知权限都申请不到。这不是我们没做好，是系统限制，
  * 所以设置页必须解释清楚，否则用户只会看到「不支持」并以为推送坏了。
  *
  * 判据刻意**不用** UA 直接猜能力，只回答「要不要提示用户去安装」这一件事：
- *   · 微信（X5）→ false。微信里既装不了也推不了，该说的是「在浏览器打开」，
- *     那句话在「安装到桌面」入口里，不该在这里重复一遍。
- *   · iOS 且不在主屏幕应用里 → true。
+ *   · 微信（X5）→ false（该说的是「在浏览器打开」，那句话在安装入口里）；
+ *   · iOS 且不在主屏幕应用里 → true；
  *   · 安卓 / 桌面 → false（那边的推送与安装无关，写这句纯属噪音）。
  */
 export function needsHomeScreenInstallForPush(env: InstallWindowLike | null = defaultInstallEnv()): boolean {
   return detectPlatform(env) === 'ios' && !isStandalone(env);
-}
-
-/**
- * 弹系统安装框。
- *
- * 🔴 事件**一次性**：这里先把 `deferredPrompt` 清空再 await，所以连点两下时
- * 第二次立刻拿到 'unavailable'，而不是抛错或静默卡住。
- *
- * @returns 'accepted' / 'dismissed' / 'unavailable'。**永不 reject**。
- */
-export async function promptInstall(): Promise<InstallPromptOutcome> {
-  const evt = deferredPrompt;
-  deferredPrompt = null;
-
-  if (!evt) return 'unavailable';
-
-  try {
-    // userChoice 要在 prompt() 之前取好：某些版本里 prompt() 之后事件对象会被回收。
-    const choice = evt.userChoice;
-    await evt.prompt();
-    const result = await choice;
-    if (result && result.outcome === 'accepted') {
-      // 用户在系统弹框里点了「安装」：入口立刻消失，别再劝他「从菜单安装」。
-      // 不依赖 appinstalled —— 个别内核上它来得晚，中间那一秒会闪一下错误建议。
-      installedInThisSession = true;
-      return 'accepted';
-    }
-    return 'dismissed';
-  } catch {
-    return 'unavailable';
-  }
 }

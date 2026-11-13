@@ -4192,9 +4192,9 @@ textarea.ui-input { height: auto; min-height: 84px; padding: 11px 12px; line-hei
 .upd-banner-x svg { display: block; width: 16px; height: 16px; }
 .upd-banner-x:active { background: rgba(255, 255, 255, 0.18); }
 
-/* ── 「我 → 安装到桌面」展开后的说明（v0.44.0） ─────────────
-   三种来源（iOS 分享菜单 / 微信「在浏览器打开」/ Chromium 菜单）各一句话，
-   贴在菜单组下面。用 panel 底色而不是灰字直排，视觉上属于上面那一行。 */
+/* ── 「我 → 安装应用程序」展开后的说明（v0.44.0 / v0.46.0） ─────────────
+   几种来源（iOS 分享菜单 / 微信「在浏览器打开」/ 安卓浏览器下载 / 老壳升级）
+   各一句话，贴在菜单组下面。用 panel 底色而不是灰字直排，视觉上属于上面那一行。 */
 .me-install-tip {
   margin: -8px 12px 12px;
   padding: 10px 12px;
@@ -4208,7 +4208,7 @@ textarea.ui-input { height: auto; min-height: 84px; padding: 11px 12px; line-hei
 
 /* ── 说明文字里的就地展开按钮（v0.44.0） ─────────────────────
    设置页「iPhone / iPad 的推送要先安装」那段下面的「查看步骤」。
-   它是**就地展开**，不跳转 —— 设置页已经是二级页，再跳「我 → 安装到桌面」
+   它是**就地展开**，不跳转 —— 设置页已经是二级页，再跳回「我」页那个安装入口
    会把页面栈搅乱，用户的问题也没解决。所以用 button 不用 <a>：
    没有 href、不产生历史记录、不触发路由。 */
 .hint-link {
@@ -4235,3 +4235,66 @@ textarea.ui-input { height: auto; min-height: 84px; padding: 11px 12px; line-hei
   border-left: 3px solid var(--green);
   color: var(--text-2);
 }
+
+/* ── 「下载地址需要复制到浏览器」兜底面板（v0.46.0） ─────────────
+   为什么要有这块 UI（不要「优化」掉它）：安卓老壳的 shouldOverrideUrlLoading 对
+   同源链接返回 false（留在 WebView），而它没有 DownloadListener —— 同源的 .apk
+   链接点下去等于「什么都没发生」。所以同源地址不跳转，改成摆出地址让人复制。
+   视觉上与上面的 .me-install-tip 同族（panel 底 + 绿色左边框），
+   让用户明白这是同一件事的下一步，而不是另一个功能。 */
+.me-install-panel {
+  margin: -8px 12px 12px;
+  padding: 12px;
+  background: var(--panel);
+  border-radius: var(--radius);
+  border-left: 3px solid var(--green);
+}
+.me-install-panel-title {
+  margin: 0 0 6px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+}
+.me-install-panel-text {
+  margin: 0 0 10px;
+  font-size: 12px;
+  line-height: 1.7;
+  color: var(--text-2);
+}
+/* 只读输入框：点一下就全选（见 ApkDownloadPanel 的 selectAll），
+   长按也能走系统的复制菜单 —— 不依赖 navigator.clipboard（老 WebView 里不可靠）。 */
+.me-install-panel-url {
+  display: block;
+  width: 100%;
+  box-sizing: border-box;
+  margin: 0 0 10px;
+  padding: 9px 10px;
+  font: inherit;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--text);
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  word-break: break-all;
+}
+.me-install-panel-steps {
+  margin: 0;
+  padding-left: 20px;
+  list-style: decimal;
+  font-size: 12px;
+  line-height: 1.7;
+  color: var(--text-2);
+}
+.me-install-panel-steps li { margin: 4px 0; }
+.me-install-panel-btn {
+  display: block;
+  width: 100%;
+  min-height: 38px;
+  margin-top: 10px;
+  font-size: 14px;
+  color: #fff;
+  background: var(--green);
+  border-radius: 8px;
+}
+.me-install-panel-btn:disabled { opacity: 0.6; }

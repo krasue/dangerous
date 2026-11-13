@@ -35,6 +35,7 @@ import { CallOverlay } from '../av/CallOverlay';
 import { useWideLayout } from '../useViewport';
 import { PullToRefresh } from '../components/PullToRefresh';
 import { UpdateBanner } from '../components/UpdateBanner';
+import { ClientUpdatePrompt } from '../components/ClientUpdatePrompt';
 import { applyUnreadBadge } from '../badge';
 import { checkVersion, shouldAutoCheck } from '../version';
 import type { VersionSnapshot } from '../version';
@@ -530,6 +531,13 @@ function MainShell() {
             点击走与「检查更新 → 立即更新」同一份实现；关闭后本次会话不再出现。
             它不自动跳转、不自动 reload、不抢焦点、不改变布局高度。 */}
         <UpdateBanner snapshot={versionSnapshot} />
+
+        {/* v0.46.0：客户端「发现新版本」的启动提示（与上面的横幅**不是**一件事）。
+            横幅说的是「网页有新版本」（重载页面），这里说的是「安卓客户端有新版本」
+            （下载安装 APK）；触发条件、文案、按钮全不同，别合并。
+            它自己 portal 到 body（复用 ConfirmDialog），并且在浏览器 / 老壳里
+            整个不渲染 —— 判据在 app-update.ts 的 shouldPromptClientUpdate()。 */}
+        <ClientUpdatePrompt />
       </div>
     </SubNavContext.Provider>
   );

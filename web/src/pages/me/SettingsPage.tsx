@@ -62,7 +62,7 @@ export default function SettingsPage({ onBack }: { onBack: () => void }) {
   const [pushBusy, setPushBusy] = useState(false);
   const [pushHint, setPushHint] = useState('');
   const [testResult, setTestResult] = useState('');
-  // v0.44.0：iOS「先装到主屏幕」那段说明的就地展开。**不跳转**到「我 → 安装到桌面」
+  // v0.44.0：iOS「先装到主屏幕」那段说明的就地展开。**不跳转**到「我」页那个安装入口
   // —— 二级页跳二级页会把页面栈搅乱，用户在设置页解决推送问题也不该被送去别处。
   const [iosSteps, setIosSteps] = useState(false);
 
@@ -249,7 +249,7 @@ export default function SettingsPage({ onBack }: { onBack: () => void }) {
       {/* v0.44.0：iOS 且不在「主屏幕应用」里运行时，这条是解释「为什么开关点了没反应」
           的唯一提示（iOS 16.4 起网页推送只在主屏幕应用里可用）。放在通用提示**之前**，
           先讲原因再讲状态。安卓 / 桌面不会渲染它。
-          步骤文字与「我 → 安装到桌面」共用 install.ts 的 INSTALL_TIPS.ios —— 同一份文案，
+          步骤文字与「我 → 安装应用程序」共用 install.ts 的 INSTALL_TIPS.ios —— 同一份文案，
           不做第二份，也不做跨页跳转按钮（就地展开）。 */}
       {iosNeedsInstall && (
         <>

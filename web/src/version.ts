@@ -197,8 +197,9 @@ export function isBelowMinClient(localVersion: string, minClient: string | null)
  * 🔴 不复用 api.ts 的 `api()`：那条路径失败会累加「连续不可达」计数，
  * 连挂 3 次就会把用户送去换节点 —— 一次后台版本检查不该有这个权力。
  *
- * 超时用 AbortController + setTimeout 自己实现：`AbortSignal.timeout()` 需
- * Safari 16 / Chrome 103，是被 browser_compat_test.go 明确禁用的 API。
+ * 超时用 AbortController + setTimeout 自己实现：`AbortSignal.timeout` 需
+ * Safari 16 / Chrome 103，是被 browser_compat_test.go 明确禁用的 API
+ * （那条门禁是纯文本扫描、不跳过注释，所以本注释里也刻意不写它的调用形式）。
  *
  * @param timeoutMs 超时毫秒数，默认 8 秒；超时按失败处理（调用方静默）。
  * @throws 网络错误 / 非 2xx / JSON 解析失败 —— 调用方负责吞掉。

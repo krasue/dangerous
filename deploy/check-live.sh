@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # 部署后自检（服务器上跑）。六个断言，前五个任一红就说明这次上线不完整。
+# 第 4 条内部含三小项版本互校（4 / 4b / 4c），因为「版本」在这里有三对不同的东西：
+# VERSION↔env、env↔二进制、前端产物↔VERSION。
 #
 # 存在的理由（2026-11-10 真事故）：v0.27.0 是「服务端改动、前端零改动」的版本，
 # 部署时只在快照里编译了二进制、忘了把 web/dist 一起带进 release 目录。
@@ -112,6 +114,61 @@ else
   bad "env 版本=${ENV_V} ≠ 二进制里编进去的 build_version=${BIN_V}"
   printf '    ⇒ 二进制与 server.env 不是同一次发布：改了 env 没换二进制，或换了二进制没改 env\n'
   printf '    ⇒ 后果：客户端会弹一条**点刷新也消不掉**的假更新横幅（版本比对永远不等）\n'
+fi
+
+# 4c. 前端产物里的版本哨兵 meta vs VERSION 文件（v0.44.0）
+#
+# 🔴 第 4 条与 4b 条**都只看后端**，而「有新版本，点此刷新」这条横幅的判据在前端：
+#    dist/index.html 里有一条构建期注入的
+#    `<meta name="dangerous-version" content="vX.Y.Z">`，页面内联哨兵拿它和
+#    /api/v1/version 比。所以这里有两种第 4/4b 拦不住的静默故障：
+#
+#      (a) dist 是旧的：meta=v0.43.0 而 VERSION/env 已是 v0.44.0
+#          ⇒ 每个用户都看到「有新版本」，点刷新拿到的还是同一份 JS —— 横幅永远消不掉。
+#             （与 4b 注释里那个后果同形，只是触发点在前端产物。）
+#      (b) dist 由**旧 vite.config** 构建（版本哨兵插件是 v0.44.0 才加的）：
+#          meta 根本不存在 ⇒ 哨兵读不到本地版本、静默退出 ⇒ 功能整段失效，
+#          而页面上没有任何信号。deploy/check-version.sh 也抓不到它 ——
+#          那个脚本只 grep `dist/assets/*.js` 里的版本常量，不看 index.html。
+#
+#     dist 不进 Git、靠人拷或本机 npm run build（第 2 条的注释自己写着「最容易被忘」），
+#     所以这两种形态的现实概率不低。
+#
+# 为什么只跟 $FILE_V 比、不跟接口的 version 比：
+#   三条判据合起来就够，且单条都只比「最近的那一对」，不会各自漂：
+#     第 4 条   VERSION == healthz(env)
+#     第 4b 条  env == 二进制 build_version
+#     第 4c 条  meta == VERSION        ⇒ 传递出 meta == 接口 version（用户实际看到的那一对）
+#   好处：4c **不依赖网络**，离线、后端没起也能跑（比 4b 强）。
+#
+# 📌 只在「dist 存在」时才判：dist 缺失由第 2 条报红，这里不重复刷红。
+DEPLOY_HTML="$ROOT/current/web/dist/index.html"
+if [ -z "$TARGET" ] || [ ! -f "$DEPLOY_HTML" ]; then
+  printf '  ○ 没有 current/web/dist/index.html（第 2 条已报红），跳过前端产物版本比对\n'
+elif [ -z "$FILE_V" ] || [ "$FILE_V" = "?" ]; then
+  printf '  ○ VERSION 文件不可读，无从比对前端产物版本\n'
+else
+  # 取第一条 `<meta ... name="dangerous-version" ...>` 里的 content。
+  # 🔴 必须锚在整条 meta 上，不能用 `grep dangerous-version`：dist/index.html 里
+  #    还有 `#dangerous-version-banner` 的 CSS、以及解释这条 meta 从哪来的注释，
+  #    按裸关键词取会先命中它们（vite 插件自己就踩过这个坑：它的幂等判据必须带上
+  #    ` content`，否则会被说明性注释骗过去）。
+  META_FRAG="$(grep -oE '<meta[^>]*name="dangerous-version"[^>]*>' "$DEPLOY_HTML" 2>/dev/null | head -n 1)"
+  META_V="$(printf '%s' "$META_FRAG" | sed -n 's/.*content="\([^"]*\)".*/\1/p')"
+  if [ -z "$META_FRAG" ]; then
+    bad "web/dist/index.html 里没有 dangerous-version meta —— 前端版本哨兵会静默不工作"
+    printf '    ⇒ dist 是用旧 vite.config 构建的（版本哨兵插件 v0.44.0 才加），或者 dist 根本没重建\n'
+    printf '    ⇒ 后果：用户永远不会被提示「有新版本」，而且没有任何报错\n'
+    printf '    ⇒ 重做：(cd web && npm ci && npm run build)，再把新的 dist 打进快照\n'
+  elif [ -z "$META_V" ]; then
+    bad "web/dist/index.html 的 dangerous-version meta 没有 content（形状不对）：${META_FRAG}"
+  elif [ "$META_V" != "$FILE_V" ]; then
+    bad "前端产物版本=${META_V} ≠ VERSION=${FILE_V}（dist 没跟着重建）"
+    printf '    ⇒ 用户会看到一条**点刷新也消不掉**的「有新版本」横幅：每次都判不等，刷新后还是同一份 JS\n'
+    printf '    ⇒ 重做：(cd web && npm ci && npm run build) 后重打快照\n'
+  else
+    ok "前端哨兵 meta 与 VERSION 一致：${META_V}"
+  fi
 fi
 
 # 5. 前端首页真的能取到（走 nginx，不走后端）

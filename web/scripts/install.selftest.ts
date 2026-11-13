@@ -158,8 +158,9 @@ check(
 check(installEntryState(makeEnv({ userAgent: UA.wechatAndroid })) === 'wechat', '微信 → wechat');
 check(installEntryState(makeEnv({ userAgent: UA.iosSafari, hasInstallPromptApi: false })) === 'ios', 'iOS Safari → ios');
 
-// 🔴 v0.44.0 修的那个 bug：`beforeinstallprompt` 的派发受「互动启发式」约束，而且一生只发
-// 一次；旧逻辑「拿不到事件就 hidden」= 绝大多数 Chromium 用户第一次进「我」页看到的是空白。
+// 🔴 v0.44.0 修的那个 bug：`beforeinstallprompt` 的派发受「互动启发式」约束，而且
+// 每次页面加载最多只派发一次；旧逻辑「拿不到事件就 hidden」= 绝大多数 Chromium 用户
+// 第一次进「我」页看到的是空白。
 // 现在拿不到事件走 menuOnly（教从浏览器菜单安装）。这一格变回 hidden 就是功能再次消失。
 check(
   installEntryState(makeEnv({ userAgent: UA.chromeAndroid })) === 'menuOnly',

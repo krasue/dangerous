@@ -10,7 +10,8 @@
 //     也没有「添加到主屏幕」），必须先「在浏览器打开」再走上面两条之一。
 //
 // 🔴 `beforeinstallprompt` 的时机是这个模块存在的**全部理由**：Chrome 会在页面加载后
-//    自己弹一条 mini-infobar，并且**事件只发一次**。如果我们在 React 挂载之后才
+//    自己弹一条 mini-infobar，并且**每次页面加载最多只派发一次**（下一次导航才有机会再来，
+//    用户多次取消后还会进入冷却期）。如果我们在 React 挂载之后才
 //    挂监听，事件很可能已经发过了 —— 于是 `canPromptInstall()` 永远是 false，
 //    入口永远不出现。所以 main.tsx 在 `createRoot` 之前就调用 subscribeInstallPrompt()。
 //
@@ -32,7 +33,8 @@ export type InstallPlatform = 'chromium' | 'ios' | 'wechat' | 'other';
  *
  * 🔴 v0.44.0 新增 `menuOnly`：**Chromium 上不再允许 hidden**。
  *    Chrome 会按「互动启发式」（新访客至少点过一次、停留够久）才派发
- *    beforeinstallprompt，而那个事件一生只发一次。押在事件上等于：多数用户第一次
+ *    beforeinstallprompt，而且每次页面加载最多派发一次（下一次导航才可能再来，
+ *    用户多次取消后还会冷却一段时间）。押在事件上等于：多数用户第一次
  *    访问时入口是空的。所以拿不到事件时退成「从浏览器菜单安装」的说明，
  *    而不是整行消失 —— 那条路在 Chrome 108（移动）/112（桌面）之后一直可用。
  */
@@ -244,7 +246,7 @@ export function canPromptInstall(): boolean {
  * | 其它（Firefox / 安卓魔改 / UC…）          | hidden              |
  *
  * 最后两行是 v0.44.0 修的那个 bug：`beforeinstallprompt` 的派发受「互动启发式」
- * 约束（新访客要至少点过一次、停留一会儿），而事件一生只发一次。押在事件上，
+ * 约束（新访客要至少点过一次、停留一会儿），且每次页面加载最多一次。押在事件上，
  * 大多数 Chromium 用户第一次进「我」页时看到的是空白 —— 功能等于不存在。
  * 现在 Chromium 有事件就走 prompt、没事件就走 menuOnly，**一秒都不许 hidden**；
  * hidden 只留给「确实没有可执行路径」的那些环境。
@@ -289,7 +291,8 @@ export const INSTALL_TIPS: Record<'ios' | 'wechat' | 'chromium', string> = {
  * 挂 `beforeinstallprompt` / `appinstalled` 监听（window 上全局只挂一次）。
  *
  * 🔴 **必须在 React 挂载之前调用**（见 main.tsx 顶部）。Chrome 在页面满足可安装
- * 条件后只派发一次该事件，并且会顺手弹自己的 mini-infobar；晚挂监听 = 永远拿不到。
+ * 条件后**每个页面加载最多派发一次**该事件，并且会顺手弹自己的 mini-infobar；
+ * 晚挂监听 = 这一屏永远拿不到。
  *
  * @param listener 可选订阅者。事件到达（available=true）或安装成功（false）时回调。
  * @param env      宿主环境，默认真 window；自测里注入假 window。

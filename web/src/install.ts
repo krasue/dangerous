@@ -467,16 +467,20 @@ export const INSTALL_TIPS: Record<'ios' | 'wechat', string> = {
 /**
  * 点「下载」之后该做什么。三种结果，**没有第四种**（不许出现点了没反应的按钮）：
  *
- *   direct  跳过去就能下载（异源：老壳会 ACTION_VIEW 交给系统浏览器）
- *   copy    地址与网页同源 → 不许直接跳，改为展开「可复制地址」面板
+ *   direct  跳过去就能下载
+ *   copy    不许直接跳，改为展开「可复制地址」面板
  *   missing 拿不到地址（latest.json 取不到 / 字段为空）→ 展开兜底面板 + 重试
  *
- * 🔴 `copy` 这一格是 PRD Q1 的落点，不是保守设计：老壳的
- *    `shouldOverrideUrlLoading` 对「同 scheme + host + port」返回 false（留在
- *    WebView），而它**没有 DownloadListener** —— 于是同源的 .apk 链接点下去
- *    在老壳里表现为「什么都没发生」（Android 7–9 尤其明显）。
- *    异源链接才会被 ACTION_VIEW 交给系统浏览器。所以判据必须在运行时做，
- *    不能假设服务端一定会把下载地址放在别的 host 上。
+ * 🔴 `copy` 这一格是 PRD Q1 的落点，但它**只对会坏的那一类人生效**（见
+ *    DownloadContext）。判据错放方向的代价是两种：
+ *      · 老壳里直接跳同源地址 → 老壳的 `shouldOverrideUrlLoading` 对
+ *        「同 scheme + host + port」返回 false（留在 WebView），而它**没有
+ *        DownloadListener** —— 同源 .apk 点下去的表现是「什么都没发生」
+ *        （Android 7–9 尤其明显）。这是真坏。
+ *      · 真浏览器里为了同源而改成复制面板 → 用一个能点的下载换一次手抄地址。
+ *        Chrome 遇到 `application/vnd.android.package-archive` 本来就不渲染、
+ *        直接落盘。这是纯损失。
+ *    所以判据要按上下文分开，不能一刀切。
  */
 export type DownloadPlan =
   | { kind: 'direct'; url: string }
@@ -484,19 +488,33 @@ export type DownloadPlan =
   | { kind: 'missing'; url: '' };
 
 /**
+ * 谁在点这个下载。**这个参数不是风格问题，是判据本身**：
+ *
+ *   browser   真浏览器（手机 Chrome / 夸克 / 系统浏览器 / 桌面浏览器）。
+ *             同源 APK 链接照常能下，一律 direct。
+ *   oldShell  安卓老壳（0.20.4 的 WebView）。同源链接会被它留在 WebView 里、
+ *             再被那个静默吞异常的 DownloadManager 吃掉，所以同源必须转 copy。
+ *
+ * 新壳（newShell）不在这套里：它走原生下载器（`nativeStartUpdate()`），
+ * 根本不产生 URL 跳转，也就没有「copy 还是 direct」这个问题。
+ */
+export type DownloadContext = 'browser' | 'oldShell';
+
+/**
  * 判定下载地址要怎么用。
  *
- * @param url         服务端 `latest.json` 里的 `url`（网页端**不硬编码**下载地址）
- * @param pageOrigin  当前页面的 origin（`location.origin`）
+ * @param url          服务端 `latest.json` 里的 `url`（网页端**不硬编码**下载地址）
+ * @param pageOrigin   当前页面的 origin（`location.origin`）
+ * @param context      谁在点（见 DownloadContext）—— 只有 `oldShell` + 同源才转复制面板
  * @param pageProtocol 当前页面的协议，仅用于把协议相对地址（`//host/x.apk`）补全
  *
- * 判不出 origin 时（老内核没有 URL 构造器 / 地址本身不合法）返回 `copy`：
- * 「给一个能复制的地址」在任何环境里都成立，而「跳一个可能被 WebView 吞掉的地址」
- * 在老壳里就是不成立。
+ * 判不出 origin 时（老内核没有 URL 构造器 / 地址本身不合法）两种上下文都返回 `copy`：
+ * 连地址都解析不出来，跳过去必然是死链，而「给一个能复制的地址」在任何环境里都成立。
  */
 export function resolveDownloadPlan(
   url: string,
   pageOrigin: string,
+  context: DownloadContext,
   pageProtocol: string = 'https:',
 ): DownloadPlan {
   const raw = typeof url === 'string' ? url.trim() : '';
@@ -511,7 +529,10 @@ export function resolveDownloadPlan(
     return { kind: 'copy', url: absolute };
   }
 
-  // 同源（含相对地址）：老壳不会外跳，必须走「可复制地址」。
+  // 真浏览器：同源异源都能下，直接跳 —— 复制面板在这里是纯损失。
+  if (context === 'browser') return { kind: 'direct', url: absolute };
+
+  // 老壳：同源（含相对地址）会被 WebView 留在里面并静默失败，必须走「可复制地址」。
   if (targetOrigin === pageOrigin) return { kind: 'copy', url: absolute };
   return { kind: 'direct', url: absolute };
 }

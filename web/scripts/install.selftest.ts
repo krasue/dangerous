@@ -425,46 +425,68 @@ check(
 console.log('\n── E. resolveDownloadPlan：下载地址怎么用 ──');
 
 const ORIGIN = 'https://app.example.com';
+const SAME_ORIGIN_URL = 'https://app.example.com/dl/dangerous-0.46.0.apk';
+const CROSS_ORIGIN_URL = 'https://dl.example.net/dangerous-0.46.0.apk';
 
-const planDifferentHost = resolveDownloadPlan('https://dl.example.net/dangerous-0.46.0.apk', ORIGIN);
+/** 只取结论里我们真正关心的那一维，断言失败时打出来更直观。 */
+function planKind(url: string, context: 'browser' | 'oldShell', pageProtocol: string = 'https:'): string {
+  return resolveDownloadPlan(url, ORIGIN, context, pageProtocol).kind;
+}
+
+// 🔴 四条核心向量（判据 = 「谁在点」× 「同源与否」）。
+//
+// 这一格错放的代价是不对称的，所以四条必须一起看：
+//   · 老壳 + 同源 → 必须 copy。老壳的 shouldOverrideUrlLoading 对
+//     「同 scheme + host + port」返回 false（留在 WebView），而它没有
+//     DownloadListener —— 同源 .apk 点下去是「什么都没发生」（Android 7–9 尤其明显）。
+//   · 浏览器 + 同源 → 必须 direct。Chrome 遇到 application/vnd.android.package-archive
+//     不渲染、直接落盘；这里给复制面板等于用一个能点的下载换一次手抄地址。
+//   · 异源两条都是 direct：老壳会 ACTION_VIEW 交给系统浏览器，浏览器更不用说。
+const CONTEXT_MATRIX: Array<[string, 'browser' | 'oldShell', string, string]> = [
+  [SAME_ORIGIN_URL, 'oldShell', 'copy', '老壳 + 同源 → copy（会坏的那一类人才走复制面板）'],
+  [CROSS_ORIGIN_URL, 'oldShell', 'direct', '老壳 + 异源 → direct（老壳会交给系统浏览器）'],
+  [SAME_ORIGIN_URL, 'browser', 'direct', '真浏览器 + 同源 → direct（本来就能下，别让人手抄地址）'],
+  [CROSS_ORIGIN_URL, 'browser', 'direct', '真浏览器 + 异源 → direct'],
+];
+let matrixBroken = 0;
+const matrixActual: string[] = [];
+for (const [url, context, expected, name] of CONTEXT_MATRIX) {
+  const actual = planKind(url, context);
+  matrixActual.push(`${context}/${url.indexOf('dl.example.net') >= 0 ? '异源' : '同源'}=${actual}`);
+  if (actual !== expected) matrixBroken += 1;
+  check(actual === expected, name, `期望 ${expected}，实际 ${actual}`);
+}
 check(
-  planDifferentHost.kind === 'direct' && planDifferentHost.url === 'https://dl.example.net/dangerous-0.46.0.apk',
-  '异源地址 → direct（老壳会 ACTION_VIEW 交给系统浏览器）',
-  JSON.stringify(planDifferentHost),
+  matrixBroken === 0,
+  '2×2 矩阵（老壳/浏览器 × 同源/异源）四条全部符合预期',
+  matrixActual.join(' '),
 );
 
-const planDifferentPort = resolveDownloadPlan('https://app.example.com:8443/dl/app.apk', ORIGIN);
-check(planDifferentPort.kind === 'direct', '同 host 不同 port → direct（老壳判的是 scheme+host+port）', JSON.stringify(planDifferentPort));
-
-const planSameOrigin = resolveDownloadPlan('https://app.example.com/dl/app.apk', ORIGIN);
 check(
-  planSameOrigin.kind === 'copy' && planSameOrigin.url === 'https://app.example.com/dl/app.apk',
-  '同源地址 → copy（老壳里点了没反应，必须改成可复制地址）',
-  JSON.stringify(planSameOrigin),
+  planKind('https://app.example.com:8443/dl/app.apk', 'oldShell') === 'direct',
+  '同 host 不同 port → 老壳也 direct（老壳判的是 scheme+host+port，port 不同即异源）',
 );
-
-const planRelative = resolveDownloadPlan('/dl/app.apk', ORIGIN);
-check(planRelative.kind === 'copy' && planRelative.url === '/dl/app.apk', '相对地址 = 同源 → copy', JSON.stringify(planRelative));
-
-const planProtocolRelative = resolveDownloadPlan('//dl.example.net/app.apk', ORIGIN, 'https:');
+check(planKind('http://app.example.com/dl/app.apk', 'oldShell') === 'direct', 'scheme 不同 → 老壳也 direct');
+check(planKind('/dl/app.apk', 'oldShell') === 'copy', '相对地址 = 同源 → 老壳 copy');
+check(planKind('/dl/app.apk', 'browser') === 'direct', '相对地址 = 同源 → 浏览器 direct');
 check(
-  planProtocolRelative.kind === 'direct' && planProtocolRelative.url === 'https://dl.example.net/app.apk',
+  planKind('//dl.example.net/app.apk', 'oldShell') === 'direct',
   '协议相对地址（//host/x）→ 按页面协议补全后判异源 → direct',
-  JSON.stringify(planProtocolRelative),
 );
-
-const planHttpVsHttps = resolveDownloadPlan('http://app.example.com/dl/app.apk', ORIGIN);
-check(planHttpVsHttps.kind === 'direct', 'scheme 不同（http vs https）→ direct（origin 不同）', JSON.stringify(planHttpVsHttps));
-
-const planMissing = resolveDownloadPlan('', ORIGIN);
-check(planMissing.kind === 'missing' && planMissing.url === '', '地址为空（清单里没给 url）→ missing（展开兜底面板 + 重试）');
-
-const planBlank = resolveDownloadPlan('   ', ORIGIN);
-check(planBlank.kind === 'missing', '地址是空白 → missing');
-
-const planUnparsable = resolveDownloadPlan('https://app.example.com/dl/app.apk', '');
-check(planUnparsable.kind === 'copy', '判不出页面 origin → copy（保守：给地址让人复制，绝不跳一个可能被吞掉的链接）');
-
+check(
+  resolveDownloadPlan('//dl.example.net/app.apk', ORIGIN, 'oldShell', 'https:').url === 'https://dl.example.net/app.apk',
+  '协议相对地址会被补全成绝对地址再跳',
+);
+check(planKind('', 'oldShell') === 'missing', '地址为空（清单里没给 url）→ missing（兜底面板 + 重试）');
+check(planKind('   ', 'browser') === 'missing', '地址是空白 → missing（两种上下文都一样）');
+check(
+  resolveDownloadPlan(SAME_ORIGIN_URL, '', 'oldShell').kind === 'copy',
+  '判不出页面 origin → copy（保守：给地址让人复制，绝不跳一个可能被吞掉的链接）',
+);
+check(
+  resolveDownloadPlan(SAME_ORIGIN_URL, '', 'browser').kind === 'copy',
+  '浏览器里判不出 origin 同样给 copy —— 连 origin 都解析不出来，跳过去必然是死链',
+);
 check(openDownloadUrl('https://dl.example.net/app.apk') === false, 'node 里没有 document → openDownloadUrl 返回 false（调用方退成兜底面板）');
 check(openDownloadUrl('') === false, '空地址 → false');
 
@@ -503,7 +525,7 @@ check(parseLatestRelease({ versionCode: 4600, versionName: '0.46.0' }) !== null,
 const noUrl = parseLatestRelease({ versionCode: 4600, versionName: '0.46.0' });
 check(noUrl !== null && noUrl.url === '', '清单没给 url 时 url 是空串');
 check(
-  noUrl !== null && resolveDownloadPlan(noUrl.url, ORIGIN).kind === 'missing',
+  noUrl !== null && resolveDownloadPlan(noUrl.url, ORIGIN, 'oldShell').kind === 'missing',
   '「清单在但没有 url」→ missing 兜底路径（不是死按钮）',
 );
 
@@ -582,6 +604,20 @@ check(
   `原生 State.wire 的 ${WIRE_STATES.length} 个状态全部落到对应 phase（没有一个掉进 unknown）`,
   wireActual.join(' '),
 );
+// 「继续后台下载」这一格：PRD §9.2 里有，但**原生侧现在没有 paused 状态**
+// （UpdateManager.detach() 直接把下载取消掉，没有「暂停/续传」）。一个永远不亮的
+// 按钮比少一格更糟，所以钉一条：八个 wire 值里没有任何一个落到 paused。
+// 文案本身留着 —— 原生补上 paused wire 值时它立刻就能用，不必再改网页。
+let pausedReachable = 0;
+for (const [wire] of WIRE_STATES) {
+  if (normalizeUpdateState(JSON.stringify({ state: wire, progress: 10 })).phase === 'paused') pausedReachable += 1;
+}
+check(
+  pausedReachable === 0,
+  '原生 8 个 wire 状态里没有一个落到 paused（「继续后台下载」不会凭空出现）',
+);
+check(updateButtonLabel('paused') === '继续后台下载', '文案留着：原生哪天补上 paused wire 值就能直接用');
+
 check(
   updateButtonLabel('verifying') === '校验安装包…',
   '校验中也有一格自己的文案（落到「下载中 100%」是在说谎：下载已经结束了）',

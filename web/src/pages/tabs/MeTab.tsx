@@ -21,7 +21,7 @@ import {
   readClientInfo,
   resolveDownloadPlan,
 } from '../../install';
-import type { InstallEntryState, NativeClientInfo } from '../../install';
+import type { DownloadContext, InstallEntryState, NativeClientInfo } from '../../install';
 import {
   clientVersionCodeOf,
   isClientUpdateAvailable,
@@ -240,7 +240,12 @@ export default function MeTab({ onOpen, updateAvailable = false }: MeTabProps) {
    */
   async function goDownload(force: boolean): Promise<void> {
     const rel = await loadLatestRelease(force);
-    const plan = resolveDownloadPlan(rel !== null ? rel.url : '', pageOrigin(), pageProtocol());
+    // 判据要按「谁在点」分开（install.ts 的 DownloadContext）：
+    //   · 老壳：同源链接会被它留在 WebView 里并静默失败 → 必须转「可复制地址」；
+    //   · 真浏览器：同源异源都能下，直接跳 —— 复制面板在那类人身上是纯损失。
+    // newShell 走不到这里（它不渲染安装行，下载走原生）。
+    const context: DownloadContext = entry === 'oldShell' ? 'oldShell' : 'browser';
+    const plan = resolveDownloadPlan(rel !== null ? rel.url : '', pageOrigin(), context, pageProtocol());
     if (plan.kind === 'direct') {
       if (openDownloadUrl(plan.url)) return;
       // 极老内核上 click() 都可能抛：退化成可复制地址，绝不留下一个没反应的按钮。

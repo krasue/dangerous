@@ -259,9 +259,31 @@ check(
     callAt < pushSrc.indexOf('export async function disablePush'),
   '那句权限申请确实在 enablePush() 函数体内（没有被挪到模块顶层）',
 );
+// 🔴 这条一开始我写成「indexOf('requestPermission()') 是否等于第一处调用的位置」，
+// 结果它**必然通过** —— 就算有人加了第二个调用点，indexOf 找到的还是第一处。
+// 那是假绿，比没有断言更糟。现在改成：剥掉注释后按次数数。
+function stripComments(source: string): string {
+  const kept: string[] = [];
+  for (const line of source.split('\n')) {
+    const trimmed = line.trim();
+    // 只剥整行注释（与 Go 侧 profile_qa_test.go 同一套粗暴但可验证的口径）：
+    // 行首是 // 、/* 或块注释续行的 * 就不算代码。
+    if (trimmed.indexOf('//') === 0 || trimmed.indexOf('/*') === 0 || trimmed.indexOf('*') === 0) continue;
+    kept.push(line);
+  }
+  return kept.join('\n');
+}
+
+const pushCodeOnly = stripComments(pushSrc);
+const permCodeHits = (pushCodeOnly.match(/requestPermission/g) ?? []).length;
 check(
-  pushSrc.indexOf('requestPermission') < 0 || pushSrc.indexOf('requestPermission()') === callAt + 'Notification.'.length,
-  'enablePush 之外没有第二个 requestPermission 调用点',
+  permCodeHits === 1,
+  '剥掉注释后，push.ts 里 requestPermission 只出现 1 次（多一处就是「顺手在别处再问一次」的开始）',
+  `实际 ${permCodeHits} 次`,
+);
+check(
+  (pushCodeOnly.match(/Notification\.requestPermission\(\)/g) ?? []).length === 1,
+  '而且那唯一一处就是带调用括号的真调用（不是被注释掉的死代码）',
 );
 
 // 页面侧的调用点：MeTab 与设置页各一处，且都在「点击触发的函数」里。

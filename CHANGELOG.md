@@ -132,6 +132,8 @@ index.html 里那条内联横幅（旧 bundle 场景）写了两条 `top`，原�
 
 **最后一块拼图：把开关摆到门口（`d3ec02e`）。** 上面的链路全做完了，而 `push_subscriptions` 在 n1 上是 0 条 / 0 个账号 —— 根本原因是开关藏在「设置 → 新消息推送」这个二级页里，没人点过。所以「我」页新增独立一组的「开启通知」行：`web/src/push-entry.ts` 的 `pushNoticeState()` 把七格判据收成三个状态（微信 X5 / 三件套缺项 / 服务端未启用 / 已订阅 / iOS 未装到主屏幕 → `hidden`；`permission=denied` → `denied`，只给改法不给按钮；其余 → `enable`，可点），页面只负责读事实与排版。三条红线：**绝不自动请求权限**（`Notification.requestPermission` 全仓库只有 `push.ts` 一处，且只被两个 onClick 触发 —— 自测里有静态断言盯着）；订阅只复用既有的 `enablePush()`，不另写一条；失败就把 `enablePush` 抛出的原话贴出来，不包装成「网络繁忙」。拿不到服务端能力时一律按「不提醒」处理 —— 宁可少提醒一次，也不摆一个点了必然失败的按钮（与第一节同一条原则）。
 
+顺手记一条自测自己的假绿（`d762154`）：那条「`requestPermission` 只有一个调用点」的断言原先是「`indexOf(requestPermission())` 是否等于第一处调用的位置」—— **就算有人加了第二个调用点，`indexOf` 找到的还是第一处，断言照样绿**。这正是本版反复强调的那种假绿：门禁在，错却被放过。改成剔掉整行注释后**数次数**（与 `profile_qa_test.go` 的剔注释口径一致），并加了一条红证（往 `push.ts` 里塞一个多余调用 → 3 条报红）。
+
 ### 五、版本一致性三道判据（64f8a16、0d16621、fa73168、e40c257、2aaa3f8、04621f2、fc9fafe）
 
 这一节的价值不在功能，在于**这一版新增的「版本不一致就提示更新」把两个老坑放大了**。
@@ -167,9 +169,9 @@ index.html 里那条内联横幅（旧 bundle 场景）写了两条 `top`，原�
 
 - **零新依赖**：`web/package.json` 只改了 `scripts`（新增 `install` / `version-sentinel` / `push-entry` 三个自测，`version-meta` 挂在 `vite build` 之后 —— 它要数 dist 里的条数），`dependencies` / `devDependencies` 一个字符没改；`server/go.mod`、`server/go.sum` 零改动。
 - **迁移只有一条（`0038`）**，属于本版；没有别的新表。
-- 前端自测从 186 条涨到 **380 条**：`install` 74、`version-sentinel` 62、`version-meta`（dist 产物）11、`push-entry` 47，加上原有三组 186（`federation-canonical` 37 / `federation-roster` 40 / `rescue-inline` 109）。
+- 前端自测从 186 条涨到 **381 条**：`install` 74、`version-sentinel` 62、`version-meta`（dist 产物）11、`push-entry` 48，加上原有三组 186（`federation-canonical` 37 / `federation-roster` 40 / `rescue-inline` 109）。
 - `go test ./... -count=1` 全绿，`go vet` 干净。本版新增的 3 条真库用例仍 SKIP（本机无 PostgreSQL）：`TestVersionAnnouncementClaimIsAtomic` / `TestVersionAnnouncementRecordsRecipients` / `TestListPushSubscriptionPageIsKeysetPaged`（另有 2 条 media 侧的历史 SKIP，与本版无关）。
-- 提交区间 `v0.43.0..HEAD`：**19 个**提交（本节写完时的实际值）—— 8 个功能（`0f37bcc`、`5c8cba5`、`3154025`、`b16152d`、`64f8a16`、`fa73168`、`e40c257`、`d3ec02e`）、4 个修复（`0466c81`、`3c70c98`、`0d16621`、`2aaa3f8`）、3 个测试（`7bdd455`、`abc7cd2`、`f96be07`）、4 个文档（`d802cdb`、`e0fff22`、`04621f2`、`fc9fafe`）。**只改本文件的 docs 提交、以及 `VERSION` bump 都不计入** —— 前者记进来每更正一次就要改一次数字，后者由发版流程产生；把这两类排除掉，这个数字才不会每次发版动作都变。
+- 提交区间 `v0.43.0..HEAD`：**20 个**提交 —— 8 个功能（`0f37bcc`、`5c8cba5`、`3154025`、`b16152d`、`64f8a16`、`fa73168`、`e40c257`、`d3ec02e`）、4 个修复（`0466c81`、`3c70c98`、`0d16621`、`2aaa3f8`）、4 个测试（`7bdd455`、`abc7cd2`、`f96be07`、`d762154`）、4 个文档（`d802cdb`、`e0fff22`、`04621f2`、`fc9fafe`）。**只改本文件的 docs 提交、以及 `VERSION` bump 都不计入** —— 前者记进来每更正一次就要改一次数字，后者由发版流程产生；把这两类排除掉，这个数字才不会每次发版动作都变。（它记的是本节写完时的实际值：再往后落的提交会让它偏小，这比「每次改一行就要重算」可接受。）
 - 顺带一条门禁调整（`abc7cd2` + `d3ec02e`）：MeTab 的 `onClick` 契约分成「导航」与「已登记动作」两类 —— 「安装到桌面」与「开启通知」点了都不跳页（弹系统框 / 展开步骤 / 就地订阅），原来的契约只认「必须跳到某个 SubPageKey」，会把它们判成非法入口。改成显式登记后**没有放宽「总数必须对得上」那条等式**：新加一个非导航动作，仍然要有人去改一处声明。从源码推导「哪些 onClick 合法」会变成同义反复 —— 源码把入口删了测试照样绿。
 
 ## v0.43.0 — 2026-11-13

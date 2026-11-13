@@ -33,6 +33,53 @@ if [[ -n "$(git status --porcelain)" ]]; then
   git status --short >&2
   exit 1
 fi
+
+# ── 指针完整性：CURRENT / PREVIOUS 必须指向真实存在的快照（v0.45.0）──────
+# 判据只问一件事：指针字符串对应的目录**此刻存不存在**。
+#
+# 🔴 为什么必须在 `git tag` 之前、而且在最前面：
+#   本脚本末尾是 `cp releases/CURRENT releases/PREVIOUS`。只要 CURRENT 里写着
+#   一个不存在的目录，这一句就把那条悬空路径**原样抄进 PREVIOUS**，而脚本其余
+#   每一步都是绿的。后果不在本次发布 —— 在**下一次回滚**：rollback.sh 读
+#   PREVIOUS 去跑 verify-release.sh，报的是「快照校验失败」，看起来像发布物坏了，
+#   实际是几天前的一次指针污染。修它的人会去翻快照、重打 tag，方向全错。
+#
+#   这不是假想：v0.44.0 第一次打 tag 后撤回过一版快照（二进制 commit 与 tag 不符），
+#   删掉快照目录时 CURRENT 仍指向被删的那份。当时若直接重跑本脚本，v0.43.0 这个
+#   回滚点就会被覆盖成一条不存在的路径 —— 而屏幕上不会有任何异常。
+#
+#   所以判定放在最前：宁可这一次发不出去，也不要把污染传给 PREVIOUS。
+#   两个指针分开报，因为修法不同（CURRENT 指错 = 本次发布的起点错；
+#   PREVIOUS 指错 = 回滚链已经断了，而回滚链只在回滚时才会被人看）。
+pointer_abort() { # <指针文件> <指针值> <诊断> <后果>
+  echo "🔴 releases/$1 指向不存在的目录：${2}" >&2
+  echo "   $3" >&2
+  echo "   ⇒ $4" >&2
+  echo "   ⇒ 先确认现有快照：ls -1dt releases/*/ | head -n 3" >&2
+  exit 1
+}
+if [[ -f releases/CURRENT ]]; then
+  CUR_PTR="$(tr -d '[:space:]' < releases/CURRENT)"
+  if [[ -z "$CUR_PTR" ]]; then
+    echo "🔴 releases/CURRENT 是空文件 —— 指针读不出任何快照名。" >&2
+    echo "   ⇒ 指回最后一份真实快照，或删掉这个文件表示「从未发布」。" >&2
+    exit 1
+  fi
+  if [[ ! -d "$CUR_PTR" ]]; then
+    pointer_abort "CURRENT" "$CUR_PTR" \
+      "它是本次发布的起点，写错说明上一版快照被删或被移动过。" \
+      "不修的后果在末尾：cp 会把这条悬空路径抄进 PREVIOUS，下一次回滚才炸（报「快照校验失败」，根因在这里）。"
+  fi
+fi
+if [[ -f releases/PREVIOUS ]]; then
+  PREV_PTR="$(tr -d '[:space:]' < releases/PREVIOUS)"
+  if [[ -n "$PREV_PTR" && ! -d "$PREV_PTR" ]]; then
+    pointer_abort "PREVIOUS" "$PREV_PTR" \
+      "回滚链**现在**就是断的：rollback.sh 正指望它。" \
+      "这次的发布不受影响，但下一次要回滚时才发现，那时已经在救火了；修法是把它指回真实快照。"
+  fi
+fi
+
 if git rev-parse -q --verify "refs/tags/$VERSION" >/dev/null; then
   echo "tag $VERSION 已存在，请勿重复发布" >&2
   exit 1

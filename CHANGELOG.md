@@ -169,7 +169,7 @@ index.html 里那条内联横幅（旧 bundle 场景）写了两条 `top`，原�
 - **迁移只有一条（`0038`）**，属于本版；没有别的新表。
 - 前端自测从 186 条涨到 **380 条**：`install` 74、`version-sentinel` 62、`version-meta`（dist 产物）11、`push-entry` 47，加上原有三组 186（`federation-canonical` 37 / `federation-roster` 40 / `rescue-inline` 109）。
 - `go test ./... -count=1` 全绿，`go vet` 干净。本版新增的 3 条真库用例仍 SKIP（本机无 PostgreSQL）：`TestVersionAnnouncementClaimIsAtomic` / `TestVersionAnnouncementRecordsRecipients` / `TestListPushSubscriptionPageIsKeysetPaged`（另有 2 条 media 侧的历史 SKIP，与本版无关）。
-- 提交区间 `v0.43.0..HEAD`：**19 个**提交 —— 8 个功能（`0f37bcc`、`5c8cba5`、`3154025`、`b16152d`、`64f8a16`、`fa73168`、`e40c257`、`d3ec02e`）、4 个修复（`0466c81`、`3c70c98`、`0d16621`、`2aaa3f8`）、3 个测试（`7bdd455`、`abc7cd2`、`f96be07`）、4 个文档（`d802cdb`、`e0fff22`、`04621f2`、`fc9fafe`）。**只改本文件的 docs 提交、以及随后的 `VERSION` bump 都不计入** —— 后者由发版流程产生，写进来这个数字每 bump 一次就变一次。
+- 提交区间 `v0.43.0..HEAD`：**19 个**提交（本节写完时的实际值）—— 8 个功能（`0f37bcc`、`5c8cba5`、`3154025`、`b16152d`、`64f8a16`、`fa73168`、`e40c257`、`d3ec02e`）、4 个修复（`0466c81`、`3c70c98`、`0d16621`、`2aaa3f8`）、3 个测试（`7bdd455`、`abc7cd2`、`f96be07`）、4 个文档（`d802cdb`、`e0fff22`、`04621f2`、`fc9fafe`）。**只改本文件的 docs 提交、以及 `VERSION` bump 都不计入** —— 前者记进来每更正一次就要改一次数字，后者由发版流程产生；把这两类排除掉，这个数字才不会每次发版动作都变。
 - 顺带一条门禁调整（`abc7cd2` + `d3ec02e`）：MeTab 的 `onClick` 契约分成「导航」与「已登记动作」两类 —— 「安装到桌面」与「开启通知」点了都不跳页（弹系统框 / 展开步骤 / 就地订阅），原来的契约只认「必须跳到某个 SubPageKey」，会把它们判成非法入口。改成显式登记后**没有放宽「总数必须对得上」那条等式**：新加一个非导航动作，仍然要有人去改一处声明。从源码推导「哪些 onClick 合法」会变成同义反复 —— 源码把入口删了测试照样绿。
 
 ## v0.43.0 — 2026-11-13

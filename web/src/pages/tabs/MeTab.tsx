@@ -1,11 +1,18 @@
 // 「我」页：对齐微信 iOS 的视觉结构 —— 白底资料头（大头像 + 名字 + 微信号 + 二维码图标），
 // 下面 3 组白色分组菜单（组间灰色间隔 + 彩色扁平圆角图标块）。
 // 原则：页面上每一个可点项都有真实后端接口或真实本地行为，不摆设、不放「即将上线」占位。
+import { useEffect, useState } from 'react';
 import type { ReactNode } from 'react';
 import { Avatar } from '../../components/Avatar';
 import { useAuth } from '../../auth';
 import { statusLabel } from '../../types';
 import { APP_VERSION } from '../../version';
+import {
+  installEntryState,
+  promptInstall,
+  subscribeInstallPrompt,
+} from '../../install';
+import type { InstallEntryState } from '../../install';
 import type { SubPageKey } from '../SubPage';
 
 interface MeTabProps {
@@ -91,8 +98,76 @@ function RefreshIcon() {
   );
 }
 
+/**
+ * 「安装到桌面」用的图标：向下箭头落进托盘 = 「装到本机」。
+ * 与 RefreshIcon 同一套语言（24 视框、1.9 笔画、圆头圆角），不另立风格。
+ */
+function InstallIcon() {
+  return (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+      <path d="M12 3.4v9.8" />
+      <path d="M8.2 9.6L12 13.4l3.8-3.8" />
+      <path d="M4.6 16.4v2.4a1.8 1.8 0 0 0 1.8 1.8h11.2a1.8 1.8 0 0 0 1.8-1.8v-2.4" />
+    </svg>
+  );
+}
+
+/** 展开后的安装说明。三种来源各一句话，都是系统菜单里的真实路径。 */
+const INSTALL_TIPS: Record<'ios' | 'wechat' | 'chromium', string> = {
+  ios: '点底部「分享」→「添加到主屏幕」→「添加」。装好后从桌面的「危险」图标打开，就是全屏 App。',
+  wechat: '请点右上角「…」，选「在浏览器打开」，再从浏览器菜单里安装。微信内置浏览器不允许添加到主屏幕。',
+  chromium: '这个浏览器这次没有提供一键安装入口。可以从浏览器菜单里选「安装应用 / 添加到主屏幕」；桌面 Chrome 还可以点地址栏右侧的安装图标。',
+};
+
 export default function MeTab({ onOpen, updateAvailable = false }: MeTabProps) {
   const { account } = useAuth();
+
+  // ── 安装到桌面（v0.44.0）──────────────────────────────────
+  // entry 是「当前该显示哪种入口」（install.ts 的 installEntryState 算出来的）：
+  //   prompt  Chromium 且已捕获 beforeinstallprompt → 点一下弹系统安装框
+  //   ios     iOS Safari（非 standalone、非微信）→ 展开分享菜单三步
+  //   wechat  微信 X5 → 展开「在浏览器打开」提示
+  //   hidden  已安装 / 环境不支持（Firefox、魔改 WebView…）→ 整行不渲染
+  // menuOnly 是第 5 种只有 UI 才知道的状态：Chromium 上浏览器这次没给事件
+  //   （或事件已经用掉了），入口留着但只能给「从浏览器菜单安装」的说明，
+  //   免得用户点了个什么都没发生的按钮。
+  const [entry, setEntry] = useState<InstallEntryState>(() => installEntryState());
+  const [menuOnly, setMenuOnly] = useState(false);
+  const [installTip, setInstallTip] = useState<'ios' | 'wechat' | 'chromium' | null>(null);
+
+  // beforeinstallprompt 到达时间不确定（Chromium 会等一小会儿），到了就重新算一次；
+  // appinstalled 之后同样是这条路径（canPromptInstall 变 false）。
+  // 必须退订：切 Tab 会让本组件卸载重挂，不退订的话每切一次就多一个死回调。
+  useEffect(() => {
+    return subscribeInstallPrompt(() => {
+      setEntry(installEntryState());
+      setMenuOnly(false);
+    });
+  }, []);
+
+  const showInstallRow = entry !== 'hidden' || menuOnly;
+
+  async function handleInstall() {
+    if (entry === 'prompt') {
+      // 事件一次性：promptInstall 内部会先清空再 await，连点两下第二次返回 unavailable。
+      const outcome = await promptInstall();
+      if (outcome === 'unavailable') {
+        // 浏览器把事件收走了（或 prompt() 抛错）：退回「从菜单安装」的说明。
+        setMenuOnly(true);
+        setInstallTip('chromium');
+        return;
+      }
+      // accepted → canPromptInstall 变 false，entry 自然翻成 hidden，整行消失；
+      // dismissed → 与 Chrome 自己的 mini-infobar 一致，这次访问里不再提示。
+      setEntry(installEntryState());
+      setInstallTip(null);
+      return;
+    }
+    // ios / wechat / menuOnly：展开或收起文字步骤（不跳转、不弹窗）。
+    const next = entry === 'ios' ? 'ios' : entry === 'wechat' ? 'wechat' : 'chromium';
+    setInstallTip((cur) => (cur === next ? null : next));
+  }
+
   if (!account) return null; // RequireAuth 保证非空。
 
   const displayName = account.nickname || account.username;
@@ -169,6 +244,23 @@ export default function MeTab({ onOpen, updateAvailable = false }: MeTabProps) {
           </button>
         )}
       </div>
+
+      {/* v0.44.0：安装到桌面。独立成组放在最后 —— 它是「把这个网站装成 App」，
+          与上面的账号/设置不是一类东西；而且三种平台的展开说明要贴着它显示。
+          已安装（standalone）时 showInstallRow 为 false，整组连同说明一起不渲染。 */}
+      {showInstallRow && (
+        <>
+          <div className="menu me-menu">
+            <button type="button" className="menu-row" onClick={() => void handleInstall()}>
+              <MenuIcon tone="green"><InstallIcon /></MenuIcon>
+              <span className="label">安装到桌面</span>
+              <span className="val">{entry === 'prompt' ? '像 App 一样' : installTip ? '收起步骤' : '查看步骤'}</span>
+              <span className="chev">›</span>
+            </button>
+          </div>
+          {installTip && <p className="me-install-tip">{INSTALL_TIPS[installTip]}</p>}
+        </>
+      )}
     </>
   );
 }

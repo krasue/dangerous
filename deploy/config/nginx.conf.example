@@ -58,6 +58,32 @@ server {
         access_log off;
     }
 
+    # v0.46.0：安卓安装包与版本清单（/dl/latest.json、/dl/dangerous-x.y.z.apk）。
+    #
+    # 🔴 必须 `^~` 且必须**排在 location / 之前**：
+    #    location / 里是 `try_files $uri $uri/ /index.html`（SPA fallback），
+    #    少了这一段，/dl/latest.json 会被它接住并返回 index.html ——
+    #    客户端把 HTML 当清单解析，判为「非法 JSON」后**静默降级**，
+    #    现象是「更新永远查不到」，后端日志里一条请求都没有（因为请求没到后端）。
+    #
+    # 代理而非 root 直出：Content-Type / Cache-Control / Range 由后端 dl.go 统一
+    # 控制（清单必须 no-cache，安装包 immutable 一年，这组策略只有一处可信来源）。
+    location ^~ /dl/ {
+        proxy_pass http://127.0.0.1:8081;
+
+        proxy_http_version 1.1;
+        proxy_set_header Host              $host;
+        proxy_set_header X-Real-IP         $remote_addr;
+        proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+
+        proxy_read_timeout 300s;
+        proxy_send_timeout 300s;
+        # 关缓冲：Range 断点续传要按请求区间透传，缓冲会把 206 攒成整包。
+        proxy_buffering off;
+        access_log off;
+    }
+
     location /healthz {
         proxy_pass http://127.0.0.1:8081/healthz;
         access_log off;

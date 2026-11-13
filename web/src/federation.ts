@@ -62,12 +62,35 @@ export interface FedSignature {
   sig: string;
 }
 
+/**
+ * 本网络的**唯一签发权**（服务端 v0.31.0 / P5-1 引入）。
+ *
+ * 为什么客户端也要认它：v0.30.0 及以前任何节点都能签一版新清单，客户端
+ * 「任一节点的签名验过就采纳」。把签发权写进**被签名的内容**之后，
+ * 「谁能改这份花名册」这件事才有协议层答案。
+ *
+ * 为什么公钥也要一起被签：只钉节点号的话，攻击者造一份「authority=n0、
+ * 公钥是攻击者的」清单就能接管网络。所以节点号与公钥必须成对出现。
+ */
+export interface FedAuthority {
+  /** 签发节点号，如 "n0"。空串表示 v0.30.0 及更早签的兼容期清单。 */
+  node: string;
+  /** 签发节点公钥（base64 ed25519）。 */
+  pubkey: string;
+}
+
 export interface FedManifest {
   schema: number;
   network: string;
   rev: number;
   issued_at: string;
   issued_by: string;
+  /**
+   * v0.31.0 起服务端无条件写入（`Manifest.Authority` 没有 omitempty），
+   * 但 v0.30.0 及更早签出的清单里**没有这个键**，所以这里是可选的：
+   * 缺失 / node 为空串 → 兼容期清单，规范串里不出现 authority 行。
+   */
+  authority?: FedAuthority;
   nodes: FedNode[];
   policy: FedPolicy;
   revoked: string[];
@@ -115,6 +138,46 @@ export function canonicalTime(iso: string): string {
   return d.toISOString().slice(0, 19) + 'Z';
 }
 
+/**
+ * 去掉首尾空白。与 Go 的 `strings.TrimSpace` 对齐。
+ *
+ * 为什么不用 String.prototype.trim：Go 的 TrimSpace 用的是 unicode.IsSpace，
+ * 比 JS 的 trim 多认 U+0085（NEL）。这里的判断只用于「签发权是否声明」
+ * 这一个布尔，差异影响极小；但仍然按 Go 的字符集实现，免得以后有人
+ * 拿它做严格比较时踩一次「服务端认为有 authority、客户端认为没有」。
+ */
+function trimSpace(s: string): string {
+  // JS 的 \s 覆盖 Go 白名单里的其余字符（含 U+00A0 / U+3000 / U+202F），
+  // 差的那一个 U+0085 显式补上。
+  return s.replace(/^[\s\u0085]+/, '').replace(/[\s\u0085]+$/, '');
+}
+
+/**
+ * 取清单的签发权，字段缺失时补空串（Go 反序列化到零值也是空串）。
+ *
+ * 不直接读 `m.authority.node` 是因为要挡住两种坏输入：
+ * 老清单（没这个键）与手工编辑过的文件（`"authority": null` / 字段类型不对）。
+ */
+export function readAuthority(m: FedManifest): FedAuthority {
+  const a = m.authority as FedAuthority | null | undefined;
+  if (!a || typeof a !== 'object') {
+    return { node: '', pubkey: '' };
+  }
+  return {
+    node: typeof a.node === 'string' ? a.node : '',
+    pubkey: typeof a.pubkey === 'string' ? a.pubkey : '',
+  };
+}
+
+/**
+ * 这份清单是否声明了签发权。等价于 Go 的 `Manifest.HasAuthority()`：
+ * 只看 node 去空白后是否非空，**不看 pubkey**（服务端注释里写明这一点，
+ * 两边必须同判据，否则「有 node 没 pubkey」的清单会在两侧拼出不同的串）。
+ */
+export function hasAuthority(m: FedManifest): boolean {
+  return trimSpace(readAuthority(m).node) !== '';
+}
+
 function canonicalPolicy(p: FedPolicy): string {
   return (
     'probe_timeout_ms=' + p.probe_timeout_ms +
@@ -151,9 +214,16 @@ function canonicalNode(n: FedNode): string {
  *   rev=1
  *   issued_at=2026-11-09T15:15:00Z
  *   issued_by=n0
+ *   authority=n0;pubkey=...        ← 仅当声明了签发权时才有这一行
  *   policy=probe_timeout_ms=800;probe_replicas=6;sticky_minutes=30;max_load_bp=8500;ticket_ttl_hours=720
  *   node=id=n0;name=...;api=...;pubkey=...;realm=main;realm_mode=owner;roles=relay;weight=50;accept_new=true
  *   revoked=
+ *
+ * 🔴 `authority` 这一行是 v0.31.0 补上的**致命缺口**：服务端在
+ * `manifest.go:266-271` 会在 `HasAuthority()` 时多输出一行，而本函数此前
+ * 完全不输出 —— 于是 v0.31.0 之后签出的每一份清单都在浏览器里验签失败
+ * （`loadManifest` 恒返回 trusted=false）→ 多节点下拉永不出现 →
+ * 「掉线自动换服务器」整条链路是死的。对齐之后才第一次真正验得过。
  */
 export function canonicalManifest(m: FedManifest): string {
   const lines: string[] = [
@@ -162,8 +232,14 @@ export function canonicalManifest(m: FedManifest): string {
     'rev=' + m.rev,
     'issued_at=' + canonicalTime(m.issued_at),
     'issued_by=' + m.issued_by,
-    'policy=' + canonicalPolicy(m.policy),
   ];
+  // 只在声明了签发权时输出。**无条件输出**会让 v0.30.0 及更早签的清单
+  // 全部验签失败 —— 那正是这一行最初被加进来时的兼容顾虑，沿用 Go 的判断。
+  if (hasAuthority(m)) {
+    const a = readAuthority(m);
+    lines.push('authority=' + a.node + ';pubkey=' + a.pubkey);
+  }
+  lines.push('policy=' + canonicalPolicy(m.policy));
   for (let i = 0; i < m.nodes.length; i++) {
     lines.push('node=' + canonicalNode(m.nodes[i]));
   }
@@ -274,6 +350,66 @@ export async function verifyManifestSignature(
   }
 }
 
+/**
+ * 整份清单的信任判定（`loadManifest` 与「导入目录文件」共用同一份逻辑）。
+ *
+ * 🔴 有 authority 时的判据**必须**是「只有签发权那一把签名算数」：
+ * v0.30.0 及以前的规则是「任一节点验过就采纳」，而清单是全网共享的，
+ * 于是 n1 的管理员也能改全网主机列表 —— 那正是 v0.31.0 要消灭的东西。
+ * 服务端 `ValidateUpgrade` 在本地已有 authority 时也只认那一把公钥，
+ * 客户端若继续「任一节点即可」，两边的信任语义就分裂了。
+ *
+ * 返回三态：'unsupported' 只在**本浏览器没有 Ed25519** 时出现，
+ * 与「验了但不通过」（'invalid'）必须区分开 —— 前者要提示用户
+ * 「这份文件没法校验」，后者要提示「这份文件被改过」。
+ */
+export async function verifyManifest(
+  m: FedManifest,
+): Promise<{ trusted: boolean; verify: VerifyResult }> {
+  const sigs = m.signatures || [];
+  if (sigs.length === 0) {
+    return { trusted: false, verify: 'invalid' };
+  }
+
+  // 先看有没有 Ed25519：没有就一律 unsupported，别把「验不了」说成「验过了」。
+  if (!hasEd25519()) {
+    return { trusted: false, verify: 'unsupported' };
+  }
+
+  const authNode = hasAuthority(m) ? readAuthority(m).node : '';
+
+  if (authNode !== '') {
+    // 有签发权：只认它的签名。顺序也按它先来，取第一条有效结果。
+    let found = false;
+    for (let i = 0; i < sigs.length; i++) {
+      if (sigs[i].node !== authNode) {
+        continue;
+      }
+      found = true;
+      const r = await verifyManifestSignature(m, sigs[i]);
+      return { trusted: r === 'valid', verify: r };
+    }
+    // 声明了签发权却没有它的签名：这不是「兼容期」，是缺签。
+    if (!found) {
+      return { trusted: false, verify: 'invalid' };
+    }
+  }
+
+  // 兼容期（没有 authority）或上面没能短路：沿用老判据，任一可信签名即可。
+  let verify: VerifyResult = 'unsupported';
+  for (let i = 0; i < sigs.length; i++) {
+    const r = await verifyManifestSignature(m, sigs[i]);
+    if (r === 'valid') {
+      return { trusted: true, verify: 'valid' };
+    }
+    // 保留「第一条」的结果：全是 invalid 时报 invalid 比报 unsupported 更有信息量。
+    if (i === 0) {
+      verify = r;
+    }
+  }
+  return { trusted: false, verify };
+}
+
 // ────────────────────────── 抓取 ──────────────────────────
 
 /**
@@ -338,22 +474,10 @@ export async function loadManifest(
     return null;
   }
 
-  let verify: VerifyResult = 'unsupported';
-  let trusted = false;
-  const sigs = manifest.signatures || [];
-  for (let i = 0; i < sigs.length; i++) {
-    const r = await verifyManifestSignature(manifest, sigs[i]);
-    if (r === 'valid') {
-      verify = 'valid';
-      trusted = true;
-      break;
-    }
-    // 保留「第一条」的结果：全是 invalid 时报 invalid 比报 unsupported 更有信息量。
-    if (i === 0) {
-      verify = r;
-    }
-  }
-  return { manifest, trusted, verify, source: root };
+  // 验签统一走 verifyManifest：有 authority 时只认签发权那一把，
+  // 与 Go 的 ValidateUpgrade 同判据（详见该函数的注释）。
+  const verdict = await verifyManifest(manifest);
+  return { manifest, trusted: verdict.trusted, verify: verdict.verify, source: root };
 }
 
 /** 拉某节点的实时负载指标。失败返回 null。 */

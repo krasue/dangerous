@@ -147,28 +147,38 @@ export default function MeTab({ onOpen, updateAvailable = false }: MeTabProps) {
 
   // ── 安装到桌面（v0.44.0）──────────────────────────────────
   // entry 是「当前该显示哪种入口」（install.ts 的 installEntryState 算出来的）：
-  //   prompt  Chromium 且已捕获 beforeinstallprompt → 点一下弹系统安装框
-  //   ios     iOS Safari（非 standalone、非微信）→ 展开分享菜单三步
-  //   wechat  微信 X5 → 展开「在浏览器打开」提示
-  //   hidden  已安装 / 环境不支持（Firefox、魔改 WebView…）→ 整行不渲染
-  // menuOnly 是第 5 种只有 UI 才知道的状态：Chromium 上浏览器这次没给事件
-  //   （或事件已经用掉了），入口留着但只能给「从浏览器菜单安装」的说明，
-  //   免得用户点了个什么都没发生的按钮。
+  //   prompt    Chromium 且已捕获 beforeinstallprompt → 点一下弹系统安装框
+  //   menuOnly  Chromium 但没拿到事件（互动启发式没过 / 事件已用掉）→ 展开「从浏览器菜单安装」
+  //   ios       iOS Safari（非 standalone、非微信）→ 展开分享菜单三步
+  //   wechat    微信 X5 → 展开「在浏览器打开」提示
+  //   hidden    已安装 / 刚装完 / 环境不支持（Firefox、魔改 WebView…）→ 整行不渲染
+  //
+  // v0.44.0 之前这里还有第二个本地标志（menuOnly）来表达「prompt() 报错后降级」。
+  // 那个降级与「浏览器从头到尾没派发事件」是**同一件事**，所以两者现在合并成
+  // install.ts 的 menuOnly 一个状态 —— 两套 UI 两套文案必然漂移。
   const [entry, setEntry] = useState<InstallEntryState>(() => installEntryState());
-  const [menuOnly, setMenuOnly] = useState(false);
   const [installTip, setInstallTip] = useState<'ios' | 'wechat' | 'chromium' | null>(null);
 
   // beforeinstallprompt 到达时间不确定（Chromium 会等一小会儿），到了就重新算一次；
-  // appinstalled 之后同样是这条路径（canPromptInstall 变 false）。
+  // appinstalled 之后同样是这条路径（entry 变 hidden）。事件到达意味着「现在能一键装」，
+  // 展开中的菜单步骤已经过时，所以顺手收起。
   // 必须退订：切 Tab 会让本组件卸载重挂，不退订的话每切一次就多一个死回调。
   useEffect(() => {
     return subscribeInstallPrompt(() => {
       setEntry(installEntryState());
-      setMenuOnly(false);
+      setInstallTip(null);
     });
   }, []);
 
-  const showInstallRow = entry !== 'hidden' || menuOnly;
+  const showInstallRow = entry !== 'hidden';
+
+  /** 把入口状态映射到那一份安装文案上（文案只有 INSTALL_TIPS 一份）。 */
+  function installTipKey(state: InstallEntryState): 'ios' | 'wechat' | 'chromium' | null {
+    if (state === 'ios') return 'ios';
+    if (state === 'wechat') return 'wechat';
+    if (state === 'menuOnly') return 'chromium';
+    return null; // prompt / hidden：没有可展开的步骤
+  }
 
   // ── 开启通知的入口提醒（v0.44.0）──────────────────────────
   // 生产库里订阅数是 0：推送功能做好了但没人开。这条提醒的目的就一个 ——
@@ -229,19 +239,23 @@ export default function MeTab({ onOpen, updateAvailable = false }: MeTabProps) {
       // 事件一次性：promptInstall 内部会先清空再 await，连点两下第二次返回 unavailable。
       const outcome = await promptInstall();
       if (outcome === 'unavailable') {
-        // 浏览器把事件收走了（或 prompt() 抛错）：退回「从菜单安装」的说明。
-        setMenuOnly(true);
+        // 浏览器把事件收走了（或 prompt() 抛错）：降级成「从菜单安装」的说明。
+        // 重算之后 entry 就是 menuOnly —— 与「从头没收到事件」走同一条路径，
+        // 不再有第二套降级 UI。
+        setEntry(installEntryState());
         setInstallTip('chromium');
         return;
       }
-      // accepted → canPromptInstall 变 false，entry 自然翻成 hidden，整行消失；
-      // dismissed → 与 Chrome 自己的 mini-infobar 一致，这次访问里不再提示。
+      // accepted → 已装（entry 变 hidden，整行消失）；
+      // dismissed → 与 Chrome 自己的 mini-inbar 一致，这次访问里不再劝，
+      // 但 Chromium 上入口仍留着（menuOnly），因为「从菜单安装」这条路依然有效。
       setEntry(installEntryState());
       setInstallTip(null);
       return;
     }
-    // ios / wechat / menuOnly：展开或收起文字步骤（不跳转、不弹窗）。
-    const next = entry === 'ios' ? 'ios' : entry === 'wechat' ? 'wechat' : 'chromium';
+    // menuOnly / ios / wechat：展开或收起文字步骤（不跳转、不弹窗）。
+    const next = installTipKey(entry);
+    if (!next) return;
     setInstallTip((cur) => (cur === next ? null : next));
   }
 
@@ -361,7 +375,8 @@ export default function MeTab({ onOpen, updateAvailable = false }: MeTabProps) {
 
       {/* v0.44.0：安装到桌面。独立成组放在最后 —— 它是「把这个网站装成 App」，
           与上面的账号/设置不是一类东西；而且三种平台的展开说明要贴着它显示。
-          已安装（standalone）时 showInstallRow 为 false，整组连同说明一起不渲染。 */}
+          已安装（standalone）或本次会话刚装完时 showInstallRow 为 false，
+          整组连同说明一起不渲染。 */}
       {showInstallRow && (
         <>
           <div className="menu me-menu">

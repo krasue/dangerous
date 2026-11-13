@@ -157,12 +157,43 @@ check(
 );
 check(installEntryState(makeEnv({ userAgent: UA.wechatAndroid })) === 'wechat', '微信 → wechat');
 check(installEntryState(makeEnv({ userAgent: UA.iosSafari, hasInstallPromptApi: false })) === 'ios', 'iOS Safari → ios');
+
+// 🔴 v0.44.0 修的那个 bug：`beforeinstallprompt` 的派发受「互动启发式」约束，而且一生只发
+// 一次；旧逻辑「拿不到事件就 hidden」= 绝大多数 Chromium 用户第一次进「我」页看到的是空白。
+// 现在拿不到事件走 menuOnly（教从浏览器菜单安装）。这一格变回 hidden 就是功能再次消失。
 check(
-  installEntryState(makeEnv({ userAgent: UA.chromeAndroid })) === 'hidden',
-  'Chromium 但事件还没到 → hidden（宁可不显示，也不摆一个点了没反应的按钮）',
+  installEntryState(makeEnv({ userAgent: UA.chromeAndroid })) === 'menuOnly',
+  '安卓 Chrome 事件还没到 → menuOnly（教「从菜单安装」，不是整行消失）',
+  String(installEntryState(makeEnv({ userAgent: UA.chromeAndroid }))),
 );
-check(installEntryState(makeEnv({ userAgent: UA.firefoxAndroid, hasInstallPromptApi: false })) === 'hidden', 'Firefox 等无 API 环境 → hidden');
-check(installEntryState(null) === 'hidden', '没有 window → hidden');
+check(installEntryState(makeEnv()) === 'menuOnly', '桌面 Chrome 事件还没到 → menuOnly');
+check(
+  installEntryState(makeEnv({ userAgent: UA.ipadAsMac, maxTouchPoints: 0 })) === 'menuOnly',
+  '真 Mac 上的 Chrome（触点数 0）→ menuOnly',
+);
+check(
+  installEntryState(makeEnv({ userAgent: UA.firefoxAndroid, hasInstallPromptApi: false })) === 'hidden',
+  'Firefox 等无 API 环境 → hidden（那边确实没有可执行路径）',
+);
+check(installEntryState(null) === 'hidden', '没有 window（node / SSR）→ hidden');
+
+// 穷举：把所有「平台判成 chromium」的 UA 都过一遍 —— 只要没装、没刚装完，就**绝不**允许
+// hidden。这条不变量比逐个向量更难被将来的改动悄悄破坏。
+const CHROMIUM_VECTORS = [
+  { name: '桌面 Chrome', userAgent: UA.chromeDesktop },
+  { name: '安卓 Chrome', userAgent: UA.chromeAndroid },
+  { name: 'Mac 触点数 0（真 Mac）', userAgent: UA.ipadAsMac },
+];
+let chromiumHidden = 0;
+for (const v of CHROMIUM_VECTORS) {
+  const state = installEntryState(makeEnv({ userAgent: v.userAgent }));
+  if (state === 'hidden') chromiumHidden += 1;
+}
+check(
+  chromiumHidden === 0,
+  `穷举 ${CHROMIUM_VECTORS.length} 个 Chromium 向量：拿不到事件时一个都不许 hidden`,
+  CHROMIUM_VECTORS.map((v) => `${v.name} → ${installEntryState(makeEnv({ userAgent: v.userAgent }))}`).join('\n'),
+);
 
 // ────────────────────── C′. 设置页「iOS 推送要先装到主屏幕」的判据 ──────────────────────
 
@@ -401,6 +432,72 @@ check(
   inlineBanner,
 );
 check(/top:\s*0;/.test(inlineBanner), '内联横幅保留 top: 0 作为旧内核（不支持自定义属性）的兜底');
+
+// ────────────────────── G. sw.js：透传 fetch handler（v0.44.0） ──────────────────────
+//
+// 「安装到桌面」在 Chromium 上成立的前提是 `beforeinstallprompt`，而那个事件的派发
+// 至今仍要求 service worker 存在 fetch handler（Chrome 108/112 移除的是**菜单安装**
+// 的那条要求，不是事件派发的）。所以这段是静态断言：把它删掉，功能就是死的，
+// 而删掉之后**没有任何运行时信号** —— 页面照常工作，只是入口永远停在 menuOnly。
+
+console.log('\n── G. sw.js：必须有透传 fetch handler，且一个 caches 都不许碰 ──');
+
+const SW = readFileSync(join(dirname(fileURLToPath(import.meta.url)), '..', 'public', 'sw.js'), 'utf8');
+
+/** 去掉块注释与整行注释（sw.js 里注释很多，且注释里会引用 `async/await` 这些词）。 */
+function swCodeOnly(source: string): string {
+  const noBlock = source.replace(/\/\*[\s\S]*?\*\//g, '');
+  return noBlock
+    .split('\n')
+    .filter((line) => line.trim().indexOf('//') !== 0)
+    .join('\n');
+}
+
+const swCode = swCodeOnly(SW);
+
+check(SW.indexOf("self.addEventListener('fetch'") >= 0, "sw.js 注册了 'fetch' 事件（beforeinstallprompt 的前提）");
+
+// 取出 fetch handler 的函数体，后面几条都在它身上看。
+const fetchAt = SW.indexOf("self.addEventListener('fetch'");
+const fetchEnd = fetchAt >= 0 ? SW.indexOf('\n});', fetchAt) : -1;
+const fetchBlock = fetchAt >= 0 && fetchEnd > fetchAt ? SW.substring(fetchAt, fetchEnd) : '';
+check(fetchBlock.length > 0, '能定位到 fetch handler 的函数体');
+check(
+  fetchBlock.indexOf('event.respondWith(') >= 0,
+  'handler 真的调了 respondWith（Chrome 112 起会**忽略空的 fetch handler**，空函数体等于没写）',
+  fetchBlock.split('\n').slice(0, 6).join('\n'),
+);
+check(fetchBlock.indexOf('fetch(req)') >= 0, 'respondWith 里就是原样 fetch(req) —— 纯透传，不构造自定义响应');
+check(
+  fetchBlock.indexOf("req.method !== 'GET'") >= 0,
+  '只拦 GET：非 GET 被 SW 包一层可能丢 body / 改变 redirect 语义，且与安装能力无关',
+);
+check(fetchBlock.indexOf('.origin') >= 0, '做了同源判断（跨域不拦截）');
+check(
+  (fetchBlock.match(/try \{/g) ?? []).length >= 2,
+  '内层 + 外层都有 try/catch：出任何意外都不能拦请求',
+  `try 次数=${(fetchBlock.match(/try \{/g) ?? []).length}`,
+);
+
+// 零缓存：v0.14.0 的决定没变。fetch handler 只转发，一个 caches 都不碰。
+// 判据只看**剥掉注释的代码** —— 注释里反复写着「一个 caches 都不碰」，那是承诺，
+// 不是用法（这也是全套自测里反复踩的同一个坑：别让注释参与匹配）。
+check(swCode.indexOf('caches') < 0, 'sw.js 代码里不出现 caches（没有缓存层，行为与「没有 SW」一致）');
+check(swCode.indexOf('CacheStorage') < 0 && swCode.indexOf('cache.addAll') < 0, '也没有用 CacheStorage / cache.addAll 之类绕过 caches 的写法');
+
+// 严格 ES5：Android 5 的老 WebView 里，新语法会在 install 阶段直接语法报错，
+// 表现为「推送开关打开了但永远收不到」—— 连 fetch 事件都不会注册上。
+check(swCode.indexOf('=>') < 0, '没有箭头函数');
+check(!/\b(const|let)\s/.test(swCode), '没有 const / let（只用 var）');
+check(swCode.indexOf('`') < 0, '没有模板字符串');
+check(!/\basync\b/.test(swCode) && !/\bawait\b/.test(swCode), '没有 async / await');
+check(!/\.\.\./.test(swCode), '没有展开运算符');
+check(!/function\s*\([^)]*=[^)]*\)/.test(swCode), '没有默认参数');
+
+// fetch handler 与「推送还能用」这两件事互不影响：其余四个监听必须还在。
+for (const eventName of ['install', 'activate', 'push', 'notificationclick']) {
+  check(SW.indexOf(`self.addEventListener('${eventName}'`) >= 0, `原有的 '${eventName}' 监听仍在（加 fetch 不改推送行为）`);
+}
 
 console.log(`\n${assertions} 项断言，${failed} 项失败`);
 console.log(

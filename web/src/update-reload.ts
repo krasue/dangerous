@@ -10,9 +10,10 @@
 //   2. 让所有已注册的 SW 查一次更新，**每一步最多等 3 秒**：不让 SW 把用户钉在页面上；
 //   3. reload。reload 抛错（极少数 WebView 会拦）就直接返回，调用方恢复按钮即可。
 //
-// 🔴 本项目的 sw.js 故意没有 fetch 缓存层（见 web/public/sw.js 文件头），
-//    所以这里**不清 caches** —— 清缓存只会让下次冷启动更慢，也解决不了
-//    「index.html 被中间层缓存」这类问题。
+// 🔴 本项目的 sw.js **没有缓存层**（见 web/public/sw.js 文件头）：v0.44.0 起它有一个
+//    fetch handler，但只做透传（`respondWith(fetch(req))`），一个 caches 都不碰。
+//    所以这里**不清 caches** —— 既没有可清的，清缓存也只会让下次冷启动更慢，
+//    还解决不了「index.html 被中间层缓存」这类问题。
 import { markReloadAttempted } from './version';
 
 /** 单个 registration 查更新的最长等待：3 秒。超时也要往下走，不能把用户钉在这页。 */

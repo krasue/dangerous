@@ -26,11 +26,18 @@
 export type InstallPlatform = 'chromium' | 'ios' | 'wechat' | 'other';
 
 /**
- * 「我」页那个入口的四种呈现。`hidden` 有两种含义：已安装（standalone），
- * 或当前环境没有任何可执行的安装路径 —— 两种都不该显示入口。
+ * 「我」页那个入口的五种呈现。`hidden` 有三种含义：已安装（standalone 或本次会话里
+ * 刚装完）、微信、以及当前环境没有任何可执行的安装路径（火狐 / UC / 魔改 WebView）。
  * 宁可不显示，也不摆一个点了没反应的按钮（本项目一贯原则）。
+ *
+ * 🔴 v0.44.0 新增 `menuOnly`：**Chromium 上不再允许 hidden**。
+ *    Chrome 会按「互动启发式」（新访客至少点过一次、停留够久）才派发
+ *    beforeinstallprompt，而那个事件一生只发一次。押在事件上等于：多数用户第一次
+ *    访问时入口是空的。所以拿不到事件时退成「从浏览器菜单安装」的说明，
+ *    而不是整行消失 —— 那条路在 Chrome 108（移动）/112（桌面）之后一直可用。
  */
-export type InstallEntryState = 'hidden' | 'prompt' | 'ios' | 'wechat';
+export type InstallEntryState = 'hidden' | 'prompt' | 'menuOnly' | 'ios' | 'wechat';
+
 
 /** `promptInstall()` 的三态返回值，**永不 reject**（调用方不需要 catch）。 */
 export type InstallPromptOutcome = 'accepted' | 'dismissed' | 'unavailable';
@@ -97,6 +104,22 @@ let deferredPrompt: InstallPromptEvent | null = null;
 
 /** 是否已经挂过 window 监听（HMR / 重复调用 / StrictMode 下不能挂第二次）。 */
 let listening = false;
+
+/**
+ * 本次会话里「用户刚把 App 装好」。
+ *
+ * 为什么需要这个标志：装好之后 `beforeinstallprompt` 不会再来，而 Chromium 上的
+ * 入口现在是「拿不到事件 → menuOnly」（见 installEntryState），如果不记这一笔，
+ * 用户刚点完安装就会看到一行「从浏览器菜单安装」的建议 —— 纯误导。
+ *
+ * 置位时机有两个，取先到的那个：
+ *   · `appinstalled`（浏览器给的权威信号）；
+ *   · `promptInstall()` 拿到 'accepted'（用户已经在系统弹框里点了「安装」）。
+ * 复位时机：再次收到 `beforeinstallprompt` —— 浏览器认为可安装，说明它没装成
+ * （或已被卸载），那时入口该回来。
+ */
+let installedInThisSession = false;
+
 
 /** 所有订阅者。MeTab 用它来在事件到达时重新渲染。 */
 const listeners: InstallPromptListener[] = [];
@@ -211,25 +234,29 @@ export function canPromptInstall(): boolean {
 /**
  * 现在这个入口该显示成什么样。
  *
- * | 条件                              | 呈现              |
- * |-----------------------------------|-------------------|
- * | 已安装（standalone）              | hidden            |
- * | 微信                              | wechat（教「在浏览器打开」）|
- * | iOS Safari（非 standalone、非微信）| ios（教分享菜单三步）|
- * | Chromium 且已捕获事件              | prompt（一键安装）|
- * | 其它（Firefox / 安卓魔改 / 事件还没到）| hidden        |
+ * | 条件                                   | 呈现                |
+ * |----------------------------------------|---------------------|
+ * | 已安装（standalone）+ 本次会话刚装完     | hidden              |
+ * | 微信                                    | wechat（教「在浏览器打开」）|
+ * | iOS Safari（非 standalone、非微信）      | ios（教分享菜单三步）|
+ * | Chromium 且已捕获 beforeinstallprompt    | prompt（一键安装）   |
+ * | Chromium 但拿不到事件                    | menuOnly（教从浏览器菜单装）|
+ * | 其它（Firefox / 安卓魔改 / UC…）          | hidden              |
  *
- * 最后一行是刻意的：Chromium 上事件还没到的瞬间、以及没有 API 的浏览器里，
- * 显示一个点了没反应的按钮比不显示更糟。事件到达时 subscribeInstallPrompt 的
- * 回调会让调用方重新算一次，那时状态自然翻成 prompt。
+ * 最后两行是 v0.44.0 修的那个 bug：`beforeinstallprompt` 的派发受「互动启发式」
+ * 约束（新访客要至少点过一次、停留一会儿），而事件一生只发一次。押在事件上，
+ * 大多数 Chromium 用户第一次进「我」页时看到的是空白 —— 功能等于不存在。
+ * 现在 Chromium 有事件就走 prompt、没事件就走 menuOnly，**一秒都不许 hidden**；
+ * hidden 只留给「确实没有可执行路径」的那些环境。
  */
 export function installEntryState(env: InstallWindowLike | null = defaultInstallEnv()): InstallEntryState {
   if (isStandalone(env)) return 'hidden';
+  if (installedInThisSession) return 'hidden';
 
   const platform = detectPlatform(env);
   if (platform === 'wechat') return 'wechat';
   if (platform === 'ios') return 'ios';
-  if (platform === 'chromium' && canPromptInstall()) return 'prompt';
+  if (platform === 'chromium') return canPromptInstall() ? 'prompt' : 'menuOnly';
 
   return 'hidden';
 }
@@ -295,12 +322,15 @@ export function subscribeInstallPrompt(
         // 事件对象不完整（极老内核 / 测试桩）：仍然收下，至少 prompt() 还能试
       }
       deferredPrompt = evt;
+      // 浏览器又给了可安装事件：说明它认为当前没装（或已卸载），入口该回来。
+      installedInThisSession = false;
       notify(true);
     });
 
     env.addEventListener('appinstalled', () => {
       // 装完了：事件已经作废，入口立刻消失。
       deferredPrompt = null;
+      installedInThisSession = true;
       notify(false);
     });
   } catch {
@@ -347,7 +377,13 @@ export async function promptInstall(): Promise<InstallPromptOutcome> {
     const choice = evt.userChoice;
     await evt.prompt();
     const result = await choice;
-    return result && result.outcome === 'accepted' ? 'accepted' : 'dismissed';
+    if (result && result.outcome === 'accepted') {
+      // 用户在系统弹框里点了「安装」：入口立刻消失，别再劝他「从菜单安装」。
+      // 不依赖 appinstalled —— 个别内核上它来得晚，中间那一秒会闪一下错误建议。
+      installedInThisSession = true;
+      return 'accepted';
+    }
+    return 'dismissed';
   } catch {
     return 'unavailable';
   }

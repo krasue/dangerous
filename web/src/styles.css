@@ -4111,32 +4111,48 @@ textarea.ui-input { height: auto; min-height: 84px; padding: 11px 12px; line-hei
 }
 
 /* ── 全局更新横幅（v0.44.0） ─────────────────────────────
-   一条固定在页面顶部的窄条：「有新版本 vX.Y.Z，点此刷新」+ ✕。
+   一条窄条：「有新版本 vX.Y.Z，点此刷新」+ ✕，钉在**顶栏正下方**。
 
    为什么不放进文档流：横幅是在页面加载后一两秒才出现的（要等版本接口回来）。
    如果它占文档流、出现在打字中途，聊天输入框会被顶下去 —— 那正是用户说的
-   「输入框跳动」。所以 fixed 浮层，代价是盖住顶栏一条的高度（约 36px + 安全区），
-   点 ✕ 就消失。放底部更糟：那里是聊天输入框。
+   「输入框跳动」。放底部更糟：那里是聊天输入框。所以只能是 fixed 浮层。
+
+   🔴 为什么是 `top: calc(--safe-top + --topbar-h)` 而不是 `top: 0`：
+   `top: 0` 会盖住顶栏 —— 顶栏上有「搜索」和「加号（更多）」两个真实按钮，
+   被浮层吃掉就是功能性遮挡（用户点不到）。往下让一整条顶栏，两个按钮都还在。
+   两个值都复用既有变量，**不写死数字、也不在 JS 里 getBoundingClientRect**：
+     · --safe-top：`.app-shell` 的 padding-top 就是它（styles.css:209），
+       刘海屏 / 安卓状态栏下顶栏正是从这条线下面开始的；
+     · --topbar-h：`.topbar`(238) / `.sub-navbar`(606) / `.mm-fbar`(1275) 三个抬头
+       全用这一个高度（48px，横屏矮屏时 596 行改成 40px）。
+   两处指向同一个值，所以矮屏压缩时横幅会自动跟着上移，不会错位。
+   代价（接受）：它压住内容区顶部约 36px（2px + 32px 关闭按钮 + 2px），
+   列表可滚动，没有任何按钮被永久挡住。
 
    z-index 1500：高于 toast(100)、sheet(90)、dialog(80)，低于通话全屏(2000) ——
    来电界面必须盖住一切。禁 inset 简写（iOS 14.5 / Chrome 87 之前不认），
    四边逐条写。 */
 .upd-banner {
   position: fixed;
-  top: 0;
+  top: calc(var(--safe-top) + var(--topbar-h));
   right: 0;
   left: 0;
   z-index: 1500;
   display: flex;
   align-items: center;
   gap: 4px;
-  padding: 6px 8px 6px 12px;
-  padding-top: calc(6px + var(--safe-top));
+  padding: 2px 6px 2px 12px;
   background: var(--green);
   color: #ffffff;
   font-size: 13px;
   line-height: 1.5;
   box-shadow: 0 1px 6px rgba(0, 0, 0, 0.16);
+}
+/* 宽屏（≥1024px）左侧是一条 68px 的竖导航，`.side-nav` 从 padding-top:18px 起
+   就是四个可点的 Tab 按钮（styles.css:214-229）。横幅不能压它，所以右移到
+   导航右侧，只横跨「列表 + 详情」两栏 —— 那两栏的抬头同样在 --topbar-h 这一条里。 */
+@media (min-width: 1024px) {
+  .upd-banner { left: var(--side-w); }
 }
 /* 深色主题：微信绿保持品牌色不变（与 .tab-badge / .btn-primary 同口径），
    只把阴影加重一点，否则深色底上浮层边界看不清。 */
@@ -4146,14 +4162,14 @@ textarea.ui-input { height: auto; min-height: 84px; padding: 11px 12px; line-hei
 .upd-banner-hit {
   flex: 1 1 auto;
   min-width: 0;
-  min-height: 24px;
+  min-height: 28px;
   padding: 0;
   border: 0;
   background: none;
   color: inherit;
   font: inherit;
   text-align: left;
-  /* 长版本号 / 窄屏不换行成两条：横幅一旦变高，盖住顶栏的就更多。 */
+  /* 长版本号 / 窄屏不换行成两条：横幅一旦变高，压住的内容就更多。 */
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;

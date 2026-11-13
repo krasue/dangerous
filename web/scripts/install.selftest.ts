@@ -12,11 +12,15 @@
 //      storage 抛异常时若判成「已关闭」，功能就在隐私模式下永久消失且没有任何报错。
 //
 // 跑法：node --experimental-strip-types web/scripts/install.selftest.ts
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { dirname, join } from 'node:path';
 import {
   canPromptInstall,
   detectPlatform,
   installEntryState,
   isStandalone,
+  needsHomeScreenInstallForPush,
   promptInstall,
   subscribeInstallPrompt,
 } from '../src/install.ts';
@@ -159,6 +163,36 @@ check(
 );
 check(installEntryState(makeEnv({ userAgent: UA.firefoxAndroid, hasInstallPromptApi: false })) === 'hidden', 'Firefox 等无 API 环境 → hidden');
 check(installEntryState(null) === 'hidden', '没有 window → hidden');
+
+// ────────────────────── C′. 设置页「iOS 推送要先装到主屏幕」的判据 ──────────────────────
+
+// 这个判据决定「设置页要不要多念一段安装说明」。写错的两个方向都很难受：
+//   · 该显示时不显示 → 用户看到「不支持」以为推送坏了（这正是这条需求存在的理由）；
+//   · 不该显示时显示 → 安卓 / 桌面上出现一句 iOS 的废话，微信里还会把人往
+//     「添加到主屏幕」引（微信里根本做不到）。
+console.log('\n── C′. needsHomeScreenInstallForPush ──');
+check(
+  needsHomeScreenInstallForPush(makeEnv({ userAgent: UA.iosSafari, hasInstallPromptApi: false })) === true,
+  'iOS Safari 标签页 → true（要先装到主屏幕）',
+);
+check(
+  needsHomeScreenInstallForPush(makeEnv({ userAgent: UA.iosSafari, hasInstallPromptApi: false, standaloneMedia: true })) === false,
+  'iOS 已装到主屏幕（display-mode standalone）→ false',
+);
+check(
+  needsHomeScreenInstallForPush(makeEnv({ userAgent: UA.ipadReal, standalone: true })) === false,
+  'iPadOS 已安装（navigator.standalone）→ false',
+);
+check(
+  needsHomeScreenInstallForPush(makeEnv({ userAgent: UA.chromeAndroid })) === false,
+  '安卓 Chrome → false（安卓推送与安装无关，不该显示这句）',
+);
+check(needsHomeScreenInstallForPush(makeEnv()) === false, '桌面 Chrome → false');
+check(
+  needsHomeScreenInstallForPush(makeEnv({ userAgent: UA.wechatIos })) === false,
+  '微信 iOS → false（微信里装不了也推不了，该说的是「在浏览器打开」，不在这里说）',
+);
+check(needsHomeScreenInstallForPush(null) === false, '没有 window → false');
 
 // ────────────────────── D. beforeinstallprompt 生命周期 ──────────────────────
 
@@ -319,12 +353,64 @@ try {
 check(threw === false, 'storage 写抛异常也不能把异常漏出去（组件还有内存态兜底）');
 check(shouldShowUpdateBanner({ newer: true, serverVersion: 'v0.44.0' }, null) === true, '没有 storage（null）→ 照常显示');
 
+// ────────────────────── F. 横幅定位：不许盖住顶栏 ──────────────────────
+//
+// 这条是静态断言（读 CSS 原文），理由：横幅的定位一旦从「顶栏正下方」退回 `top: 0`，
+// 行为上完全看不出来 —— 它照样显示、照样能点、测试照样绿，只是顶栏上的「搜索 / 加号」
+// 两个按钮被浮层吃掉，用户点不到。这种回归没有任何运行时信号，只能钉在这里。
+
+console.log('\n── F. 横幅定位（不许盖住顶栏的可点区域）──');
+
+const CSS = readFileSync(join(dirname(fileURLToPath(import.meta.url)), '..', 'src', 'styles.css'), 'utf8');
+
+function cssBlock(source: string, selector: string): string {
+  const at = source.indexOf(selector + ' {');
+  if (at < 0) return '';
+  const end = source.indexOf('}', at);
+  return end > at ? source.substring(at, end) : '';
+}
+
+const bannerBlock = cssBlock(CSS, '.upd-banner');
+check(bannerBlock.length > 0, 'styles.css 里有 .upd-banner 规则');
+check(
+  bannerBlock.indexOf('top: calc(var(--safe-top) + var(--topbar-h))') >= 0,
+  '.upd-banner 的 top = 安全区 + 顶栏高度（顶栏正下方）',
+  bannerBlock,
+);
+check(!/top:\s*0\s*;/.test(bannerBlock), '.upd-banner 没有退回 top: 0（那会盖住顶栏的搜索/加号）');
+check(
+  CSS.indexOf('@media (min-width: 1024px) {\n  .upd-banner { left: var(--side-w); }') >= 0,
+  '宽屏下横幅右移到竖导航右侧（不压 68px 侧栏的四个 Tab 按钮）',
+);
+// 安全区与顶栏高度必须是同一个来源，不能各写一份数字。
+check(CSS.indexOf('--safe-top: env(safe-area-inset-top, 0px);') >= 0, '--safe-top 仍是 env(safe-area-inset-top) 的真源');
+check(CSS.indexOf('--topbar-h: 48px;') >= 0, '--topbar-h 仍是 :root 上的唯一来源');
+check(
+  CSS.indexOf('padding-top: var(--safe-top);') >= 0,
+  '.app-shell 的 padding-top 确实吃 --safe-top（横幅的 top 才有同一个基准）',
+);
+
+// 内联横幅（旧 bundle 场景）同样是「顶栏正下方」，但必须给不认识 CSS 自定义属性的
+// 内核（Android 5 WebView 37）留 top:0 的兜底 —— 老内核会整条丢弃第二条声明。
+const INDEX = readFileSync(join(dirname(fileURLToPath(import.meta.url)), '..', 'index.html'), 'utf8');
+const inlineBanner = cssBlock(INDEX, '#dangerous-version-banner');
+check(inlineBanner.length > 0, 'index.html 里有 #dangerous-version-banner 的内联样式');
+check(
+  inlineBanner.indexOf('top: calc(var(--safe-top, 0px) + var(--topbar-h, 48px))') >= 0,
+  '内联横幅的 top 与 React 横幅同一口径（并带 var() 的兜底值）',
+  inlineBanner,
+);
+check(/top:\s*0;/.test(inlineBanner), '内联横幅保留 top: 0 作为旧内核（不支持自定义属性）的兜底');
+
 console.log(`\n${assertions} 项断言，${failed} 项失败`);
 console.log(
   failed === 0
     ? '结论：全部通过'
-    : '结论：有失败 —— 安装入口 / 更新横幅在真机上会出现「点了没反应」或「永远不出现」',
+    : '结论：有失败 —— 安装入口 / 更新横幅在真机上会出现「点了没反应」「永远不出现」或「盖住顶栏按钮」',
 );
+if (failed > 0) {
+  process.exitCode = 1;
+}
 if (failed > 0) {
   process.exitCode = 1;
 }

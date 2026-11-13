@@ -204,16 +204,22 @@
     <!-- 版本横幅的样式（v0.44.0）。与救援样式同理，必须内联：它要在
          「index.html 拿到了新版哨兵、但 bundle 还是旧的」这种情况下也能显示。
          选择器只以 #dangerous-version-banner 开头，不碰页面内任何元素。
-         不使用 inset 简写（iOS 14.5 / Chrome 87 才有），四边逐条写。 -->
+         不使用 inset 简写（iOS 14.5 / Chrome 87 才有），四边逐条写。
+
+         top 与 React 那条横幅（src/styles.css 的 .upd-banner）同一个口径：
+         落在顶栏正下方，不盖顶栏上的「搜索 / 加号」两个按钮。
+         这里必须写两条 top —— 第二条用了 CSS 自定义属性，而 Android 5 的
+         WebView 37 不认识它们（自定义属性要 Chromium 49），会把整条声明丢弃；
+         第一条 `top: 0` 就是给那种内核的兜底（顶栏被盖一小条，但横幅还在）。 -->
     <style id="dangerous-version-style">
       #dangerous-version-banner {
         position: fixed;
         top: 0;
+        top: calc(var(--safe-top, 0px) + var(--topbar-h, 48px));
         right: 0;
         left: 0;
         z-index: 1500;
-        padding: 8px 12px;
-        padding-top: calc(8px + env(safe-area-inset-top, 0px));
+        padding: 7px 12px;
         background: #07c160;
         color: #ffffff;
         font-family: -apple-system, BlinkMacSystemFont, 'Helvetica Neue', 'PingFang SC',

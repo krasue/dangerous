@@ -1,6 +1,10 @@
 // 设置页：修改密码（跳既有 /change-password）、退出登录（真实 logout）、
 // 外观偏好（跟随系统 / 浅色 / 深色，localStorage + data-theme 真实生效）、
 // 消息推送开关（v0.14.0 Web Push）。
+//
+// v0.44.0：iPhone / iPad 上多一条「先装到主屏幕」的前置说明 —— iOS 16.4 的网页推送
+// 只在主屏幕应用里可用，Safari 标签页里连通知权限都拿不到。不说明的话，用户看到
+// 「不支持」只会以为推送坏了。
 import { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useAuth } from '../../auth';
@@ -18,6 +22,7 @@ import {
 } from '../../push';
 import type { PushStatus } from '../../push';
 import { inAndroidApp, nativeOpenSettings } from '../../native';
+import { detectPlatform, needsHomeScreenInstallForPush } from '../../install';
 import { useSubNav } from '../SubPage';
 import SubPage from '../SubPage';
 
@@ -151,15 +156,24 @@ export default function SettingsPage({ onBack }: { onBack: () => void }) {
     }
   }
 
+  // v0.44.0：iOS 且不是「主屏幕应用」→ 推送必然拿不到（不是配置问题，是系统规则）。
+  // 判据封装在 install.ts 的 needsHomeScreenInstallForPush()：平台用 detectPlatform()
+  // 判（微信 X5 单独分出去，微信里推送本来也不可用），安装态用 isStandalone()
+  // 判（覆盖 iOS 的 navigator.standalone 与 display-mode 两条）。不靠 UA 硬猜能力。
+  // 安卓 / 桌面恒为 false —— 那句话在他们那里纯属噪音。
+  const iosNeedsInstall = !nativeApp && needsHomeScreenInstallForPush();
+
   const pushHintDefault = (() => {
     if (nativeApp) {
       return '消息通知由 App 管理。点上方「新消息通知」可开关推送、更换服务器地址，或检查后台运行权限。';
     }
     switch (pushState) {
       case 'unsupported':
-        // iOS 只有 16.4+ 且「添加到主屏幕」后才支持网页推送，这个前提必须写明，
-        // 否则用户会一直点那个开关。
-        return '这个浏览器不支持网页推送。iPhone / iPad 需要 iOS 16.4 以上，并先把「危险」添加到主屏幕，从主屏幕打开后再开启。';
+        // iOS 的两种「不支持」原因不同：没装到主屏幕（上面那条独立提示负责解释），
+        // 和系统版本低于 16.4。安卓 / 桌面不支持时不要念 iOS 的咒语。
+        return detectPlatform() === 'ios'
+          ? '这个浏览器暂时拿不到网页推送能力。iOS 16.4 以上才支持网页推送；系统版本够的话，请先按上面的说明把「危险」添加到主屏幕。'
+          : '这个浏览器不支持网页推送。';
       case 'denied':
         return '通知权限被拒绝。请到浏览器（或系统）设置里允许本站通知，然后回到这里重试。';
       case 'server_disabled':
@@ -229,6 +243,14 @@ export default function SettingsPage({ onBack }: { onBack: () => void }) {
           </button>
         )}
       </div>
+      {/* v0.44.0：iOS 且不在「主屏幕应用」里运行时，这条是解释「为什么开关点了没反应」
+          的唯一提示（iOS 16.4 起网页推送只在主屏幕应用里可用）。放在通用提示**之前**，
+          先讲原因再讲状态。安卓 / 桌面不会渲染它。 */}
+      {iosNeedsInstall && (
+        <p className="settings-hint">
+          iPhone / iPad 的推送要先「安装」：在 Safari 点底部「分享」→「添加到主屏幕」，从桌面的「危险」图标打开后再开启这个开关（需要 iOS 16.4 以上）。现在这样在浏览器标签页里，系统不会给本站通知权限。
+        </p>
+      )}
       <p className="settings-hint">{pushHint || pushHintDefault}</p>
       {testResult && <p className="settings-hint">{testResult}</p>}
 

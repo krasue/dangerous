@@ -290,6 +290,23 @@ export function subscribeInstallPrompt(
 }
 
 /**
+ * 「iOS 上，网页推送必须先装到主屏幕」这个前提现在是否成立（v0.44.0）。
+ *
+ * 依据是 WebKit 的规则：iOS / iPadOS 16.4 起有了 Web Push，但**只对主屏幕应用生效** ——
+ * 停在 Safari 标签页里的站点连通知权限都申请不到。这不是我们没做好，是系统限制，
+ * 所以设置页必须解释清楚，否则用户只会看到「不支持」并以为推送坏了。
+ *
+ * 判据刻意**不用** UA 直接猜能力，只回答「要不要提示用户去安装」这一件事：
+ *   · 微信（X5）→ false。微信里既装不了也推不了，该说的是「在浏览器打开」，
+ *     那句话在「安装到桌面」入口里，不该在这里重复一遍。
+ *   · iOS 且不在主屏幕应用里 → true。
+ *   · 安卓 / 桌面 → false（那边的推送与安装无关，写这句纯属噪音）。
+ */
+export function needsHomeScreenInstallForPush(env: InstallWindowLike | null = defaultInstallEnv()): boolean {
+  return detectPlatform(env) === 'ios' && !isStandalone(env);
+}
+
+/**
  * 弹系统安装框。
  *
  * 🔴 事件**一次性**：这里先把 `deferredPrompt` 清空再 await，所以连点两下时

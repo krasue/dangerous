@@ -14,25 +14,27 @@
 
 一条横切主线值得放在开头，因为这一版四处判据是各自独立得出同一个结论的：**能力不确定时，默认动作是「什么都不做 + 如实说」**。拿不到版本号就不谎报「有新版本」；拿不到 `beforeinstallprompt` 就不显示安装入口；判据本身失效时宁可假红（卡住发布、有人来看）也不要假绿（错配发出去、无人知道）。四处代码里没有一处选择「猜一个亮绿灯」。
 
-### 一、装到桌面，像 App 一样（0f37bcc、0466c81、3c70c98、d3ec02e）
+### 一、装到桌面，像 App 一样（0f37bcc、0466c81、3c70c98、d3ec02e、6924d33）
 
-新增 `web/src/install.ts`：`isStandalone` / `detectPlatform` / `canPromptInstall` / `promptInstall` / `installEntryState` / `subscribeInstallPrompt` / `needsHomeScreenInstallForPush`。零依赖、不 import React，所有读宿主的能力都接受一个可选的 `env` 参数（默认真 `window`）—— 所以自测能在 node 里造出「没有 matchMedia」「matchMedia 直接抛」「UA 伪装成 Mac 的 iPad」这些真机上永远复现不出来的环境（`install.selftest.ts`，74 条）。
+新增 `web/src/install.ts`：`isStandalone` / `detectPlatform` / `canPromptInstall` / `promptInstall` / `installEntryState` / `subscribeInstallPrompt` / `needsHomeScreenInstallForPush`。零依赖、不 import React，所有读宿主的能力都接受一个可选的 `env` 参数（默认真 `window`）—— 所以自测能在 node 里造出「没有 matchMedia」「matchMedia 直接抛」「UA 伪装成 Mac 的 iPad」这些真机上永远复现不出来的环境（`install.selftest.ts`，96 条）。
 
-「我」页入口的四态（这张表就是这一节的核心，改代码前先对它）：
+「我」页入口的**五态**（`InstallEntryState` 五个值，按条件展开成六行；这张表就是这一节的核心，改代码前先对它）：
 
 | 条件 | 呈现 |
 |---|---|
-| 已安装（standalone） | 整行连同展开的步骤一起不渲染 |
-| Chromium 且已捕获 `beforeinstallprompt` | 行标签「安装到桌面」，右侧「像 App 一样」→ 点一下弹系统安装框 |
-| iOS Safari（非 standalone、非微信） | 同上，右侧「查看步骤」→ 展开「分享 → 添加到主屏幕 → 添加」 |
+| 已安装（standalone）／本次会话里刚装完 | 整行连同展开的步骤一起不渲染 |
 | 微信 X5 | 「查看步骤」→ 展开「右上角 … → 在浏览器打开」 |
-| 其它（Firefox / UC / 魔改 WebView / 事件还没到） | 不显示 |
+| iOS Safari（非 standalone、非微信） | 「查看步骤」→ 展开「分享 → 添加到主屏幕 → 添加」 |
+| Chromium 且已捕获 `beforeinstallprompt` | 行标签「安装到桌面」，右侧「像 App 一样」→ 点一下弹系统安装框 |
+| Chromium 但拿不到事件 | 「查看步骤」→ 展开「从浏览器菜单安装」的说明 |
+| 其它（Firefox / 安卓 UC / 魔改 WebView） | 不显示 |
 
-三点必须补在表外：
+四点必须补在表外：
 
 - **iOS 微信那一项叫「在 Safari 中打开」**，不是「在浏览器打开」（`0466c81`）。两个菜单名都写进文案，否则 iPhone 用户会去菜单里找一个不存在的那一项，然后认定这个功能是坏的。
 - 「已安装」有两条判据：`matchMedia('(display-mode: standalone)')`（安卓/桌面 Chromium）与 `navigator.standalone`（iOS 老接口）。**`fullscreen` / `minimal-ui` 刻意不算** —— manifest 只声明了 `standalone`，把别的模式也算进来，会让「装好后又从浏览器打开」误判成已安装、入口消失。
-- 还有第 5 种、只有 UI 才知道的状态（`MeTab` 的 `menuOnly`）：Chromium 上事件被浏览器收走了（`promptInstall` 返回 `unavailable`），入口留着，但换成「从浏览器菜单安装应用 / 桌面 Chrome 点地址栏右侧图标」的说明。理由与表格最后一行同源 —— 摆一个点了没反应的按钮比不显示更糟；而这时「从菜单装」那条路是真的通的。
+- **Chromium 上「拿不到事件」不是 `hidden`（`6924d33`，本版第二处自查修正）。** `beforeinstallprompt` 受互动启发式约束（新访客要至少点过一次、停留够久），且**一生只发一次** —— 把入口押在事件上，等于大多数用户第一次进「我」页时看到空白，功能等于不存在。所以 `menuOnly` 现在是 `install.ts` 的**一等状态**，不再是 `MeTab` 里那个「点过 prompt 失败之后」的本地标志（两套降级 UI + 两套文案已经合并成一份，写两份必然漂移）；没事件就给「从浏览器菜单安装应用 / 桌面 Chrome 点地址栏右侧图标」。**Chromium 一秒都不许 `hidden`**，`hidden` 只留给「确实没有可执行路径」的环境。
+- **装完那一刻要立刻收入口**：新增 `installedInThisSession`，`appinstalled` 或 `promptInstall()` 拿到 `accepted` 时置位、再收到 `beforeinstallprompt` 时复位。不记这一笔的话，用户刚点完安装就会看到一行「从浏览器菜单安装」的建议 —— 纯误导。
 
 **`beforeinstallprompt` 的时机是这个模块存在的全部理由。** Chrome 在页面满足可安装条件后**只派发一次**该事件，并顺手弹它自己的 mini-infobar。所以 `main.tsx` 里 `subscribeInstallPrompt()` 写在 `createRoot(...)` **之前** —— 等 React 挂完再挂监听，事件很可能已经发过了，`canPromptInstall()` 永远是 false，入口永不出现，而失败是完全静默的（没有任何报错，只是那一行不见了）。同时它必须能被「我」页在**事件到达之后**重渲染：Chrome 有互动启发式（至少点过一次 + 停留一段时间才派发），事件常常在用户已经打开「我」页之后才到。
 
@@ -40,7 +42,11 @@
 
 **event 只能用一次。** `promptInstall()` 先把 `deferredPrompt` 清空再 `await`，所以连点两下第二次立刻拿到 `'unavailable'`，而不是抛错或静默卡住；`appinstalled` 之后同样清空，入口随之消失。
 
-🔴 **一条必须诚实写下来的技术前提。** Chrome 从 **108（移动）/ 112（桌面）** 起把「必须注册带 `fetch` 事件的 service worker」从可安装判据里移除了 —— **但只对「从浏览器菜单安装」这条路**。Chrome 官方那篇说明里同时写着：当时负责派发 `beforeinstallprompt` 的启发式**仍然在找 fetch handler**。本项目 `sw.js` 故意没有 fetch 缓存层（v0.14.0 的决定，理由是「加离线缓存只会带来『更新了但页面还是旧的』」），因此：**从菜单安装不受影响（manifest 的 name / start_url / display / 192+512 图标都齐）；一键安装这条路可能永远拿不到事件**，表现为桌面 Chromium 上那一行恒不显示。我们的处置是表格最后一行（不显示），而不是摆一个假按钮。这一点**没有真机验证过**，见第六节。
+🔴 **为什么 `sw.js` 里必须有一个 fetch handler（这是本版内自查抓出来的，`6924d33`）。** Chrome 从 **108（移动）/ 112（桌面）** 起把「必须注册带 `fetch` 事件的 service worker」从可安装判据里移除了 —— **但只对「从浏览器菜单安装」这条路**。Chrome 官方那篇说明里同时写着：负责派发 `beforeinstallprompt` 的那套算法**仍然在找 fetch handler**，而且 Chrome 112 起会**忽略空的 handler**（官方原文的措辞是「Chrome eventually mitigated the problem by ignoring empty handlers」—— 写个 `function () {}` 等于没写）。`sw.js` 从 v0.14.0 起故意没有 fetch handler（理由是「加离线缓存只会带来『更新了但页面还是旧的』」），于是本版第一版实现的后果是：事件永不派发 → `canPromptInstall()` 恒 false → **在桌面 / 安卓 Chrome 上那一行恒不显示**。
+
+修法不是把入口藏起来，而是**补一个纯透传的 handler**：只对同源 GET `respondWith(fetch(req))`，一个 `caches` 都不碰 —— 「不加离线缓存」那条 v0.14.0 的决定**没有变**，变的只是「必须有 handler」这一条。缓存与 handler 是两件事，别看到 `sw.js` 里多了 `fetch` 就以为有人翻了旧账。
+
+最坏表现写在代码注释里，方便出事时对号入座：这个 handler 一旦写错，受影响的是**所有同源 GET**（页面导航 + 全部 `/api` + 静态资源），表现是整站白屏或接口全红。所以内外两层 `try/catch`，**出任何意外都不 `respondWith`** —— 不拦截时浏览器按普通网络请求处理，等于退回「没有 SW」的行为。这条链路（handler 存在 → 事件真的派发）**没有真机验证过**，见第六节。
 
 顺带把「装到桌面」和推送接上：`needsHomeScreenInstallForPush()` 只回答一件事 —— 要不要提示用户「iPhone 上先装到主屏幕再开通知」（`3c70c98`，设置页就地展开）。判据是「平台是 iOS 且不在主屏幕应用里」，**不用 UA 硬猜能力**；安卓/桌面恒为 false，那句话在他们那里纯属噪音。iOS 16.4 的网页推送只在主屏幕应用里可用，不解释这一句，用户只会看到「不支持」并以为推送坏了。
 
@@ -62,7 +68,7 @@
 
 **位置：`top: calc(var(--safe-top) + var(--topbar-h))` —— 让到顶栏下方，与顶栏重叠 0px。** 理由是顶栏上有搜索和加号两个按钮，被浮层吃掉等于用户点不到（这一节的第一版实现就是 `top: 0`，`3c70c98` 改成让开顶栏 —— 同一版内修掉的真实缺陷）。宽屏（≥1024px）再让开 68px 的竖导航，只横跨「列表 + 详情」两栏 —— 那条竖导航从 `padding-top:18px` 起就是四个可点的 Tab 按钮。
 
-`web/src/update-reload.ts`：把「催 Service Worker + reload」抽成**唯一实现**，`UpdatePage` 与横幅共用（原来是两份）。复制粘贴两份的后果很具体：将来只改了一处（比如加上超时语义），另一处就变成「点了没反应」的老代码，而这种偏差没人会去比对。行为与原实现逐条一致：落「刚点过更新」的标记 → 每个 registration 最多等 3 秒 → reload；**刻意不清 `caches`** —— `sw.js` 没有 fetch 缓存层，清缓存只让下次冷启动更慢。
+`web/src/update-reload.ts`：把「催 Service Worker + reload」抽成**唯一实现**，`UpdatePage` 与横幅共用（原来是两份）。复制粘贴两份的后果很具体：将来只改了一处（比如加上超时语义），另一处就变成「点了没反应」的老代码，而这种偏差没人会去比对。行为与原实现逐条一致：落「刚点过更新」的标记 → 每个 registration 最多等 3 秒 → reload；**刻意不清 `caches`** —— `sw.js` 没有缓存层（v0.44.0 起它有了一个 fetch handler，但只透传，一个 caches 都不碰），清缓存只让下次冷启动更慢，也解决不了「index.html 被中间层缓存」这类问题。
 
 index.html 里那条内联横幅（旧 bundle 场景）写了两条 `top`，原因值得记：`top: 0` 兜底 + `top: calc(var(--safe-top, 0px) + var(--topbar-h, 48px))`。**Android 5 的 WebView 37 不认识自定义属性**（要 Chromium 49），整条声明会被丢弃，`top` 退回 `auto`，横幅会飘到文档末尾。同理不用 `inset` 简写（iOS 14.5 / Chrome 87 才有），四边逐条写。样式单独放在 `<style id="dangerous-version-style">` 里，选择器**只以 `#dangerous-version-banner` 开头**，不碰页面内任何元素 —— 它与 React 那条 `.upd-banner` 是两套东西，谁在都不该改变别人的样子。
 
@@ -160,7 +166,8 @@ index.html 里那条内联横幅（旧 bundle 场景）写了两条 `top`，原�
 ### 六、能力边界（不许当产品承诺写进任何对外文案）
 
 - **微信 X5 内不可能安装成 App**，这是平台限制。我们只能给「在浏览器打开 / 在 Safari 中打开」的说明文字；微信里也收不到推送。
-- **Chromium 一键安装与 iOS 添加到主屏幕都未经真机验证**，是「查文档 + 读代码」得出的。附带一条更硬的风险：Chrome 官方说明里 `beforeinstallprompt` 的启发式当时仍要求 fetch handler，而本项目 `sw.js` 没有（v0.14.0 的刻意决定），**一键安装可能永远拿不到事件**；从浏览器菜单安装这条路不受影响。
+- **「能不能弹出系统安装框」不由我们决定。** 即使 `sw.js` 已经补了 fetch handler（第一节），`beforeinstallprompt` 的派发仍受互动启发式（新访客至少点过一次 + 停留够久）与浏览器策略影响，而事件**一生只发一次**。所以「像 App 一样」那条路是**增强，不是承诺**；功能不依赖它 —— 「从浏览器菜单安装」（地址栏安装图标 / ⋮ → 把页面安装为应用）在 Chrome 108（移动）/ 112（桌面）之后一直可用，我们把它写成了入口的常态分支（`menuOnly`），而不是「隐藏」的兜底。
+- **Chromium 一键安装与 iOS 添加到主屏幕都未经真机验证**，是「查文档 + 读代码」得出的；`sw.js` 的 fetch handler 与事件派发的因果关系同理。
 - **iOS 的 Web Push 只有「已添加到主屏幕」且 iOS 16.4+ 才可用。** 所以「装到桌面」和「收到推送」在 iPhone 上是同一个用户动作的两半 —— 不装，通知权限都申请不到。
 - **版本哨兵对 v0.43.0 及更早的用户无效**（他们那份 `index.html` 里没有哨兵）。v0.43.0 → v0.44.0 这一次只能靠推送。
 - **推送需要用户手动开通知开关**；当前订阅数是 0（n1 的 `push_subscriptions` 是 0 条、0 个账号 —— 这个「当前」是发版时的手工核对，不是监控指标）。这一版已经把入口提醒摆到「我」页（第四节末），但**「摆出来了」不等于「有人点了」** —— 发版后第一件事应该是看订阅数有没有动。今天跑一次发版播报，它会走到「发给了 0 个订阅者」那个 WARN 分支：这是事实陈述，不是失败。
@@ -171,10 +178,12 @@ index.html 里那条内联横幅（旧 bundle 场景）写了两条 `top`，原�
 
 - **零新依赖**：`web/package.json` 只改了 `scripts`（新增 `install` / `version-sentinel` / `push-entry` 三个自测，`version-meta` 挂在 `vite build` 之后 —— 它要数 dist 里的条数），`dependencies` / `devDependencies` 一个字符没改；`server/go.mod`、`server/go.sum` 零改动。
 - **迁移只有一条（`0038`）**，属于本版；没有别的新表。
-- 前端自测从 186 条涨到 **381 条**：`install` 74、`version-sentinel` 62、`version-meta`（dist 产物）11、`push-entry` 48，加上原有三组 186（`federation-canonical` 37 / `federation-roster` 40 / `rescue-inline` 109）。
+- 前端自测从 186 条涨到 **403 条**：`install` 96、`version-sentinel` 62、`version-meta`（dist 产物）11、`push-entry` 48，加上原有三组 186（`federation-canonical` 37 / `federation-roster` 40 / `rescue-inline` 109）。七组全 0 失败。
 - `go test ./... -count=1` 全绿，`go vet` 干净。本版新增的 3 条真库用例仍 SKIP（本机无 PostgreSQL）：`TestVersionAnnouncementClaimIsAtomic` / `TestVersionAnnouncementRecordsRecipients` / `TestListPushSubscriptionPageIsKeysetPaged`（另有 2 条 media 侧的历史 SKIP，与本版无关）。
-- 提交区间 `v0.43.0..HEAD`：**21 个**提交 —— 8 个功能（`0f37bcc`、`5c8cba5`、`3154025`、`b16152d`、`64f8a16`、`fa73168`、`e40c257`、`d3ec02e`）、4 个修复（`0466c81`、`3c70c98`、`0d16621`、`2aaa3f8`）、4 个测试（`7bdd455`、`abc7cd2`、`f96be07`、`d762154`）、5 个文档（`d802cdb`、`e0fff22`、`04621f2`、`fc9fafe`、`3cd6c33`）。**只改本文件的 docs 提交、以及 `VERSION` bump 都不计入** —— 前者记进来每更正一次就要改一次数字，后者由发版流程产生；把这两类排除掉，这个数字才不会每次发版动作都变。（它记的是本节写完时的实际值：再往后落的提交会让它偏小，这比「每次改一行就要重算」可接受。）
+- 提交区间 `v0.43.0..HEAD`：**22 个**提交 —— 8 个功能（`0f37bcc`、`5c8cba5`、`3154025`、`b16152d`、`64f8a16`、`fa73168`、`e40c257`、`d3ec02e`）、5 个修复（`0466c81`、`3c70c98`、`0d16621`、`2aaa3f8`、`6924d33`）、4 个测试（`7bdd455`、`abc7cd2`、`f96be07`、`d762154`）、5 个文档（`d802cdb`、`e0fff22`、`04621f2`、`fc9fafe`、`3cd6c33`）。
+  🔴 **本节两个数字（22 个提交、403 条断言）的锚点是 `6924d33`**，之后落的提交**不再**更新它们：只改本文件的 docs 提交与 `VERSION` bump 本来就不计，而别的提交再进来时，这两个数记的是「本节写完时的仓库状态」。追着改的后果是每改一次就要重算一次，数字本身反而变成噪声 —— 要核对就在那个提交上重跑。
 - 顺带一条门禁调整（`abc7cd2` + `d3ec02e`）：MeTab 的 `onClick` 契约分成「导航」与「已登记动作」两类 —— 「安装到桌面」与「开启通知」点了都不跳页（弹系统框 / 展开步骤 / 就地订阅），原来的契约只认「必须跳到某个 SubPageKey」，会把它们判成非法入口。改成显式登记后**没有放宽「总数必须对得上」那条等式**：新加一个非导航动作，仍然要有人去改一处声明。从源码推导「哪些 onClick 合法」会变成同义反复 —— 源码把入口删了测试照样绿。
+- `sw.js` 现在有**静态门禁**（`6924d33`，`install.selftest.ts` 的 G 段）：注册了 `fetch`、真的调了 `respondWith`、`respondWith` 里是 `fetch(req)`、只拦 GET、做了同源判断、两层 `try/catch`、代码里**没有任何 `caches`**、严格 ES5 六项、原有 `install` / `activate` / `push` / `notificationclick` 四个监听仍然都在。写这些断言的理由很直接：`sw.js` 的失败方式是静默的（handler 写错 → 整站白屏；handler 缺失 → 安装入口消失），而它在生产上又只能靠用户投诉发现。
 
 ## v0.43.0 — 2026-11-13
 

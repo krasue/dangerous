@@ -3982,3 +3982,108 @@ textarea.ui-input { height: auto; min-height: 84px; padding: 11px 12px; line-hei
   .call-btn-label { font-size: 11px; }
   .call-close { margin-top: 4px; padding: 8px 18px; min-height: 36px; font-size: 13px; }
 }
+
+/* ══════════════════════ 登录页「找不到服务器」自救入口（v0.42.0）══════════════════════
+   三条路：手动填地址 / 导入目录文件（选文件 + 粘贴）/ 问内置种子节点。
+   默认收起：正常用户一辈子用不到，常驻一个地址输入框反而像「这里必须填点什么」。
+
+   老内核约定同全文件：只用 grid/flex + 已有设计令牌，不写 inset 简写，
+   不用 gap 以外的较新属性（grid gap 在 Chrome 57+ 可用，X5 内核 66 满足）。
+   .server-row 用 grid 两列而不是 flex gap：flex 的 gap 要 Chrome 84（X5 没有）。 */
+.server-tools { margin: 12px 0 0; }
+.server-toggle {
+  display: block;
+  width: 100%;
+  min-height: 36px;
+  font-size: 13px;
+  line-height: 1.4;
+  color: var(--text-3);
+  text-align: center;
+}
+.server-toggle:hover { color: var(--green); }
+.server-panel {
+  margin-top: 8px;
+  padding: 12px;
+  border-radius: var(--radius);
+  background: var(--panel-2);
+  display: grid;
+  grid-gap: 14px;
+  gap: 14px;
+  text-align: left;
+}
+.server-block { display: grid; grid-gap: 8px; gap: 8px; }
+.server-block-title { font-size: 13px; color: var(--text-2); }
+.server-row {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  grid-gap: 8px;
+  gap: 8px;
+  align-items: stretch;
+}
+.server-row input { min-width: 0; }
+.server-go {
+  flex: 0 0 auto;
+  min-height: 46px;
+  padding: 0 16px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--panel);
+  color: var(--text);
+  font-size: 15px;
+  white-space: nowrap;
+}
+.server-go:disabled { opacity: 0.6; }
+.server-go-wide { width: 100%; }
+.server-hint { font-size: 12px; line-height: 1.5; color: var(--text-3); }
+.server-paste {
+  min-height: 76px;
+  padding-top: 10px;
+  padding-bottom: 10px;
+  font-family: inherit;
+  line-height: 1.5;
+  resize: vertical;
+}
+.server-file { padding-top: 10px; padding-bottom: 10px; }
+.server-confirm { margin-left: 8px; }
+.server-chips { display: flex; flex-wrap: wrap; }
+.server-chip {
+  max-width: 100%;
+  margin: 0 8px 8px 0;
+  padding: 5px 10px;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: var(--panel);
+  color: var(--text-2);
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.server-list { border-radius: var(--radius); overflow: hidden; background: var(--panel); }
+.server-list li + li { border-top: 1px solid var(--line); }
+.server-item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  width: 100%;
+  min-height: 48px;
+  padding: 8px 12px;
+  text-align: left;
+}
+.server-item-name { font-size: 14px; margin-right: 8px; }
+.server-item-api { font-size: 12px; color: var(--text-3); word-break: break-all; }
+/* 未校验：黄色而不是红色 —— 它不代表「有证据说明这是坏的」，
+   只代表「我们没法证明它是好的」，两种语气不能混。 */
+.nodepick-tag[data-tone='unverified'] { background: rgba(250, 173, 20, 0.18); color: #a97400; }
+:root[data-theme="dark"] .nodepick-tag[data-tone='unverified'] { color: #ffd479; }
+
+/* 登录页的「仍要前往」二次确认条（黄条：既不是错误也不是普通信息）。 */
+.banner[data-kind="warn"] {
+  color: var(--text);
+  background: #fffbe6;
+  border: 1px solid #ffe58f;
+}
+:root[data-theme="dark"] .banner[data-kind="warn"] {
+  background: #2e2513;
+  border-color: #4a3a12;
+}

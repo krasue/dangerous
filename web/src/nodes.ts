@@ -22,11 +22,14 @@ import {
   loadManifest,
   loadStatus,
   rankNodes,
+  verifyManifest,
   type FedManifest,
   type FedNode,
   type FedStatus,
   type VerifyResult,
 } from './federation';
+import { SEED_NODES } from './seed-nodes';
+import { normalizeServerOrigin } from './node-origin';
 
 /** 清单缓存：节点全挂时，它是「还知道网络里有谁」的唯一依据。 */
 const MANIFEST_CACHE_KEY = 'dangerous.manifest_cache';
@@ -389,4 +392,198 @@ export function switchErrorText(code: string): string {
     default:
       return '会话交接失败，请直接登录。';
   }
+}
+
+// ────────────────────────── 手动填过的地址 ──────────────────────────
+//
+// 地址的**准入判据**在 ./node-origin（纯函数、零依赖，内联救援脚本有一份
+// 逐行等价的 ES5 副本，两边由 web/scripts/rescue-inline.selftest.ts 交叉比对）。
+// 这里只负责「记住用户填过的地址」，不重复实现校验。
+export { normalizeServerOrigin, parseServerOrigin } from './node-origin';
+export type { OriginCheck } from './node-origin';
+
+/** 手动填过的服务器（最近优先，最多 10 条）。 */
+export const MANUAL_NODES_KEY = 'dangerous.manual_nodes';
+
+const MANUAL_NODES_LIMIT = 10;
+
+/** 读出历史地址（读不到就是空数组：隐私模式下不允许任何功能因此报错）。 */
+export function readManualNodes(): string[] {
+  try {
+    const raw = localStorage.getItem(MANUAL_NODES_KEY);
+    if (!raw) {
+      return [];
+    }
+    const arr = JSON.parse(raw) as unknown;
+    if (!Array.isArray(arr)) {
+      return [];
+    }
+    const out: string[] = [];
+    for (let i = 0; i < arr.length && out.length < MANUAL_NODES_LIMIT; i++) {
+      const v = arr[i];
+      // 存进去的可能已经被手改过，读回来再按同一套规则筛一遍。
+      const ok = typeof v === 'string' ? normalizeServerOrigin(v) : null;
+      if (ok && out.indexOf(ok) < 0) {
+        out.push(ok);
+      }
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+/** 记一条手动地址（去重、最近优先、封顶 10 条）。返回更新后的列表。 */
+export function rememberManualNode(origin: string): string[] {
+  const normalized = normalizeServerOrigin(origin);
+  const list = readManualNodes();
+  if (!normalized) {
+    return list;
+  }
+  const out: string[] = [normalized];
+  for (let i = 0; i < list.length && out.length < MANUAL_NODES_LIMIT; i++) {
+    if (list[i] !== normalized) {
+      out.push(list[i]);
+    }
+  }
+  try {
+    localStorage.setItem(MANUAL_NODES_KEY, JSON.stringify(out));
+  } catch {
+    // 存不进去（隐私模式 / 配额满）：这次仍然能用，只是下次不记得。
+  }
+  return out;
+}
+
+// ══════════════════════ 目录文件导入 ══════════════════════
+//
+// 文件长这样（服务端 `GET /api/v1/federation/directory?download=1` 的产物）：
+//   { "kind":"dangerous-node-directory", "schema":1, "exported_at":"...",
+//     "heartbeat_s":15, "manifest":{ ...原样签名清单... }, "health":[...] }
+//
+// 为了兼容「有人直接把 /api/v1/federation/manifest 的响应存成文件」，
+// 裸清单（顶层就有 schema/network/nodes）也接受。
+
+/** 解析出来的一份目录。 */
+export interface ImportedDirectory {
+  manifest: FedManifest;
+  /** 文件的导出时间（裸清单导入时为空串）。 */
+  exportedAt: string;
+  /** 导出时间距现在多少天（<1 记 0；没有 exported_at 或解析不了记 -1）。 */
+  ageDays: number;
+}
+
+export type ImportResult =
+  | { ok: true; dir: ImportedDirectory; trusted: boolean; verify: VerifyResult }
+  | { ok: false; error: string };
+
+/** 目录文件超过这个天数就提示「可能已经变了」（PRD 口径：24h）。 */
+export const DIRECTORY_STALE_DAYS = 1;
+
+function asManifest(v: unknown): FedManifest | null {
+  const m = v as FedManifest;
+  if (!m || typeof m !== 'object') {
+    return null;
+  }
+  if (m.schema !== 1 || m.network !== 'dangerous' || !Array.isArray(m.nodes)) {
+    return null;
+  }
+  return m;
+}
+
+/**
+ * 解析并验一份目录文件的内容。
+ *
+ * 🔴 只解析与验签，**绝不跳转**：验过签的要不要自动跳由调用方决定，
+ * 没验过签的永远只能「展示 + 用户点选」—— 自动跳到一份未验签文件指定的地址，
+ * 等于把钓鱼入口做成了功能。
+ *
+ * 也**不写** localStorage 的清单缓存：导入的可能是旧文件（rev 更低），
+ * 写进去等于用一份旧文件把已经下线的节点复活（与既有防降级口径一致）。
+ */
+export async function importDirectory(text: string): Promise<ImportResult> {
+  let raw: unknown;
+  try {
+    raw = JSON.parse(text);
+  } catch {
+    return { ok: false, error: '这不是一份 JSON 文件（解析失败）' };
+  }
+  if (!raw || typeof raw !== 'object') {
+    return { ok: false, error: '这不是一份节点目录文件' };
+  }
+
+  const wrapper = raw as { kind?: unknown; schema?: unknown; exported_at?: unknown; manifest?: unknown };
+  let exportedAt = '';
+  let manifest: FedManifest | null;
+  if (wrapper.kind === 'dangerous-node-directory') {
+    if (wrapper.schema !== 1) {
+      return { ok: false, error: '目录文件的格式版本不是 1，请用新版客户端' };
+    }
+    manifest = asManifest(wrapper.manifest);
+    if (!manifest) {
+      return { ok: false, error: '目录文件里的清单不完整（不是「危险」的节点清单）' };
+    }
+    if (typeof wrapper.exported_at === 'string') {
+      exportedAt = wrapper.exported_at;
+    }
+  } else {
+    manifest = asManifest(raw);
+    if (!manifest) {
+      return { ok: false, error: '这不是一份节点目录文件' };
+    }
+  }
+
+  if (manifest.nodes.length === 0) {
+    return { ok: false, error: '文件里没有服务器' };
+  }
+
+  let ageDays = -1;
+  if (exportedAt) {
+    const t = new Date(exportedAt).getTime();
+    if (!isNaN(t)) {
+      ageDays = Math.floor((Date.now() - t) / 86400000);
+      if (ageDays < 0) {
+        ageDays = 0;
+      }
+    }
+  }
+
+  const verdict = await verifyManifest(manifest);
+  return {
+    ok: true,
+    dir: { manifest, exportedAt, ageDays },
+    trusted: verdict.trusted,
+    verify: verdict.verify,
+  };
+}
+
+// ────────────────────────── 内置种子节点 ──────────────────────────
+
+export interface SeedResult {
+  seed: string;
+  /** 拉不到就是 null（节点挂了 / 超时 / 返回垃圾）。 */
+  manifest: FedManifest | null;
+  trusted: boolean;
+  verify: VerifyResult;
+}
+
+/**
+ * 依次问一遍内置种子节点要清单。
+ *
+ * 串行而不是并发：这里是用户点了按钮才触发的一次性动作，两台节点的清单
+ * 大概率同一份，先到的就够用；串行还能让「第一台就成功」的情况省掉一次请求。
+ * 刻意只返回结果、不自行选点 —— 选点与跳转的决策留在界面上（要人手确认）。
+ */
+export async function fetchSeedManifests(timeoutMs?: number): Promise<SeedResult[]> {
+  const out: SeedResult[] = [];
+  for (let i = 0; i < SEED_NODES.length; i++) {
+    const seed = normalizeOrigin(SEED_NODES[i]);
+    const got = await loadManifest(seed, timeoutMs);
+    out.push({
+      seed,
+      manifest: got ? got.manifest : null,
+      trusted: got ? got.trusted : false,
+      verify: got ? got.verify : 'invalid',
+    });
+  }
+  return out;
 }

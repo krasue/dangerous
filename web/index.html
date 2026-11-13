@@ -38,9 +38,800 @@
         document.documentElement.style.colorScheme = theme;
       })();
     </script>
+    <!-- 救援界面的样式（v0.42.0）。🔴 必须写在这个文件里，不能进 src/styles.css：
+         那条链路属于 React bundle，而救援界面存在的全部意义就是「bundle 没加载出来」。
+         选择器全部以 #dangerous-rescue 开头，不碰任何页面内元素。
+         不使用 inset 简写（iOS 14.5 / Chrome 87 才有），四边逐条写。 -->
+    <style id="dangerous-rescue-style">
+      #dangerous-rescue { display: none; }
+      #dangerous-rescue[data-open='1'] {
+        display: block;
+        position: fixed;
+        top: 0;
+        right: 0;
+        bottom: 0;
+        left: 0;
+        z-index: 2147483000;
+        overflow-y: auto;
+        -webkit-overflow-scrolling: touch;
+        padding: 24px 16px 40px;
+        padding-top: calc(24px + env(safe-area-inset-top, 0px));
+        padding-bottom: calc(40px + env(safe-area-inset-bottom, 0px));
+        background: #f7f7f7;
+        color: #191919;
+        font-family: -apple-system, BlinkMacSystemFont, 'Helvetica Neue', 'PingFang SC',
+          'Hiragino Sans GB', 'Microsoft YaHei', sans-serif;
+        font-size: 15px;
+        line-height: 1.6;
+        -webkit-text-size-adjust: 100%;
+      }
+      html[data-theme='dark'] #dangerous-rescue { background: #140406; color: #f2e9ea; }
+      #dangerous-rescue .dgr-card {
+        max-width: 420px;
+        margin: 0 auto;
+        padding: 22px 18px 18px;
+        background: #ffffff;
+        border: 1px solid #e4e4e4;
+        border-radius: 10px;
+        box-shadow: 0 8px 32px rgba(0, 0, 0, 0.08);
+      }
+      html[data-theme='dark'] #dangerous-rescue .dgr-card {
+        background: #1f1113;
+        border-color: #332024;
+      }
+      #dangerous-rescue .dgr-mark {
+        display: inline-block;
+        width: 40px;
+        height: 40px;
+        margin-bottom: 10px;
+        background: #07c160;
+        border-radius: 50%;
+        color: #ffffff;
+        font-size: 22px;
+        line-height: 40px;
+        text-align: center;
+      }
+      #dangerous-rescue h1 {
+        margin: 0 0 6px;
+        font-size: 20px;
+        font-weight: 600;
+        letter-spacing: 0.06em;
+      }
+      #dangerous-rescue p { margin: 0 0 10px; font-size: 14px; color: #5c5c5c; }
+      html[data-theme='dark'] #dangerous-rescue p { color: #b9a9ab; }
+      #dangerous-rescue .dgr-legend { margin: 16px 0 6px; font-size: 13px; color: #8a8a8a; }
+      html[data-theme='dark'] #dangerous-rescue .dgr-legend { color: #8d7b7d; }
+      #dangerous-rescue ul { margin: 0; padding: 0; list-style: none; }
+      #dangerous-rescue .dgr-list li { margin: 0 0 6px; }
+      #dangerous-rescue button {
+        font: inherit;
+        color: inherit;
+        cursor: pointer;
+        border: 0;
+        background: none;
+        padding: 0;
+      }
+      #dangerous-rescue .dgr-server {
+        display: block;
+        width: 100%;
+        min-height: 44px;
+        padding: 8px 12px;
+        text-align: left;
+        word-break: break-all;
+        background: #f2f2f2;
+        border: 1px solid #e4e4e4;
+        border-radius: 8px;
+        font-size: 14px;
+      }
+      html[data-theme='dark'] #dangerous-rescue .dgr-server {
+        background: #2a1b1e;
+        border-color: #3a2528;
+      }
+      #dangerous-rescue .dgr-btn {
+        display: inline-block;
+        min-height: 44px;
+        padding: 0 18px;
+        border-radius: 8px;
+        border: 1px solid #d8d8d8;
+        background: #ffffff;
+        font-size: 15px;
+        white-space: nowrap;
+      }
+      html[data-theme='dark'] #dangerous-rescue .dgr-btn {
+        background: #2a1b1e;
+        border-color: #3a2528;
+      }
+      #dangerous-rescue .dgr-btn-primary {
+        width: 100%;
+        color: #ffffff;
+        background: #07c160;
+        border-color: #07c160;
+      }
+      #dangerous-rescue .dgr-row { display: flex; align-items: stretch; }
+      #dangerous-rescue .dgr-row input {
+        flex: 1 1 auto;
+        min-width: 0;
+        margin-right: 8px;
+      }
+      #dangerous-rescue input[type='text'],
+      #dangerous-rescue textarea {
+        width: 100%;
+        min-height: 44px;
+        padding: 8px 12px;
+        box-sizing: border-box;
+        font-size: 16px;
+        color: inherit;
+        background: #ffffff;
+        border: 1px solid #d8d8d8;
+        border-radius: 8px;
+        -webkit-appearance: none;
+        appearance: none;
+      }
+      html[data-theme='dark'] #dangerous-rescue input[type='text'],
+      html[data-theme='dark'] #dangerous-rescue textarea {
+        background: #2a1b1e;
+        border-color: #3a2528;
+      }
+      #dangerous-rescue textarea { margin: 8px 0; line-height: 1.5; }
+      #dangerous-rescue .dgr-hint { margin: 8px 0 0; font-size: 13px; color: #c0392b; }
+      html[data-theme='dark'] #dangerous-rescue .dgr-hint { color: #ff8a80; }
+      #dangerous-rescue .dgr-tag {
+        display: inline-block;
+        margin-left: 6px;
+        padding: 0 6px;
+        border-radius: 9px;
+        font-size: 11px;
+        color: #8a6d00;
+        background: #fff6d6;
+        vertical-align: 1px;
+      }
+      html[data-theme='dark'] #dangerous-rescue .dgr-tag {
+        color: #ffd479;
+        background: #3a2f13;
+      }
+      #dangerous-rescue .dgr-foot {
+        margin: 18px 0 0;
+        padding-top: 12px;
+        border-top: 1px solid #ececec;
+        font-size: 12px;
+        color: #9a9a9a;
+      }
+      html[data-theme='dark'] #dangerous-rescue .dgr-foot {
+        border-top-color: #332024;
+        color: #776769;
+      }
+    </style>
   </head>
   <body>
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
+
+    <!-- ══ 救援界面（v0.42.0）══════════════════════════════════════════
+         纯 HTML + 内联 ES5，**不依赖任何 bundle**。默认不显示：只有下面那段
+         探测脚本判定「当前这台和所有已知服务器都不应答」时才把 data-open 置 1。
+
+         为什么最坏形态必须这么做：网页客户端自己的 HTML/JS/CSS 就是从某一台
+         服务器取的。那台机器的 nginx 还在、后端进程挂了 → 返回的是我们的
+         index.html，但 /assets/*.js 全 502 → React 永远不会挂载 → 白屏。
+         这时候唯一还能执行的就是本文件里的内联 classic script。
+         （更坏的情况是整台机器不可达、连这个 HTML 都拿不到 —— 那是物理边界，
+           网页形态无法自救，只能靠「记住地址」或别人告诉你一个新地址。） -->
+    <div id="dangerous-rescue" role="dialog" aria-modal="true" aria-labelledby="dangerous-rescue-title">
+      <div class="dgr-card">
+        <span class="dgr-mark" aria-hidden="true">危</span>
+        <h1 id="dangerous-rescue-title">连不上服务器</h1>
+        <p>
+          这个页面能打开，说明它之前是从某台服务器取下来的；但那台服务器（以及已知的另外几台）
+          现在都没有响应。可能是服务器在重启，也可能是你自己的网络断了。
+        </p>
+
+        <p class="dgr-legend">点一个已知的服务器试试：</p>
+        <ul id="dangerous-rescue-servers" class="dgr-list"></ul>
+        <button id="dangerous-rescue-retry" class="dgr-btn" type="button" style="margin-top: 6px">
+          重新探测
+        </button>
+
+        <p class="dgr-legend">或者手动填一个地址：</p>
+        <div class="dgr-row">
+          <input
+            id="dangerous-rescue-address"
+            type="text"
+            inputmode="url"
+            autocapitalize="off"
+            autocorrect="off"
+            spellcheck="false"
+            placeholder="https://example.com"
+          />
+          <button id="dangerous-rescue-go" class="dgr-btn" type="button">前往</button>
+        </div>
+        <p id="dangerous-rescue-hint" class="dgr-hint"></p>
+
+        <p class="dgr-legend">或加载别人给你的目录文件（.json）：</p>
+        <input id="dangerous-rescue-file" class="dgr-file" type="file" accept=".json,application/json" />
+        <textarea
+          id="dangerous-rescue-paste"
+          rows="3"
+          placeholder="微信里选不到文件时，把目录文件的内容粘贴到这里"
+        ></textarea>
+        <button id="dangerous-rescue-parse" class="dgr-btn" type="button">解析粘贴内容</button>
+        <p id="dangerous-rescue-import-hint" class="dgr-hint"></p>
+        <ul id="dangerous-rescue-nodes" class="dgr-list"></ul>
+
+        <p class="dgr-foot">
+          这里没有任何校验签名的能力（老浏览器没有 Ed25519，救援页也没有 bundle），
+          所以导入的地址一律只列出来、由你点选，绝不自动跳转。
+          如果这里是唯一的入口，请找管理员要一个还能用的地址。
+        </p>
+      </div>
+    </div>
+
+    <script>
+      /* @dangerous:rescue:begin */
+      // 「连不上」自救探测（v0.42.0）。
+      //
+      // 为什么这段能跑：它是 index.html 里的**内联 classic script**，解析到就执行，
+      // 不经过 /assets、不 import 任何模块、不用 fetch（用 XHR）、不依赖 React。
+      // 所以「后端挂了 / blue-green 切了一半 / 静态资源全 502」时，它是唯一活着的东西。
+      //
+      // 🔴 语法必须是 ES5：没有箭头函数、没有块级声明（只能用 var）、没有模板字符串、没有类语法。
+      //    最低支持线是 iOS 11 的 Safari 与微信 X5（Chromium 66），更老的内核对
+      //    ES6 语法是**硬错误**（整个 script 不执行），不是「降级」。
+      //    这条由 web/scripts/rescue-inline.selftest.ts 扫描守住。
+      //
+      // 探测顺序与判定：
+      //   1. 先探**当前 origin**（绝大多数情况下它就是活的，这样正常用户完全无感）；
+      //   2. 再探内置种子节点（bundle 加载不出来时，这是唯一不循环的锚点）；
+      //   3. 再补上 localhost 上记录过的地址（手动填过的 + 缓存清单里的）。
+      //   全部失败 → 显示救援界面。任何一个成功 → 什么都不做。
+      //
+      // 为什么"显示"之后还要盯着页面：探测可能在 bundle 还没下载完时就失败了
+      // （慢网），此时界面上会短暂出现救援层；一旦发现 React 挂上了（#root 有子节点）
+      // 就立刻撤掉。宁可闪一下，也不要让能用的用户对着救援界面发呆。
+      (function () {
+        'use strict';
+
+        // ⚠️ 必须与 src/seed-nodes.ts 的 SEED_NODES 逐字一致（内联脚本不能 import）。
+        // 一致性由 web/scripts/rescue-inline.selftest.ts 比对。
+        var DANGEROUS_SEEDS = ['https://<N0_PUBLIC_HOST>', 'https://<USER_DOMAIN>'];
+
+        var PROBE_TIMEOUT_MS = 1200;
+        var PROBE_PATH = '/api/v1/federation/status';
+        var WATCH_MOUNT_MS = 8000;
+        var WATCH_STEP_MS = 400;
+        var MANUAL_KEY = 'dangerous.manual_nodes';
+        var CACHE_KEY = 'dangerous.manifest_cache';
+
+        /* @dangerous:origin-check:begin */
+        // 用户手填地址的准入规则（与 src/nodes.ts 的 normalizeServerOrigin 同一张判据表）：
+        //   - 只接受纯 origin，带路径 / 参数 / # 一律拒（后续 API 会拼到路径后面 → 全 404）；
+        //   - 公网必须 https（明文会把登录凭证暴露在链路上）；
+        //   - http 仅限本机与私有网段（内网自建是这个项目的正常用法）。
+        // 非法返回 null，合法返回归一化后的 origin。
+        function dangerousIsPrivateHost(host) {
+          var h = String(host).toLowerCase();
+          if (h.charAt(0) === '[') {
+            return h === '[::1]';
+          }
+          if (h === 'localhost' || h === '127.0.0.1') {
+            return true;
+          }
+          if (/^127\./.test(h)) {
+            return true;
+          }
+          if (/^10\./.test(h)) {
+            return true;
+          }
+          if (/^192\.168\./.test(h)) {
+            return true;
+          }
+          if (/^172\.(1[6-9]|2[0-9]|3[01])\./.test(h)) {
+            return true;
+          }
+          return false;
+        }
+
+        function dangerousNormalizeOrigin(raw) {
+          var s = String(raw === null || raw === undefined ? '' : raw).replace(/^\s+|\s+$/g, '');
+          if (s === '') {
+            return null;
+          }
+          var m = /^([A-Za-z][A-Za-z0-9+.-]*):\/\/([^\/?#]*)([\s\S]*)$/.exec(s);
+          if (!m) {
+            return null;
+          }
+          var scheme = m[1].toLowerCase();
+          if (scheme !== 'http' && scheme !== 'https') {
+            return null;
+          }
+          var tail = m[3];
+          if (tail !== '' && tail !== '/') {
+            return null;
+          }
+          var hostport = m[2];
+          if (hostport === '') {
+            return null;
+          }
+          if (hostport.indexOf('@') >= 0) {
+            return null;
+          }
+          var host = '';
+          var port = '';
+          var hasPort = false;
+          if (hostport.charAt(0) === '[') {
+            var close = hostport.indexOf(']');
+            if (close < 0) {
+              return null;
+            }
+            host = hostport.substring(0, close + 1);
+            var rest = hostport.substring(close + 1);
+            if (rest !== '') {
+              if (rest.charAt(0) !== ':') {
+                return null;
+              }
+              port = rest.substring(1);
+              hasPort = true;
+            }
+          } else {
+            var colon = hostport.indexOf(':');
+            if (colon >= 0) {
+              host = hostport.substring(0, colon);
+              port = hostport.substring(colon + 1);
+              hasPort = true;
+              if (port.indexOf(':') >= 0) {
+                return null;
+              }
+            } else {
+              host = hostport;
+            }
+          }
+          if (host === '') {
+            return null;
+          }
+          if (host.charAt(0) === '[') {
+            if (!/^\[[0-9A-Fa-f:.]+\]$/.test(host)) {
+              return null;
+            }
+          } else if (!/^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)*$/.test(host)) {
+            return null;
+          }
+          var portNum = 0;
+          if (hasPort) {
+            if (!/^[0-9]{1,5}$/.test(port)) {
+              return null;
+            }
+            portNum = parseInt(port, 10);
+            if (!(portNum >= 1 && portNum <= 65535)) {
+              return null;
+            }
+          }
+          if (scheme === 'http' && !dangerousIsPrivateHost(host)) {
+            return null;
+          }
+          var out = scheme + '://' + host.toLowerCase();
+          var defaultPort = scheme === 'https' ? 443 : 80;
+          if (portNum !== 0 && portNum !== defaultPort) {
+            out += ':' + portNum;
+          }
+          return out;
+        }
+        /* @dangerous:origin-check:end */
+
+        function byId(id) {
+          return document.getElementById(id);
+        }
+
+        function trim(s) {
+          return String(s === null || s === undefined ? '' : s).replace(/^\s+|\s+$/g, '');
+        }
+
+        function readJson(key) {
+          try {
+            var raw = localStorage.getItem(key);
+            if (!raw) {
+              return null;
+            }
+            return JSON.parse(raw);
+          } catch (e) {
+            return null;
+          }
+        }
+
+        // React 挂载成功的判据。React 18 的 createRoot 会把内容渲染进 #root，
+        // 所以「#root 有子节点」等价于「bundle 到了并且跑起来了」。
+        function appMounted() {
+          var root = byId('root');
+          return !!(root && root.childNodes && root.childNodes.length > 0);
+        }
+
+        // 一次探测。超时 / 网络错误 / 4xx5xx 都算「没探通」。
+        // 刻意不设置任何请求头：跨源 GET 一旦带自定义头就要先发 OPTIONS 预检，
+        // 而救援场景下我们最不想多一次往返。
+        function probe(origin, done) {
+          var finished = false;
+          var xhr = null;
+
+          function finish(ok) {
+            if (finished) {
+              return;
+            }
+            finished = true;
+            done(ok);
+          }
+
+          try {
+            xhr = new XMLHttpRequest();
+            xhr.open('GET', origin + PROBE_PATH, true);
+            xhr.timeout = PROBE_TIMEOUT_MS;
+            xhr.onload = function () {
+              finish(xhr.status >= 200 && xhr.status < 400);
+            };
+            xhr.onerror = function () {
+              finish(false);
+            };
+            xhr.ontimeout = function () {
+              finish(false);
+            };
+            xhr.onabort = function () {
+              finish(false);
+            };
+            xhr.send();
+          } catch (e) {
+            finish(false);
+          }
+        }
+
+        // 并发探一批：任何一个通就算通（首个成功立刻返回，不等剩下的）。
+        function anyAlive(list, done) {
+          if (!list || list.length === 0) {
+            done(false);
+            return;
+          }
+          var pending = list.length;
+          var settled = false;
+          var one = function (ok) {
+            if (settled) {
+              return;
+            }
+            pending -= 1;
+            if (ok) {
+              settled = true;
+              done(true);
+              return;
+            }
+            if (pending <= 0) {
+              settled = true;
+              done(false);
+            }
+          };
+          for (var i = 0; i < list.length; i++) {
+            probe(list[i], one);
+          }
+        }
+
+        // 候选地址：当前 origin → 内置种子 → 本机记录过的（手动 + 缓存清单）。
+        // 去重顺序保持「越靠前越可能是活的」。
+        function candidateList() {
+          var out = [];
+          var seen = {};
+
+          function add(raw) {
+            var origin = dangerousNormalizeOrigin(raw);
+            if (!origin) {
+              return;
+            }
+            if (seen[origin] === 1) {
+              return;
+            }
+            seen[origin] = 1;
+            out.push(origin);
+          }
+
+          try {
+            add(location.origin);
+          } catch (e) {
+            // 极老的 WebView 没有 location.origin：跳过就是了，种子还在。
+          }
+          for (var i = 0; i < DANGEROUS_SEEDS.length; i++) {
+            add(DANGEROUS_SEEDS[i]);
+          }
+          var manual = readJson(MANUAL_KEY);
+          if (manual && manual.length) {
+            for (var j = 0; j < manual.length; j++) {
+              add(manual[j]);
+            }
+          }
+          var cache = readJson(CACHE_KEY);
+          if (cache && cache.manifest && cache.manifest.nodes) {
+            var nodes = cache.manifest.nodes;
+            for (var k = 0; k < nodes.length; k++) {
+              if (nodes[k] && nodes[k].api) {
+                add(nodes[k].api);
+              }
+            }
+          }
+          return out;
+        }
+
+        function clearChildren(el) {
+          while (el && el.firstChild) {
+            el.removeChild(el.firstChild);
+          }
+        }
+
+        function go(origin) {
+          var target = origin + '/';
+          try {
+            location.replace(target);
+          } catch (e) {
+            location.href = target;
+          }
+        }
+
+        function setText(el, text) {
+          if (!el) {
+            return;
+          }
+          clearChildren(el);
+          el.appendChild(document.createTextNode(text));
+        }
+
+        function serverButton(origin, tag) {
+          var btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'dgr-server';
+          btn.appendChild(document.createTextNode(origin));
+          if (tag) {
+            var span = document.createElement('span');
+            span.className = 'dgr-tag';
+            span.appendChild(document.createTextNode(tag));
+            btn.appendChild(span);
+          }
+          btn.onclick = function () {
+            go(origin);
+          };
+          return btn;
+        }
+
+        var uiBound = false;
+
+        function bindManual() {
+          var input = byId('dangerous-rescue-address');
+          var button = byId('dangerous-rescue-go');
+          var hint = byId('dangerous-rescue-hint');
+          if (!input || !button) {
+            return;
+          }
+          button.onclick = function () {
+            var origin = dangerousNormalizeOrigin(input.value);
+            if (!origin) {
+              setText(
+                hint,
+                '地址要写全：https:// 开头，只填到域名或 IP，不要带路径。' +
+                  '内网可以用 http:// 加 localhost / 10. / 192.168. / 172.16-31. 开头的地址。',
+              );
+              return;
+            }
+            setText(hint, '');
+            go(origin);
+          };
+        }
+
+        function bindImport() {
+          var fileInput = byId('dangerous-rescue-file');
+          var pasteBox = byId('dangerous-rescue-paste');
+          var parseBtn = byId('dangerous-rescue-parse');
+          var hint = byId('dangerous-rescue-import-hint');
+          var list = byId('dangerous-rescue-nodes');
+          if (!list) {
+            return;
+          }
+
+          function isArrayObject(v) {
+            return Object.prototype.toString.call(v) === '[object Array]';
+          }
+
+          // 只做「解析 + 列出来」，**绝不自动跳转**。
+          // 原因：这个页面没有任何验签能力（没有 Ed25519），自动跳到一份未校验的
+          // 文件指定的地址，等于把钓鱼入口做成了功能。人点一下是唯一的授权动作。
+          function applyText(text) {
+            var obj = null;
+            try {
+              obj = JSON.parse(text);
+            } catch (e) {
+              setText(hint, '这不是一份 JSON 文件。');
+              return;
+            }
+            var manifest = null;
+            if (obj && obj.kind === 'dangerous-node-directory') {
+              if (obj.schema !== 1) {
+                setText(hint, '目录文件的格式版本不是 1，请找管理员要一份新的。');
+                return;
+              }
+              manifest = obj.manifest;
+            } else {
+              manifest = obj;
+            }
+            if (!manifest || typeof manifest !== 'object' || !isArrayObject(manifest.nodes)) {
+              setText(hint, '这不是一份节点目录文件。');
+              return;
+            }
+            var nodes = manifest.nodes;
+            var shown = 0;
+            var skipped = 0;
+            clearChildren(list);
+            for (var i = 0; i < nodes.length; i++) {
+              var node = nodes[i];
+              if (!node || typeof node.api !== 'string') {
+                skipped += 1;
+                continue;
+              }
+              var origin = dangerousNormalizeOrigin(node.api);
+              if (!origin) {
+                // 地址不合格（http 公网 / 带路径）就不给点：宁可少一个候选，
+                // 也不要把用户送到一个「协议就错了」的地址上。
+                skipped += 1;
+                continue;
+              }
+              var li = document.createElement('li');
+              li.appendChild(serverButton(origin, '未校验'));
+              list.appendChild(li);
+              shown += 1;
+            }
+            if (shown === 0) {
+              setText(hint, '文件里没有可用的服务器地址。');
+              return;
+            }
+            setText(
+              hint,
+              '这个页面没法校验签名，下面的地址标着「未校验」：请确认文件来源可信，再点选一个前往。' +
+                (skipped > 0 ? '（已跳过 ' + skipped + ' 个格式不对的地址）' : ''),
+            );
+          }
+
+          if (fileInput) {
+            fileInput.onchange = function () {
+              var file = fileInput.files && fileInput.files[0];
+              if (!file) {
+                return;
+              }
+              try {
+                var reader = new FileReader();
+                reader.onload = function () {
+                  applyText(String(reader.result));
+                };
+                reader.onerror = function () {
+                  setText(hint, '读取文件失败。微信里选不到文件时，请改用下面的粘贴框。');
+                };
+                reader.readAsText(file);
+              } catch (e) {
+                setText(hint, '这个浏览器不支持读取文件，请改用下面的粘贴框。');
+              }
+            };
+          }
+
+          if (parseBtn) {
+            parseBtn.onclick = function () {
+              var text = pasteBox ? trim(pasteBox.value) : '';
+              if (text === '') {
+                setText(hint, '粘贴框是空的。');
+                return;
+              }
+              applyText(text);
+            };
+          }
+        }
+
+        // 救援层显示之后盯着 #root：React 一旦挂上就撤掉（慢网下的误报自愈）。
+        function watchMount() {
+          var waited = 0;
+          var timer = setInterval(function () {
+            waited += WATCH_STEP_MS;
+            if (appMounted()) {
+              var panel = byId('dangerous-rescue');
+              if (panel) {
+                panel.removeAttribute('data-open');
+              }
+              clearInterval(timer);
+              return;
+            }
+            if (waited >= WATCH_MOUNT_MS) {
+              clearInterval(timer);
+            }
+          }, WATCH_STEP_MS);
+        }
+
+        function renderCandidates() {
+          var list = byId('dangerous-rescue-servers');
+          if (!list) {
+            return;
+          }
+          var all = candidateList();
+          clearChildren(list);
+          for (var i = 0; i < all.length; i++) {
+            var li = document.createElement('li');
+            // 当前 origin 标一下，免得用户以为「点第一个没反应」。
+            var isSelf = false;
+            try {
+              isSelf = all[i] === dangerousNormalizeOrigin(location.origin);
+            } catch (e) {
+              isSelf = false;
+            }
+            li.appendChild(serverButton(all[i], isSelf ? '当前' : ''));
+            list.appendChild(li);
+          }
+          if (all.length === 0) {
+            var empty = document.createElement('li');
+            empty.appendChild(document.createTextNode('这台设备上没有记录任何服务器地址。'));
+            list.appendChild(empty);
+          }
+        }
+
+        function showRescue() {
+          var panel = byId('dangerous-rescue');
+          if (!panel) {
+            return;
+          }
+          // bundle 已经挂上了 → 这页是活的，救援层不该出现（可能只是 status 接口被拦）。
+          if (appMounted()) {
+            return;
+          }
+          renderCandidates();
+          if (!uiBound) {
+            uiBound = true;
+            bindManual();
+            bindImport();
+            var retry = byId('dangerous-rescue-retry');
+            if (retry) {
+              retry.onclick = function () {
+                setText(byId('dangerous-rescue-hint'), '正在重新探测…');
+                probeRound(function (alive) {
+                  if (alive) {
+                    panel.removeAttribute('data-open');
+                    return;
+                  }
+                  setText(byId('dangerous-rescue-hint'), '还是没有响应。');
+                  renderCandidates();
+                });
+              };
+            }
+          }
+          panel.setAttribute('data-open', '1');
+          watchMount();
+        }
+
+        // 探一轮：回调参数是「至少有一台应答」。
+        function probeRound(done) {
+          anyAlive(candidateList(), done);
+        }
+
+        function boot() {
+          var search = location.search || '';
+          // ?rescue=0 关掉；?rescue=1 强制显示（QA / 截图用）。
+          if (search.indexOf('rescue=0') >= 0) {
+            return;
+          }
+          if (search.indexOf('rescue=1') >= 0) {
+            showRescue();
+            return;
+          }
+          // vite dev（5173）不探测：开发时后端可能压根没起，救援层会挡住热更新。
+          if (location.port === '5173') {
+            return;
+          }
+          probeRound(function (alive) {
+            if (!alive) {
+              showRescue();
+            }
+          });
+        }
+
+        if (document.readyState === 'loading') {
+          document.addEventListener('DOMContentLoaded', boot);
+        } else {
+          boot();
+        }
+      })();
+      /* @dangerous:rescue:end */
+    </script>
   </body>
 </html>

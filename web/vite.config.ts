@@ -28,10 +28,19 @@ function versionMetaPlugin(v: string): Plugin {
     transformIndexHtml: {
       order: 'pre',
       handler(html: string): string {
-        // 幂等判据必须带上 ` content`：index.html 的说明性注释里就写着
-        // `<meta name="dangerous-version">`（讲清楚这条 meta 从哪来的），
-        // 只匹配标签名会让插件误以为「已经注入过」而静默什么都不做 ——
-        // 这正是本功能第一版踩的坑，由 scripts/version-meta.selftest.ts 抓住。
+        // 幂等判据必须带上 ` content`（v0.44.0）。
+        //
+        // 为什么：第一版用的是裸标签名判据，而当时 index.html 的说明性注释里就
+        // 写着 <meta name="dangerous-version">（讲清这条 meta 从哪来），于是插件
+        // 误以为「已经注入过」而静默什么都不做 —— 由 scripts/version-meta.selftest.ts
+        // 抓住。现在 index.html 已刻意不含这个字面量（连标签形状都不写出来，因为
+        // selftest 要数产物里真实注入的条数，注释里的同形文本会被算进去）。
+        //
+        // 所以保留 ` content` 是**防御**，不是对当前源码的描述：「源码里恰好没写」
+        // 不是可以依赖的前置条件 —— 注释是写给人看的，下一个人的说明只要写成同一种
+        // 形状，裸标签名判据就会静默失效。
+        // 推翻它的条件：若 index.html 改由生成器产出、且生成器能保证产物里不含任何
+        // 该标签的字符串形态，这个 ` content` 才可以去掉（去掉前先改 selftest 的计数）。
         if (html.indexOf('<meta name="dangerous-version" content') >= 0) {
           return html;
         }

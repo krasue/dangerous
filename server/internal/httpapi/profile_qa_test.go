@@ -792,11 +792,39 @@ func TestQAMeTabHasNoDeadButtonsAndLayoutContract(t *testing.T) {
 		strings.Contains(meCode.String(), "showToast") {
 		t.Error("MeTab 有效代码里仍有占位/假按钮文案或 toast 占位调用")
 	}
-	// 每个 onClick 都必须落在已识别的四个真实入口上。
+	// 每个 onClick 都必须落在两类之一：
+	//
+	//   ① 导航：`onClick={() => onOpen('key')}`，键必须是真实的 SubPageKey
+	//      （上面已逐条查过「声明的键 ∩ renderSub 的 case」）；
+	//   ② 非导航的**真实动作**：必须在下方的 meNonNavActions 白名单里逐条登记。
+	//
+	// 为什么不写成「总数对得上就行」：本用例存在的唯一理由是「不许有假按钮」。
+	// 放宽成「随便什么都算已识别」之后，MeTab 里塞一个 `onClick={() => {}}`
+	// 也照样绿 —— 门禁就废了。分成两类之后，新增一个非导航按钮**必须**在这里
+	// 留一行登记，登记的时候作者被迫回答「它到底做了什么、为什么不导航」。
+	//
+	// 当前唯一的非导航动作（v0.44.0，0f37bcc 引入）：
+	//   · handleInstall() —— 「安装到桌面」。它是一次**动作**（Chromium 上弹系统
+	//     安装框；iOS / 微信下只展开本地文字步骤），不跳转、不进页面栈，
+	//     所以没有 SubPageKey 可映射。这不是「假按钮」，是契约需要扩展的一条新类别。
+	meNonNavActions := []string{
+		`onClick=\{\(\) => void handleInstall\(\)\}`,
+	}
+	navHits := len(onClickRe.FindAllStringSubmatch(meCode.String(), -1))
+	actionHits := 0
+	for _, pattern := range meNonNavActions {
+		n := len(regexp.MustCompile(pattern).FindAllString(meCode.String(), -1))
+		// 白名单条目必须真的在源码里出现至少一次。否则它会变成一条永不失败的
+		// 免责声明：动作被删掉了，登记还挂着，谁也不知道这条白名单已经过期。
+		if n == 0 {
+			t.Errorf("非导航动作白名单里的 %q 在 MeTab 里一次都没出现：它已经不存在了，请删掉这条登记", pattern)
+		}
+		actionHits += n
+	}
 	allOnClick := regexp.MustCompile(`onClick=`).FindAllString(meCode.String(), -1)
-	if len(allOnClick) != len(onClickRe.FindAllStringSubmatch(meCode.String(), -1)) {
-		t.Errorf("MeTab 存在未映射到真实 SubPageKey 的 onClick：共 %d 个，已识别 %d 个",
-			len(allOnClick), len(onClickRe.FindAllStringSubmatch(meCode.String(), -1)))
+	if len(allOnClick) != navHits+actionHits {
+		t.Errorf("MeTab 有 %d 个 onClick，其中导航 %d 个 + 已登记的非导航动作 %d 个，对不上：多出来的那个既没映射到 SubPageKey，也没在非导航白名单里登记",
+			len(allOnClick), navHits, actionHits)
 	}
 	// 静态展示行必须是 div，不是可点 button。
 	if !strings.Contains(me, `<div className="menu-row menu-row--static">`) {

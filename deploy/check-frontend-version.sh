@@ -9,7 +9,9 @@
 #
 # 退出码（调用方按码分叉，不要靠解析文案）:
 #   0  读到版本，且（给了期望版本时）与期望一致
-#   2  参数错误 / 文件不存在
+#   2  参数错误 / 文件不存在 / 传入的 index.html 不在 `<web根>/dist/` 下
+#      （最后一种由 v0.45.0 起：路径形状不对时判据无从比对，属于用法错，
+#        与「产物有问题」是两件事，所以不并进 6）
 #   3  没有 `<meta name="dangerous-version" ...>` —— 可能是 dist 用旧 vite.config
 #      构建的，也可能是读到了正在被构建写入的半成品（见下），脚本分辨不出，只说现象
 #   4  meta 存在但没有 content —— 标签形状不对
@@ -18,7 +20,9 @@
 #      · `public/**` 与 `dist/**` 的文件清单或内容不一致（改了源没重建、dist 被手改、
 #        或源删了而 dist 残留）；
 #      · `public/**` 里有未入库文件（它不会进 git archive，快照里根本没有 ——
-#        本地能跑、目标机不能，等于「不可复现」）。
+#        本地能跑、目标机不能，等于「不可复现」）；
+#      · 干脆没有 `public/`（源目录都不在，无从比对）。v0.45.0 起判 6，
+#        此前是 `○ 跳过`+ 0 —— 那正是「缺席被读成通过」。
 #      与 5 是两个不同事实：5 是 index.html 里的版本号，6 是文件树本身。
 #
 # ── 为什么单独成一个脚本 ────────────────────────────────────────────
@@ -167,73 +171,139 @@ fi
 #   在仓库里（有 .git）先查这个；快照里没有 .git（git archive 不带），此时无法
 #   判「有没有入库」，打一行 ○ 说明后**跳过那一半**，但内容比对照做。
 WEB_ROOT="$(cd "$(dirname "$HTML")/.." 2>/dev/null && pwd || true)"
+HTML_DIR="$(cd "$(dirname "$HTML")" 2>/dev/null && pwd || true)"
 SW_PUB="${WEB_ROOT}/public"
 SW_DIST="${WEB_ROOT}/dist"
 
-# 一句话诊断构造器：**退出码 6 的字面量只在这里出现一次**，调用方不要抄。
+# 一句话诊断构造器：退出码 6 的**判定与文案只在这里**，调用方不要抄。
+#
+# 首句只报**事实**（判据没通过 + 明细），不替退出码下结论：这一条同时被
+# 「清单不同」「内容不同」「源没入库」「源目录不在」四种状态共用，把其中一种
+# 的因果写进首句，就是让文案替事实说话。四种状态的后果与修法各自在下面几行。
 _res_mismatch() { # <明细>
-  echo "产物里的静态资源与源不符（public/** ↔ dist/**）：$1" >&2
+  echo "静态资源判据未通过（public/** ↔ dist/**）：$1" >&2
   echo "后果：用户拿到的是旧 sw.js / 旧 manifest.json —— 安装入口可能消失、" >&2
   echo "      可安装性判据读到错的图标，而页面不会有任何报错。" >&2
   echo "修法：先 (cd web && npm ci && npm run build)，**别手改 dist**。" >&2
   exit 6
 }
 
-if [[ -z "$WEB_ROOT" || ! -d "$SW_PUB" ]]; then
-  echo "○ 没有 web/public/（源码不在这次比对里），跳过静态资源一致性" >&2
-elif [[ ! -d "$SW_DIST" ]]; then
-  echo "○ 没有 web/dist/（产物不在这次比对里），跳过静态资源一致性" >&2
-else
-  PUB_LIST="$(cd "$SW_PUB" && find . -type f | sed 's|^\./||' | LC_ALL=C sort)"
-  DIST_STATIC="$(cd "$SW_DIST" && find . -type f | sed 's|^\./||' \
-    | grep -v '^index\.html$' | grep -v '^assets/' | LC_ALL=C sort)"
+# ── 路径推导：三种「拿不到源/产物」必须分开报（v0.45.0）───────────────
+# 🔴 这里曾经是 `if [[ -z "$WEB_ROOT" || ! -d "$SW_PUB" ]]; then ○ 跳过`。
+#    「找不到源就算了」在这条判据上是松开安全带：
+#      · 这条判据的全部价值在于「有人忘了重建」，而忘重建的人最容易同时处于
+#        「路径推导也不稳」的状态；
+#      · `public/` 按构造必然存在 —— 快照是 `git archive` 导出的，只含被跟踪
+#        文件，而 `web/public/**` 全部入库（下面那半段就在查这个）。所以
+#        「快照里没有 public/」不是一个正常形态；
+#      · 结论：真跑到「没有 public/」的时刻，正是最该红的时刻。
+#    三种状态的修法完全不同，所以不合并：
+#      ① WEB_ROOT 推不出来        → 传入的路径有问题（用法错，exit 2）
+#      ② 没有 public/             → 源不在，无从比对（产物/源问题，exit 6）
+#      ③ index.html 不在 dist/ 下 → 目录名不对，会拿另一棵树去比（用法错，exit 2）
+#    三条都点名**看的是哪条相对路径**，否则「路径推导错」和「快照坏」在屏幕上
+#    长得一模一样。
+if [[ -z "$WEB_ROOT" ]]; then
+  echo "🔴 推不出 web 根目录：${HTML} 的上级目录不可读" >&2
+  echo "   因此静态资源一致性无从比对，拒绝继续（不是跳过）。" >&2
+  echo "   ⇒ 本脚本期望 <web根>/dist/index.html；请确认传入的路径。" >&2
+  exit 2
+fi
+if [[ ! -d "$SW_PUB" ]]; then
+  _res_mismatch "源目录不存在：${SW_PUB}"
+fi
+if [[ "$(basename "${HTML_DIR:-/nonexistent}")" != "dist" ]]; then
+  # 🔴 这一条不是形式主义：判据要拿 `dist` 去比 `public`，而「同级 dist 目录」
+  #    是它的输入契约。实测过（v0.45.0 夹具）：把 index.html 放到 `<web根>/other/`
+  #    下，`WEB_ROOT` 仍推导成 `<web根>`，于是它照样拿**另一棵树**的 dist 去比，
+  #    结果 exit 0 —— 屏幕上是「一致」，而其实一个字节都没验到这一份。
+  #    也就是说「路径形状不对」在旧写法下与「通过」同形，这条必须由目录名本身判。
+  echo "🔴 传入的 index.html 不在名为 dist 的目录下：${HTML_DIR}" >&2
+  echo "   因此这是路径用法问题（不是产物问题）：静态资源比对会指向另一棵树，结果不可信。" >&2
+  echo "   ⇒ 本脚本期望 <web根>/dist/index.html，且同级有 <web根>/public/。" >&2
+  exit 2
+fi
 
-  # ── 前置：源文件是否都入库（只在仓库里判）──
-  REPO_TOP="$(cd "${WEB_ROOT}/.." 2>/dev/null && pwd || true)"
-  if [[ -n "$REPO_TOP" && -d "${REPO_TOP}/.git" ]] && command -v git >/dev/null 2>&1; then
-    UNTRACKED=""
-    while IFS= read -r _rel; do
-      [[ -z "$_rel" ]] && continue
-      if ! git -C "$REPO_TOP" ls-files --error-unmatch -- "web/public/${_rel}" >/dev/null 2>&1; then
-        UNTRACKED="${UNTRACKED}${_rel}"$'\n'
-      fi
-    done < <(printf '%s\n' "$PUB_LIST")
-    if [[ -n "$UNTRACKED" ]]; then
-      echo "public/ 里有未入库文件，产物不可复现：" >&2
-      printf '%s' "$UNTRACKED" | sed 's/^/    /' >&2
-      echo "⇒ 未入库的源文件不会进 git archive，快照里就没有它，而本地 dist 里有 ——" >&2
-      echo "  这台机器上和目标机上的产物不是同一份。先 git add 并提交。" >&2
-      exit 6
-    fi
-  else
-    echo "○ 没有 .git（快照形态）或没有 git：跳过「源文件是否入库」那一半，仍比对内容" >&2
-  fi
+PUB_LIST="$(cd "$SW_PUB" && find . -type f | sed 's|^\./||' | LC_ALL=C sort)"
+DIST_STATIC="$(cd "$SW_DIST" && find . -type f | sed 's|^\./||' \
+  | grep -v '^index\.html$' | grep -v '^assets/' | LC_ALL=C sort)"
 
-  # ── ① 路径集合 ──
-  if [[ "$PUB_LIST" != "$DIST_STATIC" ]]; then
-    _detail=""
-    _only_pub="$(comm -23 <(printf '%s\n' "$PUB_LIST") <(printf '%s\n' "$DIST_STATIC") 2>/dev/null || true)"
-    _only_dist="$(comm -13 <(printf '%s\n' "$PUB_LIST") <(printf '%s\n' "$DIST_STATIC") 2>/dev/null || true)"
-    if [[ -n "$_only_pub" ]]; then
-      _detail="${_detail}dist 里缺：$(printf '%s' "$_only_pub" | tr '\n' ' ')"
-    fi
-    if [[ -n "$_only_dist" ]]; then
-      _detail="${_detail}dist 里多：$(printf '%s' "$_only_dist" | tr '\n' ' ')"
-    fi
-    _res_mismatch "${_detail:-文件清单对不上}"
-  fi
+# ── 前置 0：文件名必须是 ASCII 且不含空白（v0.45.0）────────────────────
+# 下面的比对链是「换行分隔的路径流」（find | sed | sort、comm、cmp）。文件名里
+# 只要有一个换行，流就错位 —— 两个文件被当成一个，而 sort / comm / cmp **都不会
+# 报错**。结果是「判据跑完了，结论是错的」，正是今天一整天在杀的那一类。
+#
+# 🔴 为什么不改成 `find -print0 | xargs -0`：BSD 与 GNU 在这条链上的行为差异
+#    （xargs -0 的可用性、sed 的 -z）足够多，为一个「我们控制得了的输入」换掉
+#    整条链路不划算。仓库内容由我们决定，所以这是一个**可以主动维持的不变量**，
+#    不是运气。把它从「文档里的约定」变成「门」，成本只有下面这一段。
+#    若将来真需要非 ASCII 文件名：改的是**这条判据**（并说明理由），不是绕过它。
+while IFS= read -r _rel; do
+  [[ -z "$_rel" ]] && continue
+  case "$_rel" in
+    *[!A-Za-z0-9._/-]*)
+      echo "🔴 public/ 里有文件名含 ASCII 以外或空白字符：${_rel}" >&2
+      echo "   比对链以换行分隔文件清单：这类文件名会让清单静默错位（不报错、结论错）。" >&2
+      echo "   ⇒ 空白或换行：改文件名。" >&2
+      echo "   ⇒ 若确需非 ASCII 文件名：改这条判据并说明理由，不要绕过。" >&2
+      exit 6 ;;
+  esac
+done < <(printf '%s\n' "$PUB_LIST")
 
-  # ── ② 逐字节 ──
-  DIFF_LIST=""
+# ── 前置 1：源文件是否都入库（只在仓库里判）──
+REPO_TOP="$(cd "${WEB_ROOT}/.." 2>/dev/null && pwd || true)"
+if [[ -n "$REPO_TOP" && -d "${REPO_TOP}/.git" ]] && command -v git >/dev/null 2>&1; then
+  # 🔴 逐文件调用是有意为之，别为性能改成 `git ls-files -- web/public/` 再比对集合：
+  #    集合写法要靠路径前缀匹配，而前缀与 .gitignore 的交互比逐文件判断更难说清；
+  #    代价是 O(文件数) 次进程，克隆端跑一次几十毫秒，换不来什么。
+  #    若 public/ 文件数涨到几百个再重新评估 —— 届时改的是这里，不是判据本身。
+  UNTRACKED=""
   while IFS= read -r _rel; do
     [[ -z "$_rel" ]] && continue
-    if ! cmp -s "${SW_PUB}/${_rel}" "${SW_DIST}/${_rel}"; then
-      DIFF_LIST="${DIFF_LIST}${_rel}"$'\n'
+    if ! git -C "$REPO_TOP" ls-files --error-unmatch -- "web/public/${_rel}" >/dev/null 2>&1; then
+      UNTRACKED="${UNTRACKED}${_rel}"$'\n'
     fi
   done < <(printf '%s\n' "$PUB_LIST")
-  if [[ -n "$DIFF_LIST" ]]; then
-    _res_mismatch "内容不同：$(printf '%s' "$DIFF_LIST" | tr '\n' ' ')"
+  if [[ -n "$UNTRACKED" ]]; then
+    echo "🔴 public/ 里有未入库文件，产物不可复现：" >&2
+    printf '%s' "$UNTRACKED" | sed 's/^/    /' >&2
+    echo "   ⇒ 未入库的源文件不会进 git archive，快照里就没有它，而本地 dist 里有 ——" >&2
+    echo "     这台机器上和目标机上的产物不是同一份。先 git add 并提交。" >&2
+    exit 6
   fi
+else
+  # 跳过的是**前半**（这些源文件在版本库里有没有被跟踪），不是整条判据：
+  # 快照由 `git archive` 导出，按构造**没有 .git**，于是「有没有入库」这个问题
+  # 在快照里无从回答 —— 但它已经由导出动作本身回答了：没入库的文件压根不会
+  # 出现在快照里。后半（路径集合 + 逐字节）不依赖版本库，照跑。
+  # 所以这里的 ○ 说的是「这一条的两半里有一半问不出来」，不是「这条判据跳过了」。
+  echo "○ 没有 .git（快照形态）或没有 git：跳过「源文件是否入库」这一半（快照按构造不含版本库，未入库的文件根本进不去）；「清单 + 逐字节」两段照跑" >&2
+fi
+
+# ── ① 路径集合 ──
+if [[ "$PUB_LIST" != "$DIST_STATIC" ]]; then
+  _detail=""
+  _only_pub="$(comm -23 <(printf '%s\n' "$PUB_LIST") <(printf '%s\n' "$DIST_STATIC") 2>/dev/null || true)"
+  _only_dist="$(comm -13 <(printf '%s\n' "$PUB_LIST") <(printf '%s\n' "$DIST_STATIC") 2>/dev/null || true)"
+  if [[ -n "$_only_pub" ]]; then
+    _detail="${_detail}dist 里缺：$(printf '%s' "$_only_pub" | tr '\n' ' ')"
+  fi
+  if [[ -n "$_only_dist" ]]; then
+    _detail="${_detail}dist 里多：$(printf '%s' "$_only_dist" | tr '\n' ' ')"
+  fi
+  _res_mismatch "${_detail:-文件清单对不上}"
+fi
+
+# ── ② 逐字节 ──
+DIFF_LIST=""
+while IFS= read -r _rel; do
+  [[ -z "$_rel" ]] && continue
+  if ! cmp -s "${SW_PUB}/${_rel}" "${SW_DIST}/${_rel}"; then
+    DIFF_LIST="${DIFF_LIST}${_rel}"$'\n'
+  fi
+done < <(printf '%s\n' "$PUB_LIST")
+if [[ -n "$DIFF_LIST" ]]; then
+  _res_mismatch "内容不同：$(printf '%s' "$DIFF_LIST" | tr '\n' ' ')"
 fi
 
 exit 0

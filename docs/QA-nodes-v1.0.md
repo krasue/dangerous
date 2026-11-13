@@ -1,10 +1,10 @@
 # 第二轮新功能验收报告 —— 节点目录 / 客户端选点 / 更新提醒 / 未读标记
 
 - 版本：`VERSION` = **v0.43.0**（`cat VERSION` = `v0.43.0`）
-- 验收对象：`fd30a83~1..HEAD`（11 个提交，HEAD = `b941477`）
+- 验收对象：`fd30a83~1..b941477`（本轮 **11 个**提交；HEAD 之后另有本报告 1 个，合计 12）
 - 仓库：`/Users/qclaw/workspace/其他文档/聊天软件项目/dangerous-src`
 - 验收人：QA（software-qa-engineer-2-2）
-- 验收方式：**真跑**。服务端编译真实二进制 + `curl` 打真实进程；前端跑 selftest + 自造向量 + 手写 DOM 桩；不做「只读代码就算过」。
+- 验收方式：**真跑**。服务端编译真实二进制 + `curl` 打真实进程；前端跑 selftest + 自造向量 + 手写 DOM 桩；`go test` 一律带 `-count=1`（该包会读 `web/` 源码，缓存会骗人，见 §5.2）；不做「只读代码就算过」。
 
 ```
 $ git log --oneline fd30a83~1..HEAD | cat
@@ -31,13 +31,15 @@ fd30a83 feat(federation): 新增匿名节点花名册与版本接口 (v0.42.0)
 |---|---|---|---|
 | **F1 节点目录**（花名册接口 / 匿名 / null 语义 / 缓存 / SSRF / 老接口回归） | **PASS** | 0 | 真机实测：匿名 200、探不到也不省略、`null` 不是 `0`、15s 缓存生效、302 不跟随、`/federation/directory` 仍 401 |
 | **F2 客户端选点**（规范串 / golden 向量 / 手填校验 / 种子 / ES5 救援页 / 验签不自动跳） | **PASS** | 0 | 「绿→红→绿」两次输出齐备；自造 51 条地址向量 + 41 条救援页断言全绿；自动切换路径严格 `trusted` |
-| **F3 更新提醒**（版本比较 / 1h 节流 / 入口 / `min_client` 只提示） | **PASS** | 0 | 29 条版本向量全绿；`min_client` 全仓库零拦截面，逐处列举 |
+| **F3 更新提醒**（版本比较 / 1h 节流 / 入口 / `min_client` 只提示） | **PASS（功能）** | 0 | 29 条版本向量全绿；`'update'` 是合法 `SubPageKey` 且路由已接；`min_client` 全仓库零拦截面。**但门禁红，见下** |
 | **F4 未读标记**（标题 / favicon / 系统角标 / 幂等 / 驱动点） | **PASS** | 0 | 标题三种形态与「归零真恢复」有实测字符串；三支互不牵连；只有一个驱动点 |
-| **门禁与一致性** | **PASS（1 项不可跑，见 §7.5）** | 0 | `npm run build` 全绿、`go test ./...` 全绿、零新依赖、禁用 API 扫描通过 |
+| **门禁与一致性** | **FAIL** | **1** | `go test ./... -count=1` **红**：`TestQAMeTabHasNoDeadButtonsAndLayoutContract` 硬编码的 SubPageKey 白名单没跟着加 `'update'`（测试侧缺陷，见 §5.2 / K9-0）。其余：`npm run build` 全绿、零新依赖、禁用 API 扫描通过 |
 
-**阻断级问题数：0。**
+**阻断级问题数：1**（K9-0：Go 测试的 SubPageKey 白名单过期，导致 `go test ./...` 红 → CI/发布过不去）。**功能本身没有缺陷**：`'update'` 在 `SubPage.tsx:42-43` 是合法键，`MainLayout.tsx:221-222` 已 `case 'update': return <UpdatePage />`，按钮点得进真实页面。
 
-需要退回工程师/PM 的非阻断项共 **4 条**（见 §9），其中 1 条会**阻断发布**（CHANGELOG 缺 v0.42.0/v0.43.0，`make-release.sh` 直接拒绝执行）。
+另需退回的非阻断项 **4 条**（见 §8），其中 1 条也会**阻断发布**（CHANGELOG 缺 v0.42.0/v0.43.0，`make-release.sh` 直接拒绝执行）。
+
+> ⚠️ 更正一处我自己的错：本报告初稿写「`go test ./...` 全绿」，那是**命中了 Go 测试缓存**（`internal/httpapi (cached)`）。该包的测试会读 `web/` 源码做静态契约断言，而缓存键只对 `.go` 文件哈希敏感 —— 改了前端不会让缓存失效。带 `-count=1` 复跑后暴露 1 条红。这条坑 `profile_qa_test.go:678-680` 的注释里写着，我初稿没照做，已按 §5.2 全文更正。
 
 ---
 
@@ -218,7 +220,7 @@ level=DEBUG msg="federation: node probe failed" node=n9 api=http://127.0.0.1:181
 
 即：302 被当成失败，**没有**去请求 Location 指向的那个 200 地址。重定向跳板这条路是堵上的。
 
-> 残留风险（已记入「已知边界」§8）：`statusEndpoint` 不校验 userinfo，也不拒绝私网/链路本地地址。因为 `api_base` 来自**已签名**清单（信任根是签发权那把 Ed25519），且响应只取几个数字字段、不落原文，所以判定为可接受；但如果将来清单签发权下放到 realm 管理员，这里就需要补私网黑名单。
+> 残留风险（已记入「已知边界」§7.4）：`statusEndpoint` 不校验 userinfo，也不拒绝私网/链路本地地址。因为 `api_base` 来自**已签名**清单（信任根是签发权那把 Ed25519），且响应只取几个数字字段、不落原文，所以判定为可接受；但如果将来清单签发权下放到 realm 管理员，这里就需要补私网黑名单。
 
 ### 1.6 `retired` 判定（`revoked` 名单 或 `api` 为空）—— PASS
 
@@ -550,7 +552,7 @@ ok   禁用 API 'AbortSignal.timeout(': 0 处
 违禁合计: 0
 ```
 
-### 2.6 验签失败绝不自动跳 —— PASS（但见 §10 的口径差异）
+### 2.6 验签失败绝不自动跳 —— PASS（但见 §6 的口径差异）
 
 自动跳转路径逐条核：
 
@@ -565,7 +567,7 @@ ok   禁用 API 'AbortSignal.timeout(': 0 处
 
 `federation.ts` 侧：`verifyManifest`（`:366-410`）三态明确 —— 无签名 → `invalid`；无 Ed25519 → `unsupported`（**「验不了」绝不等于「验过了」**）；有 authority 时只认签发权那一把，找不到它自己的签名 → `invalid`。`loadManifest`（`:455-481`）任何失败返回 `null`，不抛异常。
 
-**没有「验不过就随便连一个」的实现。** 唯一的放宽是：**未验签的候选会以「未校验」标签展示出来，等用户点一下**（`Login.tsx:131-141`）—— 这与 PRD §2.4 的明确要求一致（见 §10），但比任务书的口径宽，需要 team-lead 定夺。
+**没有「验不过就随便连一个」的实现。** 唯一的放宽是：**未验签的候选会以「未校验」标签展示出来，等用户点一下**（`Login.tsx:131-141`）—— 这与 PRD §2.4 的明确要求一致（见 §6），但比任务书的口径宽，需要 team-lead 定夺。
 
 ---
 
@@ -642,6 +644,8 @@ ok   隐私模式下内存兜底仍然节流（不会每次回前台都打接口
 - 手动检查页 `UpdatePage.tsx` 有「当前版本 / 服务器版本 / 检查状态 / 重新检查」，`Recheck` 走 `checkVersion()`（不受节流限制，符合「手动绕过」的口径）。
 
 自动检查接线也在：`MainLayout.tsx:375-399` —— 挂载时 `check()` 一次 + `visibilitychange` 回到前台再查，两者都过 `shouldAutoCheck()`，失败 `.catch(() => {})` 静默。
+
+**功能 PASS，但这条入口把门禁弄红了**：`'update'` 是合法 `SubPageKey`（`SubPage.tsx:42-43`），`MainLayout.tsx:221-222` 也已 `case 'update': return <UpdatePage />`，`tsc --noEmit` 通过 —— 按钮点得进真实页面，不是死按钮。但上一轮遗留的契约测试 `TestQAMeTabHasNoDeadButtonsAndLayoutContract` 硬编码了一份 SubPageKey 白名单，本次没跟着加 `'update'`，于是 `go test ./... -count=1` 红（详见 §5.2 与 K9-0）。**结论：F3 功能没问题，测试要补两个字符串。**
 
 ### 3.4 `min_client` 只提示不拦截 —— PASS（全仓库调用点逐处说明）
 
@@ -800,31 +804,83 @@ dist/assets/heic2any-DezMJ13P.js         1,353.00 kB │ gzip: 341.30 kB │ map
 
 即 §2.1 那次「红」如果发生在 CI 上，`npm run build` 会真的红，不会静默放行。
 
-### 5.2 `cd server && go test ./...` —— PASS（全绿）
+### 5.2 `cd server && go test ./...` —— **FAIL（带 `-count=1`）**
+
+**先说我踩的坑**：第一次跑 `go test ./...` 时 `internal/httpapi` 显示 `ok (cached)`，我当成了全绿。但 `profile_qa_test.go` 是**读 `web/` 源码做静态契约断言**的测试 —— `go test` 的缓存键只看 `.go` 文件的哈希，改了前端不会让缓存失效。测试文件自己的注释就写着这条（`profile_qa_test.go:678-680`）：
+
+```go
+// 本测试读取 web/ 源码做契约断言，而 go test 的缓存只对 Go 文件哈希敏感，
+// 因此改过 web/ 之后必须用 go test -count=1 复核，否则会拿到过期的 ok(cached)。
+```
+
+带 `-count=1` 重跑，**红了**：
 
 ```
-?   	github.com/qclaw/dangerous/cmd/dangerous-rekey	[no test files]
-?   	github.com/qclaw/dangerous/cmd/dangerous-server	[no test files]
-?   	github.com/qclaw/dangerous/cmd/dangerous-vapid	[no test files]
-ok  	github.com/qclaw/dangerous/internal/avcall	0.941s
-ok  	github.com/qclaw/dangerous/internal/bot	2.012s
-ok  	github.com/qclaw/dangerous/internal/config	1.058s
-ok  	github.com/qclaw/dangerous/internal/crypto	(cached)
-ok  	github.com/qclaw/dangerous/internal/federation	3.324s
-ok  	github.com/qclaw/dangerous/internal/fedsync	1.534s
-ok  	github.com/qclaw/dangerous/internal/httpapi	(cached)
-ok  	github.com/qclaw/dangerous/internal/limiter	(cached)
-ok  	github.com/qclaw/dangerous/internal/media	(cached)
-ok  	github.com/qclaw/dangerous/internal/mention	(cached)
-ok  	github.com/qclaw/dangerous/internal/normalize	(cached)
-ok  	github.com/qclaw/dangerous/internal/push	2.928s
-ok  	github.com/qclaw/dangerous/internal/realtime	2.498s
-ok  	github.com/qclaw/dangerous/internal/sensitive	(cached)
-ok  	github.com/qclaw/dangerous/internal/store	3.658s
+$ cd server && go test ./... -count=1
+...
+ok  	github.com/qclaw/dangerous/internal/federation	1.995s
+ok  	github.com/qclaw/dangerous/internal/fedsync	2.352s
+2026/11/13 10:18:31 ERROR 读取机器人失败 bot_id=5 err="stub db: connection refused"
+2026/11/13 10:18:32 ERROR federation: node directory unavailable err="node private key not loaded"
+2026/11/13 10:18:32 ERROR federation: manifest unavailable err="node private key not loaded"
+2026/11/13 10:18:32 WARN federation: directory auth failed err="s2s: 签名不匹配"
+2026/11/13 10:18:32 WARN federation: directory auth failed err="s2s: 签名不匹配"
+2026/11/13 10:18:32 WARN federation: directory auth failed err="s2s: 签名不匹配"
+2026/11/13 10:18:32 WARN federation: directory auth failed err="node private key not loaded"
+--- FAIL: TestQAMeTabHasNoDeadButtonsAndLayoutContract (0.00s)
+    profile_qa_test.go:699: MeTab 出现未定义的 SubPageKey "update"
+FAIL
+FAIL	github.com/qclaw/dangerous/internal/httpapi	4.390s
+ok  	github.com/qclaw/dangerous/internal/limiter	3.035s
+ok  	github.com/qclaw/dangerous/internal/media	4.253s
+ok  	github.com/qclaw/dangerous/internal/mention	3.665s
+ok  	github.com/qclaw/dangerous/internal/normalize	4.115s
+ok  	github.com/qclaw/dangerous/internal/push	4.291s
+ok  	github.com/qclaw/dangerous/internal/realtime	4.155s
+ok  	github.com/qclaw/dangerous/internal/sensitive	4.451s
+ok  	github.com/qclaw/dangerous/internal/store	4.556s
 ?   	github.com/qclaw/dangerous/internal/store/seeds	[no test files]
 ?   	github.com/qclaw/dangerous/internal/view	[no test files]
-ok  	github.com/qclaw/dangerous/internal/ws	4.541s
+ok  	github.com/qclaw/dangerous/internal/ws	5.047s
+FAIL
 ```
+
+单独复现（排除偶发）：
+
+```
+$ go test ./internal/httpapi/ -run 'TestQAMeTabHasNoDeadButtonsAndLayoutContract' -count=1 -v
+=== RUN   TestQAMeTabHasNoDeadButtonsAndLayoutContract
+    profile_qa_test.go:699: MeTab 出现未定义的 SubPageKey "update"
+--- FAIL: TestQAMeTabHasNoDeadButtonsAndLayoutContract (0.00s)
+FAIL
+FAIL	github.com/qclaw/dangerous/internal/httpapi	0.275s
+FAIL
+```
+
+**性质判定：测试侧缺陷，不是产品缺陷。**
+
+- 产品侧是**对的**：`'update'` 确实是合法键 ——
+  ```
+  web/src/pages/SubPage.tsx:42-44
+    // v0.43.0：检查更新（「我 → 检查更新」，入口在 MeTab）
+    | 'update';
+
+  web/src/pages/MainLayout.tsx:221-222
+    case 'update':
+      return <UpdatePage />;
+  ```
+  且 `npm run build` 的 `tsc --noEmit` 全绿（如果键不合法，这里会先报错）。
+- 测试侧是**过期的**：`profile_qa_test.go:691` 的正向清单和 `:702-706` 的 `switch` 白名单都只有 6 个键，本次新增的 `'update'` 没被加进去：
+  ```go
+  for _, key := range []string{"profile", "qrcode", "settings", "privacy_settings", "privacy_notice", "admin-tools"} {
+  ...
+  switch key {
+  case "profile", "qrcode", "settings", "privacy_settings", "privacy_notice", "admin-tools":
+  default:
+      t.Errorf("MeTab 出现未定义的 SubPageKey %q", key)
+  ```
+
+即：**新增入口时该同步更新这条契约测试的白名单，漏了**。后果是 `go test ./...` 红、CI/发布过不去（详见 K9-0）。修法是两处各加一个 `"update"`（约 2 个字符的改动），不是改产品代码。
 
 **因缺 PG 未验证的用例**（测试自己 SKIP，不是我跳过的）：
 
@@ -862,11 +918,81 @@ PASS
 ok  	github.com/qclaw/dangerous/internal/httpapi	0.576s
 ```
 
-### 5.3 `browser_compat_test.go` 的禁用 API 扫描 —— PASS
+### 5.3 `browser_compat_test.go` 的禁用 API 扫描 —— PASS（但 `uuid.ts` 的豁免强度不足，见下）
 
-`TestBrowserCompatNoUnpolyfilledAPIs` PASS（见上）。禁用名单与代码一致（`browser_compat_test.go:26-34`）：`crypto.randomUUID(` / `.at(-1)` / `structuredClone(` / `Object.hasOwn(` / `.replaceAll(` / `AbortSignal.timeout(`，`uuid.ts` 豁免并额外校验三级降级。
+按你的要求带 `-count=1` 复跑（**这个包在 §5.2 里已经证明缓存会骗人，所以必须禁缓存**）：
 
-**门禁覆盖范围的一个空白（顺手补上了）**：该测试只 `WalkDir(filepath.Join(root, "src"))`（`:37-41`）且只处理 `.ts` / `.tsx` —— **`web/index.html` 里的内联脚本不在扫描范围内**。本次我另用手写扫描补了这一块，结果 0 处（§2.5 ③）。建议后续把这个文件也纳入门禁（见 §9 K9-3）。
+```
+$ cd server && go test ./internal/httpapi/ -run 'TestBrowserCompat|TestCSSInset' -count=1 -v
+=== RUN   TestBrowserCompatNoUnpolyfilledAPIs
+--- PASS: TestBrowserCompatNoUnpolyfilledAPIs (0.01s)
+=== RUN   TestCSSInsetHasFallback
+--- PASS: TestCSSInsetHasFallback (0.00s)
+PASS
+ok  	github.com/qclaw/dangerous/internal/httpapi	1.128s
+```
+
+（`TestCSSInsetHasFallback` 也在里面：它数 `inset: 0;` 与 `top: 0; right: 0; bottom: 0; left: 0; inset: 0;` 的出现次数是否相等，防旧 Safari 遮罩失效。）
+
+禁用名单与代码一致（`browser_compat_test.go:26-35`）：`crypto.randomUUID(` / `.at(-1)` / `structuredClone(` / `Object.hasOwn(` / `.replaceAll(` / `AbortSignal.timeout(`。全部**带左括号**，只匹配真实调用，避免把注释里提到的 API 名当成使用。
+
+#### `uuid.ts` 的豁免：我的判断是**「整文件跳过 + 3 条子串存在性断言」，强度不够**
+
+代码实际是这样（`browser_compat_test.go:44-47` 与 `:64-78`）：
+
+```go
+// 兼容层自身必须调用这些 API，跳过。
+if filepath.Base(path) == "uuid.ts" {
+    return nil          // ← 对 uuid.ts 是**整文件**跳过全部 6 个 banned 检查
+}
+...
+u := string(uuidSrc)
+for _, want := range []string{
+    `typeof crypto.randomUUID === 'function'`, // 一级：原生
+    "crypto.getRandomValues",                  // 二级：手搓 v4
+    "Date.now().toString(16)",                 // 三级：时间戳兜底
+} {
+    if !strings.Contains(u, want) { ... }      // ← 只判断「这三个子串在文件里出现过」
+}
+```
+
+所以它并**没有**校验「调用被包在 `typeof` 判断里」，只校验「文件里存在这行字符串」。为了不靠推理、直接拿证据，我做了一次变体实验：把 `crypto.randomUUID()` 的调用**挪到守卫之外**（同时保留 `typeof crypto.randomUUID === 'function'` 那行字符串），看门禁会不会红。
+
+```
+=== 变体后跑门禁（-count=1）===
+=== RUN   TestBrowserCompatNoUnpolyfilledAPIs
+--- PASS: TestBrowserCompatNoUnpolyfilledAPIs (0.01s)
+PASS
+ok  	github.com/qclaw/dangerous/internal/httpapi	0.258s
+=== 立即恢复 ===
+(空=已恢复干净)      ← cp 备份回滚 + git status 确认无残留
+```
+
+**门禁仍然 PASS。** 也就是说：如果我（或将来任何人）把 `uuid.ts` 改成「无守卫地直接调 `randomUUID`」，这条门禁**抓不到** —— 而这正是它当初要防的那个线上故障（`crypto.randomUUID is not a function`，发送按钮整体失效）。
+
+**但当前代码本身是对的**，我逐行读过 `web/src/uuid.ts:68-77`：
+
+```ts
+export function newId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    try {
+      return crypto.randomUUID();
+    } catch {
+      /* 某些内核在非安全上下文抛 SecurityError，继续降级 */
+    }
+  }
+  return fromRandomValues() ?? fallbackId();
+}
+```
+
+- 唯一的 `crypto.randomUUID()` 调用就在 `typeof === 'function'` 判断**内部**，且被 `try/catch` 包住（非安全上下文抛 `SecurityError` 也能降级）；
+- 二级 `fromRandomValues()` 先判 `typeof crypto === 'undefined' || typeof crypto.getRandomValues !== 'function'`，再 `try/catch`；
+- 三级 `fallbackId()` 只用 `Date.now()` + `Math.random()`，不依赖任何新 API；
+- `hex2()` 刻意不用 `padStart`（注释写明，避免 ES2017 内置方法依赖）。
+
+结论：**代码合格，门禁强度不合格**。这是「绿了但不能代表安全」，所以我没有因为它 PASS 就放过，单列为 K9-5（建议把豁免从「整文件跳过」改成「位置约束」）。
+
+**门禁覆盖范围的另一个空白（顺手补上了）**：该测试只 `WalkDir(filepath.Join(root, "src"))`（`:37-41`）且只处理 `.ts` / `.tsx` —— **`web/index.html` 里的内联脚本不在扫描范围内**。本次我另用手写扫描补了这一块，结果 0 处（§2.5 ③）。建议后续把这个文件也纳入门禁（见 K9-3）。
 
 ### 5.4 零新依赖 —— PASS
 
@@ -930,9 +1056,9 @@ if ! grep -q "## $VERSION" CHANGELOG.md; then
 fi
 ```
 
-结论：**`make-release.sh v0.43.0` 现在跑不通，原因是 CHANGELOG 缺两节**（不是代码问题，是发布准备没做完）。而且脚本后续用的是与 §5.1/§5.2 同一套 `npm run build` + `go build` 命令，这两项都已独立全绿，所以「构建能力」本身没问题，只是**发布材料缺一页**。
+结论：**`make-release.sh v0.43.0` 现在跑不通，原因是 CHANGELOG 缺两节**（不是代码问题，是发布准备没做完）。而且脚本后续用的是与 §5.1/§5.2 同一套 `npm run build` + `go build` 命令 —— 注意 §5.2 现在**是红的**，所以即使补了 CHANGELOG，也必须先修 K9-0 才能发布。
 
-→ 记为 §9 的 K9-1（**阻断发布**，不阻断功能）。
+→ 记为 K9-1（**阻断发布**，不阻断功能）。
 
 ---
 
@@ -981,7 +1107,27 @@ iOS 的 Web App 不支持 `navigator.setAppBadge`（Badging API 在 iOS Safari �
 
 ## 8. 需工程师 / PM 修的清单
 
-按严重度排列。**全部非阻断功能验收**，但 K9-1 阻断发布。
+按严重度排列。**K9-0 是唯一阻断项**（门禁红，CI/发布过不去），K9-1 阻断发布，其余为建议。
+
+### K9-0（**阻断门禁**，测试侧缺陷）`profile_qa_test.go` 的 SubPageKey 白名单漏了 `'update'`
+
+- 文件：`server/internal/httpapi/profile_qa_test.go`
+- 行号：`:691`（正向清单）、`:702-706`（`switch` 白名单）
+- 现象：`go test ./... -count=1` 红 ——
+  ```
+  --- FAIL: TestQAMeTabHasNoDeadButtonsAndLayoutContract (0.00s)
+      profile_qa_test.go:699: MeTab 出现未定义的 SubPageKey "update"
+  FAIL	github.com/qclaw/dangerous/internal/httpapi	4.390s
+  ```
+- 根因：本轮在 `MeTab.tsx:158` 新增「检查更新」入口（`onOpen('update')`），`'update'` 也确实是合法键（`SubPage.tsx:42-43`、`MainLayout.tsx:221-222`、`tsc --noEmit` 通过），但这条契约测试硬编码的白名单还是上一轮的 6 个键
+- **产品代码不需要改**；修法是两处各补 `"update"`：
+  ```go
+  for _, key := range []string{"profile", "qrcode", "settings", "privacy_settings", "privacy_notice", "admin-tools", "update"} {
+  ...
+  case "profile", "qrcode", "settings", "privacy_settings", "privacy_notice", "admin-tools", "update":
+  ```
+- 顺带建议：这条测试的白名单与 `SubPageKey` 联合类型是两份真相，长期必然漂。更稳的写法是从 `SubPage.tsx` 里用正则抽 `| 'xxx'` 得到全集再比对（`qaReadRepoFile` 已经在读 `web/` 了，成本不高）
+- 归属：工程师（测试代码）
 
 ### K9-1（阻断发布）`CHANGELOG.md` 缺 v0.42.0 / v0.43.0 两节
 
@@ -1012,22 +1158,40 @@ iOS 的 Web App 不支持 `navigator.setAppBadge`（Badging API 在 iOS Safari �
 - 现状：不会触发（两侧同源 `VERSION`，格式恒为三段）
 - 建议：至少把注释里的「两边都是 `vX.Y.Z` 形式的整串版本号」这条**前提**写进 `isVersionNewer` 的 JSDoc 和 `UpdatePage` 的调用处；或改成 `compareVersions(...) !== 0`
 
+### K9-5（建议，非缺陷）`browser_compat_test.go` 对 `uuid.ts` 的豁免是「整文件跳过」，挡不住回归
+
+- 文件：`server/internal/httpapi/browser_compat_test.go:44-47`（豁免）+ `:64-78`（所谓"条件"）
+- 现象：`uuid.ts` 被 `return nil` **整文件跳过全部 6 个 banned 检查**；补充的"条件"只是 3 条**子串存在性**断言（`typeof crypto.randomUUID === 'function'` / `crypto.getRandomValues` / `Date.now().toString(16)`），**不校验调用是否在守卫内**
+- 证据（变体实验）：把 `crypto.randomUUID()` 挪到 `typeof` 判断**之外**、保留那行守卫字符串 → 门禁仍然 `PASS`
+  ```
+  === RUN   TestBrowserCompatNoUnpolyfilledAPIs
+  --- PASS: TestBrowserCompatNoUnpolyfilledAPIs (0.01s)
+  ```
+- 现状：**当前代码是对的**（`uuid.ts:69-77` 调用确实在守卫内 + `try/catch`），所以不影响本次验收
+- 建议（两条都是纯文本判断，改动很小）：
+  1. 位置约束：要求 `strings.Index(u, "crypto.randomUUID(")` **大于** `strings.Index(u, "typeof crypto.randomUUID === 'function'")`，即守卫必须出现在调用之前；
+  2. 次数约束：`strings.Count(u, "crypto.randomUUID(") == 1`，避免再冒出一处无守卫的调用。
+  这两条能挡住我上面那个变体，同时不误伤现行代码。
+- 归属：工程师（测试代码）
+
 ---
 
 ## 9. 总结论
 
-**第二轮四个新功能（F1 节点目录 / F2 客户端选点 / F3 更新提醒 / F4 未读标记）全部 PASS，阻断级问题 0 条，无需退回工程师修代码。**
+**第二轮四个新功能的「功能」结论：F1 / F2 / F3 / F4 全部 PASS，功能侧阻断问题 0 条。**
 
-其中最该守的三条硬约束都实测守住了：
+**但门禁现在是红的**：`go test ./... -count=1` 因一条**过期契约测试**失败（K9-0，`profile_qa_test.go` 的 SubPageKey 白名单没跟着加 `'update'`）。这是测试侧缺陷 —— `'update'` 是合法键、页面也已接通，产品不用改；但 CI/发布过不去，**必须先修这 2 处字符串才能发布**。我第一次跑 `go test ./...` 命中了缓存（`internal/httpapi (cached)`）而误判为全绿，本报告 §5.2 已全文更正，并把这条坑写进结论 —— 后续任何人复核都必须带 `-count=1`。
 
-1. **`null` 绝不等于 `0`** —— 真机二进制上，探不到的节点保留在列表里、`status=unreachable`、六个运行时字段全是 `null`；探到的才是数字。这条如果写错，客户端会把「连不上」当成「最闲」而精准命中坏节点。
+四个特性里最该守的三条硬约束都实测守住了：
+
+1. **`null` 绝不等于 `0`** —— 真机二进制上，探不到的节点保留在列表里、`status=unreachable`、六个运行时字段全是 `null`；探到的才是数字（对照组 `load1: 0`）。这条如果写错，客户端会把「连不上」当成「最闲」而精准命中坏节点。
 2. **规范串的 `authority=` 行** —— 绿 → 红（13 项失败，含 sha256 不符）→ 绿，两次输出齐备。同时发现「真签名往返测不出这类 bug，只有跨语言 golden 向量能测出」，建议保留该机制。
 3. **验签失败绝不自动跳** —— 掉线自动换节点那条路径严格 `!found.trusted → return`；未验签候选只在登录页以「未校验」标签展示、等人工点选，与 PRD §2.4 一致（与任务书口径的差异已单列 §6，请定夺）。
 
-另有 1 条**阻断发布**的事项（`CHANGELOG.md` 缺 v0.42.0/v0.43.0，`make-release.sh` 会直接拒绝），2 条建议项，均见 §8。
+待办汇总：**K9-0 阻断门禁**（测试侧 2 处字符串）→ **K9-1 阻断发布**（CHANGELOG 缺两节）→ K9-2 口径待定 → K9-3 / K9-4 / K9-5 三条建议。全见 §8。
 
 未验证项已如实标注：本机无 PostgreSQL，多节点花名册的真机形态、`internal/store` 的真库用例均 **NOT VERIFIED**（后者是测试自己 SKIP）；多节点四形态由 `httptest` 夹具覆盖并实跑 PASS。
 
 ---
 
-*附：本报告全部断言均可复现。真机部分用 `go build -o /tmp/qa-dangerous-server ./cmd/dangerous-server` + 无数据库模式起进程；前端部分用 `node --experimental-strip-types` 跑 `web/scripts/*.selftest.ts` 与 QA 自写脚本（未进仓库，未改动任何源码文件）。*
+*附：本报告全部断言均可复现。真机部分用 `go build -o /tmp/qa-dangerous-server ./cmd/dangerous-server` + 无数据库模式起进程；前端部分用 `node --experimental-strip-types` 跑 `web/scripts/*.selftest.ts` 与 QA 自写脚本（未进仓库）。两次变体实验（注释掉 `federation.ts` 的 authority 行、把 `uuid.ts` 的 `randomUUID` 调用挪出守卫）都是「改 → 跑 → 立刻 `cp` 备份回滚 + `git status` 确认干净」，仓库里没有留下任何源码改动。*

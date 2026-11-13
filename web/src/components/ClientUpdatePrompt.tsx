@@ -126,7 +126,7 @@ export function ClientUpdatePrompt() {
       setPhase('installing');
       return;
     }
-    if (phase !== 'downloading') {
+    if (phase !== 'downloading' && phase !== 'verifying') {
       setPhase('downloading');
       setPercent(0);
     }

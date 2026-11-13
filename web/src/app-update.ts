@@ -164,6 +164,10 @@ export function formatApproxSize(bytes: number): string {
  * `installing`：**比 PRD 表多出来的一个**。系统安装器弹窗那几秒里，如果按钮还写
  * 「立即安装」，用户会连点（以为没生效），而每次点击都会再唤起一次安装器。
  * 如实写「正在安装…」，比假装七态齐全更重要。
+ *
+ * `verifying`：同上，也是 PRD 表里没有、但**原生侧真的会报**的一格
+ * （`UpdateManager.State.Verifying`：下载完做 sha256 校验）。这一段可能持续一两秒，
+ * 落到「下载中 100%」比落到「下载中 62%」更假 —— 下载已经结束了，用户在等的是校验结果。
  */
 export type ClientUpdatePhase =
   | 'idle'
@@ -173,6 +177,7 @@ export type ClientUpdatePhase =
   | 'downloading'
   | 'paused'
   | 'downloaded'
+  | 'verifying'
   | 'installing'
   | 'failed'
   | 'verifyFailed'
@@ -188,6 +193,14 @@ export interface NativeUpdateState {
   percent: number;
   /** 原生侧给的错误原文（「无法写入存储」这类人话），空串表示没有。 */
   message: string;
+  /**
+   * 原生侧「上次检查的结论是已是最新」（`upToDate` 布尔）。
+   *
+   * 为什么不能只靠比对版本号：协议里的 `idle` 同时承担「还没查过」和「查过，已最新」
+   * 两种含义，而清单又可能取不到（网络 / 404）。这时唯一诚实的答案来自原生 ——
+   * 它刚刚核过。默认 false（原生侧也只在自己确认之后才置 true）。
+   */
+  upToDate: boolean;
 }
 
 /** 原生侧可能上报的状态名 → 本模块的 phase。表外的值一律当 `unknown`（不猜）。 */
@@ -200,6 +213,9 @@ const PHASE_ALIASES: Record<string, ClientUpdatePhase> = {
   latest: 'upToDate',
   available: 'available',
   update_available: 'available',
+  // 原生侧「查到了新版本」用的是 found（UpdateManager.State.Found 的 wire 值）。
+  // 少了这一条，用户点「检查更新」后按钮会变成「未获取到版本信息」—— 明明查到了。
+  found: 'available',
   downloading: 'downloading',
   download: 'downloading',
   running: 'downloading',
@@ -210,7 +226,7 @@ const PHASE_ALIASES: Record<string, ClientUpdatePhase> = {
   download_done: 'downloaded',
   ready: 'downloaded',
   installing: 'installing',
-  verifying: 'installing',
+  verifying: 'verifying',
   failed: 'failed',
   fail: 'failed',
   error: 'failed',
@@ -229,7 +245,14 @@ const PHASE_ALIASES: Record<string, ClientUpdatePhase> = {
  * 表现为「点了下载，按钮一直不变成百分比」。
  */
 export function normalizeUpdateState(raw: unknown): NativeUpdateState {
-  const empty: NativeUpdateState = { phase: 'unknown', versionCode: 0, versionName: '', percent: 0, message: '' };
+  const empty: NativeUpdateState = {
+    phase: 'unknown',
+    versionCode: 0,
+    versionName: '',
+    percent: 0,
+    message: '',
+    upToDate: false,
+  };
 
   let value: unknown = raw;
   if (typeof raw === 'string') {
@@ -250,13 +273,30 @@ export function normalizeUpdateState(raw: unknown): NativeUpdateState {
   const phase = rawPhase !== '' && rawPhase in PHASE_ALIASES ? PHASE_ALIASES[rawPhase] : 'unknown';
 
   const percent = clampPercent(toNumber(box.percent !== undefined ? box.percent : box.progress));
+  const message = firstString(box, ['message', 'error', 'reason']);
+
+  // 校验失败单独一格（PRD P1-3：文案必须是「安装包校验失败，重新下载」，不能静默失败）。
+  //
+  // ⚠ 这条是**过渡期的适配**，不是理想形态：原生侧现在只有一个 `failed` 状态
+  //   （`UpdateManager.fail()`），校验失败只是 error 文案不同。所以这里按错误原文里
+  //   有没有「校验」认一下。它退化的方式很安全 —— 措辞变了只是少显示一格更精确的
+  //   文案，仍然会显示「下载失败，重试」+ 原生给的原话，绝不会静默。
+  //   正解是原生加一个独立 wire 状态（如 verify_failed），那时删掉这段即可。
+  const upToDate = box.upToDate === true;
+  const phase2: ClientUpdatePhase =
+    phase === 'failed' && message.indexOf('校验') >= 0
+      ? 'verifyFailed'
+      : phase === 'idle' && upToDate
+        ? 'upToDate'
+        : phase;
 
   return {
-    phase,
+    phase: phase2,
     versionCode: Math.floor(firstPositiveNumber(box, ['versionCode', 'version_code'])),
     versionName: firstString(box, ['versionName', 'version_name']),
     percent,
-    message: firstString(box, ['message', 'error', 'reason']),
+    message,
+    upToDate,
   };
 }
 
@@ -288,6 +328,8 @@ export function updateButtonLabel(phase: ClientUpdatePhase, percent: number = 0)
       return '继续后台下载';
     case 'downloaded':
       return '立即安装';
+    case 'verifying':
+      return '校验安装包…';
     case 'installing':
       return '正在安装…';
     case 'failed':
@@ -320,6 +362,8 @@ export function updateStateHint(phase: ClientUpdatePhase, percent: number = 0): 
       return '下载已暂停。点一下继续，会从断开的地方接着下。';
     case 'downloaded':
       return '安装包已下载并校验通过。点「立即安装」交给系统安装器。';
+    case 'verifying':
+      return '安装包已下载完，正在核对校验值，很快好。';
     case 'installing':
       return '已在系统安装器的界面里，跟着系统提示点「安装」即可。';
     case 'failed':

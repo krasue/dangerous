@@ -555,6 +555,55 @@ check(clampPercent(62.4) === 62 && clampPercent(-1) === 0 && clampPercent(101) =
 check(updateStateHint('downloading', 62).indexOf('62%') >= 0, '下载中的说明里带着同一个百分比（两处数字必须一致）');
 check(updateStateHint('unknown') !== '', '「未获取到版本信息」也有解释，不是干瞪眼');
 
+// 🔴 跨端协议向量：`android/app/src/main/java/com/dangerous/app/UpdateManager.kt` 的
+//    `State.wire` 就是这几个字符串（idle / checking / found / downloading / verifying /
+//    ready / installing / failed）。**这些是协议，不是实现细节**：任何一个在网页侧
+//    落成 unknown，用户看到的就是「未获取到版本信息」—— 明明原生已经把状态报上来了。
+//    第一次联调就抓到过 `found`（查到了新版本）被落成 unknown 这一格。
+const WIRE_STATES: Array<[string, string]> = [
+  ['idle', 'idle'],
+  ['checking', 'checking'],
+  ['found', 'available'],
+  ['downloading', 'downloading'],
+  ['verifying', 'verifying'],
+  ['ready', 'downloaded'],
+  ['installing', 'installing'],
+  ['failed', 'failed'],
+];
+let wireBroken = 0;
+const wireActual: string[] = [];
+for (const [wire, expected] of WIRE_STATES) {
+  const actual = normalizeUpdateState(JSON.stringify({ state: wire, progress: 42 })).phase;
+  wireActual.push(`${wire}→${actual}`);
+  if (actual !== expected) wireBroken += 1;
+}
+check(
+  wireBroken === 0,
+  `原生 State.wire 的 ${WIRE_STATES.length} 个状态全部落到对应 phase（没有一个掉进 unknown）`,
+  wireActual.join(' '),
+);
+check(
+  updateButtonLabel('verifying') === '校验安装包…',
+  '校验中也有一格自己的文案（落到「下载中 100%」是在说谎：下载已经结束了）',
+  updateButtonLabel('verifying'),
+);
+check(
+  normalizeUpdateState({ state: 'failed', error: '安装包校验失败（sha256 不符），已丢弃' }).phase === 'verifyFailed',
+  'failed + 错误原文里提到校验 → 落到「安装包校验失败，重新下载」（P1-3）',
+);
+check(
+  normalizeUpdateState({ state: 'failed', error: '网络中断' }).phase === 'failed',
+  'failed + 普通错误 → 仍是「下载失败，重试」（不许把所有失败都说成校验失败）',
+);
+check(
+  normalizeUpdateState(JSON.stringify({ state: 'idle', progress: 0, upToDate: true })).phase === 'upToDate',
+  'idle + upToDate=true → 「已是最新」（协议里 idle 兼两义，不许让它变成「检查更新」）',
+);
+check(
+  normalizeUpdateState(JSON.stringify({ state: 'idle', progress: 0, upToDate: false })).phase === 'idle',
+  'idle + upToDate=false → 仍待检查（默认值不许被当成「已是最新」）',
+);
+
 // ────────────────────── H. 「稍后」之后什么时候再弹（PRD §6） ──────────────────────
 
 console.log('\n── H. 「稍后」规则：本次会话 / 同一自然日 / 跨天 ──');

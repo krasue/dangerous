@@ -56,6 +56,7 @@ type CheckStatus = 'checking' | 'done' | 'failed';
 const NATIVE_PROGRESS_PHASES: ClientUpdatePhase[] = [
   'downloading',
   'paused',
+  'verifying',
   'downloaded',
   'installing',
   'failed',
@@ -122,7 +123,14 @@ export default function UpdatePage() {
     }
 
     if (rel === null) {
-      // 清单拿不到：只说「未获取到版本信息」，不猜。
+      // 清单拿不到时还有一条**可靠的**信息：原生刚核过并说「已是最新」。
+      // 那时候显示「未获取到版本信息」反而是在否认一个已知事实。
+      if (boot.phase === 'upToDate') {
+        setPhase('upToDate');
+        setPercent(0);
+        return;
+      }
+      // 其余情况只说「未获取到版本信息」，不猜。
       setPhase('unknown');
       setPercent(0);
       return;
@@ -229,7 +237,8 @@ export default function UpdatePage() {
   const releaseText =
     release !== null ? 'v' + release.versionName : phase === 'checking' ? '获取中…' : '未获取';
 
-  const clientButtonDisabled = phase === 'checking' || phase === 'downloading' || phase === 'installing';
+  const clientButtonDisabled =
+    phase === 'checking' || phase === 'downloading' || phase === 'verifying' || phase === 'installing';
   const clientHint = clientError !== '' ? clientError : updateStateHint(phase, percent);
 
   return (

@@ -458,6 +458,65 @@ func qaReadRepoFile(t *testing.T, rel string) string {
 	return string(b)
 }
 
+// qaSubPageKeys 从 `web/src/pages/SubPage.tsx` 的 `export type SubPageKey = …;`
+// 里抠出**声明的键全集**。
+//
+// 为什么不把这份清单硬编码进断言：硬编码白名单每加一个二级页就漂一次。
+// v0.43.0 加「检查更新」（键 `update`）时 MeTab 加了一行入口、白名单没跟，
+// 本测试随即误报「未定义的 SubPageKey」。改成从源码推导之后，加键只要
+// SubPage.tsx 声明了就自动被承认，不需要有人记得回来改测试。
+func qaSubPageKeys(t *testing.T, src string) map[string]bool {
+	t.Helper()
+	const anchor = "export type SubPageKey ="
+	i := strings.Index(src, anchor)
+	if i < 0 {
+		t.Fatalf("SubPage.tsx 里找不到 %q：union 定义被改名/挪走了，本测试的锚点需要同步", anchor)
+	}
+	rest := src[i+len(anchor):]
+	end := strings.Index(rest, ";")
+	if end < 0 {
+		t.Fatalf("SubPage.tsx 的 SubPageKey 声明没有以 ; 结尾，无法界定 union 范围")
+	}
+	body := rest[:end]
+	keys := map[string]bool{}
+	for _, m := range regexp.MustCompile(`\| '([a-z0-9_-]+)'`).FindAllStringSubmatch(body, -1) {
+		keys[m[1]] = true
+	}
+	if len(keys) == 0 {
+		t.Fatalf("SubPageKey 里一个键都没抠出来，正则或源码格式变了：%q", body)
+	}
+	return keys
+}
+
+// qaSubPageCases 从 `web/src/pages/MainLayout.tsx` 的 renderSub 函数体里抠出
+// 所有 `case '...'`，即**实际渲染的二级页集合**。
+//
+// 只截「function renderSub(」到「function MainShell(」这一段：MainLayout 前面的
+// TabIcon / NavItem 里也有 `case '...'`（tab 分支），全文件扫描会把它们算进来，
+// 于是断言变成 28 个页面键对 30+ 个 case，永远看不出真正的缺口。
+func qaSubPageCases(t *testing.T, layout string) map[string]bool {
+	t.Helper()
+	const start = "function renderSub("
+	const stop = "function MainShell("
+	i := strings.Index(layout, start)
+	if i < 0 {
+		t.Fatalf("MainLayout.tsx 里找不到 %q：renderSub 被改名/挪走了", start)
+	}
+	j := strings.Index(layout[i:], stop)
+	if j < 0 {
+		t.Fatalf("MainLayout.tsx 的 renderSub 之后找不到 %q，无法界定函数体", stop)
+	}
+	body := layout[i : i+j]
+	keys := map[string]bool{}
+	for _, m := range regexp.MustCompile(`case '([a-z0-9_-]+)':`).FindAllStringSubmatch(body, -1) {
+		keys[m[1]] = true
+	}
+	if len(keys) == 0 {
+		t.Fatalf("renderSub 里一个 case 都没抠出来，锚点或源码格式变了")
+	}
+	return keys
+}
+
 // qaMediaBlock 返回 css 中 mediaQuery 之后、到下一个 @media 之前的内容。
 // 用于「选择器必须出现在某个媒体块内」的断言：同一选择器在基础规则里也出现，
 // 直接对全文做 strings.Contains 会假通过（v0.8.4 的 1024–1199px 死角就属于这类）。
@@ -679,24 +738,44 @@ func TestQAThemeConsistency(t *testing.T) {
 func TestQAMeTabHasNoDeadButtonsAndLayoutContract(t *testing.T) {
 	me := qaReadRepoFile(t, filepath.Join("web", "src", "pages", "tabs", "MeTab.tsx"))
 	layout := qaReadRepoFile(t, filepath.Join("web", "src", "pages", "MainLayout.tsx"))
+	subPage := qaReadRepoFile(t, filepath.Join("web", "src", "pages", "SubPage.tsx"))
 	css := qaReadRepoFile(t, filepath.Join("web", "src", "styles.css"))
 
 	// 「我」页所有 onClick 都必须映射到真实的 SubPageKey。
-	onClickRe := regexp.MustCompile(`onClick=\{\(\) => onOpen\('([a-z_-]+)'\)\}`)
+	onClickRe := regexp.MustCompile(`onClick=\{\(\) => onOpen\('([a-z0-9_-]+)'\)\}`)
 	found := map[string]int{}
 	for _, m := range onClickRe.FindAllStringSubmatch(me, -1) {
 		found[m[1]]++
 	}
+	// 正向清单**故意硬编码**：这 6 个键是「「我」页必须有这些入口」的产品要求。
+	// 从源码推导它会变成同义反复 —— 源码删掉入口，测试照样通过，等于没有断言。
 	for _, key := range []string{"profile", "qrcode", "settings", "privacy_settings", "privacy_notice", "admin-tools"} {
 		if found[key] == 0 {
 			t.Errorf("MeTab 缺少指向 %q 的真实入口", key)
 		}
 	}
+	// 反向检查改成从源码推导全集：以前这里是第二份硬编码白名单，每加一个页面就漂
+	// 一次（v0.43.0 加 'update' 时已经漂过一次，本测试因此误报产品代码有 Bug）。
+	// 现在只有一个判据：这个键在 SubPage.tsx 的 union 里声明过吗。
+	declaredKeys := qaSubPageKeys(t, subPage)
 	for key := range found {
-		switch key {
-		case "profile", "qrcode", "settings", "privacy_settings", "privacy_notice", "admin-tools":
-		default:
-			t.Errorf("MeTab 出现未定义的 SubPageKey %q", key)
+		if !declaredKeys[key] {
+			t.Errorf("MeTab 出现未定义的 SubPageKey %q（SubPage.tsx 的 union 里没有）", key)
+		}
+	}
+	// 双向对齐：声明的键 ∩ renderSub 的 case。单侧检查都会漏 ——
+	// 只查「MeTab 的键 ⊆ 声明的键」抓不到「加了键、忘了加渲染分支」（点了是死入口，
+	// 白屏）；只查「case ⊆ 声明的键」抓不到「声明了却没人渲染」。两边都比一遍，
+	// 以后谁加页面漏了哪一步，这里都会红。
+	caseKeys := qaSubPageCases(t, layout)
+	for key := range declaredKeys {
+		if !caseKeys[key] {
+			t.Errorf("SubPageKey %q 没有对应的 renderSub case：点了会是死入口", key)
+		}
+	}
+	for key := range caseKeys {
+		if !declaredKeys[key] {
+			t.Errorf("renderSub 的 case %q 不是 SubPageKey 的成员（类型层会先炸，这里兜住）", key)
 		}
 	}
 	// 去掉注释再检查：MeTab 文件头注释本身写着「不放『即将上线』占位」，
@@ -760,7 +839,7 @@ func TestQAMeTabHasNoDeadButtonsAndLayoutContract(t *testing.T) {
 		t.Error("MainLayout 缺少左侧竖导航 <aside className=\"side-nav\">，≥1024px 将没有 Tab 入口")
 	}
 	// v0.8.4 聊天页锚点：flush 模式消除「.sub-inner 与 .msg-list 各自滚动」的双层滚动。
-	subPage := qaReadRepoFile(t, filepath.Join("web", "src", "pages", "SubPage.tsx"))
+	// （subPage 已在函数开头读取，这里复用，不再重复读一次文件。）
 	if !strings.Contains(subPage, "sub-page--flush") {
 		t.Error("SubPage 缺少 flush 模式（sub-page--flush 类名）")
 	}

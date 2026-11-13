@@ -69,17 +69,42 @@ fi
 #    前端内联的 __APP_VERSION__ 比对，不一致就弹「有新版本，点此刷新」，
 #    而用户点刷新拿到的还是同一份 JS —— **横幅永远消不掉**，用户会一直以为更新失败。
 #
-#    所以把这条判据挡在部署这一步。build_version 为空表示二进制没注入版本
-#    （本地 go run / 手工 go build），此时跳过并说明，绝不因此报红。
+#    所以把这条判据挡在部署这一步。
+#
+#    ⚠️ 「build_version 为空」有两种来源，**必须分开处理**（v0.44.0 复查时补的）：
+#      (a) 本地/开发形态：跑的是 go run 或手工 go build，没有部署快照 —— 跳过；
+#      (b) **部署形态**：快照里就带着后端二进制，却没有 build_version
+#          ⇒ 这份二进制是裸 go build 打出来的，env↔二进制这条判据**整段失效**。
+#          这恰恰是「发布时忘了走 deploy/build-backend.sh」的形态：如果这里只是
+#          安静跳过，自检看起来全绿，而下一次 env 与二进制错配将无人拦截
+#          （前端一切正常，用户侧的假横幅只在那时才会出现）。
+#          所以 (b) 必须报红 —— 部署环节的缺陷不该靠下一次事故来发现。
 VER_BODY="$(curl -fsS -m 5 "http://127.0.0.1:${PORT}/api/v1/version" 2>/dev/null || true)"
 ENV_V="$(printf '%s' "$VER_BODY" | sed -n 's/.*"version":"\([^"]*\)".*/\1/p')"
 BIN_V="$(printf '%s' "$VER_BODY" | sed -n 's/.*"build_version":"\([^"]*\)".*/\1/p')"
+# 快照里到底有没有后端二进制（有 = 这是一次真部署，不是本地 go run）。
+# 两种命名都认：sync-to-server.sh 会把 bin/dangerous-server-<arch> 软链成 bin/dangerous-server。
+SNAP_BIN=""
+if [ -n "$TARGET" ]; then
+  if [ -f "$TARGET/bin/dangerous-server" ]; then
+    SNAP_BIN="$TARGET/bin/dangerous-server"
+  else
+    for _b in "$TARGET"/bin/dangerous-server-*; do
+      if [ -f "$_b" ]; then SNAP_BIN="$_b"; break; fi
+    done
+  fi
+fi
 if [ -z "$VER_BODY" ]; then
   bad "取不到 /api/v1/version —— env 与二进制是否错配无从核对（这条接口应当匿名可访问）"
 elif [ -z "$ENV_V" ]; then
   bad "/api/v1/version 的 version 为空 —— 响应体不像预期：${VER_BODY}"
+elif [ -z "$BIN_V" ] && [ -n "$SNAP_BIN" ]; then
+  bad "快照里的后端二进制没有 build_version（$(basename "$SNAP_BIN")）：它不是用 deploy/build-backend.sh 构建的"
+  printf '    ⇒ env↔二进制版本一致性这条判据**整段失效**：现在无法证明 server.env 与二进制是同一次发布\n'
+  printf '    ⇒ 这正是「发布时忘了走 build-backend.sh」的形态，别当无事发生\n'
+  printf '    ⇒ 重做：./deploy/build-backend.sh <版本> → 重打快照 → 重新部署\n'
 elif [ -z "$BIN_V" ]; then
-  printf '  ○ 二进制未注入 build_version（本地 go run / 手工 go build），跳过 env↔二进制一致性检查\n'
+  printf '  ○ 未注入 build_version，且快照里没有后端二进制（本地 go run / 手工 go build 形态），跳过\n'
   printf '    ⇒ 正式发布请用 ./deploy/build-backend.sh 构建，否则这一条永远查不出错配\n'
 elif [ "$BIN_V" = "$ENV_V" ]; then
   ok "env 与二进制版本一致：${BIN_V}"

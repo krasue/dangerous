@@ -222,25 +222,45 @@ golden 向量，Go 与 JS **读同一个文件**（`canonical` / `canonical_leng
 - **救援页不做验签**（走到那里的前提就是连可信清单都拉不到），所以导入的目录一律标
   「未校验」、必须人工点选。
 
-### 八、工程数据与已知遗留
+### 八、工程数据与门禁修复
 
 - **零新依赖**：`web/package.json` 只动了 `scripts`（新增 `test:fed` 并接进 `build`，
   `dependencies` / `devDependencies` 一个字符没改）；`server/go.mod`、`server/go.sum`
   零改动。
 - **无新数据库迁移、无新表**（花名册不落库，理由见第一节第 2 条）。
-- 提交区间 `fd30a83~1..HEAD`，共 **12** 个提交（含 2 个文档提交：`b941477` 增量 PRD、
-  `2e38274` 验收报告）。
+- 提交区间 `fd30a83~1..HEAD`：**16 个**代码与文档提交 —— 8 个功能提交、4 个门禁/测试修复
+  （`b82dc88`、`db28605`、`529fb70`、`e1643c5`）、`5ba0dd7` 的 `VERSION`、3 份文档
+  （`b941477` 增量 PRD、`2e38274` 验收报告、`3c25f07` 验收报告更正）。只改本文件的 docs
+  提交不计入这个账 —— 否则本节每更正一次，这个数字就跟着变一次。
 - 前端自测三组共 **186 条**断言：`federation-canonical` 37（含 4 条 golden 逐字节 +
   字节数 + sha256）、`federation-roster` 40、`rescue-inline` 109；`npm run build`
   （`test:av && test:fed && tsc --noEmit && vite build`）全绿。
-- 验收：`docs/QA-nodes-v1.0.md`。F1（节点目录）、F2（客户端选点）、F4（未读标记）**PASS**；
-  F3（更新提醒）功能 **PASS**，但服务端门禁仍是红的，见下条。阻断级**产品**缺陷 0。
-- ⚠️ **已知遗留（本版不修，截至本节落笔时仍红）**：`cd server && go test ./... -count=1`
-  在 `internal/httpapi` 红，原因是 `profile_qa_test.go:690` 与 `:697` 的 `SubPageKey` 白名单
-  还只有 6 个键，没有本版新增的 `'update'`（产品侧是对的：`SubPage.tsx` 有该键、
-  `MainLayout.tsx` 有对应 `case`、`tsc --noEmit` 全绿）。**这是测试侧缺陷，不是产品缺陷**，
-  修法是两处各加一个 `"update"`。记在这里而不是悄悄放过 —— 门禁红着发版，
-  下一个人会以为「本来就是红的」。若在发版前补上了白名单，请把本条改成「已于某提交修复」。
+- 验收：`docs/QA-nodes-v1.0.md`（连同 `3c25f07` 的更正版）。F1（节点目录）、F2（客户端
+  选点）、F4（未读标记）**PASS**；F3（更新提醒）功能 **PASS**。阻断级**产品**缺陷 0；
+  唯一阻断项 K9-0 是门禁红的，已于 `db28605` 修好，见下条。
+- ✅ **K9-0（验收报告里唯一的阻断项）已修复 —— `db28605`**。留着这条而不是删掉，因为它的
+  **修法比它报的现象更值得记**：
+  - 现象：`go test ./... -count=1` 在 `internal/httpapi` 红，
+    `TestQAMeTabHasNoDeadButtonsAndLayoutContract` 报「MeTab 出现未定义的 SubPageKey
+    `"update"`」。**产品侧是对的**（`SubPage.tsx` 声明了该键、`MainLayout.tsx` 有对应
+    `case`、`tsc --noEmit` 全绿），过期的是测试里的**第二份硬编码白名单**。
+  - 验收报告当时给的修法是「两处各加一个 `"update"`」。**实际改法不是补两个字符串，
+    而是拆掉漂移源**：反向检查改为从 `web/src/pages/SubPage.tsx` 的 `SubPageKey` union
+    用正则抠出声明全集（当前 28 个键），MeTab 的每个 `onClick` 目标只要在这个全集里就算
+    合法 —— 以后加二级页，不用再有人记得回来改测试。
+  - 正向那 6 个键**故意保留硬编码**：那是「『我』页必须有这些入口」的产品要求。从源码推导
+    会变成同义反复 —— 源码把入口删了，测试照样通过，等于没有断言。
+  - 新增**双向对齐**：每个声明的键必须有 `renderSub` 的 `case`（否则是死入口，点了白屏），
+    每个 `case` 必须是已声明的键（否则是拼错的键）。只截 `renderSub` 那一段 ——
+    `TabIcon` / `NavItem` 里也有 `case`，全文件扫描会把 tab 分支算进来，缺口就看不出来了。
+    当前 **28 对 28**。
+  - 修的时候踩的坑与第五节那条同一个：这个包的测试**读 `web/` 源码做静态契约断言**，而
+    `go test` 的缓存键只对 `.go` 文件哈希敏感 —— 改过前端后 `go test ./...` 会给一个假的
+    `ok (cached)`。必须 `-count=1`。验收报告第一版就是这么误判成「全绿」的，后来自己也
+    发了更正（`3c25f07`）。
+  - 「已修复」不等于「以后不会再红」：这条契约现在的锚点是两个字符串字面量
+    （`export type SubPageKey =`、`function renderSub(`）。改名或挪走会让它 `t.Fatalf` ——
+    那是**故意的**，锚点丢了必须有人来看一眼，不能静默跳过。
 
 ## v0.41.0 之后（skill 侧，未 bump VERSION）
 

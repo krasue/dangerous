@@ -45,7 +45,7 @@ VER="v9.9.9"
 ASSERTS=0
 FAILS=0
 IDX=0
-TOTAL=18
+TOTAL=19
 
 _fail() { echo "  ✗ $*" >&2; FAILS=$((FAILS + 1)); }
 _line() { echo; echo "[$IDX/$TOTAL] $1"; }
@@ -290,48 +290,155 @@ CV2="$TMP/cv2"; _mkcv "$CV2"
 _run env PATH="$PATH_GO" FAKE_REV=0000000 FAKE_MOD=false bash "$CV" "$CV2"
 _expect 0 "三处版本一致" "没有任何一个二进制通过核验"
 
-# ── 夹具 E：两个脚本之间的引用完整性 ───────────────────────────────
-# 这条守的不是行为，是「闭环有没有断一头」：生产侧开一道门，验收侧必须指认它。
-# 与「码表是同一份契约」「check-live 复用同一份 meta 判据」同源。
-# 注意接缝是**语义短语**，不是出现次数：开关名在 make-release 里合法地出现多次
-# （usage / case 分支 / 报错建议），要求「恰好一次」会把正确实现判红。
-IDX=$((IDX + 1)); _line "引用完整性：开关只在两个脚本里，且验收侧指认它"
-_leak=""
-for f in "$ROOT"/deploy/*.sh; do
-  case "$(basename "$f")" in
-    make-release.sh|check-version.sh) continue ;;
-    # 自测本身当然会提到这个开关（它就在查这件事）。
-    gates.selftest.sh) continue ;;
+# ── 夹具 E：引用完整性契约（四条）─────────────────────────────────────
+# 守的不是行为，是「闭环有没有断一头」：生产侧开一道门，验收侧必须是墙。
+# 这段判据的实现由 engineer-2 提供并复核（`/tmp/switch-contract.sh`
+# sha256=71d730da90f69885f41bff5feb8ca400b24dded4778b6aec7923b45b2c1f469a），
+# **逻辑一个字没改**，只接到本脚本的失败汇总上。
+#
+# 为什么不是「开关名各恰好一次」：开关名在 make-release.sh 里合法地出现 6 次
+# （usage heredoc、帮助段、case 分支、MANIFEST 证明串、两条告警）。判出现次数
+# 会把 5 处文案判红、把唯一入口判绿 —— **判 token 不判属性**，
+# 和「`fetch(req)` 还在就放过」是同一个形状。
+#
+# 扫描集排除 `*.selftest.sh`：自测必须写出开关名才能测它。
+# 代价（记录在案的缺口）：有人可以把运行时脚本改名成 `*.selftest.sh` 绕过第②条 ——
+# 靠评审（改名的 diff 一眼可见），不靠判据。
+_switch_scan() { # <文件> mentions|branches|binver → 次数；读不到打印 missing
+  local f="$1" mode="$2" code
+  if [[ ! -f "$f" ]]; then printf 'missing\n'; return 0; fi
+  code="$(sed -e 's/[[:space:]]#.*$//' -e '/^[[:space:]]*#/d' "$f")"
+  case "$mode" in
+    branches) printf '%s\n' "$code" | grep -cE '^[[:space:]]*--allow-unverified-bin([|)])' || true ;;
+    mentions) printf '%s\n' "$code" | grep -c -e '--allow-unverified-bin' || true ;;
+    binver)   printf '%s\n' "$code" | grep -c -e 'bin_verified' || true ;;
+    *) printf 'bad-mode\n' ;;
   esac
-  if grep -vE '^[[:space:]]*#' "$f" | grep -qF -- "--allow-unverified-bin"; then
-    _leak="$_leak $(basename "$f")"
+}
+
+check_switch_contract() { # <仓库根>
+  local root="${1:-.}" bad=0 scanany=0 total_branches=0 owner_branches=0
+  local f n name other_branches="" foreign_mentions="" w r
+
+  for f in "$root"/deploy/*.sh; do
+    name="$(basename "$f")"
+    case "$name" in *.selftest.sh) continue ;; esac
+    scanany=1
+    n="$(_switch_scan "$f" branches)"
+    if [[ "$n" == "missing" ]]; then
+      printf '✗ 读不到 %s（路径不对？不写跳过分支）\n' "$f" >&2
+      bad=1
+      continue
+    fi
+    total_branches=$((total_branches + n))
+    if [[ "$name" == "make-release.sh" ]]; then
+      owner_branches=$n
+    elif [[ "$n" -gt 0 ]]; then
+      other_branches="$other_branches ${name}=${n}"
+    fi
+    n="$(_switch_scan "$f" mentions)"
+    if [[ "$n" == "missing" ]]; then
+      bad=1
+    elif [[ "$n" -gt 0 && "$name" != "make-release.sh" ]]; then
+      foreign_mentions="$foreign_mentions ${name}=${n}"
+    fi
+  done
+  if [[ "$scanany" -eq 0 ]]; then
+    printf '✗ %s/deploy 下没有任何运行时 .sh（扫了个空不等于通过）\n' "$root" >&2
+    return 1
   fi
+
+  # ① 解析分支：合计恰好 1 处，且必须在 make-release.sh
+  if [[ "$total_branches" -eq 0 ]]; then
+    printf '✗ --allow-unverified-bin 一处解析分支都没有（开关变成纯文案：加了不生效，也没人会发现）\n' >&2
+    bad=1
+  elif [[ -n "$other_branches" ]]; then
+    printf '✗ 解析分支不许散到 make-release.sh 之外，却在%s 里出现\n' "$other_branches" >&2
+    bad=1
+  elif [[ "$owner_branches" -ne 1 ]]; then
+    printf '✗ 在 make-release.sh 里的解析分支必须恰好 1 处，实际 %s 处\n' "$owner_branches" >&2
+    bad=1
+  else
+    printf '✓ 解析分支唯一，且在 make-release.sh\n'
+  fi
+
+  # ② 开关名只许出现在 make-release.sh（验收侧要用 bin_verified 指认，不用开关名）
+  if [[ -n "$foreign_mentions" ]]; then
+    printf '✗ 开关名只许出现在 make-release.sh，却在%s 里出现（验收侧要用 bin_verified 指认，不用开关名）\n' \
+      "$foreign_mentions" >&2
+    bad=1
+  else
+    printf '✓ 开关名只在 make-release.sh（验收侧没有关掉自己的按钮）\n'
+  fi
+
+  # ③ bin_verified：写入侧与读取侧各至少一次。它锚的是「这份快照核过没核过」这个事实；
+  #    只有一侧时，改字段名不会有任何东西变红。
+  w="$(_switch_scan "$root/deploy/make-release.sh" binver)"
+  r="$(_switch_scan "$root/deploy/check-version.sh" binver)"
+  if [[ "$w" == "missing" || "$r" == "missing" ]]; then
+    printf '✗ bin_verified 契约读不到文件（make-release=%s check-version=%s）\n' "$w" "$r" >&2
+    bad=1
+  elif [[ "$w" -lt 1 || "$r" -lt 1 ]]; then
+    printf '✗ bin_verified 必须写入侧与读取侧都出现（make-release=%s check-version=%s）——\n' "$w" "$r" >&2
+    printf '  只有一侧时，改字段名不会有任何东西变红\n' >&2
+    bad=1
+  else
+    printf '✓ bin_verified 两侧都在（写 %s 处 / 读 %s 处）\n' "$w" "$r"
+  fi
+
+  return "$bad"
+}
+
+IDX=$((IDX + 1)); _line "引用完整性契约：解析分支唯一 / 开关名只许生产侧 / bin_verified 双侧"
+ASSERTS=$((ASSERTS + 1))
+if check_switch_contract "$ROOT" > "$TMP/contract.out" 2>&1; then
+  sed 's/^/  /' "$TMP/contract.out"
+else
+  sed 's/^/  /' "$TMP/contract.out" >&2
+  _fail "引用完整性契约不成立（见上），契约四条写在 check_switch_contract 的注释里"
+fi
+
+# ── 夹具 F：不可移植的 grep 写法 ─────────────────────────────────────
+# 由来：`grep -c 'a\|b'`（BRE 交替）在某些环境**返回 0 个匹配且不报错**，
+# 而在 Pi 的 GNU grep 上是对的。这类缺陷最危险的地方是「在开发机永远绿」——
+# 一个在 A 机器静默误判、在 B 机器正确的判据，比一个稳定的 bug 难发现得多。
+# 我就是被它骗到「make-release.sh 里没有位置参数」这个错结论（`\$1` 匹配不到 `${1:-}`），
+# 差点写出一条会打死每次发布的判据。
+#
+# 判据本身必须自证有效：先在**人为种了坏写法**的副本上跑，必须能找出来。
+_count_nonportable() { # <文件> → 非注释行里出现「反斜杠+竖线」的行数
+  grep -nF '\|' "$1" 2>/dev/null | grep -vcE '^[0-9]+:[[:space:]]*#' || true
+}
+
+IDX=$((IDX + 1)); _line "可移植性：deploy/*.sh 里不许出现 BRE 交替（\\|）"
+printf "grep -c 'a\\\\|b' x\n" > "$TMP/planted.sh"
+ASSERTS=$((ASSERTS + 1))
+if [[ "$(_count_nonportable "$TMP/planted.sh")" -ge 1 ]]; then
+  echo "  ✓ 正控：种进去的坏写法能被找出来（判据本身有效）"
+else
+  _fail "正控失败：种了 '\\|' 却一个都没找到 —— 判据自己坏了，下面的绿不作数"
+fi
+ASSERTS=$((ASSERTS + 1))
+_np_total=0
+for f in "$ROOT"/deploy/*.sh; do
+  # 自测脚本本身就是靠「写出这个坏写法」来查它的（scanf 那两行、以及这条注释），
+  # 把它算进来必然自红 —— 与第 18 组排除 `*.selftest.sh` 是同一个理由。
+  case "$(basename "$f")" in *.selftest.sh) continue ;; esac
+  _np_n="$(_count_nonportable "$f")"
+  [[ "$_np_n" -gt 0 ]] && _np_total=$((_np_total + _np_n))
 done
-ASSERTS=$((ASSERTS + 1))
-if [[ -n "$_leak" ]]; then
-  _fail "开关名出现在不该出现的脚本里：$_leak"
+if [[ "$_np_total" -eq 0 ]]; then
+  echo "  ✓ deploy/*.sh 里 0 处（一律 -E / -F）"
 else
-  echo "  ✓ 其他 deploy/*.sh 里没有这个开关"
-fi
-ASSERTS=$((ASSERTS + 1))
-if grep -qF "不放行验收" "$CV"; then
-  echo "  ✓ check-version.sh 明确写了「这个开关不放行验收」"
-else
-  _fail "check-version.sh 没有指认这个开关（闭环断了一头）"
-fi
-ASSERTS=$((ASSERTS + 1))
-if grep -vE '^[[:space:]]*#' "$MR" | grep -qF -- "--allow-unverified-bin)"; then
-  echo "  ✓ make-release.sh 里有 case 分支形态"
-else
-  _fail "make-release.sh 里没有 --allow-unverified-bin) 分支（开关名只在文案里出现 = 没用）"
+  _fail "deploy/*.sh 里有 ${_np_total} 处 BRE 交替：改用 grep -E / sed -E"
 fi
 
 # ── 扫了个空的守卫 ────────────────────────────────────────────────
 # 夹具目录建错、断言被条件包住没跑、脚本提前 return —— 这些都会让自测
 # 「跑完了、没报错」，和全过一模一样。所以最后断言**真的执行过足够多**。
 echo
-if [[ "$ASSERTS" -lt 19 ]]; then
-  echo "🔴 只执行了 ${ASSERTS} 条断言（应 ≥ 19）：有夹具没跑到，本次结论无效" >&2
+if [[ "$ASSERTS" -lt 24 ]]; then
+  echo "🔴 只执行了 ${ASSERTS} 条断言（应 ≥ 24）：有夹具没跑到，本次结论无效" >&2
   exit 1
 fi
 if [[ "$FAILS" -ne 0 ]]; then

@@ -906,8 +906,15 @@ func TestQA_ContextTurnsPositiveReadsLimitedHistory(t *testing.T) {
 	if got := chat.historyCalls[0]; got.Limit != 3 || got.Before != 0 || got.ConversationKey != "r:900" {
 		t.Fatalf("HistoryParams = %+v", got)
 	}
-	if len(seen) == 0 || seen[0].Role != "system" {
-		t.Fatalf("上下文首条应为 system：%+v", seen)
+	// v0.50.3：程序不内置任何提示，而本夹具无角色卡、槽位提示词也为空 ——
+	// 装配后**没有** system 消息（旧版本这里恒有一条默认后缀，已删除）。
+	for _, m := range seen {
+		if m.Role == "system" {
+			t.Fatalf("默认配置下不该有 system 消息（程序不内置提示）：%+v", seen)
+		}
+	}
+	if len(seen) == 0 || seen[0].Role != "user" {
+		t.Fatalf("首条应为历史/本次提问的 user 消息：%+v", seen)
 	}
 	if last := seen[len(seen)-1]; last.Role != "user" || last.Content != "帮我算 1+1" {
 		t.Fatalf("末条应为剔除 @ 后的触发消息：%+v", last)

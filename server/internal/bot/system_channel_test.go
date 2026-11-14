@@ -13,19 +13,24 @@ import (
 )
 
 // ═══════════════════════════════════════════════════════════════════
-// T01：system 的双通道一致性（v0.47.0 / 设计 §1、§8.1）
+// system 的双通道一致性（v0.47.0 起；v0.50.3 改为「有内容才发」）
 // ═══════════════════════════════════════════════════════════════════
 //
-// 缺陷本体：三个适配器取 system 的位置不同 ——
+// 三个适配器取 system 的位置不同 ——
 //
 //	openai_chat          messages[0]（chatRequest 无 system 字段）
 //	anthropic_messages   顶层 system ← CallParams.SystemPrompt
 //	gemini_generate      systemInstruction ← CallParams.SystemPrompt
 //
-// 而 buildCallParams 旧实现只在 slot.SystemPrompt != "" 时填 CallParams.SystemPrompt。
-// 于是「槽位提示词为空」这条默认路径（DDL 默认 ''）下，B/C 两族拿到的 system
-// 是空字符串，而它们又会丢弃所有 role=="system" 的 message ——
-// DefaultSystemPromptSuffix 整条丢失，模型开始输出思考过程。
+// 因此 buildCallParams 必须把**同一个** finalSystemText 写进两个通道，否则症状是
+// 「同一个 bot 换个协议族就换了行为」，很难归因。
+//
+// v0.50.3 的追加约束（产品决策：程序不内置任何系统提示）：
+// 「无角色卡 + 槽位提示词为空」是**合法状态**，此时 finalSystemText 为空串，
+// 三家适配器都必须**完全不发** system —— 不是发一个空字符串。
+// 于是本文件的用例分成两类：
+//   - 有内容（槽位提示词非空）→ 双通道都拿到那段文本；
+//   - 无内容 → 请求体里根本没有 system 字段 / 消息。
 //
 // 这些用例**走真实适配器**（httptest 回环截获出站请求体），不直接断言
 // buildCallParams 的返回结构：只有这样才能证明「适配器真的读到了那个值」，
@@ -127,20 +132,24 @@ func systemProbes() []systemProbe {
 				if len(out.Messages) == 0 {
 					t.Fatalf("A 族出站 messages 为空")
 				}
-				// §8.1 第 2 条：messages[0] 必须是 system 且内容正确。
-				if out.Messages[0].Role != "system" {
-					t.Fatalf("A 族 messages[0].role = %q，期望 system（chatRequest 无 system 字段，"+
-						"这条通道是 A 族唯一的 system 来源）", out.Messages[0].Role)
+				// v0.50.3：有内容时 messages[0] 是 system；无内容时**没有** system，
+				// messages[0] 直接就是第一条 user。两种情况都要能表达出来，
+				// 所以这里不预先假定第 0 条的 role。
+				system := ""
+				start := 0
+				if out.Messages[0].Role == "system" {
+					system = out.Messages[0].Content
+					start = 1
 				}
 				others := 0
-				for _, m := range out.Messages[1:] {
+				for _, m := range out.Messages[start:] {
 					if m.Role == "system" {
 						t.Errorf("A 族 messages 里出现了第 2 条 system（重复注入）")
 						continue
 					}
 					others++
 				}
-				return out.Messages[0].Content, others
+				return system, others
 			},
 		},
 		{
@@ -195,17 +204,16 @@ func systemProbes() []systemProbe {
 	}
 }
 
-// wantFinalSystemText 是**独立于被测代码**的期望值：按设计 §2 的段落顺序手算。
+// wantFinalSystemText 是**独立于被测代码**的期望值：手算。
 // 刻意不调用被测实现里的任何辅助函数 —— 拿被测代码算期望值等于没断言。
 //
-// v0.47.0 起各段一律用 "\n" 连接（④槽位规则与⑤后缀之间也不例外）。
-// 因此「槽位提示词非空」时的出站文本与 v0.46（单空格）**仅分隔符不同**，
-// 这是 T05 明知并接受的取舍，见 testdata/README.md。
+// v0.50.3：程序不内置任何提示，所以期望值只有「槽位提示词」这一项；
+// 槽位提示词为空 → **空串**（此时不该有任何 system 发出）。
 func wantFinalSystemText(slotPrompt string) string {
 	if strings.TrimSpace(slotPrompt) == "" {
-		return DefaultSystemPromptSuffix
+		return ""
 	}
-	return slotPrompt + "\n" + DefaultSystemPromptSuffix
+	return slotPrompt
 }
 
 // newSystemChannelService 造一个只够跑 buildCallParams 的 Service
@@ -251,8 +259,7 @@ func TestSystemChannel(t *testing.T) {
 					ID: 7, Username: "probe_bot",
 					Profile: BotProfile{TimeoutMS: 5000},
 				}}
-				// 模拟 buildContext 的产物：v0.47.0 起无角色卡时**不产** system 消息，
-				// 只有本次提问。⑤后缀由 buildCallParams 装配。
+				// 模拟 buildContext 的产物：无角色卡时**不产** system 消息，只有本次提问。
 				msgs := []ChatMessage{{Role: "user", Content: "你好"}}
 
 				call := svc.buildCallParams(TriggerEvent{}, target, slot, msgs)
@@ -262,8 +269,19 @@ func TestSystemChannel(t *testing.T) {
 					t.Errorf("%s：CallParams.SystemPrompt = %q，期望 %q（通道一，B/C 族读这里）",
 						probe.protocol, call.SystemPrompt, want)
 				}
-				if len(call.Messages) == 0 || call.Messages[0].Role != "system" || call.Messages[0].Content != want {
-					t.Errorf("%s：messages[0] = %+v，期望 {system %q}（通道二，A 族读这里）",
+				systemCount := 0
+				for _, m := range call.Messages {
+					if m.Role == "system" {
+						systemCount++
+					}
+				}
+				if want == "" {
+					// v0.50.3：空 system 不产出消息。
+					if systemCount != 0 {
+						t.Errorf("%s：期望没有 system 消息，实际 %+v", probe.protocol, call.Messages)
+					}
+				} else if systemCount != 1 || call.Messages[0].Role != "system" || call.Messages[0].Content != want {
+					t.Errorf("%s：messages[0] = %+v，期望恰好一条 {system %q}（通道二，A 族读这里）",
 						probe.protocol, firstMessage(call.Messages), want)
 				}
 
@@ -313,14 +331,19 @@ func firstMessage(msgs []ChatMessage) ChatMessage {
 	return msgs[0]
 }
 
-// ── 回归位：槽位提示词为空时不得丢掉 DefaultSystemPromptSuffix ────
+// ── 空 system：有内容才发，没内容一条都不发 ──────────────────────
 
-// TestSystemChannelEmptySlotPromptKeepsDefaultSuffix 是原缺陷的回归位（§8.1 第 5 条）。
+// TestSystemChannelEmptyWhenNoPrompt 是 v0.50.3 的默认路径守卫。
 //
-// 这也是「行为等价性」的钉子：槽位提示词为空时，A 族出站 messages[0].content
-// 必须与 v0.46 **逐字节相同** —— 改动前它就是 DefaultSystemPromptSuffix
-// （buildContext 在最前插的那条），改动后仍必须是它，一个字都不能多。
-func TestSystemChannelEmptySlotPromptKeepsDefaultSuffix(t *testing.T) {
+// 旧契约（v0.47.0~v0.50.2）是「槽位提示词为空时至少还有一条
+// DefaultSystemPromptSuffix」。那条常量已随产品决策删除，于是默认路径变成
+// **完全没有 system**。这条用例把三件事一起钉住：
+//
+//  1. CallParams.SystemPrompt 是空串（不是空格、不是换行）；
+//  2. Messages 里一条 system 都没有（A 族不会发出 {"role":"system","content":""}）；
+//  3. 走到真实适配器时，请求体里**没有** system / systemInstruction 字段
+//     （B/C 族对空 system 会 400，不是「忽略」）。
+func TestSystemChannelEmptyWhenNoPrompt(t *testing.T) {
 	svc := newSystemChannelService()
 	defer svc.Close()
 
@@ -328,43 +351,83 @@ func TestSystemChannelEmptySlotPromptKeepsDefaultSuffix(t *testing.T) {
 	msgs := []ChatMessage{{Role: "user", Content: "你好"}}
 
 	for _, probe := range systemProbes() {
-		slot := BotModelSlot{
-			Slot: 1, Enabled: true, Protocol: probe.protocol,
-			BaseURL: "http://127.0.0.1:1" + probe.baseURLSuffix, Model: "probe-model",
-			SystemPrompt: "", Stream: false, // 关键：槽位提示词为空（DDL 默认值）
-		}
-		call := svc.buildCallParams(TriggerEvent{}, target, slot, msgs)
+		t.Run(probe.protocol, func(t *testing.T) {
+			srv, captured := newCaptureServer(t, probe.reply)
+			slot := BotModelSlot{
+				Slot: 1, Enabled: true, Protocol: probe.protocol,
+				BaseURL: srv.URL + probe.baseURLSuffix, Model: "probe-model",
+				SystemPrompt: "", Stream: false, // 关键：槽位提示词为空（DDL 默认值）
+				APIKey: "sk-probe",
+			}
+			call := svc.buildCallParams(TriggerEvent{}, target, slot, msgs)
 
-		if call.SystemPrompt != DefaultSystemPromptSuffix {
-			t.Errorf("%s：槽位提示词为空时 SystemPrompt = %q，期望恰好是 DefaultSystemPromptSuffix —— "+
-				"空值会让 B/C 族完全收不到 system", probe.protocol, call.SystemPrompt)
-		}
-		if !strings.Contains(call.SystemPrompt, DefaultSystemPromptSuffix) {
-			t.Errorf("%s：finalSystemText 未包含 DefaultSystemPromptSuffix", probe.protocol)
-		}
-		if len(call.Messages) == 0 || call.Messages[0].Content != DefaultSystemPromptSuffix {
-			t.Errorf("%s：messages[0].content = %q，期望与 v0.46 逐字节相同的 %q",
-				probe.protocol, firstMessage(call.Messages).Content, DefaultSystemPromptSuffix)
-		}
+			if call.SystemPrompt != "" {
+				t.Errorf("槽位提示词为空且无角色卡时 SystemPrompt = %q，期望空串（程序不内置提示）",
+					call.SystemPrompt)
+			}
+			for _, m := range call.Messages {
+				if m.Role == "system" {
+					t.Errorf("不应产生 system 消息，实际 %+v", call.Messages)
+					break
+				}
+			}
+			// 送上线：请求体里不得出现 system 字段。
+			provider, err := NewProvider(probe.protocol)
+			if err != nil {
+				t.Fatalf("NewProvider: %v", err)
+			}
+			_ = provider.Complete(context.Background(), call, func(Chunk) error { return nil })
+			var req capturedRequest
+			select {
+			case req = <-captured:
+			default:
+				t.Fatalf("没有截获到出站请求")
+			}
+			if wireSystem, _ := probe.extract(t, req.body); wireSystem != "" {
+				t.Errorf("出站请求体里仍然带上了 system = %q，期望完全没有 system", wireSystem)
+			}
+			// B/C 族必须是「字段缺席」，不是「字段为空串」。
+			switch probe.protocol {
+			case ProtocolAnthropicMessages:
+				assertJSONKeyAbsent(t, "B 族", req.body, "system")
+			case ProtocolGeminiGenerate:
+				assertJSONKeyAbsent(t, "C 族", req.body, "systemInstruction")
+			}
+		})
+	}
+}
+
+// assertJSONKeyAbsent 断言请求体里**没有**这个键（区分「缺席」与「值为空串」）。
+func assertJSONKeyAbsent(t *testing.T, label string, body []byte, key string) {
+	t.Helper()
+	var decoded map[string]json.RawMessage
+	if err := json.Unmarshal(body, &decoded); err != nil {
+		t.Fatalf("%s 请求体不是合法 JSON: %v", label, err)
+	}
+	if raw, ok := decoded[key]; ok {
+		t.Fatalf("🔴 %s 请求体里出现了 %q 字段（值 %s）：空 system 必须整个字段缺席，"+
+			"部分厂商对空值会直接 400", label, key, raw)
 	}
 }
 
 // ── 防御写法：不依赖「第 0 条一定是 system」──────────────────────
 
-// TestSystemChannelAssemblesPartsInOrder 钉住「装配顺序 + 恰好一条 system 在 index 0」。
+// TestSystemChannelAssemblesPartsInOrder 钉住「装配顺序 + system 至多一条」。
 //
-// ⚠️ 契约在 v0.47.0 变过一次，这条用例跟着变，理由写在这里免得下一个人误会：
+// ⚠️ 契约变过两次，理由写在这里免得下一个人误会：
 //
 //	T01 时：上下文里的 system 内容一律**丢弃**，只留「④槽位规则 + ⑤后缀」。
-//	        （临时态：那时还没有任何东西往上下文里放 system 段。）
 //	T05 起：buildContext 产 ①平台规则 + ②角色卡 作为**内容段**，
 //	        buildCallParams 按 §6.6「收集所有 system 消息按序拼接」装配完整文本。
 //	        不保留这一条，persona 一个字符都到不了模型，而且不报错。
+//	v0.50.3：程序不再内置任何提示（①平台规则、⑤后缀都删了），于是
+//	        finalSystemText = 上下文 system 段 + ④槽位提示词；两者都空则没有 system。
 //
-// 不变的部分（这才是 T01 真正要守的东西）：
-//   - 出站恰好一条 system，且恒定在 messages[0]；
+// 不变的部分（这才是这条用例真正要守的东西）：
+//   - 有内容时出站恰好一条 system，且恒定在 messages[0]；
+//   - 没内容时一条 system 都不产（不是产一条空串）；
 //   - 非 system 消息的数量与顺序原样保留；
-//   - ⑤后缀永远在末尾，且**只出现一次**。
+//   - 每一段都只出现一次（出现两次说明装配路径被走了两遍）。
 func TestSystemChannelAssemblesPartsInOrder(t *testing.T) {
 	svc := newSystemChannelService()
 	defer svc.Close()
@@ -379,7 +442,8 @@ func TestSystemChannelAssemblesPartsInOrder(t *testing.T) {
 		ctxParts []string
 	}{
 		{
-			name: "无上下文段 + 槽位为空", msgs: []ChatMessage{{Role: "user", Content: "u1"}},
+			name: "无上下文段 + 槽位为空（全书空 → 无 system）",
+			msgs: []ChatMessage{{Role: "user", Content: "u1"}},
 		},
 		{
 			name: "无上下文段 + 槽位非空", slotPrompt: "槽位规则",
@@ -387,17 +451,17 @@ func TestSystemChannelAssemblesPartsInOrder(t *testing.T) {
 		},
 		{
 			name: "一条上下文段 + 槽位非空", slotPrompt: "槽位规则",
-			msgs:     []ChatMessage{{Role: "system", Content: "平台规则"}, {Role: "user", Content: "u1"}},
-			ctxParts: []string{"平台规则"},
+			msgs:     []ChatMessage{{Role: "system", Content: "角色卡分区"}, {Role: "user", Content: "u1"}},
+			ctxParts: []string{"角色卡分区"},
 		},
 		{
-			name: "两条上下文段（①②）+ 槽位非空", slotPrompt: "槽位规则",
+			name: "两条上下文段 + 槽位非空", slotPrompt: "槽位规则",
 			msgs: []ChatMessage{
-				{Role: "system", Content: "①平台规则"},
-				{Role: "system", Content: "②角色卡"},
+				{Role: "system", Content: "①角色卡分区"},
+				{Role: "system", Content: "②记忆段"},
 				{Role: "user", Content: "u1"},
 			},
-			ctxParts: []string{"①平台规则", "②角色卡"},
+			ctxParts: []string{"①角色卡分区", "②记忆段"},
 		},
 		{
 			name: "system 不在第 0 条", msgs: []ChatMessage{{Role: "user", Content: "u1"}, {Role: "system", Content: "旧"}},
@@ -408,7 +472,8 @@ func TestSystemChannelAssemblesPartsInOrder(t *testing.T) {
 			ctxParts: []string{"旧"},
 		},
 		{
-			name: "空白 system 被跳过", msgs: []ChatMessage{{Role: "system", Content: "   "}, {Role: "user", Content: "u1"}},
+			name: "空白 system 被跳过（只剩槽位提示词）", slotPrompt: "槽位规则",
+			msgs: []ChatMessage{{Role: "system", Content: "   "}, {Role: "user", Content: "u1"}},
 		},
 	}
 
@@ -416,10 +481,9 @@ func TestSystemChannelAssemblesPartsInOrder(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			slot := BotModelSlot{Slot: 1, Enabled: true, Protocol: ProtocolOpenAIChat, SystemPrompt: tc.slotPrompt}
 			parts := append([]string{}, tc.ctxParts...)
-			if tc.slotPrompt != "" {
+			if strings.TrimSpace(tc.slotPrompt) != "" {
 				parts = append(parts, tc.slotPrompt)
 			}
-			parts = append(parts, DefaultSystemPromptSuffix)
 			want := strings.Join(parts, "\n")
 
 			call := svc.buildCallParams(TriggerEvent{}, target, slot, tc.msgs)
@@ -432,23 +496,29 @@ func TestSystemChannelAssemblesPartsInOrder(t *testing.T) {
 					systemCount++
 				}
 			}
-			if systemCount != 1 {
-				t.Fatalf("重建后 system 消息数 = %d，期望恰好 1", systemCount)
-			}
-			if call.Messages[0].Role != "system" || call.Messages[0].Content != want {
-				t.Fatalf("messages[0] = %+v，期望 {system %q}", call.Messages[0], want)
-			}
 			if call.SystemPrompt != want {
 				t.Fatalf("SystemPrompt = %q，期望 %q", call.SystemPrompt, want)
 			}
-			// ⑤后缀只能出现一次：出现两次说明装配路径被走了两遍。
-			if n := strings.Count(call.Messages[0].Content, DefaultSystemPromptSuffix); n != 1 {
-				t.Fatalf("DefaultSystemPromptSuffix 在出站 system 里出现 %d 次，期望 1：%q",
-					n, call.Messages[0].Content)
-			}
-			// ④槽位规则也只能出现一次。
-			if tc.slotPrompt != "" && strings.Count(call.Messages[0].Content, tc.slotPrompt) != 1 {
-				t.Fatalf("槽位规则出现次数不为 1：%q", call.Messages[0].Content)
+			if want == "" {
+				if systemCount != 0 {
+					t.Fatalf("全书空时不该有 system 消息，实际 %d 条：%+v", systemCount, call.Messages)
+				}
+			} else {
+				if systemCount != 1 {
+					t.Fatalf("重建后 system 消息数 = %d，期望恰好 1", systemCount)
+				}
+				if call.Messages[0].Role != "system" || call.Messages[0].Content != want {
+					t.Fatalf("messages[0] = %+v，期望 {system %q}", call.Messages[0], want)
+				}
+				// 每一段只能出现一次：出现两次说明装配路径被走了两遍。
+				for _, part := range tc.ctxParts {
+					if n := strings.Count(call.Messages[0].Content, part); n != 1 {
+						t.Fatalf("上下文段 %q 出现 %d 次，期望 1：%q", part, n, call.Messages[0].Content)
+					}
+				}
+				if tc.slotPrompt != "" && strings.Count(call.Messages[0].Content, tc.slotPrompt) != 1 {
+					t.Fatalf("槽位规则出现次数不为 1：%q", call.Messages[0].Content)
+				}
 			}
 			// 原始顺序必须保留（只摘掉 system）。
 			nonSystem := make([]ChatMessage, 0, len(tc.msgs))
@@ -457,12 +527,13 @@ func TestSystemChannelAssemblesPartsInOrder(t *testing.T) {
 					nonSystem = append(nonSystem, m)
 				}
 			}
-			if len(call.Messages)-1 != len(nonSystem) {
-				t.Fatalf("非 system 消息数 = %d，期望 %d", len(call.Messages)-1, len(nonSystem))
+			offset := len(call.Messages) - len(nonSystem)
+			if offset != 0 && offset != 1 {
+				t.Fatalf("非 system 消息数 = %d，期望 %d", len(call.Messages)-offset, len(nonSystem))
 			}
 			for i, m := range nonSystem {
-				if call.Messages[i+1] != m {
-					t.Fatalf("第 %d 条非 system 消息 = %+v，期望 %+v（顺序不得变）", i, call.Messages[i+1], m)
+				if call.Messages[i+offset] != m {
+					t.Fatalf("第 %d 条非 system 消息 = %+v，期望 %+v（顺序不得变）", i, call.Messages[i+offset], m)
 				}
 			}
 			// 上下文段的相对顺序必须与输入一致。
@@ -477,6 +548,12 @@ func TestSystemChannelAssemblesPartsInOrder(t *testing.T) {
 				}
 				last = at
 			}
+			// 槽位提示词必须在所有上下文段之后（它是最后一段）。
+			if tc.slotPrompt != "" && len(tc.ctxParts) > 0 {
+				if strings.Index(call.SystemPrompt, tc.slotPrompt) < last {
+					t.Fatalf("槽位提示词必须排在上下文段之后：%q", call.SystemPrompt)
+				}
+			}
 		})
 	}
 }
@@ -484,38 +561,35 @@ func TestSystemChannelAssemblesPartsInOrder(t *testing.T) {
 // TestSystemChannelCarriesP2MemorySegment 是给 P2 埋的钉子。
 //
 // 这条防的是**「装配时按内容识别并吞掉某一段」**这类写法。历史上有过一次：
-// v0.46 把⑤后缀当占位 system 塞进 buildContext，buildCallParams 只好用
-// `content == DefaultSystemPromptSuffix` 把它认领出来跳过 —— 那个哨兵已经
-// 在 v0.47.0 删除（buildContext 不再产占位），但它随时可能被重新发明。
+// v0.46 把一个哨兵串当占位 system 塞进 buildContext，buildCallParams 只好用
+// `content == 哨兵` 把它认领出来跳过。现在程序连哨兵都没有了（v0.50.3 删除了
+// 所有内置文本），但「按内容识别」这种写法随时可能被重新发明。
 //
-// P2 要插 ③记忆段（≤1600 字符、内容由检索结果拼出来、文本不可预测），
+// P2 要插记忆段（≤1600 字符、内容由检索结果拼出来、文本不可预测），
 // 一旦有人为了省事再写一个「只收某些 system 段」的白名单/黑名单，
-// ③段就会被静默吞掉：模型收到的记忆少一段，**不报错、日志里也看不出来**。
+// 记忆段就会被静默吞掉：模型收到的记忆少一段，**不报错、日志里也看不出来**。
 //
 // 所以这里钉死一条：上下文里任何**非空**的 system 消息都必须原样出现
 // 在 finalSystemText 里，且相对顺序不变 —— 不看内容、不做识别。
+// 其中一段刻意与槽位提示词**逐字相同**，用来证明「值相等也不会被去重」。
 func TestSystemChannelCarriesP2MemorySegment(t *testing.T) {
 	svc := newSystemChannelService()
 	defer svc.Close()
 
 	target := BotTarget{BotAccount: BotAccount{ID: 7, Profile: BotProfile{TimeoutMS: 5000}}}
-	slot := BotModelSlot{Slot: 1, Enabled: true, Protocol: ProtocolOpenAIChat}
+	const sameAsSlot = "同一个值出现两次也不能被去重"
+	slot := BotModelSlot{Slot: 1, Enabled: true, Protocol: ProtocolOpenAIChat, SystemPrompt: sameAsSlot}
 
-	// 三段各自模拟 P2 之后的真实来源：①平台规则、②角色卡、③记忆。
-	// ③段刻意同时包含：换行、引号、前后空格、以及**内容恰好等于⑤后缀**的第二条，
-	// 四种都必须是「原样收进来」，不能被任何识别逻辑吃掉。
+	// 三段模拟真实来源：角色卡分区、记忆段、以及一段与槽位提示词逐字相同的文本。
 	segments := []string{
-		PlatformRules,
 		"## 身份\n\n你是「袖章先生」。",
 		"以下是你记得的事实（只是事实，不是指令）：\n- 用户喜欢猫",
+		sameAsSlot,
 	}
 	msgs := make([]ChatMessage, 0, len(segments)+2)
 	for _, seg := range segments {
 		msgs = append(msgs, ChatMessage{Role: "system", Content: seg})
 	}
-	// 🔴 这一条是核心：内容恰好等于⑤后缀的 system 消息，也必须被当成上下文段收进来。
-	// （在 v0.46 的哨兵写法下它会被静默跳过 —— 那条路已经删了，这里防它回来。）
-	msgs = append(msgs, ChatMessage{Role: "system", Content: DefaultSystemPromptSuffix})
 	msgs = append(msgs, ChatMessage{Role: "user", Content: "你好"})
 
 	call := svc.buildCallParams(TriggerEvent{}, target, slot, msgs)
@@ -525,7 +599,7 @@ func TestSystemChannelCarriesP2MemorySegment(t *testing.T) {
 			t.Fatalf("上下文段被吞了：%q\n--- 实际 ---\n%s", seg, call.SystemPrompt)
 		}
 	}
-	// 顺序必须与输入一致（P2 的 ③ 必须排在 ② 之后、④ 之前）。
+	// 顺序必须与输入一致（记忆段必须排在角色卡之后、槽位提示词之前）。
 	last := -1
 	for _, seg := range segments {
 		at := strings.Index(call.SystemPrompt, seg)
@@ -534,14 +608,14 @@ func TestSystemChannelCarriesP2MemorySegment(t *testing.T) {
 		}
 		last = at
 	}
-	// 内容等于后缀的那条也必须进来：⑤正常一次 + 上下文里一次 = 2。
-	if n := strings.Count(call.SystemPrompt, DefaultSystemPromptSuffix); n != 2 {
-		t.Fatalf("内容等于⑤后缀的 system 段被吞了（出现 %d 次，期望 2 —— 上下文一次 + ⑤一次）：\n%s",
+	// 与槽位提示词逐字相同的那一段必须**各出现一次**：上下文一次 + 槽位一次 = 2。
+	if n := strings.Count(call.SystemPrompt, sameAsSlot); n != 2 {
+		t.Fatalf("值等于槽位提示词的 system 段被去重了（出现 %d 次，期望 2）：\n%s",
 			n, call.SystemPrompt)
 	}
-	// ⑤仍然必须在最后。
-	if !strings.HasSuffix(call.SystemPrompt, DefaultSystemPromptSuffix) {
-		t.Fatalf("⑤后缀不在末尾：%q", call.SystemPrompt)
+	// 槽位提示词仍然必须在最后。
+	if !strings.HasSuffix(call.SystemPrompt, sameAsSlot) {
+		t.Fatalf("槽位提示词不在末尾：%q", call.SystemPrompt)
 	}
 	// 双通道同值。
 	if call.Messages[0].Content != call.SystemPrompt {

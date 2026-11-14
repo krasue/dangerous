@@ -20,12 +20,18 @@ type AnthropicMessagesProvider struct{}
 func (p *AnthropicMessagesProvider) Protocol() string { return ProtocolAnthropicMessages }
 
 type anthropicRequest struct {
-	Model       string        `json:"model"`
-	Messages    []ChatMessage `json:"messages"`
-	System      string        `json:"system,omitempty"`
-	Stream      bool          `json:"stream"`
-	MaxTokens   int           `json:"max_tokens"`
-	Temperature *float64      `json:"temperature,omitempty"`
+	Model    string        `json:"model"`
+	Messages []ChatMessage `json:"messages"`
+	// System 用 omitempty：**空 system 绝不发出去**。
+	//
+	// v0.50.3 起 buildCallParams 在「无角色卡 + 槽位提示词为空」时给出空串，
+	// 而 `"system": ""` 会被部分厂商当成非法字段直接 400（Anthropic 官方要求
+	// system 非空或缺省）。omitempty 让空串整个字段消失，等于「不发」。
+	// 守卫：TestAnthropicOmitsEmptySystem。
+	System      string   `json:"system,omitempty"`
+	Stream      bool     `json:"stream"`
+	MaxTokens   int      `json:"max_tokens"`
+	Temperature *float64 `json:"temperature,omitempty"`
 }
 
 // anthropicEnvelope 是流式事件 / 非流式响应的并集；只声明白名单答案字段。

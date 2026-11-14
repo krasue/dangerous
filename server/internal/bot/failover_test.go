@@ -419,8 +419,10 @@ func TestDefaultContextTurnsZeroSkipsListHistory(t *testing.T) {
 	if msgs[0].Role != "user" || msgs[0].Content != "你好" {
 		t.Errorf("msgs[0] = %+v，应为剔除 @ 后的本次触发消息明文", msgs[0])
 	}
-	// 「恰好一条 system」的约束没有放松，只是挪到了装配之后：
-	// buildContext 不产 system，buildCallParams 必须补出恰好一条、且在 index 0。
+	// 「有内容才发 system」的约束没有放松，只是挪到了装配之后：
+	// buildContext 不产 system，buildCallParams 只在**有内容**时补。
+	// v0.50.3 起程序不内置任何提示，所以「无角色卡 + 槽位为空」这条默认路径
+	// 装配后**一条 system 都没有**（旧版本在这里补过一条默认后缀，已删除）。
 	call := svc.buildCallParams(ev, target, BotModelSlot{Slot: 1, Enabled: true}, msgs)
 	systemCount := 0
 	for _, m := range call.Messages {
@@ -428,11 +430,14 @@ func TestDefaultContextTurnsZeroSkipsListHistory(t *testing.T) {
 			systemCount++
 		}
 	}
-	if systemCount != 1 {
-		t.Fatalf("装配后 system 消息数 = %d，期望恰好 1：%+v", systemCount, call.Messages)
+	if systemCount != 0 {
+		t.Fatalf("装配后 system 消息数 = %d，期望 0（程序不内置提示）：%+v", systemCount, call.Messages)
 	}
-	if call.Messages[0].Role != "system" || call.Messages[0].Content != DefaultSystemPromptSuffix {
-		t.Fatalf("装配后 messages[0] = %+v，期望 {system %q}", call.Messages[0], DefaultSystemPromptSuffix)
+	if call.SystemPrompt != "" {
+		t.Fatalf("SystemPrompt = %q，期望空串", call.SystemPrompt)
+	}
+	if len(call.Messages) != 1 || call.Messages[0].Role != "user" {
+		t.Fatalf("装配后应只剩本次提问，得到 %+v", call.Messages)
 	}
 	if DefaultContextTurns != 0 {
 		t.Fatalf("DefaultContextTurns = %d，v2 要求 0", DefaultContextTurns)

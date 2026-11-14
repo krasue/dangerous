@@ -108,7 +108,11 @@ func (p *GeminiGenerateProvider) Complete(ctx context.Context, call CallParams, 
 		contents = append(contents, geminiContent{Role: role, Parts: []geminiPart{{Text: m.Content}}})
 	}
 	reqBody := geminiRequest{Contents: contents}
-	if call.SystemPrompt != "" {
+	// 空 system 不带 systemInstruction：v0.50.3 起「无角色卡 + 槽位提示词为空」
+	// 是合法状态（程序不内置任何提示），此时整个字段必须缺席 —— 发一个
+	// parts:[{text:""}] 的 systemInstruction 会被上游当空指令处理，且浪费配额。
+	// 守卫：TestGeminiOmitsEmptySystem。
+	if strings.TrimSpace(call.SystemPrompt) != "" {
 		reqBody.SystemInstruction = &geminiContent{Parts: []geminiPart{{Text: call.SystemPrompt}}}
 	}
 	if call.MaxTokens != nil || call.Temperature != nil {

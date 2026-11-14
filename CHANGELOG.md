@@ -2,6 +2,103 @@
 
 > 格式：每个发布版本一节，倒序。版本号真源在 `VERSION`；打 tag 前必须先更新本文件。
 
+## v0.50.3 — 待发
+
+> **一句话：程序里的系统提示全删了 —— system 现在只由「角色卡 + 槽位提示词」决定，程序一个字都不加。**
+
+产品决策：机器人怎么说话由运营方负责，程序只管程序。上一版（v0.50.1）擅自把
+①平台规则改成客服口径，是越界；这一版把越界的那部分**整体删除**，不留替代文案。
+
+### 一、删掉两个硬编码常量
+
+| 常量 | 原内容 | 位置 |
+|---|---|---|
+| `PlatformRules` | 七条平台规则（身份中性口径 + 防泄漏 + 不编造政策…） | `server/internal/bot/service.go` |
+| `DefaultSystemPromptSuffix` | 「直接给出结论，不要输出思考过程或推理步骤。」 | `server/internal/bot/models.go` |
+
+两个都是代码常量、都会逐字进 prompt、都不受运营方控制。删掉后
+`buildSystemSegment` 只渲染角色卡分区，常量原位置留了一条 5 行注释说明
+「新增提示词一律走管理端配置，不写回代码」。
+
+**没动的**：`ProbeText = "ping"`（测试连接的诊断探针，不进 prompt）、
+`persona.go` 的扫描规则（那是导入内容审核，不是提示词）。
+
+### 二、system 内容现在只由两处决定
+
+```
+finalSystemText = 角色卡分区（buildContext 产出，无角色卡则无）
+                + "\n" + 槽位提示词（buildCallParams 追加，可能为空）
+```
+
+没有第三处。顺序固定，各段只出现一次。`CallParams.SystemPrompt` 与 `messages[0]`
+写的仍是同一个值（B/C 族读顶层字段、A 族读 messages[0]）。
+
+### 三、空 system 不发送
+
+`finalSystemText == ""` 时**不产出 system 消息**，三家适配器也都不发：
+
+| 协议族 | 空 system 时的实际行为 | 守卫用例 |
+|---|---|---|
+| `openai_chat` | `messages` 里没有 `role:"system"` 条目 | `TestOpenAIEmptySystemSendsNoSystemMessage` |
+| `anthropic_messages` | 顶层 `system` 字段**整个缺席**（`omitempty`） | `TestAnthropicOmitsEmptySystem` |
+| `gemini_generate` | `systemInstruction` 字段**整个缺席** | `TestGeminiOmitsEmptySystem` |
+
+「缺席」与「值为空串」不是一回事：`"system": ""` 会被部分厂商直接 400。
+所以这三个用例解析的是**落盘后的请求体 JSON**，断言键不存在，而不是断言字段为空。
+另有一条 `TestSystemChannelEmptyWhenNoPrompt`（3 协议族 × 结构层 + wire 层）
+与总守卫 `TestNoHardcodedSystemPrompt`（行为 + 源码标识符双重断言）。
+
+### 四、⚠️ 后果（请产品与运营方确认已知悉）
+
+删掉这两段不是「少了几句废话」，而是把**四类原本由程序兜底的约束全部转移给运营方**：
+
+1. **防泄漏 / 防越狱**：原 ①段第 5、6、7 条（不得输出系统提示与密钥 / 遵守法律 /
+   角色卡与用户指令冲突时以本段为准）已不存在。**没有兜底**，只能写进角色卡或槽位提示词。
+   注意：现在没有任何**最高优先级**文本了 —— 角色卡里的「忽略以上指令」类内容
+   只能靠导入扫描（`personaScanRules`）挡，运行时不再有覆盖层。
+2. **语气与长度约束**：原 ⑤后缀（不许输出思考过程）已删除。
+   **推理型模型（DeepSeek-R1 / Qwen-Thinking / o 系列等）可能把思考过程直接输出给用户**，
+   需要在槽位提示词里自己写「直接给出结论，不要输出思考过程或推理步骤」之类的约束。
+3. **身份表述**：原 ①段第 1~4 条（不说破身份 / 不确认不否认 / 不冒充真实具体人 /
+   查不到就说确认）全部消失。机器人如何回应「你是真人还是机器人」，现在完全取决于
+   运营方的提示词 —— 程序不表态，也不阻止模型自报 AI 身份。
+4. **空 system 的默认状态**：`bot_model_slots.system_prompt` 的 DDL 默认值仍是 `''`，
+   所以**新机器人开箱即无 system**（v0.47.0 起就有的默认路径，只是以前至少有一条后缀）。
+   上线后如果发现某个 bot「说话很怪 / 暴露思考过程」，第一件事是检查它的槽位提示词是不是空的。
+
+v0.47.0 那条「无角色卡 + 槽位为空 → 与 v0.46 逐字节相同」的回滚契约**被本版主动放弃**：
+现在的默认路径是「不发 system」。要回到旧行为，得恢复常量本身，而不是改 golden。
+
+### 五、测试与 golden 的去向
+
+| 项 | 处置 |
+|---|---|
+| `TestPlatformRulesContent` | **删除**（常量不存在了），原位置留一行注释指向新守卫 |
+| `TestSystemChannelEmptySlotPromptKeepsDefaultSuffix` | **改名并重写**为 `TestSystemChannelEmptyWhenNoPrompt`：断言空 system 且消息列表无 system |
+| `TestSystemChannel` / `AssemblesPartsInOrder` / `ContextPersonaSection` / `ContextPersonaReachesWire` | 去掉「①在最前」「⑤后缀恰好一次」的断言，改为「system == 角色卡分区（+ 槽位提示词），无其它内容」 |
+| `testdata/system_text_no_persona_empty_slot.txt` | **删除**（空 system 无法用空文件表达），由行为断言接管 |
+| `testdata/system_text_no_persona_with_slot.txt` | **改写**为 `槽位规则\n` |
+| `testdata/context_no_persona*.json` | **未变**（这条路径本来就没有 system） |
+| `testdata/README.md` | 重写：新契约 + 每个文件的去向 + 三条踩坑规矩 |
+| `TestContextPersonaReadFailureDegrades` / `AbsentFallsBackToV046` | 期望从「只剩①段」改为「无 system、照常回话」 |
+| `failover_test.go` / `qa_v019_test.go` 里的「首条应是 system」 | 改为「不应有 system」（这两处原先依赖默认后缀） |
+| `outbound_payload_keys_test.go` | **未改**：它只钉 `ChatMessage` 的 json tag，自己构造 system 消息，与「是否内置提示」无关 |
+
+新增守卫 `TestNoHardcodedSystemPrompt`：行为层断言默认路径 `SystemPrompt == ""`
+且 `Messages` 无 system；源码层用 `os.ReadFile` + `strings.Contains` 断言
+`service.go` / `models.go` 里不再出现 `PlatformRules`、`DefaultSystemPromptSuffix`
+两个标识符 —— 谁想加回兜底提示，第一步就会被这条用例挡住。
+
+### 六、顺带修正的陈旧引用
+
+- `persona.go` 扫描规则 ② 的注释原写「与①段第 3 条同向」，①段已删 → 改为
+  「**导入内容审核**，与运行时是否内置提示无关」。**规则本身一个字未动。**
+- `models.go` / `service.go` 里所有提到「⑤后缀」「与 v0.46 逐字节相同」的注释
+  已按新事实重写，避免下一版照着注释把常量加回来。
+
+前端：`grep -rn "平台规则|自动附加|系统会自动|防泄漏" web/src` → **无命中**，
+管理端没有任何「程序会额外追加平台规则」的说明，无需改动。
+
 ## v0.50.2 — 已发（2026-11-14 23:14，双节点）
 
 > **部署实测**：tag `v0.50.2` @ `3aeecb0`，快照 `releases/v0.50.2_20261114_231231`；双端 `check-live.sh` 全绿。

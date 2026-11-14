@@ -39,15 +39,18 @@ const (
 	// 为什么改：D8「P0 不承载 1:1」的前提（机器人加不上好友）在 v0.48.0 已被推翻，
 	// 而「默认关闭」这个语义把功能关死了却看起来一切正常。
 	// 真正的 kill switch 是 DefaultGlobalEnabled 对应的 bot_settings.enabled。
-	DefaultDirectChatEnabled  = true
-	DefaultGlobalEnabled      = true
-	DefaultStream             = true
-	DefaultFallbackMode       = "silent"
-	DefaultSystemPromptSuffix = "直接给出结论，不要输出思考过程或推理步骤。"
-	MaxFailoverDowngrades     = 2 // 最多降级 2 次（总最多 3 次调用）
-	MaxSlots                  = 3
-	MaxQueuePerBot            = 1      // 单机器人单会话并发 1
-	ProbeText                 = "ping" // 测试连接固定探针，绝不发真实聊天内容
+	DefaultDirectChatEnabled = true
+	DefaultGlobalEnabled     = true
+	DefaultStream            = true
+	DefaultFallbackMode      = "silent"
+	// v0.50.3：原「输出约束后缀」（「直接给出结论，不要输出思考过程或推理
+	// 步骤。」）那个常量已删除。产品决策：程序不内置任何系统提示，机器人怎么说话
+	// 完全由运营方的角色卡 + 槽位提示词决定。要约束语气 / 长度 / 不许输出思考
+	// 过程，请在管理端的槽位提示词里自己写 —— 不要在代码里加回兜底文案。
+	MaxFailoverDowngrades = 2 // 最多降级 2 次（总最多 3 次调用）
+	MaxSlots              = 3
+	MaxQueuePerBot        = 1      // 单机器人单会话并发 1
+	ProbeText             = "ping" // 测试连接固定探针，绝不发真实聊天内容
 )
 
 // BotProfile 对应 bot_profiles 一行（1:1 挂 accounts）。

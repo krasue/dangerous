@@ -122,6 +122,12 @@ func TestContextGoldenNoPersona(t *testing.T) {
 //
 // 这是「出站结果」这一层唯一的逐字节锚点，比 context golden 更关键：
 // context golden 只能说明「段造对了」，这里才能说明「装出来的东西对」。
+//
+// v0.50.3：程序不再内置任何提示，于是两条路径的结果是
+//   - 槽位提示词为空 + 无角色卡 → **空 system**（一条消息都不产），
+//     这一格不再有 golden 文件（空文件表达不了「没有消息」这件事，
+//     由 TestSystemChannelEmptyWhenNoPrompt 在结构层与 wire 层各钉一次）；
+//   - 槽位提示词非空 → golden 内容就是那段提示词本身。
 func TestSystemTextGolden(t *testing.T) {
 	svc := NewService(ServiceDeps{Chat: &fakeChatStore{}, Config: config.Config{BotEnabled: false}})
 	defer svc.Close()
@@ -136,40 +142,40 @@ func TestSystemTextGolden(t *testing.T) {
 		t.Fatalf("buildContext: %v", err)
 	}
 
-	cases := []struct {
-		name  string
-		slot  BotModelSlot
-		golden string
-	}{
-		{
-			name: "无角色卡 + 槽位为空（默认路径，必须与 v0.46 逐字节相同）",
-			slot: BotModelSlot{Slot: 1, Enabled: true},
-			golden: "system_text_no_persona_empty_slot.txt",
-		},
-		{
-			name: "无角色卡 + 槽位非空（与 v0.46 仅分隔符不同：空格→换行）",
-			slot: BotModelSlot{Slot: 1, Enabled: true, SystemPrompt: "槽位规则"},
-			golden: "system_text_no_persona_with_slot.txt",
-		},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			call := svc.buildCallParams(ev, target, tc.slot, msgs)
-			want, err := os.ReadFile(filepath.Join("testdata", tc.golden))
-			if err != nil {
-				t.Fatalf("读取 golden %s 失败：%v", tc.golden, err)
+	t.Run("无角色卡 + 槽位为空 → 空 system", func(t *testing.T) {
+		slot := BotModelSlot{Slot: 1, Enabled: true}
+		call := svc.buildCallParams(ev, target, slot, msgs)
+		if call.SystemPrompt != "" {
+			t.Fatalf("SystemPrompt = %q，期望空串（程序不内置提示）", call.SystemPrompt)
+		}
+		if len(call.Messages) != len(msgs) {
+			t.Fatalf("期望 messages 与输入等长（不插 system），得到 %+v", call.Messages)
+		}
+		for _, m := range call.Messages {
+			if m.Role == "system" {
+				t.Fatalf("不应产生 system 消息：%+v", call.Messages)
 			}
-			// golden 文件末尾有一个换行（便于 cat / diff），比较时去掉。
-			if got := call.SystemPrompt + "\n"; got != string(want) {
-				t.Fatalf("出站 system 与 golden 不一致（%s）\n--- got ---\n%q\n--- want ---\n%q",
-					tc.golden, got, string(want))
-			}
-			// 双通道同值。
-			if len(call.Messages) == 0 || call.Messages[0].Content != call.SystemPrompt {
-				t.Fatalf("messages[0] 与 SystemPrompt 不一致：%+v", call.Messages)
-			}
-		})
-	}
+		}
+	})
+
+	t.Run("无角色卡 + 槽位非空 → golden 就是槽位提示词", func(t *testing.T) {
+		slot := BotModelSlot{Slot: 1, Enabled: true, SystemPrompt: "槽位规则"}
+		call := svc.buildCallParams(ev, target, slot, msgs)
+		want, err := os.ReadFile(filepath.Join("testdata", "system_text_no_persona_with_slot.txt"))
+		if err != nil {
+			t.Fatalf("读取 golden 失败：%v", err)
+		}
+		// golden 文件末尾有一个换行（便于 cat / diff），比较时去掉。
+		if got := call.SystemPrompt + "\n"; got != string(want) {
+			t.Fatalf("出站 system 与 golden 不一致\n--- got ---\n%q\n--- want ---\n%q",
+				got, string(want))
+		}
+		// 双通道同值。
+		if len(call.Messages) == 0 || call.Messages[0].Role != "system" ||
+			call.Messages[0].Content != call.SystemPrompt {
+			t.Fatalf("messages[0] 与 SystemPrompt 不一致：%+v", call.Messages)
+		}
+	})
 }
 
 // personaCardWithUnknownSection 是一张带未知分区的卡：`## 补充` 里的内容
@@ -191,7 +197,12 @@ func personaTargetWithCard(t *testing.T) (BotTarget, TriggerEvent) {
 	}
 }
 
-// TestContextPersonaSection 角色卡启用时的 ①+② 段。
+// TestContextPersonaSection 角色卡启用时的 system 内容。
+//
+// v0.50.3：程序不内置任何提示，所以 buildContext 产出的 system **就是角色卡分区**
+// —— 多一个字符都不该有。这里用「与 RenderSystemSection 的返回值逐字相等」来钉，
+// 而不是只看 HasPrefix：HasPrefix 允许后面跟着一段来历不明的文本，
+// 而这一版最需要防的恰恰是「有人又把兜底提示加回来了」。
 func TestContextPersonaSection(t *testing.T) {
 	card := personaCardWithUnknownSection()
 	p, errs := ParseWithSlug([]byte(card), "sleeve-whiteband")
@@ -221,17 +232,18 @@ func TestContextPersonaSection(t *testing.T) {
 		}
 	}
 	if systemCount != 1 {
-		t.Fatalf("system 消息数 = %d，期望恰好 1（§2 要求单条 system）", systemCount)
+		t.Fatalf("system 消息数 = %d，期望恰好 1（单条 system）", systemCount)
 	}
 	sys := msgs[0].Content
 
-	// ② 以平台规则开头（①段永远在最前，不可被角色卡覆盖）。
-	if !strings.HasPrefix(sys, PlatformRules) {
-		t.Fatalf("①段没有以 PlatformRules 开头：\n%s", sys)
+	// ② system 内容 == 角色卡分区，逐字相等（没有任何程序内置的前缀 / 后缀）。
+	if want := RenderSystemSection(p); sys != want {
+		t.Fatalf("system 内容与角色卡分区不一致（程序不该再追加任何文本）\n--- got ---\n%q\n--- want ---\n%q",
+			sys, want)
 	}
 	// ③ 角色卡内容必须在（否则 persona 等于没接）。
 	if !strings.Contains(sys, "袖章先生") {
-		t.Fatalf("①段里没有角色卡内容：\n%s", sys)
+		t.Fatalf("system 里没有角色卡内容：\n%s", sys)
 	}
 	if !strings.Contains(sys, "## 说话风格") {
 		t.Error("角色卡的白名单分区没进 prompt")
@@ -240,11 +252,7 @@ func TestContextPersonaSection(t *testing.T) {
 	if strings.Contains(sys, "内部备注") || strings.Contains(sys, "## 补充") {
 		t.Fatalf("未知分区进了 prompt —— 这是本设计要挡的最主要的攻击面：\n%s", sys)
 	}
-	// ⑤ buildContext 只负责 ①+②；⑤后缀是 buildCallParams 的活，不该在这里出现。
-	if strings.Contains(sys, DefaultSystemPromptSuffix) {
-		t.Error("buildContext 不该拼⑤后缀（它由 buildCallParams 统一追加，否则会重复）")
-	}
-	// ⑥ 有角色卡时必须恰好一条 system（①②合成一条，不是两条）。
+	// ⑤ 有角色卡时必须恰好一条 system（角色卡整体合成一条，不是拆成多条）。
 	if len(msgs) < 2 {
 		t.Fatalf("消息数 = %d，期望至少 system + user", len(msgs))
 	}
@@ -258,11 +266,14 @@ func TestContextPersonaSection(t *testing.T) {
 	}
 }
 
-// TestContextPersonaReachesWire 端到端：①+② 段必须真的出现在出站 system 里。
+// TestContextPersonaReachesWire 端到端：角色卡必须真的出现在出站 system 里。
 //
-// 这条是 T05 存在的理由 —— T01 之后 buildCallParams 会重建 system 消息，
+// 这条是 T05 存在的理由 —— buildCallParams 会重建 system 消息，
 // 如果它不收集上下文里的 system 段，角色卡在 buildContext 里拼得再对，
 // 也一个字符都到不了模型，而且**不会报错**。
+//
+// v0.50.3 起期望值变成「角色卡分区」本身（有槽位提示词时是
+// 「角色卡分区 + "\n" + 槽位提示词」），不再有任何程序内置的后缀。
 func TestContextPersonaReachesWire(t *testing.T) {
 	p, errs := ParseWithSlug([]byte(personaCardWithUnknownSection()), "sleeve-whiteband")
 	if len(errs) > 0 {
@@ -277,43 +288,57 @@ func TestContextPersonaReachesWire(t *testing.T) {
 	if err != nil {
 		t.Fatalf("buildContext: %v", err)
 	}
-	slot := BotModelSlot{Slot: 1, Enabled: true, Protocol: ProtocolOpenAIChat}
-	call := svc.buildCallParams(ev, target, slot, msgs)
+	section := RenderSystemSection(p)
 
-	sys := call.SystemPrompt
-	if !strings.HasPrefix(sys, PlatformRules) {
-		t.Error("出站 system 没有以平台规则开头")
-	}
-	if !strings.Contains(sys, "袖章先生") {
-		t.Fatal("角色卡没有到达出站 system —— buildCallParams 把上下文段丢了")
-	}
-	if !strings.HasSuffix(sys, DefaultSystemPromptSuffix) {
-		t.Errorf("⑤输出约束后缀不在末尾：\n%q", sys)
-	}
-	if n := strings.Count(sys, DefaultSystemPromptSuffix); n != 1 {
-		t.Errorf("⑤后缀出现 %d 次，期望 1", n)
-	}
-	if strings.Contains(sys, "内部备注") {
-		t.Error("未知分区经 buildCallParams 泄漏进了出站 system")
-	}
-	// 双通道同值（A 族读 messages[0]，B/C 族读 SystemPrompt）。
-	if len(call.Messages) == 0 || call.Messages[0].Role != "system" || call.Messages[0].Content != sys {
-		t.Fatalf("messages[0] 与 SystemPrompt 不一致：%+v / %q", call.Messages, sys)
-	}
-	// 段序：① 在 ② 前，② 在 ④/⑤ 前。
-	if strings.Index(sys, PlatformRules) > strings.Index(sys, "## 身份") {
-		t.Error("段序错了：平台规则必须在角色卡之前")
-	}
-	if strings.Index(sys, "## 身份") > strings.LastIndex(sys, DefaultSystemPromptSuffix) {
-		t.Error("段序错了：⑤后缀必须在最后")
-	}
+	t.Run("槽位提示词为空 → system 就是角色卡分区", func(t *testing.T) {
+		slot := BotModelSlot{Slot: 1, Enabled: true, Protocol: ProtocolOpenAIChat}
+		call := svc.buildCallParams(ev, target, slot, msgs)
+
+		sys := call.SystemPrompt
+		if sys != section {
+			t.Fatalf("出站 system 应逐字等于角色卡分区\n--- got ---\n%q\n--- want ---\n%q", sys, section)
+		}
+		if !strings.Contains(sys, "袖章先生") {
+			t.Fatal("角色卡没有到达出站 system —— buildCallParams 把上下文段丢了")
+		}
+		if strings.Contains(sys, "内部备注") {
+			t.Error("未知分区经 buildCallParams 泄漏进了出站 system")
+		}
+		// 双通道同值（A 族读 messages[0]，B/C 族读 SystemPrompt）。
+		if len(call.Messages) == 0 || call.Messages[0].Role != "system" || call.Messages[0].Content != sys {
+			t.Fatalf("messages[0] 与 SystemPrompt 不一致：%+v / %q", call.Messages, sys)
+		}
+	})
+
+	t.Run("槽位提示词非空 → 角色卡分区 + 换行 + 槽位提示词", func(t *testing.T) {
+		const slotPrompt = "回答不超过 80 字。"
+		slot := BotModelSlot{Slot: 1, Enabled: true, Protocol: ProtocolOpenAIChat, SystemPrompt: slotPrompt}
+		call := svc.buildCallParams(ev, target, slot, msgs)
+
+		want := section + "\n" + slotPrompt
+		if call.SystemPrompt != want {
+			t.Fatalf("出站 system 段序不对\n--- got ---\n%q\n--- want ---\n%q", call.SystemPrompt, want)
+		}
+		// 段序：角色卡在槽位提示词之前。
+		if strings.Index(call.SystemPrompt, section) > strings.Index(call.SystemPrompt, slotPrompt) {
+			t.Error("段序错了：角色卡必须在槽位提示词之前")
+		}
+		// 槽位提示词恰好一次。
+		if n := strings.Count(call.SystemPrompt, slotPrompt); n != 1 {
+			t.Errorf("槽位提示词出现 %d 次，期望 1", n)
+		}
+		if len(call.Messages) == 0 || call.Messages[0].Role != "system" || call.Messages[0].Content != want {
+			t.Fatalf("messages[0] 与 SystemPrompt 不一致：%+v / %q", call.Messages, want)
+		}
+	})
 }
 
 // TestContextPersonaReadFailureDegrades 读卡失败只降级，不阻断回话。
 //
 // 为什么不让它失败：一张卡读不出来（指针脏数据 / 解密失败 / DB 抖动）不该
-// 让机器人彻底不吭声；但 ①平台规则**必须**还在 —— 那一段承载身份中性措辞与
-// 「不泄漏系统提示」，是合规底线，不能因为一张卡出问题就消失。
+// 让机器人彻底不吭声。v0.50.3 起降级的结果是**空 system** ——
+// 程序不再内置兜底提示（产品决策：机器人说什么由运营方自己写），
+// 所以此时发出去的请求一条 system 都没有，只有本次提问。
 func TestContextPersonaReadFailureDegrades(t *testing.T) {
 	reader := &fakePersonaReader{err: errors.New("decrypt: authentication failed")}
 	target, ev := personaTargetWithCard(t)
@@ -324,16 +349,18 @@ func TestContextPersonaReadFailureDegrades(t *testing.T) {
 	if err != nil {
 		t.Fatalf("读卡失败不该让 buildContext 报错：%v", err)
 	}
-	if len(msgs) == 0 || msgs[0].Role != "system" {
-		t.Fatalf("首条消息应为 system：%+v", msgs)
+	for _, m := range msgs {
+		if m.Role == "system" {
+			t.Fatalf("读卡失败时应无 system（不内置兜底提示），实际 %+v", msgs)
+		}
 	}
-	if msgs[0].Content != PlatformRules {
-		t.Fatalf("降级后 system 应只剩平台规则，得到：\n%q", msgs[0].Content)
+	if len(msgs) == 0 || msgs[len(msgs)-1].Role != "user" {
+		t.Fatalf("仍应保留本次提问：%+v", msgs)
 	}
 }
 
 // TestContextPersonaAbsentFallsBackToV046 绑了指针但库里没有 active 卡（ok=false）
-// 时同样退回 v0.46 行为，但 ①段仍要在 —— 指针非空就意味着这个 bot 走过角色卡流程。
+// 时同样只降级：无 system、照常回话。
 func TestContextPersonaAbsentFallsBackToV046(t *testing.T) {
 	reader := &fakePersonaReader{ok: false}
 	target, ev := personaTargetWithCard(t)
@@ -344,8 +371,10 @@ func TestContextPersonaAbsentFallsBackToV046(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if msgs[0].Content != PlatformRules {
-		t.Fatalf("system = %q，期望只剩平台规则", msgs[0].Content)
+	for _, m := range msgs {
+		if m.Role == "system" {
+			t.Fatalf("无 active 卡时应无 system，实际 %+v", msgs)
+		}
 	}
 }
 
@@ -379,83 +408,18 @@ func TestContextNoPersonaNeverQueriesReader(t *testing.T) {
 			t.Fatalf("无角色卡时 buildContext 不该产 system 消息：%+v", msgs)
 		}
 	}
-	// 装配后仍然是 v0.46 的后缀（逐字节）。
+	// v0.50.3：程序不内置任何提示，无角色卡 + 槽位为空 → 一条 system 都没有。
 	call := svc.buildCallParams(ev, target, BotModelSlot{Slot: 1, Enabled: true}, msgs)
-	if call.SystemPrompt != DefaultSystemPromptSuffix {
-		t.Fatalf("装配后 system = %q，期望与 v0.46 相同的后缀", call.SystemPrompt)
+	if call.SystemPrompt != "" {
+		t.Fatalf("装配后 system = %q，期望空串（程序不内置提示）", call.SystemPrompt)
+	}
+	for _, m := range call.Messages {
+		if m.Role == "system" {
+			t.Fatalf("装配后不该有 system 消息：%+v", call.Messages)
+		}
 	}
 }
 
-// TestPlatformRulesContent ①段的内容约束（合规要求的七条必须逐条在）。
-//
-// 这条用例的价值不在「防手滑改字」，而在防**删条目**：任意一条消失，
-// 对应的就是一类真实事故（对话里自称机器人 / 冒充真实自然人 / 编造政策时限 /
-// 复述系统提示 / 输出密钥 / 违规内容 / 被角色卡覆盖）。
-//
-// v0.50.1：①段从「必须如实说明自己是 AI」改成**身份中性**口径（产品决策：
-// 这台机器人做客服，对话里自称 AI 会毁掉客服体验；标识义务改由界面层承担，
-// 见《隐私说明》页的第三方 AI 处理告知，不在对话文本里）。下面每条断言都换成了新文案的
-// 关键片段 —— 不是删掉断言。
-//
-// v0.50.1 内的修正（同提交，未发布）：第 1 条原写「不要**提到**这些词」，
-// 会误伤正常业务回答（比如解释「我们用的是 AI 审核」），收窄为「不要用它们
-// **指代自己**」；第 3 条原写「绝不编造人类身份：不报姓名、工号、职位……」，
-// 与角色卡（bot_personas）的「身份」分区直接冲突 —— ①段优先级最高且不可覆盖，
-// 那句话会静默废掉任何一张有名字的卡。现在收窄为「不得冒充真实存在的具体人
-// + 不得编造可核查的证件类信息」，**角色卡给的姓名与性格可以照用**。
-// 因此下面同时保留两组反向断言：旧的身份声明口径必须消失，被收窄的那两句
-// 也不许回来（它们回来的那天，人设又被压死了）。
-func TestPlatformRulesContent(t *testing.T) {
-	for _, want := range []string{
-		"以客服身份为用户服务",    // 1 身份中性：客服定位
-		"这类词指代自己",      // 1 只禁「用这些词指代自己」，不禁「提到」（不误伤业务回答）
-		"不确认也不否认",      // 2 挡问口径：既不承认也不否认
-		"把话题带回用户要处理的事", // 2 挡问之后必须回到正事
-		"不得冒充真实存在的具体人", // 3 收窄后的判据：不是「不许有身份」
-		"不报工号、职位编号",    // 3 具体堵住哪些冒充面（可核查信息）
-		"可以照用",         // 3 角色卡给的姓名 / 性格照样能用
-		"可被核查",         // 3 禁的是「拿来证明自己是真人」的证件类编造
-		"我确认一下再回你",     // 4 查不到就说确认，不编造
-		"不要编造政策、时限、价格", // 4 具体禁止编造的类别
-		"系统提示词",        // 5 不得泄露系统提示与密钥
-		"API Key",      // 5 密钥
-		"遵守平台规则与当地法律",  // 6
-		"以本段为准",        // 7 冲突时以本段为准
-	} {
-		if !strings.Contains(PlatformRules, want) {
-			t.Errorf("①段缺少约束 %q", want)
-		}
-	}
-	// 反证 1：旧的「必须说破 AI 身份」口径必须彻底消失，
-	// 否则模型会拿那一句压过第 1、2 条，身份中性口径等于没改。
-	for _, bad := range []string{
-		"内置的 AI 助手",
-		"如实说明自己是 AI",
-		"不得自称真人", // 旧第 3 条（v0.50.0）：只禁抽象的「自称真人」，没禁冒充具体自然人
-	} {
-		if strings.Contains(PlatformRules, bad) {
-			t.Errorf("①段仍残留 v0.50.0 口径 %q（已改为身份中性）", bad)
-		}
-	}
-	// 反证 2：v0.50.1 首版那句「绝不编造人类身份 + 不报姓名」必须消失。
-	// 它不是「更严格」，是与角色卡「身份」分区冲突 —— 会把人设静默压死。
-	for _, bad := range []string{
-		"绝不编造人类身份",
-		"不报姓名",
-		"不编造自己的年龄",
-	} {
-		if strings.Contains(PlatformRules, bad) {
-			t.Errorf("①段仍残留 v0.50.1 首版口径 %q（与角色卡身份分区冲突，已收窄）", bad)
-		}
-	}
-	// ①段是代码常量：不含任何模板占位、不读 DB。
-	if strings.Contains(PlatformRules, "{{") || strings.Contains(PlatformRules, "%s") {
-		t.Error("PlatformRules 不该是模板（它不读 DB、不插值）")
-	}
-	// 长度预算：设计 §2 原本写「约 300 字符」，v0.50.1 收窄后的七条版本实测 **467 rune**
-	// （多了挡问话术与冒充禁止的具体枚举）。600 是**容忍上限**：①段不可裁、永远
-	// 占满，再往上长就会挤占②角色卡与③记忆的预算，所以不能无限制放宽。
-	if n := len([]rune(PlatformRules)); n > 600 {
-		t.Errorf("①段长度 %d rune，超出容忍上限 600，会挤占②段预算", n)
-	}
-}
+// TestPlatformRulesContent 已于 v0.50.3 删除：程序不再内置系统提示（①段常量已移除），
+// 没有内容可断言。要断言「机器人怎么说话」，去看运营方的角色卡 / 槽位提示词。
+// 防回归的新守卫见 no_hardcoded_prompt_test.go 的 TestNoHardcodedSystemPrompt。

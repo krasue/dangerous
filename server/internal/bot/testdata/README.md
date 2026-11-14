@@ -3,19 +3,24 @@
 v0.47.0（P1 角色卡）引入。每个文件固定一种「出站 system 文本应该长什么样」的事实，
 改实现时先让它们继续相等，再谈别的。
 
-## 装配契约（设计 §2 / §6.6）
+## 装配契约（v0.50.3 起）
 
 | 段 | 来源 | 由谁产出 |
 |---|---|---|
-| ① 平台规则 | 代码常量 `PlatformRules` | `buildContext`（作为 system 消息，**仅在有角色卡时输出**；内容由 `TestPlatformRulesContent` 钉住，本目录不钉它） |
-| ② 角色卡 | `RenderSystemSection(persona)` | 同上 |
+| 角色卡分区 | `RenderSystemSection(persona)` | `buildContext`（作为唯一的 system 消息；无角色卡则不产） |
 | ③ 记忆 | P2，未实现 | — |
-| ④ 槽位运行规则 | `bot_model_slots.system_prompt` | `buildCallParams` |
-| ⑤ 输出约束后缀 | `DefaultSystemPromptSuffix` | `buildCallParams` |
+| 槽位运行规则 | `bot_model_slots.system_prompt` | `buildCallParams`（追加在最后） |
 
-`buildContext` **只产内容段**（①②）；没有角色卡时它一条 system 消息都不产。
-`buildCallParams` 按 ①②→④→⑤ 的顺序收集并装配成**一条** `finalSystemText`，
-各段之间一律用 `"\n"` 连接，然后双通道写（`CallParams.SystemPrompt` 与 `messages[0]`）。
+🔴 **程序不内置任何系统提示**（v0.50.3 产品决策）。原来还有两段是代码常量 ——
+① 平台规则、⑤ 输出约束后缀 —— 两者都已删除，不允许再加回来
+（守卫：`TestNoHardcodedSystemPrompt`，它同时扫源码里的标识符）。
+
+于是 `finalSystemText` 的规则极简：
+
+- `buildContext` 只产「角色卡分区」这一段作为 system 消息；无角色卡时一条 system 都不产；
+- `buildCallParams` 在它后面追加槽位提示词，各段用 `"\n"` 连接；
+- **两部分都为空 → `finalSystemText` 为空串 → 一条 system 消息都不产**
+  （三家适配器也都不发空的 system 字段 / 消息）。
 
 ## 文件
 
@@ -23,40 +28,42 @@ v0.47.0（P1 角色卡）引入。每个文件固定一种「出站 system 文�
 |---|---|
 | `context_no_persona.json` | 无角色卡、`context_turns=0` 时 `buildContext` 的完整输出。**只有一条 user 消息** —— 没有 system 占位。 |
 | `context_no_persona_with_history.json` | 同上，`context_turns=8`：历史按 user/assistant 映射，system 仍不在这里。 |
-| `system_text_no_persona_empty_slot.txt` | **默认路径**（无角色卡 + 槽位提示词为空）的出站 system。**必须与 v0.46 逐字节相同**（那里也刚好只有⑤后缀）。 |
-| `system_text_no_persona_with_slot.txt` | 槽位提示词非空时的出站 system。内容与顺序同 v0.46，**仅分隔符不同**：v0.46 是 `槽位规则 + " " + 后缀`（单空格），v0.47.0 起是 `"\n"`。 |
+| `system_text_no_persona_with_slot.txt` | 槽位提示词非空时的出站 system。v0.50.3 起内容**就是那段提示词本身**（`槽位规则`），没有任何追加。 |
 
-## 那个分隔符差异，为什么接受
+有角色卡的出站 system **没有 golden**（角色卡正文由运营者写、内容不可预测），
+它由 `TestContextPersonaSection` / `TestContextPersonaReachesWire` 做语义断言：
+system 必须**逐字等于** `RenderSystemSection(persona)`，有槽位提示词时等于
+`角色卡分区 + "\n" + 槽位提示词`。
 
-v0.46 只在「④槽位规则 + ⑤后缀」这一处拼字符串，用单空格；多段装配没有先例。
-现在有 ①②④⑤ 四段，若让分隔符跟着「有没有角色卡」变（无卡用空格、有卡用换行），
-同一份代码会长出两条分支，且半年后没人能从请求里看出某次为什么是空格。
-**一条规则（一律换行）比逐字节兼容更重要**，代价只是这一处空格变成换行 ——
-对模型行为没有影响。T08 写 CHANGELOG 时带上这句。
+## v0.50.3：删掉程序内置提示后，这里每个文件的去向
 
-**唯一不允许变的是默认路径**（`system_text_no_persona_empty_slot.txt`）：那是
-`system_prompt TEXT NOT NULL DEFAULT ''` 的默认值，也是回滚契约 ——
-`UPDATE bot_profiles SET persona_id = NULL` 之后出站请求必须与旧版本一模一样。
+| 文件 | 去向 | 为什么 |
+|---|---|---|
+| `system_text_no_persona_empty_slot.txt` | **删除** | 它钉的是「默认路径的出站 system = ⑤后缀」。⑤后缀常量已删除，默认路径变成**空 system**；而「一条消息都没有」这件事空文件表达不了（空文件会被读成「期望一个换行」）。该事实改由 `TestSystemChannelEmptyWhenNoPrompt`（三个协议族 × 结构层 + wire 层）与 `TestNoHardcodedSystemPrompt` 承担，比 golden 更强。 |
+| `system_text_no_persona_with_slot.txt` | **改写** | 由 `槽位规则\n直接给出结论，不要输出思考过程或推理步骤。\n` 改为 `槽位规则\n`。⑤后缀已删除，出站 system 只剩槽位提示词。 |
+| `context_no_persona.json` | **未变** | 它钉的是 `buildContext` 的输出，这条路径本来就没有 system；①⑤两段与它无关。 |
+| `context_no_persona_with_history.json` | **未变** | 同上。 |
 
-## v0.50.1：①段整段改写，为什么**一个 golden 都没动**
+即：**2 个文件未变、1 个改写、1 个删除**。删除与改写都是本次产品决策的
+直接后果，不是为了让测试变绿。
 
-v0.50.1 把 `PlatformRules` 从「必须如实说明自己是 AI」改成**身份中性**口径
-（这台机器人做客服，对话里自称 AI 会毁掉客服体验；标识义务由界面层
-（机器人账号上的可见标识 + 《隐私说明》页的第三方 AI 处理告知）承担，不在对话文本里）。①段是**逐字进 prompt** 的，
-所以这是一次真实的契约变更。
+## 规矩（踩过的坑，别再踩）
 
-但本目录四个文件**一个都没变**，理由不是漏改，而是它们都只覆盖
-`persona_id = NULL` 这条路，而①段只在**有角色卡**时才输出
-（`buildSystemSegment` 在 `Profile.PersonaID == nil` 时返回空串）。
-换句话说：
+1. **不要用 golden 表达「什么都没有」**。空文件与「期望一个空行」在字节层面无法区分，
+   这类事实写成行为断言（数 system 消息条数、看 wire 上的字段是否缺席）。
+2. **不要在装配层做「按内容识别」**。v0.46 曾经把一个哨兵串当占位 system 塞进
+   `buildContext`，`buildCallParams` 只好靠「内容恰好等于哨兵」来认领它 ——
+   角色卡只要写同一句话就会误判。现在哨兵都没了，但这个写法随时可能被重新发明
+   （守卫：`TestSystemChannelCarriesP2MemorySegment`）。
+3. **有内容才发 system**。空 system 在 A 族是「多一条空消息」、在 B/C 族可能是 400，
+   两边行为必须一致：都不发（`TestSystemChannelEmptyWhenNoPrompt`、
+   `TestOpenAIEmptySystemSendsNoSystemMessage` / `TestAnthropicOmitsEmptySystem` /
+   `TestGeminiOmitsEmptySystem`）。
 
-- `context_no_persona*.json` —— 没有 system 消息，与①段无关；
-- `system_text_no_persona_*.txt` —— 出站 system 里只有 ④槽位规则 + ⑤后缀，与①段无关。
+## 历史（v0.47.0 ~ v0.50.2，仅供追溯）
 
-有角色卡的出站 system **没有 golden**（角色卡正文由管理员写、内容不可预测），
-它由 `TestContextPersonaSection` / `TestContextPersonaReachesWire` 做**语义断言**
-（①段在最前、②段在中间、⑤后缀恰好一次在末尾）。①段的**内容**则由
-`TestPlatformRulesContent` 逐条钉住。
-
-所以本目录的规矩补一条：**①段改动不必也不应该动这里的 golden；
-如果哪天改完①段这里红了，说明改动漏到了无角色卡路径上 —— 那是 bug，不是契约变更。**
+这段时间里 ①平台规则（代码常量）与 ⑤输出约束后缀（代码常量）曾在 prompt 里，
+所以 golden 记的是「①②④⑤ 拼起来的样子」，并且有一条「无角色卡 + 槽位为空 →
+与 v0.46 逐字节相同」的回滚契约。v0.50.3 把两个常量一起删掉后，
+那条回滚契约**被产品决策主动放弃**：现在的默认路径是「不发 system」。
+如果要把行为改回旧版，需要恢复常量本身，而不是改回 golden。

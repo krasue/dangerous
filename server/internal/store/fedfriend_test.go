@@ -1,6 +1,7 @@
 package store
 
 import (
+	"os"
 	"strings"
 	"testing"
 )
@@ -213,4 +214,97 @@ func stripSQLLineComments(raw string) string {
 		b.WriteString("\n")
 	}
 	return b.String()
+}
+
+// ── v0.48.0：机器人自动通过好友申请 ───────────────────────────
+//
+// 真库行为在 friend_bot_autoaccept_pg_test.go（无 DSN 时 SKIP）。
+// 这里钉的是**结构与顺序**：它们错了编译照样通过、假数据测也照样绿，
+// 只有到真机上才表现为「永远加不上机器人」或「申请列表出现幽灵 pending」。
+
+// mustReadFriendsSource 读本包的 friends.go 源码。
+func mustReadFriendsSource(t *testing.T) string {
+	t.Helper()
+	raw, err := os.ReadFile("friends.go")
+	if err != nil {
+		t.Fatalf("读取 friends.go 失败：%v", err)
+	}
+	return string(raw)
+}
+
+// TestBotFriendBranchIsBeforeReversePending 机器人的分支必须排在「反向 pending 自动互加」之前。
+//
+// 两条分支都会 return "accepted"，功能上看起来一样，所以顺序错了**测不出来**；
+// 但语义完全不同：反向分支的语义是「对方早就申请过我」，它推的是对端；
+// 机器人分支的语义是「机器人无法同意，故直接通过」。混在一起之后，
+// 将来改反向分支的人不会想到机器人也从这里走。
+func TestBotFriendBranchIsBeforeReversePending(t *testing.T) {
+	src := mustReadFriendsSource(t)
+	botAt := strings.Index(src, `if target.AccountKind == "bot" {`)
+	if botAt < 0 {
+		t.Fatal("🔴 CreateFriendRequest 里找不到机器人分支（target.AccountKind == \"bot\"）")
+	}
+	// `, toID, fromID,` 是反向 pending 查询独有的实参顺序（同向那条是 fromID, toID）。
+	reverseAt := strings.Index(src, ", toID, fromID,")
+	if reverseAt < 0 {
+		t.Fatal("找不到反向 pending 查询（\"... to_id = $2`, toID, fromID,\"）")
+	}
+	if botAt > reverseAt {
+		t.Fatal("🔴 机器人分支出现在反向 pending 分支之后：语义会混进「对方早就申请过我」那条路径")
+	}
+	// 必须在事务内（tx.Begin 之后），否则会读到未提交的中间状态。
+	beginAt := strings.Index(src, "tx, err := s.pool.Begin(ctx)")
+	if beginAt < 0 || beginAt > botAt {
+		t.Fatal("🔴 机器人分支必须在 tx.Begin 之后（要复用同一个事务里的 insertFriendshipPair）")
+	}
+}
+
+// TestBotFriendAcceptReusesHelpers 自动通过必须复用 insertFriendshipPair，且不受 pending 上限约束。
+func TestBotFriendAcceptReusesHelpers(t *testing.T) {
+	src := mustReadFriendsSource(t)
+	start := strings.Index(src, "func acceptFriendRequestFromBot(")
+	if start < 0 {
+		t.Fatal("acceptFriendRequestFromBot 不见了")
+	}
+	body := src[start:]
+	if end := strings.Index(body, "\n}\n"); end > 0 {
+		body = body[:end]
+	}
+	if !strings.Contains(body, "insertFriendshipPair(ctx, tx, fromID, toID)") {
+		t.Fatal("🔴 没有复用 insertFriendshipPair：裸 INSERT 会让「删了好友再加回来」撞 23505，" +
+			"而且恢复不了 dissolved 关系")
+	}
+	if strings.Contains(body, "INSERT INTO friendships") {
+		t.Fatal("🔴 自己在函数里写了 INSERT INTO friendships：必须走 insertFriendshipPair")
+	}
+	if strings.Contains(body, "maxPendingRequests") {
+		t.Fatal("🔴 机器人分支不该受人类待处理上限约束（机器人不产生 pending 行）")
+	}
+	// 必须先查同向 pending 再决定 UPDATE / INSERT，不能直接 INSERT。
+	selAt := strings.Index(body, "FROM friend_requests")
+	insAt := strings.Index(body, "INSERT INTO friend_requests")
+	if selAt < 0 {
+		t.Fatal("🔴 没有先查同向 pending：旧版本残留的申请行会留在 pending，列表里同时出现「待处理」和「已通过」")
+	}
+	if insAt < selAt {
+		t.Fatal("🔴 INSERT 出现在查询之前：同向 pending 不会被复用")
+	}
+	if !strings.Contains(body, "status = 'accepted', handled_at = now()") {
+		t.Fatal("复用旧行时必须同时置 accepted 与 handled_at")
+	}
+}
+
+// TestBotFriendAcceptKeepsHumanPathPending 机器人分支绝不能吃掉人类申请。
+//
+// 判据必须只看 target.AccountKind，不能写成「fromID 或 toID 任一是 bot」
+// 之类的宽松条件，也不能写成「没查到 pending 就自动通过」——
+// 后者会让所有人加好友都变成秒通过，而那是个隐私问题，不是体验问题。
+func TestBotFriendAcceptKeepsHumanPathPending(t *testing.T) {
+	src := mustReadFriendsSource(t)
+	if strings.Contains(src, `target.AccountKind != "human"`) {
+		t.Fatal(`🔴 判据不能写成 AccountKind != "human"：空串 / 新枚举值会被当成机器人自动通过`)
+	}
+	if !strings.Contains(src, `if target.AccountKind == "bot" {`) {
+		t.Fatal(`🔴 判据必须是显式 == "bot"（白名单而不是黑名单）`)
+	}
 }

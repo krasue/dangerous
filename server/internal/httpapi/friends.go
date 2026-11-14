@@ -246,9 +246,16 @@ func (app *App) handleCreateFriendRequest(w http.ResponseWriter, r *http.Request
 		return
 	}
 	if status == "accepted" {
-		// A→B pending 时 B→A 视为同意：双向通知。
-		app.pushNotice(req.ToAccountID, ws.NoticeFriendAccepted, marshalPayload(map[string]any{
-			"account_id": a.ID, "request_id": id,
+		// A→B pending 时 B→A 视为同意 / 目标是机器人时自动通过：
+		// 通知**申请人**「你已经是好友了」。
+		//
+		// 🔴 v0.48.0 改的收件人：原来推给 req.ToAccountID（即被申请人）。
+		// 在「反向 pending 自动互加」这条路径上那是对的（对方确实在等回音），
+		// 但机器人自动通过时被申请人是机器人 —— 它没有 WS 连接，这一推是空推，
+		// 而真正需要知道「已通过」的是申请人。payload 语义仍是
+		// account_id = 对方（机器人），前端拿它去开单聊会话。
+		app.pushNotice(a.ID, ws.NoticeFriendAccepted, marshalPayload(map[string]any{
+			"account_id": req.ToAccountID, "request_id": id,
 		}))
 	} else {
 		app.pushNotice(req.ToAccountID, ws.NoticeFriendRequest, marshalPayload(map[string]any{

@@ -114,6 +114,7 @@ func (s *Store) Relationship(ctx context.Context, viewerID, targetID int64) (str
 // CreateFriendRequest 提交好友申请。
 //   - 不能加自己；目标必须 active 且未软删（否则 ErrUserNotFound，防枚举）；
 //   - 已是好友 → ErrAlreadyFriends；
+//   - 目标是机器人（account_kind='bot'）→ 立即 accepted + 建立双向关系（v0.48.0）；
 //   - 「A→B 待处理时 B→A 直接视为同意」（AC-02 / B4）：反向 pending 时自动建立双向好友；
 //   - 待处理上限 100 → ErrRequestLimit；重复申请幂等返回当前状态。
 func (s *Store) CreateFriendRequest(ctx context.Context, fromID, toID int64, note string) (int64, string, error) {
@@ -123,7 +124,10 @@ func (s *Store) CreateFriendRequest(ctx context.Context, fromID, toID int64, not
 	if s == nil || s.pool == nil {
 		return 0, "", ErrUserNotFound
 	}
-	if _, err := s.GetActiveAccountByID(ctx, toID); err != nil {
+	// 接收方资料在这里就取出来：v0.48.0 起要按 target.AccountKind 分流
+	// （机器人自动通过），不再是「只验证存在性」的一次性调用。
+	target, err := s.GetActiveAccountByID(ctx, toID)
+	if err != nil {
 		if errors.Is(err, ErrNotFound) {
 			return 0, "", ErrUserNotFound // 统一「用户不存在」
 		}
@@ -142,6 +146,27 @@ func (s *Store) CreateFriendRequest(ctx context.Context, fromID, toID int64, not
 		return 0, "", err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+
+	// ── v0.48.0：目标是机器人 → 立即通过 ──────────────────────────
+	//
+	// 机器人没有 WS 会话、没有人去点「同意」，申请会永远停在 pending；
+	// 而人类发单聊时 messages.go 判 AreFriends 失败 → 403 not_friend。
+	// 所以机器人的申请在**提交那一刻**就算通过。
+	//
+	// 位置很关键：必须在「反向 pending 自动互加」那条分支**之前**。
+	// 反过来（先走反向分支）在真机上碰不到（机器人不会主动申请人类），
+	// 但它会让「人类申请机器人」这条唯一真实的路径绕到一条语义完全不同的
+	// 代码上，将来改反向分支的人不会想到机器人也走这里。
+	if target.AccountKind == "bot" {
+		id, err := acceptFriendRequestFromBot(ctx, tx, fromID, toID, note)
+		if err != nil {
+			return 0, "", err
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return 0, "", err
+		}
+		return id, "accepted", nil
+	}
 
 	// 反向申请待处理 → 直接互相加为好友（双向两行），两条申请都置 accepted。
 	var reverseID int64
@@ -204,6 +229,54 @@ func (s *Store) CreateFriendRequest(ctx context.Context, fromID, toID int64, not
 		return 0, "", err
 	}
 	return id, "pending", nil
+}
+
+// acceptFriendRequestFromBot 在「人类申请机器人」时立刻建立好友关系（v0.48.0）。
+//
+// 两种来源，必须区分：
+//
+//	① 同向已有 pending 行 —— 旧版本（v0.47 及以前）留下的残留。线上一定有：
+//	   那时候没人能同意，申请就永远挂着。这里**复用那一行**并置 accepted，
+//	   绝不再插一条新的。
+//	② 没有 pending 行 —— 直接插一条 accepted。
+//
+// 🔴 为什么①不能省：不复用的话，重发一次就变成「一条 accepted 新行 +
+//    一条 pending 旧行」，管理端/用户的申请列表里同一对账号同时出现
+//    「待处理」和「已通过」，而且那条 pending 永远消不掉（没人会再点它，
+//    机器人也不会）。这是纯粹由历史数据触发的脏状态，测试库里永远复现不了。
+//
+// 🔴 不走 maxPendingRequests 计数：机器人不产生 pending 行，拿人类的上限去
+//    限制「加机器人」没有意义，反而会让重度用户加满 100 个申请后加不了机器人。
+func acceptFriendRequestFromBot(ctx context.Context, tx pgx.Tx, fromID, toID int64, note string) (int64, error) {
+	var id int64
+	err := tx.QueryRow(ctx, `
+		SELECT id FROM friend_requests
+		 WHERE status = 'pending' AND from_id = $1 AND to_id = $2`,
+		fromID, toID).Scan(&id)
+	switch {
+	case err == nil:
+		if _, err := tx.Exec(ctx, `
+			UPDATE friend_requests SET status = 'accepted', handled_at = now()
+			 WHERE id = $1`, id); err != nil {
+			return 0, err
+		}
+	case errors.Is(err, pgx.ErrNoRows):
+		if err := tx.QueryRow(ctx, `
+			INSERT INTO friend_requests (from_id, to_id, note, status, handled_at)
+			VALUES ($1, $2, $3, 'accepted', now()) RETURNING id`,
+			fromID, toID, note).Scan(&id); err != nil {
+			return 0, err
+		}
+	default:
+		return 0, err
+	}
+	// 必须复用 insertFriendshipPair：它带 ON CONFLICT ... DO UPDATE，
+	// 能把「解除过好友」的行恢复成 active。另写一条裸 INSERT 会让
+	// 「删了好友再加回来」直接撞主键冲突（23505）。
+	if err := insertFriendshipPair(ctx, tx, fromID, toID); err != nil {
+		return 0, err
+	}
+	return id, nil
 }
 
 // insertFriendshipPair 在同一事务内写双向两行（ON CONFLICT 恢复 dissolved 关系）。

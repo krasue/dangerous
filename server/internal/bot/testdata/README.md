@@ -7,7 +7,7 @@ v0.47.0（P1 角色卡）引入。每个文件固定一种「出站 system 文�
 
 | 段 | 来源 | 由谁产出 |
 |---|---|---|
-| ① 平台规则 | 代码常量 `PlatformRules` | `buildContext`（作为 system 消息） |
+| ① 平台规则 | 代码常量 `PlatformRules` | `buildContext`（作为 system 消息，**仅在有角色卡时输出**；内容由 `TestPlatformRulesContent` 钉住，本目录不钉它） |
 | ② 角色卡 | `RenderSystemSection(persona)` | 同上 |
 | ③ 记忆 | P2，未实现 | — |
 | ④ 槽位运行规则 | `bot_model_slots.system_prompt` | `buildCallParams` |
@@ -37,3 +37,26 @@ v0.46 只在「④槽位规则 + ⑤后缀」这一处拼字符串，用单空�
 **唯一不允许变的是默认路径**（`system_text_no_persona_empty_slot.txt`）：那是
 `system_prompt TEXT NOT NULL DEFAULT ''` 的默认值，也是回滚契约 ——
 `UPDATE bot_profiles SET persona_id = NULL` 之后出站请求必须与旧版本一模一样。
+
+## v0.50.1：①段整段改写，为什么**一个 golden 都没动**
+
+v0.50.1 把 `PlatformRules` 从「必须如实说明自己是 AI」改成**身份中性**口径
+（这台机器人做客服，对话里自称 AI 会毁掉客服体验；标识义务由界面层
+`BOT_PRIVACY_NOTICE` 承担，不在对话文本里）。①段是**逐字进 prompt** 的，
+所以这是一次真实的契约变更。
+
+但本目录四个文件**一个都没变**，理由不是漏改，而是它们都只覆盖
+`persona_id = NULL` 这条路，而①段只在**有角色卡**时才输出
+（`buildSystemSegment` 在 `Profile.PersonaID == nil` 时返回空串）。
+换句话说：
+
+- `context_no_persona*.json` —— 没有 system 消息，与①段无关；
+- `system_text_no_persona_*.txt` —— 出站 system 里只有 ④槽位规则 + ⑤后缀，与①段无关。
+
+有角色卡的出站 system **没有 golden**（角色卡正文由管理员写、内容不可预测），
+它由 `TestContextPersonaSection` / `TestContextPersonaReachesWire` 做**语义断言**
+（①段在最前、②段在中间、⑤后缀恰好一次在末尾）。①段的**内容**则由
+`TestPlatformRulesContent` 逐条钉住。
+
+所以本目录的规矩补一条：**①段改动不必也不应该动这里的 golden；
+如果哪天改完①段这里红了，说明改动漏到了无角色卡路径上 —— 那是 bug，不是契约变更。**

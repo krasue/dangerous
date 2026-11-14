@@ -100,7 +100,7 @@ ssh -o ControlMaster=no -o ControlPath=none "$TARGET" "
   # 🔴 用**软链**而不是复制，两个理由都是判据级的：
   #   1. 一份真源。复制出来的副本会在下次发版后与 DANGEROUS_APK_DIR 分叉，
   #      那时「清单说 4600、目录里是 4700」这种错配只能靠人眼发现。
-  #   2. `check-frontend-version.sh` 用 `find -type f` 比对 public/ 与 dist/ 的
+  #   2. \`check-frontend-version.sh\` 用 \`find -type f\` 比对 public/ 与 dist/ 的
   #      路径集合，而 find 默认**不跟随**软链 —— 软链不会进清单，因此不会把
   #      「dist 里多了个构建产物之外的目录」误报成「改了源没重建」。
   #      复制成实体目录则会直接让那条判据红。

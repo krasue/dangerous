@@ -105,3 +105,52 @@ export function avatarErrorText(err: unknown): string {
   if (message.trim() !== '') return message.trim();
   return '头像操作失败，请重试';
 }
+
+/** 性别分段选项。v 是提交值（空串 = 未设置），l 是展示名。 */
+export interface GenderOption {
+  v: string;
+  l: string;
+}
+
+/**
+ * 性别选项。
+ *
+ * 编辑页（isNew === false）**不给**「未设置」这一项，理由是同一条 PATCH 语义：
+ * 后端 `BotPatch.Gender` 是 `*int16`，JSON `null` 解出来是 nil，与「请求里没有
+ * 这个字段」无法区分，而更新语句只在非 nil 时才写那一列 —— 也就是说
+ * 「把性别改回未设置」在 PATCH 上**永远做不到**。留一个按钮就是让管理员点一个
+ * 承诺不了的操作（和头像「PATCH 清不掉、只能走 DELETE」是同一个坑的两面）。
+ * 本版不提供清空接口，所以也不给清空按钮。
+ */
+export function genderOptions(isNew: boolean): GenderOption[] {
+  const all: GenderOption[] = [
+    { v: '', l: '未设置' },
+    { v: '0', l: '未知' },
+    { v: '1', l: '男' },
+    { v: '2', l: '女' },
+  ];
+  if (isNew) return all;
+  return all.filter((o) => o.v !== '');
+}
+
+/**
+ * 分段选择器里的字符串 → 提交给后端的 `number | null`。
+ *
+ * 之所以不直接写 `gender === '' ? null : Number(gender)`：`Number('abc')` 是 NaN，
+ * 而 `JSON.stringify({gender: NaN})` 会序列化成 `null` —— 于是「非法值」会静默
+ * 变成「不修改」，与性别这一栏的 bug 症状一模一样。这里显式把非法值也归到 null。
+ * （正常情况下 UI 只可能给出 ''/0/1/2，这条是防将来有人接了个自由输入框。）
+ */
+export function genderPatchValue(raw: string): number | null {
+  const text = (raw ?? '').trim();
+  if (text === '') return null;
+  const n = Number(text);
+  return Number.isFinite(n) ? n : null;
+}
+
+/** 性别一栏下面的小字。文案随「新建 / 编辑 / 当前是否未设置」变化。 */
+export function genderHint(isNew: boolean, current: string): string {
+  if (isNew) return '可先选「未设置」；保存后无法再改回未设置。';
+  if ((current ?? '').trim() === '') return '性别仅展示；当前未设置，选定后无法再改回未设置。';
+  return '性别仅展示；设置后无法再改回未设置。';
+}

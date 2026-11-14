@@ -11,6 +11,9 @@ import {
   BOT_SLOTS,
   avatarErrorText,
   defaultSlotOpenMap,
+  genderHint,
+  genderOptions,
+  genderPatchValue,
   slotSummaryLine,
   stripScheme,
 } from '../src/pages/sub/admin/botUiLogic.ts';
@@ -159,6 +162,42 @@ checkStr(
   'CompressError 的 empty_file 有专门提示',
   avatarErrorText({ code: 'empty_file', message: 'empty' }),
   '没有选中任何图片（或文件是不是 0 字节），请重新选择',
+);
+
+// ── 性别：编辑页不给「未设置」，提交值不得是 NaN ──────────────
+//
+// 这条钉的是「改性别点保存 → 提示已保存但没变」那个 bug 的两个面：
+//   1. patchBody 漏了 gender（已补，见 BotEditPage.save()）；
+//   2. 就算补上，PATCH 也永远清不回「未设置」（*int16 + JSON null 不可区分），
+//      所以编辑页不能给这个按钮 —— 否则就是让人点一个承诺不了的操作。
+
+const gendersNew = genderOptions(true);
+check('新建页有 4 个性别选项', gendersNew.length === 4, true);
+check('新建页第一个是「未设置」', gendersNew[0].v === '' && gendersNew[0].l === '未设置', true);
+check('新建页含「男」', gendersNew.some((o) => o.v === '1' && o.l === '男'), true);
+
+const gendersEdit = genderOptions(false);
+check('编辑页只剩 3 个选项', gendersEdit.length === 3, true);
+check('编辑页**不含**空串项（不许出现「未设置」按钮）', gendersEdit.some((o) => o.v === ''), false);
+check('编辑页仍有「未知 / 男 / 女」', gendersEdit.map((o) => o.l).join(',') === '未知,男,女', true);
+
+checkStr('空串 → null（不修改）', String(genderPatchValue('')), 'null');
+checkStr('空白串 → null', String(genderPatchValue('   ')), 'null');
+checkStr('未知 0 保持 0（不能被当成 falsy 丢掉）', String(genderPatchValue('0')), '0');
+checkStr('男 → 1', String(genderPatchValue('1')), '1');
+checkStr('女 → 2', String(genderPatchValue('2')), '2');
+checkStr('非法值 → null（而不是 NaN，NaN 会被 JSON 序列化成 null）', String(genderPatchValue('abc')), 'null');
+
+checkStr('新建页提示可以留未设置', genderHint(true, ''), '可先选「未设置」；保存后无法再改回未设置。');
+checkStr(
+  '编辑页 + 当前未设置时说明无法改回',
+  genderHint(false, ''),
+  '性别仅展示；当前未设置，选定后无法再改回未设置。',
+);
+checkStr(
+  '编辑页 + 已设置时说明无法改回',
+  genderHint(false, '1'),
+  '性别仅展示；设置后无法再改回未设置。',
 );
 
 console.log(

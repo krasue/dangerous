@@ -27,7 +27,7 @@ import {
 import type {
   BotCallView, BotCreate, BotPatch, BotSettingsView, BotView, SlotInput, SlotView, TestResult,
 } from './botApi';
-import { BOT_SLOTS, avatarErrorText, defaultSlotOpenMap } from './botUiLogic';
+import { BOT_SLOTS, avatarErrorText, defaultSlotOpenMap, genderHint, genderOptions, genderPatchValue } from './botUiLogic';
 import { fmtDateTime } from '../../../format';
 
 const SLOTS = BOT_SLOTS;
@@ -278,7 +278,7 @@ export default function BotEditPage() {
           .map((n) => ({ slot: n, ...inputs[n] }));
         const body: BotCreate = {
           username: username.trim(), nickname: nickname.trim(),
-          gender: gender === '' ? null : Number(gender),
+          gender: genderPatchValue(gender),
           // 新建时恒为 null：头像接口需要 bot_id，所以只能建完再传
           // （创建成功后下面立刻 nav.push 到编辑页，那里就有上传按钮了）。
           avatar_object: null,
@@ -294,6 +294,12 @@ export default function BotEditPage() {
       }
       const patchBody: BotPatch = {
         nickname: nickname.trim(),
+        // 🔴 此前这里漏了 gender —— 管理员改完性别点保存，提示「已保存」、
+        // 不报错，但性别根本没变（`Operation succeeded ≠ thing happened` 那类）。
+        // 空串 = 未设置 → null：后端 BotPatch.Gender 是 *int16，JSON null 解出来是
+        // nil，与「字段没出现」无法区分，更新语句只在非 nil 时写列，
+        // 所以 null 等价于「不修改」（真正的清空本版不提供，见 genderOptions）。
+        gender: genderPatchValue(gender),
         enabled, failover_enabled: failoverEnabled,
         ...numeric, fallback_mode: profile.fallback_mode,
         fallback_text: profile.fallback_text,
@@ -456,12 +462,13 @@ export default function BotEditPage() {
               <div className="ui-field">
                 <span className="ui-label">性别（仅展示）</span>
                 <div className="ui-seg">
-                  {[{ v: '', l: '未设置' }, { v: '0', l: '未知' }, { v: '1', l: '男' }, { v: '2', l: '女' }].map((g) => (
+                  {genderOptions(isNew).map((g) => (
                     <button key={g.v} type="button"
                       className={`ui-seg-item ${gender === g.v ? 'is-on' : ''}`}
                       onClick={() => setGender(g.v)}>{g.l}</button>
                   ))}
                 </div>
+                <div className="ui-hint">{genderHint(isNew, gender)}</div>
               </div>
               <div className="ui-field">
                 <span className="ui-label">头像</span>

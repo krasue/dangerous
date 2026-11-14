@@ -195,13 +195,17 @@ func systemProbes() []systemProbe {
 	}
 }
 
-// wantFinalSystemText 是**独立于被测代码**的期望值：按设计 §1 的规则手算。
+// wantFinalSystemText 是**独立于被测代码**的期望值：按设计 §2 的段落顺序手算。
 // 刻意不调用被测实现里的任何辅助函数 —— 拿被测代码算期望值等于没断言。
+//
+// v0.47.0 起各段一律用 "\n" 连接（④槽位规则与⑤后缀之间也不例外）。
+// 因此「槽位提示词非空」时的出站文本与 v0.46（单空格）**仅分隔符不同**，
+// 这是 T05 明知并接受的取舍，见 testdata/README.md。
 func wantFinalSystemText(slotPrompt string) string {
 	if strings.TrimSpace(slotPrompt) == "" {
 		return DefaultSystemPromptSuffix
 	}
-	return slotPrompt + " " + DefaultSystemPromptSuffix
+	return slotPrompt + "\n" + DefaultSystemPromptSuffix
 }
 
 // newSystemChannelService 造一个只够跑 buildCallParams 的 Service
@@ -247,11 +251,9 @@ func TestSystemChannel(t *testing.T) {
 					ID: 7, Username: "probe_bot",
 					Profile: BotProfile{TimeoutMS: 5000},
 				}}
-				// 模拟 buildContext 的产物：第 0 条是默认 system，之后是本次提问。
-				msgs := []ChatMessage{
-					{Role: "system", Content: DefaultSystemPromptSuffix},
-					{Role: "user", Content: "你好"},
-				}
+				// 模拟 buildContext 的产物：v0.47.0 起无角色卡时**不产** system 消息，
+				// 只有本次提问。⑤后缀由 buildCallParams 装配。
+				msgs := []ChatMessage{{Role: "user", Content: "你好"}}
 
 				call := svc.buildCallParams(TriggerEvent{}, target, slot, msgs)
 
@@ -323,10 +325,7 @@ func TestSystemChannelEmptySlotPromptKeepsDefaultSuffix(t *testing.T) {
 	defer svc.Close()
 
 	target := BotTarget{BotAccount: BotAccount{ID: 7, Profile: BotProfile{TimeoutMS: 5000}}}
-	msgs := []ChatMessage{
-		{Role: "system", Content: DefaultSystemPromptSuffix},
-		{Role: "user", Content: "你好"},
-	}
+	msgs := []ChatMessage{{Role: "user", Content: "你好"}}
 
 	for _, probe := range systemProbes() {
 		slot := BotModelSlot{
@@ -352,54 +351,77 @@ func TestSystemChannelEmptySlotPromptKeepsDefaultSuffix(t *testing.T) {
 
 // ── 防御写法：不依赖「第 0 条一定是 system」──────────────────────
 
-// TestSystemChannelRebuildsSingleSystemMessage 钉住「重建出恰好一条 system，在 index 0」。
+// TestSystemChannelAssemblesPartsInOrder 钉住「装配顺序 + 恰好一条 system 在 index 0」。
 //
-// ⚠️ 契约在 T05（v0.47.0）变过一次，这条用例跟着变，理由写在这里免得下一个人误会：
+// ⚠️ 契约在 v0.47.0 变过一次，这条用例跟着变，理由写在这里免得下一个人误会：
 //
 //	T01 时：上下文里的 system 内容一律**丢弃**，只留「④槽位规则 + ⑤后缀」。
-//	T05 时：buildContext 把 ①平台规则 + ②角色卡 合成一条 system 消息送进来，
-//	        它**必须**被保留（否则 persona 一个字符都到不了模型，见 §6.6
-//	        「buildCallParams() 收集所有 system 消息按序拼接」）。
+//	        （临时态：那时还没有任何东西往上下文里放 system 段。）
+//	T05 起：buildContext 产 ①平台规则 + ②角色卡 作为**内容段**，
+//	        buildCallParams 按 §6.6「收集所有 system 消息按序拼接」装配完整文本。
+//	        不保留这一条，persona 一个字符都到不了模型，而且不报错。
 //
 // 不变的部分（这才是 T01 真正要守的东西）：
 //   - 出站恰好一条 system，且恒定在 messages[0]；
 //   - 非 system 消息的数量与顺序原样保留；
-//   - ⑤后缀永远在末尾，且**只出现一次**（v0.46 的占位 system 消息不能算作①段）。
-//
-// 逐字节等价的那条契约在别处守：TestSystemChannel（槽位 prompt 空/非空）、
-// TestSystemChannelEmptySlotPromptKeepsDefaultSuffix、以及 golden 对拍。
-func TestSystemChannelRebuildsSingleSystemMessage(t *testing.T) {
+//   - ⑤后缀永远在末尾，且**只出现一次**。
+func TestSystemChannelAssemblesPartsInOrder(t *testing.T) {
 	svc := newSystemChannelService()
 	defer svc.Close()
 
-	slot := BotModelSlot{Slot: 1, Enabled: true, Protocol: ProtocolOpenAIChat, SystemPrompt: "槽位规则"}
 	target := BotTarget{BotAccount: BotAccount{ID: 7, Profile: BotProfile{TimeoutMS: 5000}}}
-	tail := slot.SystemPrompt + " " + DefaultSystemPromptSuffix
 
 	cases := []struct {
-		name string
-		msgs []ChatMessage
-		// ctxParts 是「应当被保留进 ①段的上下文 system 内容」，按出现顺序。
-		// 空 = 没有上下文段，出站 system 必须**恰好等于** tail。
+		name       string
+		slotPrompt string
+		msgs       []ChatMessage
+		// ctxParts 是「应当被保留进上下文段的内容」，按出现顺序。
 		ctxParts []string
 	}{
-		{name: "只有一条 system 在最前", msgs: []ChatMessage{{Role: "system", Content: "旧"}, {Role: "user", Content: "u1"}}, ctxParts: []string{"旧"}},
-		{name: "两条 system", msgs: []ChatMessage{{Role: "system", Content: "旧1"}, {Role: "system", Content: "旧2"}, {Role: "user", Content: "u1"}}, ctxParts: []string{"旧1", "旧2"}},
-		{name: "system 不在第 0 条", msgs: []ChatMessage{{Role: "user", Content: "u1"}, {Role: "system", Content: "旧"}}, ctxParts: []string{"旧"}},
-		{name: "system 在末尾", msgs: []ChatMessage{{Role: "user", Content: "u1"}, {Role: "assistant", Content: "a1"}, {Role: "system", Content: "旧"}}, ctxParts: []string{"旧"}},
-		{name: "完全没有 system", msgs: []ChatMessage{{Role: "user", Content: "u1"}}},
-		// v0.46 的占位 system（内容恰好是后缀）不是①段：它会被认出来跳过，
-		// 出站 system 必须等于 tail 本身，绝不能变成「后缀 后缀」。
-		{name: "只有 v0.46 的占位后缀", msgs: []ChatMessage{{Role: "system", Content: DefaultSystemPromptSuffix}, {Role: "user", Content: "u1"}}},
-		{name: "空字符串的 system", msgs: []ChatMessage{{Role: "system", Content: "   "}, {Role: "user", Content: "u1"}}},
+		{
+			name: "无上下文段 + 槽位为空", msgs: []ChatMessage{{Role: "user", Content: "u1"}},
+		},
+		{
+			name: "无上下文段 + 槽位非空", slotPrompt: "槽位规则",
+			msgs: []ChatMessage{{Role: "user", Content: "u1"}},
+		},
+		{
+			name: "一条上下文段 + 槽位非空", slotPrompt: "槽位规则",
+			msgs:     []ChatMessage{{Role: "system", Content: "平台规则"}, {Role: "user", Content: "u1"}},
+			ctxParts: []string{"平台规则"},
+		},
+		{
+			name: "两条上下文段（①②）+ 槽位非空", slotPrompt: "槽位规则",
+			msgs: []ChatMessage{
+				{Role: "system", Content: "①平台规则"},
+				{Role: "system", Content: "②角色卡"},
+				{Role: "user", Content: "u1"},
+			},
+			ctxParts: []string{"①平台规则", "②角色卡"},
+		},
+		{
+			name: "system 不在第 0 条", msgs: []ChatMessage{{Role: "user", Content: "u1"}, {Role: "system", Content: "旧"}},
+			ctxParts: []string{"旧"},
+		},
+		{
+			name: "system 在末尾", msgs: []ChatMessage{{Role: "user", Content: "u1"}, {Role: "assistant", Content: "a1"}, {Role: "system", Content: "旧"}},
+			ctxParts: []string{"旧"},
+		},
+		{
+			name: "空白 system 被跳过", msgs: []ChatMessage{{Role: "system", Content: "   "}, {Role: "user", Content: "u1"}},
+		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			want := tail
-			if len(tc.ctxParts) > 0 {
-				want = strings.Join(tc.ctxParts, "\n") + "\n\n" + tail
+			slot := BotModelSlot{Slot: 1, Enabled: true, Protocol: ProtocolOpenAIChat, SystemPrompt: tc.slotPrompt}
+			parts := append([]string{}, tc.ctxParts...)
+			if tc.slotPrompt != "" {
+				parts = append(parts, tc.slotPrompt)
 			}
+			parts = append(parts, DefaultSystemPromptSuffix)
+			want := strings.Join(parts, "\n")
+
 			call := svc.buildCallParams(TriggerEvent{}, target, slot, tc.msgs)
 			if len(call.Messages) == 0 {
 				t.Fatalf("messages 为空")
@@ -419,10 +441,14 @@ func TestSystemChannelRebuildsSingleSystemMessage(t *testing.T) {
 			if call.SystemPrompt != want {
 				t.Fatalf("SystemPrompt = %q，期望 %q", call.SystemPrompt, want)
 			}
-			// ⑤后缀只能出现一次：出现两次说明把 v0.46 的占位消息当成了①段。
+			// ⑤后缀只能出现一次：出现两次说明装配路径被走了两遍。
 			if n := strings.Count(call.Messages[0].Content, DefaultSystemPromptSuffix); n != 1 {
 				t.Fatalf("DefaultSystemPromptSuffix 在出站 system 里出现 %d 次，期望 1：%q",
 					n, call.Messages[0].Content)
+			}
+			// ④槽位规则也只能出现一次。
+			if tc.slotPrompt != "" && strings.Count(call.Messages[0].Content, tc.slotPrompt) != 1 {
+				t.Fatalf("槽位规则出现次数不为 1：%q", call.Messages[0].Content)
 			}
 			// 原始顺序必须保留（只摘掉 system）。
 			nonSystem := make([]ChatMessage, 0, len(tc.msgs))
@@ -438,6 +464,18 @@ func TestSystemChannelRebuildsSingleSystemMessage(t *testing.T) {
 				if call.Messages[i+1] != m {
 					t.Fatalf("第 %d 条非 system 消息 = %+v，期望 %+v（顺序不得变）", i, call.Messages[i+1], m)
 				}
+			}
+			// 上下文段的相对顺序必须与输入一致。
+			last := -1
+			for _, part := range tc.ctxParts {
+				at := strings.Index(call.SystemPrompt, part)
+				if at < 0 {
+					t.Fatalf("上下文段 %q 丢了：%q", part, call.SystemPrompt)
+				}
+				if at < last {
+					t.Fatalf("上下文段顺序错了：%q 出现在前面", part)
+				}
+				last = at
 			}
 		})
 	}

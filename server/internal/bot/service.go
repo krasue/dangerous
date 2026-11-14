@@ -633,10 +633,11 @@ func (s *Service) buildContext(ctx context.Context, ev TriggerEvent, target BotT
 	}
 	msgs := make([]ChatMessage, 0, turns+2)
 
-	// ①+②（P2 再追加③记忆）在这里合成**一条** system 消息。
+	// ①+②（P2 再追加③记忆）在这里合成**一条** system 消息；无角色卡则**一条都不产**。
 	// 🔴 不做成多条：A 族读 messages[0]、B/C 族读顶层 system / systemInstruction，
 	// 拆段会让两个通道看到的段数不同；而 §2 要求的就是「单条 system、段落固定顺序」。
-	// 🔴 无角色卡时它必须与 v0.46 逐字节相同（testdata/context_no_persona*.json 对拍）。
+	// 🔴 只产内容段、不产占位：⑤后缀与④槽位规则由 buildCallParams 统一装配，
+	// 否则两边各插一次就会出现「后缀 后缀」（v0.46 就是那样，靠字符串相等去认领，很脆）。
 	systemPrompt := s.buildSystemSegment(ctx, target)
 	// turns==0 时整个历史读取/解密分支跳过：不调 ListHistory、不调 BuildMessageViews。
 	// 读角色卡**不算**读历史：它只按 bot_id 取一张卡，与 conversations 无关。
@@ -671,9 +672,10 @@ func (s *Service) buildContext(ctx context.Context, ev TriggerEvent, target BotT
 			msgs = append(msgs, ChatMessage{Role: role, Content: mv.Text})
 		}
 	}
-	systemMsg := ChatMessage{Role: "system", Content: systemPrompt}
 	out := make([]ChatMessage, 0, len(msgs)+2)
-	out = append(out, systemMsg)
+	if strings.TrimSpace(systemPrompt) != "" {
+		out = append(out, ChatMessage{Role: "system", Content: systemPrompt})
+	}
 	out = append(out, msgs...)
 	out = append(out, ChatMessage{Role: "user", Content: stripMentions(ev.Text)})
 	return out, nil
@@ -681,17 +683,25 @@ func (s *Service) buildContext(ctx context.Context, ev TriggerEvent, target BotT
 
 // buildSystemSegment 合成 system 消息正文：§2 的①平台规则 + ②角色卡（P2 追加③记忆）。
 //
-// 🔴 没有绑定角色卡时返回 DefaultSystemPromptSuffix —— 与 v0.46 的 buildContext
-// 逐字节相同。这不是「顺手保持兼容」，而是回滚保证：`UPDATE bot_profiles SET
-// persona_id = NULL` 之后，出站请求必须与旧版本一模一样，否则「回滚」只是
-// 改了数据库而行为还在变。testdata/context_no_persona*.json 是对拍基准。
+// 🔴 没有绑定角色卡时返回**空串** —— buildContext 于是不产生任何 system 消息。
+// 这是 v0.47.0 定下的装配契约（设计 §6.6）：
+//
+//	buildContext 只产「内容段」；⑤输出约束后缀、④槽位规则由 buildCallParams 装配。
+//
+// v0.46 的做法是「buildContext 把⑤后缀当占位 system 消息插在最前」，那是把
+// 装配逻辑劈成两半 —— buildCallParams 只好靠「内容恰好等于后缀」来认领它，
+// 一旦某个角色卡真的写了这句话就会误判。现在这层耦合整个去掉了。
+//
+// 出站结果的不变性没有被放弃，只是挪到了 buildCallParams 的验收里：
+// 无角色卡 + 槽位为空 → finalSystemText 与 v0.46 逐字节相同
+// （见 TestSystemChannelEmptySlotPromptKeepsDefaultSuffix 与 testdata/system_text_*）。
 //
 // 角色卡读取失败时**只降级不阻断**：①段照旧输出、②段缺失、照常回话。
 // 理由：一张卡读不出来（解密失败 / 指针脏数据）不该让机器人彻底不吭声，
 // 但①段绝不能因此消失 —— 它承载 AI 标识与防泄漏，是合规底线。
 func (s *Service) buildSystemSegment(ctx context.Context, target BotTarget) string {
 	if target.Profile.PersonaID == nil {
-		return DefaultSystemPromptSuffix
+		return ""
 	}
 	parts := make([]string, 0, 2)
 	parts = append(parts, PlatformRules)
@@ -736,41 +746,27 @@ func (s *Service) buildSystemSegment(ctx context.Context, target BotTarget) stri
 // 通道一仍是裸的管理员原文 —— B/C 两族同样丢后缀。现在两处都拼。
 func (s *Service) buildCallParams(ev TriggerEvent, target BotTarget, slot BotModelSlot, msgs []ChatMessage) CallParams {
 	_ = ev
-	// 尾段 = ④槽位运行规则 + ⑤输出约束后缀（§2 的固定顺序，⑤永远在末尾）。
-	// ④与⑤之间沿用 v0.46 的单空格 —— T01 的字节等价契约就钉在这一处：
-	// 槽位提示词为空时出站 system 必须**恰好**是 DefaultSystemPromptSuffix。
-	tail := DefaultSystemPromptSuffix
-	if slot.SystemPrompt != "" {
-		tail = slot.SystemPrompt + " " + DefaultSystemPromptSuffix
-	}
-
-	// 收集上下文里的 system 段（§6.6：按序拼接）。当前是①+②两条合成的一条，
-	// P2 会变成 ①+② 与 ③ 两条。这里的规则是「全部收进来、顺序不变」，
-	// 绝不依赖「第 0 条一定是 system」这种脆弱假设。
-	ctxParts := make([]string, 0, 2)
+	// §2 的段落顺序：①平台规则 + ②角色卡（P2 加③记忆）→ ④槽位运行规则 → ⑤输出约束后缀。
+	// 前三段由 buildContext 作为 system 消息送进来（§6.6「按序拼接」），
+	// 后两段是本函数的职责。各段一律用 "\n" 连接 —— 只有一条规则，不按情形分支：
+	// 分隔符跟着「有没有角色卡」变，半年后没人说得清某次请求为什么是空格。
+	//
+	// 等价性（这是回滚契约，别改坏）：
+	//   无角色卡 + 槽位提示词为空 → parts 只有⑤ → finalSystemText **与 v0.46 逐字节相同**。
+	//   无角色卡 + 槽位非空       → 内容与顺序同 v0.46，**仅分隔符不同**（空格 → 换行）。
+	//                               这个差异是 T05 明知并接受的，见 testdata/README.md。
+	parts := make([]string, 0, 4)
 	for _, m := range msgs {
-		if m.Role != "system" {
+		if m.Role != "system" || strings.TrimSpace(m.Content) == "" {
 			continue
 		}
-		content := m.Content
-		if strings.TrimSpace(content) == "" {
-			continue
-		}
-		// 🔴 v0.46 的 buildContext 在「无角色卡」时把⑤后缀当占位 system 消息插在最前。
-		// 那一条**不是**①段 —— 它会在 tail 里再出现一次。认不出来就会变成
-		// 「后缀 后缀」（A 族），同时丢掉与 v0.46 的字节等价。
-		if content == DefaultSystemPromptSuffix {
-			continue
-		}
-		ctxParts = append(ctxParts, content)
+		parts = append(parts, m.Content)
 	}
-
-	finalSystemText := tail
-	if len(ctxParts) > 0 {
-		// 段间用空行：①平台规则 / ②角色卡 / ④槽位规则在肉眼上必须可分辨，
-		// 挨在一起会让模型把「角色卡里的句子」误当成「平台规则」。
-		finalSystemText = strings.Join(ctxParts, "\n") + "\n\n" + tail
+	if slot.SystemPrompt != "" {
+		parts = append(parts, slot.SystemPrompt)
 	}
+	parts = append(parts, DefaultSystemPromptSuffix)
+	finalSystemText := strings.Join(parts, "\n")
 	// 重建 messages：第 0 条恒为本次唯一的 system（A 族读的就是它），
 	// 其余非 system 消息保持原序。
 	messages := make([]ChatMessage, 0, len(msgs)+1)

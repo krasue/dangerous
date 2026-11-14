@@ -410,15 +410,29 @@ func TestDefaultContextTurnsZeroSkipsListHistory(t *testing.T) {
 	if buildCalls != 0 {
 		t.Fatalf("v2 违约：默认 0 竟然调用了 BuildMessageViews %d 次", buildCalls)
 	}
-	// 只带 system_prompt + 剔除 @ 后的本次触发消息，无历史、无身份元数据。
-	if len(msgs) != 2 {
-		t.Fatalf("默认 0 消息数 = %d，期望 2（system + 本次提问）：%+v", len(msgs), msgs)
+	// 🔴 v0.47.0（T05）起 buildContext **只产内容段**：无角色卡时一条 system 都不产，
+	// ⑤输出约束后缀与④槽位规则由 buildCallParams 装配（设计 §6.6）。
+	// 所以这里只剩「剔除 @ 后的本次触发消息」，无历史、无身份元数据。
+	if len(msgs) != 1 {
+		t.Fatalf("默认 0 消息数 = %d，期望 1（只有本次提问）：%+v", len(msgs), msgs)
 	}
-	if msgs[0].Role != "system" || msgs[0].Content == "" {
-		t.Errorf("msgs[0] = %+v", msgs[0])
+	if msgs[0].Role != "user" || msgs[0].Content != "你好" {
+		t.Errorf("msgs[0] = %+v，应为剔除 @ 后的本次触发消息明文", msgs[0])
 	}
-	if msgs[1].Role != "user" || msgs[1].Content != "你好" {
-		t.Errorf("msgs[1] = %+v，应为剔除 @ 后的本次触发消息明文", msgs[1])
+	// 「恰好一条 system」的约束没有放松，只是挪到了装配之后：
+	// buildContext 不产 system，buildCallParams 必须补出恰好一条、且在 index 0。
+	call := svc.buildCallParams(ev, target, BotModelSlot{Slot: 1, Enabled: true}, msgs)
+	systemCount := 0
+	for _, m := range call.Messages {
+		if m.Role == "system" {
+			systemCount++
+		}
+	}
+	if systemCount != 1 {
+		t.Fatalf("装配后 system 消息数 = %d，期望恰好 1：%+v", systemCount, call.Messages)
+	}
+	if call.Messages[0].Role != "system" || call.Messages[0].Content != DefaultSystemPromptSuffix {
+		t.Fatalf("装配后 messages[0] = %+v，期望 {system %q}", call.Messages[0], DefaultSystemPromptSuffix)
 	}
 	if DefaultContextTurns != 0 {
 		t.Fatalf("DefaultContextTurns = %d，v2 要求 0", DefaultContextTurns)
@@ -467,12 +481,13 @@ func TestConfiguredContextTurnsReadsRecentHistory(t *testing.T) {
 	if buildCalls != 1 {
 		t.Fatalf("BuildMessageViews 调用 = %d，期望 1", buildCalls)
 	}
-	// system + 历史文本 1 条 + 本次提问 = 3；图片 / 已撤回被过滤。
-	if len(msgs) != 3 {
-		t.Fatalf("消息数 = %d，期望 3：%+v", len(msgs), msgs)
+	// v0.47.0：无角色卡时 buildContext 不产 system 段 → 历史文本 1 条 + 本次提问 = 2；
+	// 图片 / 已撤回被过滤。（system 由 buildCallParams 装配，见上一条用例。）
+	if len(msgs) != 2 {
+		t.Fatalf("消息数 = %d，期望 2（历史 + 本次提问）：%+v", len(msgs), msgs)
 	}
-	if msgs[1].Role != "assistant" || msgs[1].Content != "上一轮回答" {
-		t.Errorf("历史消息映射错误：%+v", msgs[1])
+	if msgs[0].Role != "assistant" || msgs[0].Content != "上一轮回答" {
+		t.Errorf("历史消息映射错误：%+v", msgs[0])
 	}
 	for _, m := range msgs {
 		if strings.Contains(m.Content, "图片不该带入") || strings.Contains(m.Content, "撤回不该带入") {

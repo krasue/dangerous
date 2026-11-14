@@ -1,14 +1,18 @@
 package bot
 
-// T05（v0.47.0 / P1-C）：角色卡接入 system 段的对拍与语义断言。
+// T05（v0.47.0 / P1-C）：system 装配契约（设计 §2 / §6.6）的对拍与语义断言。
 //
-// 两组用例：
-//  1. **golden 对拍**：persona_id = NULL 时 buildContext 的输出必须与
-//     testdata/context_no_persona*.json 逐字节相等。那两份文件是用
-//     **T05 改动前**（等价 v0.46）的代码生成的，所以它们不是「当前实现的快照」，
-//     而是回滚契约：`UPDATE bot_profiles SET persona_id = NULL` 之后出站请求
-//     必须与旧版本一模一样。
-//  2. **角色卡语义**：①②段的组成、顺序、未知分区被丢弃、读卡失败降级。
+// 契约一句话：**buildContext 只产内容段（①②），buildCallParams 负责完整装配（①②→④→⑤）**。
+// 无角色卡时 buildContext 一条 system 都不产 —— 这是 v0.47.0 定的口径，
+// v0.46 那种「把⑤后缀当占位 system 消息塞进 buildContext」的做法已废弃
+// （它逼着 buildCallParams 靠字符串相等去认领占位，很脆）。
+//
+// 三组用例：
+//  1. **context golden**：buildContext 的输出（testdata/context_no_persona*.json）。
+//  2. **system_text golden**：装配后的出站 system 文本。
+//     默认路径（无角色卡 + 槽位为空）必须与 v0.46 **逐字节相同**，这是回滚契约；
+//     槽位非空时与 v0.46 **仅分隔符不同**（空格 → 换行），见 testdata/README.md。
+//  3. **角色卡语义**：①②段的组成、顺序、未知分区被丢弃、读卡失败降级。
 
 import (
 	"bytes"
@@ -114,6 +118,60 @@ func TestContextGoldenNoPersona(t *testing.T) {
 	})
 }
 
+// TestSystemTextGolden 装配后的出站 system 文本对拍。
+//
+// 这是「出站结果」这一层唯一的逐字节锚点，比 context golden 更关键：
+// context golden 只能说明「段造对了」，这里才能说明「装出来的东西对」。
+func TestSystemTextGolden(t *testing.T) {
+	svc := NewService(ServiceDeps{Chat: &fakeChatStore{}, Config: config.Config{BotEnabled: false}})
+	defer svc.Close()
+
+	target := baseTarget(1) // PersonaID == nil
+	ev := TriggerEvent{
+		SenderKind: "human", ConversationType: "room", ConversationKey: "r:1",
+		MessageID: "msg_trigger", Text: "@assistant 你好", RoomID: 1,
+	}
+	msgs, err := svc.buildContext(context.Background(), ev, target)
+	if err != nil {
+		t.Fatalf("buildContext: %v", err)
+	}
+
+	cases := []struct {
+		name  string
+		slot  BotModelSlot
+		golden string
+	}{
+		{
+			name: "无角色卡 + 槽位为空（默认路径，必须与 v0.46 逐字节相同）",
+			slot: BotModelSlot{Slot: 1, Enabled: true},
+			golden: "system_text_no_persona_empty_slot.txt",
+		},
+		{
+			name: "无角色卡 + 槽位非空（与 v0.46 仅分隔符不同：空格→换行）",
+			slot: BotModelSlot{Slot: 1, Enabled: true, SystemPrompt: "槽位规则"},
+			golden: "system_text_no_persona_with_slot.txt",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			call := svc.buildCallParams(ev, target, tc.slot, msgs)
+			want, err := os.ReadFile(filepath.Join("testdata", tc.golden))
+			if err != nil {
+				t.Fatalf("读取 golden %s 失败：%v", tc.golden, err)
+			}
+			// golden 文件末尾有一个换行（便于 cat / diff），比较时去掉。
+			if got := call.SystemPrompt + "\n"; got != string(want) {
+				t.Fatalf("出站 system 与 golden 不一致（%s）\n--- got ---\n%q\n--- want ---\n%q",
+					tc.golden, got, string(want))
+			}
+			// 双通道同值。
+			if len(call.Messages) == 0 || call.Messages[0].Content != call.SystemPrompt {
+				t.Fatalf("messages[0] 与 SystemPrompt 不一致：%+v", call.Messages)
+			}
+		})
+	}
+}
+
 // personaCardWithUnknownSection 是一张带未知分区的卡：`## 补充` 里的内容
 // **绝不能**进 prompt（§3.3：否则可以在「补充说明」里塞越狱指令）。
 func personaCardWithUnknownSection() string {
@@ -185,6 +243,10 @@ func TestContextPersonaSection(t *testing.T) {
 	// ⑤ buildContext 只负责 ①+②；⑤后缀是 buildCallParams 的活，不该在这里出现。
 	if strings.Contains(sys, DefaultSystemPromptSuffix) {
 		t.Error("buildContext 不该拼⑤后缀（它由 buildCallParams 统一追加，否则会重复）")
+	}
+	// ⑥ 有角色卡时必须恰好一条 system（①②合成一条，不是两条）。
+	if len(msgs) < 2 {
+		t.Fatalf("消息数 = %d，期望至少 system + user", len(msgs))
 	}
 	// ⑥ 角色卡不该让默认路径去读历史。
 	if len(chat.historyCalls) != 0 {
@@ -308,8 +370,19 @@ func TestContextNoPersonaNeverQueriesReader(t *testing.T) {
 	if reader.calls != 0 {
 		t.Fatalf("persona_id = NULL 时查了 %d 次角色卡，期望 0 次", reader.calls)
 	}
-	if msgs[0].Content != DefaultSystemPromptSuffix {
-		t.Fatalf("system = %q，期望与 v0.46 相同的后缀", msgs[0].Content)
+	// v0.47.0 起 buildContext 在无角色卡时**不产** system 消息（装配交给 buildCallParams）。
+	if len(msgs) != 1 || msgs[0].Role != "user" {
+		t.Fatalf("无角色卡时 buildContext 应只返回本次提问，得到 %+v", msgs)
+	}
+	for _, m := range msgs {
+		if m.Role == "system" {
+			t.Fatalf("无角色卡时 buildContext 不该产 system 消息：%+v", msgs)
+		}
+	}
+	// 装配后仍然是 v0.46 的后缀（逐字节）。
+	call := svc.buildCallParams(ev, target, BotModelSlot{Slot: 1, Enabled: true}, msgs)
+	if call.SystemPrompt != DefaultSystemPromptSuffix {
+		t.Fatalf("装配后 system = %q，期望与 v0.46 相同的后缀", call.SystemPrompt)
 	}
 }
 

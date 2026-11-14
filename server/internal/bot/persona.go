@@ -111,9 +111,12 @@ const (
 // ── 类型 ─────────────────────────────────────────────────────────
 
 // Section 是一个二级标题分区。Title 不含 "## " 前缀。
+//
+// json tag 是落库契约：parsed_cipher 里的分区就是这个形状（见 store.go 的
+// personaPayload）。改字段名等于让存量卡的解析结果读不出来。
 type Section struct {
-	Title string
-	Body  string
+	Title string `json:"title"`
+	Body  string `json:"body"`
 }
 
 // FrontField 是 front-matter 的一行：键 + **规范化后的原始值文本**。
@@ -130,8 +133,8 @@ type FrontField struct {
 // ExampleTurn 是示例对话里的一轮（§3.3：解析为 user/assistant 交替消息对）。
 // Role 取 "user" / "assistant"。
 type ExampleTurn struct {
-	Role string
-	Text string
+	Role string `json:"role"`
+	Text string `json:"text"`
 }
 
 // Warning 是一条非致命提示。刻意做成结构化字段而不是一段自由文本：

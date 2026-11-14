@@ -287,6 +287,7 @@ const botAccountColumns = `a.id, a.username, a.username_norm, a.nickname, a.gend
 	a.avatar_object, a.created_at, a.updated_at,
 	p.enabled, p.primary_slot, p.failover_enabled, p.context_turns, p.timeout_ms,
 	p.rate_per_min, p.room_rate_per_min, p.max_triggers, p.fallback_mode, p.fallback_text,
+	p.persona_id,
 	p.created_at, p.updated_at`
 
 // scanBotAccount 按 botAccountColumns 顺序扫描 BotAccount（含 BotProfile）。
@@ -297,7 +298,10 @@ func scanBotAccount(b *BotAccount) []any {
 		&b.Profile.Enabled, &b.Profile.PrimarySlot, &b.Profile.FailoverEnabled,
 		&b.Profile.ContextTurns, &b.Profile.TimeoutMS, &b.Profile.RatePerMin,
 		&b.Profile.RoomRatePerMin, &b.Profile.MaxTriggers, &b.Profile.FallbackMode,
-		&b.Profile.FallbackText, &b.Profile.CreatedAt, &b.Profile.UpdatedAt,
+		&b.Profile.FallbackText,
+		// v0.47.0：角色卡指针（NULL = 无角色卡 = v0.46 行为）。
+		&b.Profile.PersonaID,
+		&b.Profile.CreatedAt, &b.Profile.UpdatedAt,
 	}
 }
 
@@ -1250,4 +1254,590 @@ func (s *Store) ResolveBotsByUsernames(ctx context.Context, usernames []string) 
 		}
 	}
 	return out, nil
+}
+
+// ═══════════════════════════════════════════════════════════════════
+// bot_personas（角色卡，v0.47.0 / P1，设计 §4 / §5.1）
+// ═══════════════════════════════════════════════════════════════════
+//
+// 三列密文 + 明文结构字段（0039 建的表）。加密走同一套 MessageCipher，
+// AAD 用 crypto.PersonaAAD(botID, personaID, field)，field ∈ {body, parsed, front}。
+//
+// 🔴 三个字段分开绑 AAD 不是为了「更安全」这种空话，是为了让**搬运失败**：
+//    正文、解析结果、front-matter 是三份独立密文，只绑 persona_id 的话它们
+//    可以互换 —— 把正文塞进 parsed 列照样解得开，运行时拿到的是「形状对、
+//    内容错」的东西，是最难查的一类故障。
+//
+// 🔴 落库口径（T03 定的，不要再引入第二种算法）：
+//    body_cipher   = 管理员**上传的原始字节**（导出要给他当初那份）
+//    body_sha256   = Persona.BodySHA256()（**归一化后**的，判重靠它）
+//    byte_size     = len(Persona.NormalizedBody)
+//    用原始字节算 sha256 会让「同一张卡从记事本另存一次」变成两条记录
+//    （BOM + CRLF 差在字节里），而单机上永远测不出来。
+
+// ErrPersonaNotFound 表示角色卡不存在 / 已软删 / 不属于这个机器人。
+// 三种情况合并成同一个错误：对管理员暴露「这张卡存不存在」的差别没有意义，
+// 反而会泄漏「别的 bot 有这张卡」。
+var ErrPersonaNotFound = errors.New("persona not found")
+
+// 三份密文的 AAD field 取值，与 0039 文件头 / 设计 §4 逐字一致。
+const (
+	personaFieldBody   = "body"
+	personaFieldParsed = "parsed"
+	personaFieldFront  = "front"
+)
+
+// personaPayload 是 parsed_cipher 的内容：**只装运行时需要的字段**。
+//
+// 为什么不直接 json.Marshal(Persona)：
+//   - Persona.NormalizedBody 是整份正文，已经单独加密在 body_cipher 里，
+//     再塞进 parsed 等于把同一段明文加密两次、解密两次，多一份可泄漏面；
+//   - Persona.Warnings 是导入期给管理员看的提示，没有运行时价值，
+//     而且它含行号 —— 存进去会让「同一张卡两次导入的 parsed 不同」。
+//
+// 这里的字段是「运行时拼 ②段 + 列表页展示」所需的全部，P2 的 ③记忆段
+// 不从这里取（记忆有自己的表）。
+type personaPayload struct {
+	Spec            string        `json:"spec"`
+	Slug            string        `json:"slug"`
+	Name            string        `json:"name"`
+	Version         int           `json:"version"`
+	Author          string        `json:"author,omitempty"`
+	Language        string        `json:"language,omitempty"`
+	Tags            []string      `json:"tags,omitempty"`
+	ContentRating   string        `json:"content_rating"`
+	TemperatureHint *float64      `json:"temperature_hint,omitempty"`
+	MaxAnswerRunes  *int          `json:"max_answer_runes,omitempty"`
+	RequiresNotice  bool          `json:"requires_notice"`
+	Degraded        bool          `json:"degraded,omitempty"`
+	Sections        []Section     `json:"sections"`
+	UnknownSections []Section     `json:"unknown_sections,omitempty"`
+	Examples        []ExampleTurn `json:"examples,omitempty"`
+}
+
+func personaPayloadOf(p Persona) personaPayload {
+	return personaPayload{
+		Spec: p.Spec, Slug: p.Slug, Name: p.Name, Version: p.Version,
+		Author: p.Author, Language: p.Language, Tags: p.Tags,
+		ContentRating: p.ContentRating, TemperatureHint: p.TemperatureHint,
+		MaxAnswerRunes: p.MaxAnswerRunes, RequiresNotice: p.RequiresNotice,
+		Degraded: p.Degraded, Sections: p.Sections,
+		UnknownSections: p.UnknownSections, Examples: p.Examples,
+	}
+}
+
+func (pay personaPayload) persona() Persona {
+	return Persona{
+		Spec: pay.Spec, Slug: pay.Slug, Name: pay.Name, Version: pay.Version,
+		Author: pay.Author, Language: pay.Language, Tags: pay.Tags,
+		ContentRating: pay.ContentRating, TemperatureHint: pay.TemperatureHint,
+		MaxAnswerRunes: pay.MaxAnswerRunes, RequiresNotice: pay.RequiresNotice,
+		Degraded: pay.Degraded, Sections: pay.Sections,
+		UnknownSections: pay.UnknownSections, Examples: pay.Examples,
+	}
+}
+
+// PersonaRecord 是 bot_personas 一行。
+//
+// 🔴 密文字段全部小写（未导出）：这个结构体会被管理端接口整份 json.Marshal，
+//    导出字段里只要有一个 []byte 密文，它就会以 base64 出现在响应体里 ——
+//    既是无意义的鼓包，也是「凭据/正文密文外泄」的入口。响应体里零密文是硬要求。
+type PersonaRecord struct {
+	ID            int64      `json:"id"`
+	BotID         int64      `json:"bot_id"`
+	Slug          string     `json:"slug"`
+	Title         string     `json:"title"`
+	SpecVersion   string     `json:"spec_version"`
+	CardVersion   int        `json:"card_version"`
+	ContentRating string     `json:"content_rating"`
+	ByteSize      int        `json:"byte_size"`
+	ScanHits      []ScanHit  `json:"scan_hits"`
+	ScanAck       bool       `json:"scan_ack"`
+	IsActive      bool       `json:"is_active"`
+	HomeNode      int16      `json:"home_node"`
+	FedSeq        int64      `json:"fed_seq"`
+	OriginNode    *int16     `json:"origin_node,omitempty"`
+	CreatedBy     *int64     `json:"created_by,omitempty"`
+	UpdatedBy     *int64     `json:"updated_by,omitempty"`
+	CreatedAt     time.Time  `json:"created_at"`
+	UpdatedAt     time.Time  `json:"updated_at"`
+	DeletedAt     *time.Time `json:"deleted_at,omitempty"`
+
+	// 密文 / 原始 JSON：只在包内使用，绝不参与序列化。
+	bodyCipher   []byte
+	parsedCipher []byte
+	frontCipher  []byte
+	sha256       []byte
+	scanJSON     []byte
+}
+
+// PersonaUpsert 是保存一张角色卡的入参。
+type PersonaUpsert struct {
+	BotID int64
+	// Persona 是 T03 的解析结果。
+	Persona Persona
+	// RawBody 是管理员上传的**原始字节**，落 body_cipher。
+	//
+	// 为什么不由 Persona.NormalizedBody 推导：导出（bot_persona_export）要把
+	// 「他当初上传的那份」还给他，而不是我们改写过的版本。归一化只用于
+	// 判重与解析，不改写原文。
+	RawBody []byte
+	// ScanHits 是 ScanPersona 的命中清单，直接 json.Marshal 落 scan_result。
+	ScanHits []ScanHit
+	// ScanAck 表示管理员已确认 warn 级命中（记忆投毒类）才可启用（§3.5）。
+	ScanAck bool
+	// Activate 为 true 时，同一事务内切换生效卡并更新 bot_profiles.persona_id。
+	Activate bool
+	// ActorID 写进 created_by / updated_by（审计用，可为 nil）。
+	ActorID *int64
+}
+
+// SealPersona 把解析结果加密成三份密文（纯内存，不碰 DB）。
+//
+// 单独抽出来是为了能在没有 PostgreSQL 的环境里断言落库口径 ——
+// AAD 里的 personaID 必须与行 id 一致，否则存量卡永远解不开。
+func SealPersona(cipher *crypto.MessageCipher, botID, personaID int64, p Persona, rawBody []byte) (body, parsed, front []byte, err error) {
+	if cipher == nil {
+		return nil, nil, nil, errors.New("message cipher missing")
+	}
+	body, err = cipher.Seal(rawBody, crypto.PersonaAAD(botID, personaID, personaFieldBody))
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	payload, err := json.Marshal(personaPayloadOf(p))
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	parsed, err = cipher.Seal(payload, crypto.PersonaAAD(botID, personaID, personaFieldParsed))
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	// front_cipher 可空：无 front-matter 的降级卡没有这一段（列本身也允许 NULL）。
+	if len(p.Front) > 0 {
+		raw, merr := json.Marshal(p.Front)
+		if merr != nil {
+			return nil, nil, nil, merr
+		}
+		front, err = cipher.Seal(raw, crypto.PersonaAAD(botID, personaID, personaFieldFront))
+		if err != nil {
+			return nil, nil, nil, err
+		}
+	}
+	return body, parsed, front, nil
+}
+
+// OpenPersona 解密 parsed / front 两段，还原成运行时用的 Persona。
+//
+// 注意：还原出来的 NormalizedBody 是 nil（它没有单独存 —— 原文在 body_cipher 里，
+// 要原始字节用 GetPersonaBody）。运行时拼 ②段只读 Sections，不需要它。
+func OpenPersona(cipher *crypto.MessageCipher, botID, personaID int64, parsedCipher, frontCipher []byte) (Persona, error) {
+	if cipher == nil {
+		return Persona{}, errors.New("message cipher missing")
+	}
+	if len(parsedCipher) == 0 {
+		return Persona{}, errors.New("persona parsed cipher is empty")
+	}
+	raw, err := cipher.Open(parsedCipher, crypto.PersonaAAD(botID, personaID, personaFieldParsed))
+	if err != nil {
+		return Persona{}, err
+	}
+	var payload personaPayload
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return Persona{}, err
+	}
+	p := payload.persona()
+	if len(frontCipher) > 0 {
+		frontRaw, err := cipher.Open(frontCipher, crypto.PersonaAAD(botID, personaID, personaFieldFront))
+		if err != nil {
+			return Persona{}, err
+		}
+		var front []FrontField
+		if err := json.Unmarshal(frontRaw, &front); err != nil {
+			return Persona{}, err
+		}
+		p.Front = front
+	}
+	return p, nil
+}
+
+// personaScanJSON 把命中清单序列化成 scan_result 列的内容。
+//
+// 空清单必须是 `[]` 而不是 `null`：`null` 在 jsonb 里是 SQL NULL 的同义词，
+// 而列是 NOT NULL —— 插不进去。这类错只在「一张完全干净的卡」上出现，
+// 也就是最常见的那条路径。
+func personaScanJSON(hits []ScanHit) ([]byte, error) {
+	if hits == nil {
+		hits = []ScanHit{}
+	}
+	return json.Marshal(hits)
+}
+
+// personaMetaColumns 是**不含密文**的列清单（列表页 / 详情页用）。
+const personaMetaColumns = `id, bot_id, slug, title, spec_version, card_version,
+	content_rating, byte_size, body_sha256, scan_result, scan_ack, is_active,
+	home_node, fed_seq, origin_node, created_by, updated_by,
+	created_at, updated_at, deleted_at`
+
+// personaAllColumns 是含三份密文的列清单（运行时快路径 / 导出用）。
+const personaAllColumns = personaMetaColumns + `, body_cipher, parsed_cipher, front_cipher`
+
+func personaMetaTargets(r *PersonaRecord) []any {
+	return []any{
+		&r.ID, &r.BotID, &r.Slug, &r.Title, &r.SpecVersion, &r.CardVersion,
+		&r.ContentRating, &r.ByteSize, &r.sha256, &r.scanJSON, &r.ScanAck, &r.IsActive,
+		&r.HomeNode, &r.FedSeq, &r.OriginNode, &r.CreatedBy, &r.UpdatedBy,
+		&r.CreatedAt, &r.UpdatedAt, &r.DeletedAt,
+	}
+}
+
+func personaAllTargets(r *PersonaRecord) []any {
+	return append(personaMetaTargets(r), &r.bodyCipher, &r.parsedCipher, &r.frontCipher)
+}
+
+// decodeScan 把 scan_result 的 JSON 解成命中清单。
+//
+// 解不开不报错：扫描结果只影响管理端展示，让它挡住一张本身合法的卡没有道理。
+// 但也不静默 —— 返回空清单，由调用方（T06）在需要时提示「扫描结果损坏」。
+func (r *PersonaRecord) decodeScan() {
+	r.ScanHits = []ScanHit{}
+	if len(r.scanJSON) == 0 {
+		return
+	}
+	var hits []ScanHit
+	if err := json.Unmarshal(r.scanJSON, &hits); err != nil {
+		return
+	}
+	if hits != nil {
+		r.ScanHits = hits
+	}
+}
+
+// allocatePersonaID 按全局 ID 规则分配主键：id = (node_id << 43) | local_seq。
+//
+// 🔴 为什么不靠 BIGSERIAL 的 DEFAULT：DEFAULT 只给 local_seq，不含节点高位。
+//    n0 的节点号是 0，`0<<43|seq == seq`，所以在本机（n0）上两种写法**完全等价**，
+//    漏了合成看不出来；到 n1 上，它建的第一张卡会和 n0 的第一张卡同 id，
+//    跨节点复制时 PK 冲突、整批回滚。与 rooms.go:124 是同一套规则。
+//
+// 🔴 为什么必须先分配再 INSERT：三份密文的 AAD 里含 persona_id，没拿到 id 就没法加密。
+//    所以「分配 → 加密 → 写入」是硬顺序，不能写成一条 INSERT ... RETURNING。
+func (s *Store) allocatePersonaID(ctx context.Context, q dbOps, nodeID int16) (int64, error) {
+	var id int64
+	err := q.QueryRow(ctx,
+		`SELECT (($1::bigint) << 43) | nextval('bot_personas_id_seq')`, int64(nodeID),
+	).Scan(&id)
+	return id, err
+}
+
+// UpsertPersona 保存一张角色卡（同一 slug + card_version 视为同一版，覆盖写）。
+//
+// 事务内顺序（不能换）：
+//  1. requireActiveBot —— 写路径的存在性守卫（B-3/B-4 的教训，见该函数注释）；
+//  2. 查同版本是否已存在：**必须拿到真 id 才能加密**（AAD 含 persona_id），
+//     所以不能用 ON CONFLICT 一把写完 —— 那样加密时用的是新分配的 id、
+//     而行里的 id 是旧的，存量密文会永远解不开（GCM 认证失败）；
+//  3. 加密三份密文；
+//  4. INSERT 或 UPDATE（软删的旧行在这里复活）；
+//  5. u.Activate 时切换生效卡。
+func (s *Store) UpsertPersona(ctx context.Context, u PersonaUpsert) (PersonaRecord, error) {
+	var out PersonaRecord
+	if !s.available() {
+		return out, errors.New("database not configured")
+	}
+	if s.cipher == nil {
+		return out, errors.New("message cipher missing")
+	}
+	if strings.TrimSpace(u.Persona.Slug) == "" {
+		return out, errors.New("persona slug is empty")
+	}
+	if u.RawBody == nil {
+		u.RawBody = []byte{}
+	}
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return out, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if err := s.requireActiveBot(ctx, tx, u.BotID); err != nil {
+		return out, err
+	}
+
+	var existingID int64
+	err = tx.QueryRow(ctx, `
+		SELECT id FROM bot_personas
+		 WHERE bot_id = $1 AND slug = $2 AND card_version = $3`,
+		u.BotID, u.Persona.Slug, u.Persona.Version,
+	).Scan(&existingID)
+	fresh := false
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+		fresh = true
+		existingID, err = s.allocatePersonaID(ctx, tx, s.nodeID)
+		if err != nil {
+			return out, err
+		}
+	case err != nil:
+		return out, err
+	}
+
+	bodyCipher, parsedCipher, frontCipher, err := SealPersona(s.cipher, u.BotID, existingID, u.Persona, u.RawBody)
+	if err != nil {
+		return out, err
+	}
+	scanJSON, err := personaScanJSON(u.ScanHits)
+	if err != nil {
+		return out, err
+	}
+	title := u.Persona.Name
+	if title == "" {
+		title = u.Persona.Slug
+	}
+	specVersion := u.Persona.Spec
+	if specVersion == "" {
+		specVersion = PersonaSpecV1
+	}
+	// 兜底：调用方多半已经按 Parse 的结果算过一遍，这里重算保证「三列口径一致」。
+	byteSize := len(u.Persona.NormalizedBody)
+	digest := u.Persona.BodySHA256()
+
+	if fresh {
+		_, err = tx.Exec(ctx, `
+			INSERT INTO bot_personas
+				(id, bot_id, slug, title, spec_version, card_version,
+				 body_cipher, parsed_cipher, front_cipher, content_rating,
+				 byte_size, body_sha256, scan_result, scan_ack, is_active,
+				 home_node, fed_seq, created_by, updated_by)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::jsonb,$14,FALSE,$15,0,$16,$16)`,
+			existingID, u.BotID, u.Persona.Slug, title, specVersion, u.Persona.Version,
+			bodyCipher, parsedCipher, nullableBytes(frontCipher), u.Persona.ContentRating,
+			byteSize, digest, string(scanJSON), u.ScanAck, s.nodeID, u.ActorID,
+		)
+	} else {
+		// 同版本重导：覆盖内容，**不动 is_active**（激活是独立动作，有独立审计），
+		// 并复活被软删过的行。slug 相同而 version 不同的新版本会走 fresh 分支。
+		_, err = tx.Exec(ctx, `
+			UPDATE bot_personas SET
+				title = $2, spec_version = $3, body_cipher = $4, parsed_cipher = $5,
+				front_cipher = $6, content_rating = $7, byte_size = $8, body_sha256 = $9,
+				scan_result = $10::jsonb, scan_ack = $11, updated_by = $12,
+				deleted_at = NULL, updated_at = now()
+			 WHERE id = $1`,
+			existingID, title, specVersion, bodyCipher, parsedCipher,
+			nullableBytes(frontCipher), u.Persona.ContentRating, byteSize, digest,
+			string(scanJSON), u.ScanAck, u.ActorID,
+		)
+	}
+	if err != nil {
+		return out, err
+	}
+
+	if u.Activate {
+		if err := activatePersonaTx(ctx, tx, u.BotID, existingID); err != nil {
+			return out, err
+		}
+	}
+
+	err = tx.QueryRow(ctx,
+		`SELECT `+personaAllColumns+` FROM bot_personas WHERE id = $1`, existingID,
+	).Scan(personaAllTargets(&out)...)
+	if err != nil {
+		return PersonaRecord{}, err
+	}
+	out.decodeScan()
+	if err := tx.Commit(ctx); err != nil {
+		return PersonaRecord{}, err
+	}
+	return out, nil
+}
+
+// nullableBytes 把空切片转成 nil，写进可空列（front_cipher 无 front-matter 时为 NULL）。
+func nullableBytes(b []byte) []byte {
+	if len(b) == 0 {
+		return nil
+	}
+	return b
+}
+
+// activatePersonaTx 在同一事务内切换生效卡（旧的不生效、新的生效、指针指向新的）。
+//
+// 🔴 顺序不能反：必须先把旧的置 FALSE 再置新的 TRUE，
+//    否则会撞 bot_personas_one_active_uniq（部分唯一索引：每个 bot 只允许一张
+//    is_active 且未软删的卡）→ 23505 → 整个事务回滚。
+func activatePersonaTx(ctx context.Context, q dbOps, botID, personaID int64) error {
+	var ok bool
+	err := q.QueryRow(ctx, `
+		SELECT TRUE FROM bot_personas
+		 WHERE id = $1 AND bot_id = $2 AND deleted_at IS NULL`, personaID, botID).Scan(&ok)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrPersonaNotFound
+	}
+	if err != nil {
+		return err
+	}
+	if _, err := q.Exec(ctx, `
+		UPDATE bot_personas SET is_active = FALSE, updated_at = now()
+		 WHERE bot_id = $1 AND is_active AND deleted_at IS NULL AND id <> $2`,
+		botID, personaID,
+	); err != nil {
+		return err
+	}
+	if _, err := q.Exec(ctx, `
+		UPDATE bot_personas SET is_active = TRUE, updated_at = now()
+		 WHERE id = $1 AND bot_id = $2`, personaID, botID,
+	); err != nil {
+		return err
+	}
+	// 指针与 is_active 必须同时更新：只看 is_active 的话，管理端列表的「当前卡」
+	// 与运行时真正用的卡会分叉，而两边都不会报错。
+	_, err = q.Exec(ctx, `
+		UPDATE bot_profiles SET persona_id = $2, updated_at = now()
+		 WHERE account_id = $1`, botID, personaID)
+	return err
+}
+
+// ActivatePersona 切换某个 bot 的生效卡（单事务）。
+func (s *Store) ActivatePersona(ctx context.Context, botID, personaID int64) error {
+	if !s.available() {
+		return errors.New("database not configured")
+	}
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if err := s.requireActiveBot(ctx, tx, botID); err != nil {
+		return err
+	}
+	if err := activatePersonaTx(ctx, tx, botID, personaID); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+// GetActivePersona 取某个 bot 当前生效的角色卡（运行时快路径）。
+//
+// 返回 ok=false 有三种情况，对外一律当成「没有角色卡」：
+//   - 这个 bot 从来没绑过（bot_profiles.persona_id IS NULL）；
+//   - 绑过但指针指向的卡已被软删 / 不再是 active；
+//   - 指针与 is_active 分叉的历史脏数据。
+//
+// 这三种情况都必须退回 v0.46 行为（只用后缀），绝不报错 —— 一张卡掉了不该
+// 让机器人完全不回话。真正的数据损坏（解密失败）才返回 error。
+func (s *Store) GetActivePersona(ctx context.Context, botID int64) (Persona, bool, error) {
+	if !s.available() {
+		return Persona{}, false, nil
+	}
+	var rec PersonaRecord
+	err := s.db.QueryRow(ctx, `
+		SELECT `+personaAllColumns+` FROM bot_personas
+		 WHERE bot_id = $1 AND is_active AND deleted_at IS NULL`,
+		botID,
+	).Scan(personaAllTargets(&rec)...)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Persona{}, false, nil
+	}
+	if err != nil {
+		return Persona{}, false, err
+	}
+	p, err := OpenPersona(s.cipher, rec.BotID, rec.ID, rec.parsedCipher, rec.frontCipher)
+	if err != nil {
+		return Persona{}, false, err
+	}
+	return p, true, nil
+}
+
+// ListPersonas 列出某个 bot 的所有角色卡（含历史版本），不含密文。
+//
+// 不查三列密文：一次列表可能带几十张卡，密文每份几十 KB —— 管理端列表只需要
+// 标题 / 版本 / 评级 / 命中摘要。要看正文走 GetPersonaBody。
+func (s *Store) ListPersonas(ctx context.Context, botID int64) ([]PersonaRecord, error) {
+	out := make([]PersonaRecord, 0, 4)
+	if !s.available() {
+		return out, nil
+	}
+	rows, err := s.db.Query(ctx, `
+		SELECT `+personaMetaColumns+` FROM bot_personas
+		 WHERE bot_id = $1 AND deleted_at IS NULL
+		 ORDER BY card_version DESC, id DESC`, botID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var rec PersonaRecord
+		if err := rows.Scan(personaMetaTargets(&rec)...); err != nil {
+			return nil, err
+		}
+		rec.decodeScan()
+		out = append(out, rec)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// GetPersonaBody 解密 body_cipher，返回**管理员当初上传的原始字节**（导出用）。
+//
+// 刻意不返回 NormalizedBody：导出要能放进 git、能与人手写的原文件 diff，
+// 所以必须是他上传的那一份，而不是我们归一化过的版本。
+func (s *Store) GetPersonaBody(ctx context.Context, botID, personaID int64) ([]byte, error) {
+	if !s.available() {
+		return nil, errors.New("database not configured")
+	}
+	if s.cipher == nil {
+		return nil, errors.New("message cipher missing")
+	}
+	var ct []byte
+	err := s.db.QueryRow(ctx, `
+		SELECT body_cipher FROM bot_personas
+		 WHERE id = $1 AND bot_id = $2 AND deleted_at IS NULL`,
+		personaID, botID,
+	).Scan(&ct)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrPersonaNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return s.cipher.Open(ct, crypto.PersonaAAD(botID, personaID, personaFieldBody))
+}
+
+// SoftDeletePersona 软删一张卡（§5.1 的 deleted_at）。
+//
+// 三件事必须一起做，少一件就留下不一致：
+//  1. is_active = FALSE —— 否则部分唯一索引会让这个 bot 再也激活不了别的卡；
+//  2. deleted_at = now() —— 历史版本仍留在库里，审计与「恢复」都有据可查；
+//  3. 若 bot_profiles.persona_id 正指向它 → 置 NULL（回到 v0.46 行为）。
+//     用 `AND persona_id = $1` 限定，避免把「已经切到别的卡」的指针误清空。
+func (s *Store) SoftDeletePersona(ctx context.Context, botID, personaID int64) error {
+	if !s.available() {
+		return errors.New("database not configured")
+	}
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if err := s.requireActiveBot(ctx, tx, botID); err != nil {
+		return err
+	}
+	tag, err := tx.Exec(ctx, `
+		UPDATE bot_personas
+		   SET is_active = FALSE, deleted_at = now(), updated_at = now()
+		 WHERE id = $1 AND bot_id = $2 AND deleted_at IS NULL`,
+		personaID, botID)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrPersonaNotFound
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE bot_profiles SET persona_id = NULL, updated_at = now()
+		 WHERE account_id = $1 AND persona_id = $2`, botID, personaID); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }

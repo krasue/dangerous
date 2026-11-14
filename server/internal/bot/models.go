@@ -52,8 +52,14 @@ type BotProfile struct {
 	MaxTriggers     int
 	FallbackMode    string
 	FallbackText    string
-	CreatedAt       time.Time
-	UpdatedAt       time.Time
+	// PersonaID 是当前绑定的角色卡（v0.47.0 / P1，bot_profiles.persona_id）。
+	//
+	// 🔴 nil = 没有角色卡，**完全等同 v0.46 行为**。这是本版可回滚的结构保证：
+	// `UPDATE bot_profiles SET persona_id = NULL` 即回到旧行为，不需要回退迁移。
+	// 因此代码里任何用到角色卡的地方都必须先判 nil，绝不允许「空卡也拼一段空 system」。
+	PersonaID *int64
+	CreatedAt time.Time
+	UpdatedAt time.Time
 }
 
 // BotSettings 对应 bot_settings 单行（全局开关 + D8 私聊开关）。

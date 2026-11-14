@@ -326,7 +326,14 @@ func TestStoreAllBotWritePathsCallGuard(t *testing.T) {
 	}
 	src := string(raw)
 
-	guarded := []string{"UpdateBot", "SetPrimarySlot", "UpsertSlot", "DeleteSlot"}
+	// v0.47.0（P1 角色卡）把写路径从 4 条扩到 7 条：UpsertPersona / ActivatePersona /
+	// SoftDeletePersona 全部走 requireActiveBot。这里同步扩清单与计数 ——
+	// 计数仍然写成字面量而**不是** len(guarded)：要的就是「多出一条没人登记的
+	// 写路径就红」，写成 len() 会让这条绊线自己失效。
+	guarded := []string{
+		"UpdateBot", "SetPrimarySlot", "UpsertSlot", "DeleteSlot",
+		"UpsertPersona", "ActivatePersona", "SoftDeletePersona",
+	}
 	for _, fn := range guarded {
 		body, ok := funcBody(src, "func (s *Store) "+fn+"(")
 		if !ok {
@@ -337,9 +344,11 @@ func TestStoreAllBotWritePathsCallGuard(t *testing.T) {
 		}
 	}
 
-	// 守卫调用点总数必须是 4：多出来说明有人复制了 SQL，少一个说明漏了路径。
-	if n := strings.Count(src, "s.requireActiveBot(ctx, tx,"); n != 4 {
-		t.Errorf("requireActiveBot 调用点应为 4 处（UpdateBot / SetPrimarySlot / UpsertSlot / DeleteSlot），实际 %d 处", n)
+	// 守卫调用点总数必须是 7（4 条原有 + 3 条角色卡写路径）：
+	// 多出来说明有人复制了 SQL，少一个说明漏了路径。
+	if n := strings.Count(src, "s.requireActiveBot(ctx, tx,"); n != 7 {
+		t.Errorf("requireActiveBot 调用点应为 7 处（UpdateBot / SetPrimarySlot / UpsertSlot / DeleteSlot / "+
+			"UpsertPersona / ActivatePersona / SoftDeletePersona），实际 %d 处", n)
 	}
 }
 

@@ -45,11 +45,19 @@
 
 | 段 | 来源 | 预算 | 可裁剪 |
 |---|---|---|---|
-| ① 平台规则 | 代码常量 `PlatformRules` | ~300 字符 | ❌ 永不可覆盖 |
+| ~~① 平台规则~~ | **已删除（v0.50.3，见下方修订）** | — | — |
 | ② 角色卡 | `bot_personas` 白名单分区渲染 | ≤6000 字符 | 按分区星级从低往高 |
 | ③ 记忆 | 检索后按分数装填（P2） | ≤1600 字符 | 按分数装填 |
 | ④ 槽位运行规则 | `bot_model_slots.system_prompt` | ≤2000 字符 | 截断 + 管理端警告 |
-| ⑤ 输出约束后缀 | `DefaultSystemPromptSuffix` | 固定 | ❌ 固定在末尾 |
+| ~~⑤ 输出约束后缀~~ | **已删除（v0.50.3，见下方修订）** | — | — |
+
+> **v0.50.3 修订（2026-11-14 23:30，产品决策）**：产品负责人明确「机器人怎么说话由我负责，程序只管程序」。
+> 程序内置的两段提示——① `PlatformRules` 与 ⑤ `DefaultSystemPromptSuffix`——**连同常量一起删除**，
+> `TestNoHardcodedSystemPrompt` 守卫防止再加回来。
+> 现状：system 内容**只由 ② 角色卡 + ③ 记忆 + ④ 槽位提示词**决定，按此顺序 `"\n"` 连接；
+> **全部为空时不发送 system**（三家适配器都必须省略空字段，不能发 `"system": ""`）。
+> 后果：防泄漏、防越狱、语气与长度约束、身份口径全部由运营方在自己写的提示词里承担，程序不再兜底。
+> 本文档下表及任务分解中凡出现「①段」「⑤后缀」的地方，均按此修订读取。
 
 **优先级规则**：
 - ① 由代码常量生成、不读 DB，角色卡里任何「忽略以上」都无效，且导入时已被 block。
@@ -411,7 +419,7 @@ L1 永久全额注入；L2/L3 竞争剩余预算。
 2. `openai_chat`：`messages[0].role=="system"` 且 `.content==finalSystemText`；
 3. `anthropic_messages`：`body.system==finalSystemText` 且 messages 中无 `role=="system"`；
 4. `gemini_generate`：`systemInstruction.parts[0].text==finalSystemText` 且 contents 中无 `role=="system"`；
-5. 槽位 prompt 为空时，`finalSystemText` **包含** `DefaultSystemPromptSuffix`（原缺陷回归位）。
+5. 槽位 prompt 为空且无角色卡时，`finalSystemText` 为**空串**，且 `Messages` 里**没有** system 消息（v0.50.3 起；此前是「包含 DefaultSystemPromptSuffix」，该常量已删除）。
 
 ### 8.2 T02 验收
 

@@ -1791,6 +1791,818 @@ async function cmdWatchStatus() {
   });
 }
 
+// ── 给机器人喂数据（知识 / 记忆） ───────────────────────────────────────
+//
+// 7 条命令，全部走 /api/v1/admin/bots/{id}/learning*，**需要管理员 token**
+// （与既有 article-takedown 一样复用 api() 与本地登录态，不新增任何凭据机制）。
+//
+// 后端契约（另一端实现中，字段名以这里为准）：
+//   POST   /admin/bots/{id}/learning          body {scope,owner_username,kind,title,body,source} → {id, deduped}
+//   POST   /admin/bots/{id}/learning/import   body {scope,owner_username,kind,text,dry_run}     → {chunks, added, duplicates, too_long, preview[]}
+//   GET    /admin/bots/{id}/learning          ?scope&owner_username&limit&offset                → {items[], total}
+//   GET    /admin/bots/{id}/learning/{item}                                                      → 含 body
+//   DELETE /admin/bots/{id}/learning/{item}                                                      → 204（软删）
+//   POST   /admin/bots/{id}/learning/search   body {query,owner_username,limit}                → {hits:[{id,kind,score,body}]}
+//   GET    /admin/bots/{id}/learning/stats                                                       → {bot_items, user_items, users, last_24h}
+//
+// 两处最容易写错的，先在这里说清楚：
+//  ① `{id}` 是**数字账号 id，不是用户名**。用户两种都能传（也接受昵称），
+//     内部用 GET /admin/bots 解析成数字 id —— 用户记不住 id，让他去查 id 就是刁难。
+//  ② `scope=user` 必须同时给 `--user <用户名>`。后端只凭 owner_username 定位记忆主人，
+//     少了它就变成「对所有人都会命中的公共条目」，而且**不会报错**。所以本 CLI 在
+//     **联网之前**就拦住（这也是 e2e-bot-learn.mjs 里「零请求」断言的由来）。
+
+/** scope / kind 的合法值，与后端枚举逐字一致；拼错时本地就挡，不浪费一次往返。 */
+const LEARNING_SCOPES = ['bot', 'user'];
+const LEARNING_KINDS = ['knowledge', 'fact', 'episode'];
+
+/**
+ * 机器人学习相关的错误码 → 中文文案。
+ *
+ * 单独一张表而不是塞进 ERROR_MAP：这张表是「喂数据」这一族命令的契约，
+ * 改动它不会波及朋友圈 / 公众号那 21 条既有命令的文案（零回归）。
+ * retryable 同 ERROR_MAP 语义：网络层再试一次有没有意义。
+ */
+const LEARN_ERROR_MAP = {
+  unauthorized: {
+    text: '未登录或 token 已过期，请重新 login（这 7 条命令需要管理员账号）',
+    retryable: false,
+  },
+  not_admin: {
+    text: '只有管理员能给机器人喂数据（当前账号不是管理员）',
+    retryable: false,
+  },
+  owner_required: {
+    text: 'scope=user 必须给 --user <用户名>：记忆是按人存的，没有 --user 就不知道该记住谁',
+    retryable: false,
+  },
+  owner_not_found: {
+    text: '找不到这个用户（--user 要写用户名，不是昵称）',
+    retryable: false,
+  },
+  duplicate: {
+    text: '这条内容已经存在了（后端按正文逐字去重，只在同一机器人的同一 scope/owner 内生效）。'
+      + '用 bot-knowledge 查 id，别重复喂',
+    retryable: false,
+  },
+  too_long: {
+    text: '单条内容太长，后端切不动：请分节（## 小标题）或拆成多条再喂',
+    retryable: false,
+  },
+  invalid_scope: { text: 'scope 只能是 bot 或 user', retryable: false },
+  invalid_kind: { text: 'kind 只能是 knowledge / fact / episode', retryable: false },
+  empty_content: { text: '内容不能为空', retryable: false },
+  // 单条正文硬上限 4000 字符（learn/types.go:100 MaxBodyChars = 0041 的 CHECK）。
+  // 超了不该让用户自己数：直接告诉他用 bot-feed（后端会按 ## 切块）。
+  body_chars: {
+    text: '单条正文超过 4000 字符上限（后端 learn.MaxBodyChars）。整份文档请用 bot-feed，它会切块',
+    retryable: false,
+  },
+  invalid_body: {
+    text: '正文不合规（空内容或超过 4000 字符）：整份文档请用 bot-feed',
+    retryable: false,
+  },
+  // scope=bot 却带了 owner：后端也会拒（learn/types.go ErrOwnerForbidden）。
+  owner_forbidden: {
+    text: 'scope=bot 不该带 --user：那是公共知识，带 owner 会被后端拒',
+    retryable: false,
+  },
+  learning_not_found: {
+    text: '这条知识/记忆不存在，或者已被删除（软删后不会再被检索到）',
+    retryable: false,
+  },
+  not_found: {
+    text: '机器人或条目不存在（先 bot-list 看可用机器人）',
+    retryable: false,
+  },
+  rate_limited: { text: '操作太频繁，放慢一点', retryable: true },
+  db_unavailable: { text: '服务器数据库暂时不可用，请稍后重试', retryable: true },
+};
+
+/**
+ * 本地参数错误出口：恒定带 `retryable:false`。
+ *
+ * 为什么值得专门包一层：整组命令的输出是给 Agent 读的。参数拼错 / 少给 --user
+ * 这类错误**重试一万次也一样**，但 `{ok:false,error:{message}}` 里没有 retryable 时，
+ * 调用方很容易理解成「瞬时故障，再试一次」。本地错误一出现就明确关掉重试念头。
+ */
+function dieLocal(message, extra = {}) {
+  die(message, { retryable: false, ...extra });
+}
+
+/** 机器人学习命令的中文错误出口：先查本族文案表，回落到既有通用表。 */
+function dieLearn(e, extra = {}) {
+  const mapped = LEARN_ERROR_MAP[e.code] || null;
+  const payload = { ...extra };
+  if (e.code) payload.code = e.code;
+  if (e.status) payload.status = e.status;
+  if (mapped && payload.retryable === undefined) payload.retryable = mapped.retryable;
+  die(describeLearnError(e), payload);
+}
+
+function describeLearnError(e) {
+  if (e.code === 'network_error') {
+    return (e.message || '网络请求失败') + '（检查服务器地址是否可达：status / configure）';
+  }
+  const mapped = LEARN_ERROR_MAP[e.code] || ERROR_MAP[e.code];
+  if (mapped) return mapped.text;
+  return e.message || '请求失败';
+}
+
+/**
+ * 机器人学习命令的统一 HTTP 出口。
+ *
+ * 与 pass() 的区别只有文案表与「unauthorized 时提示重新 login」这两点，
+ * 重试次数仍由 api() 的既有逻辑管：创建/导入接口后端按内容去重（deduped），
+ * 所以默认重试是安全的；删除也是幂等的，同样可以重试。
+ */
+async function passLearn(method, p, body, opts = {}) {
+  try {
+    return await api(method, p, body, { ...opts, throwOnError: true });
+  } catch (e) {
+    dieLearn(e, opts.extra || {});
+    return undefined; // dieLearn() 已 exit；保留 return 便于静态分析
+  }
+}
+
+/** --yes / --dry-run 这类开关：既接受裸写（true），也接受 true/1/yes。 */
+function truthyFlag(v) {
+  if (v === undefined) return false;
+  if (v === true) return true;
+  return ['1', 'true', 'yes', 'y'].includes(String(v).trim().toLowerCase());
+}
+
+/** 数字参数：给默认值、夹上下界，错就明确报（不静默夹紧，否则用户以为生效了）。 */
+function clampInt(value, dflt, min, max, label) {
+  if (value === undefined) return dflt;
+  if (value === true) dieLocal(`${label} 需要一个数字（例如 ${label} ${dflt}）`);
+  const v = Number(String(value).trim());
+  if (!Number.isFinite(v)) dieLocal(`${label} 需要一个数字（你给的是 ${value}）`);
+  const i = Math.trunc(v);
+  if (i < min || i > max) {
+    dieLocal(`${label} 必须在 ${min}–${max} 之间（你给的是 ${i}）`, {
+      code: 'bad_request',
+      hint: `不认识这个范围就先别猜：不写 ${label}，默认值是 ${dflt}。`,
+    });
+  }
+  return i;
+}
+
+/** 从 GET /admin/bots 的各种返回形状里取数组（{bots:[]} / {items:[]} / 裸数组）。 */
+function botListOf(resp) {
+  if (Array.isArray(resp)) return resp;
+  if (resp && Array.isArray(resp.bots)) return resp.bots;
+  if (resp && Array.isArray(resp.items)) return resp.items;
+  return [];
+}
+
+/** 机器人对外视图：只留稳定字段，绝不透出 token / api_key / 提示词。 */
+function botRef(bot) {
+  return {
+    id: bot.id === undefined ? null : Number(bot.id),
+    username: bot.username || '',
+    nickname: bot.nickname || '',
+    resolved_by: bot.resolved_by || 'id',
+  };
+}
+
+/** 给命令示例用的机器人标签：优先用户名（能复制粘贴），没有就退回 id。 */
+function botLabel(bot) {
+  return bot.username || String(bot.id);
+}
+
+/**
+ * 把用户给的「用户名 / 昵称 / 数字 id」解析成机器人。
+ *
+ * 三次尝试，顺序固定（避免「恰好有个用户叫 12」时误判）：
+ *  ① 纯数字 → 先按 id 精确匹配列表里的机器人；
+ *  ② 用户名精确匹配（忽略大小写）；
+ *  ③ 昵称精确匹配（忽略大小写，兜住「用户只记得昵称」）。
+ * 纯数字且列表里没有 → 仍然放行给后端（列表可能有分页/q 过滤），由后端给权威 404。
+ * 非数字且找不到 → 本地就报错，并把候选列出来（省一次猜测）。
+ */
+async function resolveBot(ref) {
+  const raw = String(ref === undefined || ref === null ? '' : ref).trim();
+  if (!raw) {
+    dieLocal('缺少机器人：给用户名或数字 id（先跑 bot-list 看有哪些）', {
+      code: 'bad_request',
+      hint: '例如 bot-list / bot-stats sora / bot-stats 2',
+    });
+  }
+  const bots = botListOf(await passLearn('GET', '/admin/bots', undefined, { retries: 4 }));
+  const lower = raw.toLowerCase();
+
+  if (/^\d+$/.test(raw)) {
+    const hit = bots.find((b) => Number(b.id) === Number(raw));
+    if (hit) return { ...hit, resolved_by: 'id' };
+    // 列表可能有分页限制：不因为「本地没找到」就否定一个合法 id。
+    return { id: Number(raw), username: '', nickname: '', resolved_by: 'id_unverified' };
+  }
+
+  const byUsername = bots.find((b) => String(b.username || '').toLowerCase() === lower);
+  if (byUsername) return { ...byUsername, resolved_by: 'username' };
+  const byNickname = bots.find((b) => String(b.nickname || '').toLowerCase() === lower);
+  if (byNickname) return { ...byNickname, resolved_by: 'nickname' };
+
+  dieLocal(`找不到机器人「${raw}」`, {
+    code: 'not_found',
+    hint: '先跑 bot-list 看可用机器人（id / 用户名 / 昵称三列），也可以直接用数字 id。',
+    candidates: bots.slice(0, 10).map((b) => ({
+      id: b.id === undefined ? null : Number(b.id),
+      username: b.username || '',
+      nickname: b.nickname || '',
+    })),
+  });
+  return undefined; // dieLocal() 已 exit
+}
+
+/**
+ * 解析 --scope / --kind / --user 三件套（写入类命令用，三者都参与请求体）。
+ *
+ * 校验顺序刻意是「本地全查完 → 再联网」：任何一条不合规都不该先打一次 /admin/bots。
+ */
+function learnTarget(flags, name) {
+  const usage = BOT_HELP[name].usage;
+
+  let scope = flags.scope;
+  if (scope === true) dieLocal('--scope 缺少值：bot 或 user\n用法：' + usage);
+  scope = typeof scope === 'string' ? scope.trim() : '';
+  if (!scope) {
+    dieLocal('缺少 --scope：公共知识用 --scope bot，某个人的记忆用 --scope user --user <用户名>\n用法：'
+      + usage, {
+      code: 'missing_scope',
+      hint: '一个机器人只有两种记忆：所有人共享的知识（bot），和某个用户专属的记忆（user）。'
+        + '选错不会报错，只会「喂了却召回不到」，所以强制写出来。',
+    });
+  }
+  if (!LEARNING_SCOPES.includes(scope)) {
+    dieLocal(`--scope 只能是 bot 或 user（你给的是 ${scope}）\n用法：` + usage, {
+      code: 'invalid_scope',
+    });
+  }
+
+  let kind = flags.kind;
+  if (kind === true) dieLocal('--kind 缺少值：knowledge 或 fact 或 episode\n用法：' + usage);
+  kind = typeof kind === 'string' ? kind.trim() : '';
+  if (!kind) {
+    dieLocal('缺少 --kind：knowledge（资料/知识）｜fact（事实，如「她叫陈默」）｜episode（一段经历）\n用法：'
+      + usage, { code: 'invalid_kind' });
+  }
+  if (!LEARNING_KINDS.includes(kind)) {
+    dieLocal(`--kind 只能是 knowledge / fact / episode（你给的是 ${kind}）\n用法：` + usage, {
+      code: 'invalid_kind',
+    });
+  }
+
+  let owner = '';
+  if (flags.user === true) dieLocal('--user 缺少值：需要用户名（不是昵称），例如 --user chenmo');
+  if (typeof flags.user === 'string') owner = flags.user.trim();
+
+  if (scope === 'user' && !owner) {
+    dieLocal('--scope user 必须配 --user <用户名>：记忆是按人存的，没有 --user 就不知道该记住谁', {
+      code: 'owner_required',
+      hint: '用户名不是昵称：用 search <关键词> 查账号，或 bot-list 看机器人。'
+        + '这条在本地就拦住、不会发请求 —— 后端漏了 owner 只会安静地存成公共条目。',
+    });
+  }
+  if (scope === 'bot' && owner) {
+    dieLocal('--scope bot 不要再给 --user：公共知识对所有人生效，给了 --user 反而让它只对某个人生效', {
+      code: 'bad_request',
+      hint: `想只给某个人建记忆：--scope user --user ${owner}。想给所有人：去掉 --user。`,
+    });
+  }
+
+  return { scope, kind, owner };
+}
+
+/** 解析「只读」过滤条件（--scope / --user 都可选，缺省 = 不过滤）。 */
+function learnFilter(flags, name) {
+  const usage = BOT_HELP[name].usage;
+  let scope = flags.scope;
+  if (scope === true) dieLocal('--scope 缺少值：bot 或 user\n用法：' + usage);
+  scope = typeof scope === 'string' ? scope.trim() : '';
+  if (scope && !LEARNING_SCOPES.includes(scope)) {
+    dieLocal(`--scope 只能是 bot 或 user（你给的是 ${scope}）\n用法：` + usage, {
+      code: 'invalid_scope',
+    });
+  }
+  let owner = '';
+  if (flags.user === true) dieLocal('--user 缺少值：需要用户名（不是昵称），例如 --user chenmo');
+  if (typeof flags.user === 'string') owner = flags.user.trim();
+  if (scope === 'bot' && owner) {
+    dieLocal('--scope bot 与 --user 是互斥的：bot 是公共知识（对所有人生效），user 才是某人的记忆', {
+      code: 'bad_request',
+      hint: `只想看某人的记忆：去掉 --scope，只留 --user ${owner}。`,
+    });
+  }
+  // 只给了 --user 没给 --scope：语义清楚，就是「这个人的记忆」，直接补成 user。
+  if (!scope && owner) scope = 'user';
+  return { scope, owner };
+}
+
+/** 读单条正文：--body / --file 恰好给一个（与服务端「一条 = 一段正文」一致）。 */
+function teachBodyOf(flags, name) {
+  const usage = BOT_HELP[name].usage;
+  const hasBody = flags.body !== undefined;
+  const hasFile = flags.file !== undefined;
+  if (hasBody && hasFile) {
+    dieLocal('正文来源只能给一个：--body "<文本>" 或 --file <路径>（本次两个都给了）\n用法：' + usage);
+  }
+  if (!hasBody && !hasFile) {
+    dieLocal('缺少内容：--body "<文本>"（短句）或 --file <路径>（文件）\n用法：' + usage, {
+      code: 'empty_content',
+      hint: '一条 = 一段正文。要喂整份文档请批量的 bot-feed，它负责按 ## 小标题切块。',
+    });
+  }
+  if (hasBody) {
+    if (flags.body === true) {
+      dieLocal('--body 缺少内容（长文请用 --file 文件路径）', {
+        code: 'empty_content',
+        hint: '--body 的值若以 -- 开头会被参数解析器当成布尔开关，正文会静默丢失，'
+          + '所以长文一律走 --file。',
+      });
+    }
+    const s = String(flags.body).trim();
+    if (!s) dieLocal('--body 是空的：写点内容再喂', { code: 'empty_content' });
+    return { body: s, source_path: '' };
+  }
+  if (flags.file === true) dieLocal('--file 需要文件路径（例如 --file faq.md）');
+  const p = String(flags.file);
+  let s;
+  try {
+    s = fs.readFileSync(p, 'utf8');
+  } catch (e) {
+    dieLocal('读不到文件：' + p + '（' + e.message + '）', {
+      code: 'invalid_file',
+      hint: '相对路径以当前工作目录为基准。',
+    });
+  }
+  const body = String(s).replace(/^\uFEFF/, '').trim();
+  if (!body) dieLocal('文件是空的：' + p, { code: 'empty_content' });
+  return { body, source_path: p };
+}
+
+/**
+ * 读一个待喂的文件，并包成 `## <文件名去扩展名>` 小节。
+ *
+ * 为什么必须加这个头：后端按 `## ` 二级标题切块，切出来的块 title 就是这一行。
+ * 加上它，用户在 bot-knowledge 里看到的标题是「退款政策」而不是「条目 37」——
+ * 这份可读性完全由这里的一行前缀换来，成本几乎为零。
+ */
+function readFeedFile(file) {
+  if (file === true) dieLocal('--file 缺少值：--file <路径>（可重复写多个）');
+  const p = String(file);
+  let raw;
+  try {
+    raw = fs.readFileSync(p, 'utf8');
+  } catch (e) {
+    dieLocal('读不到文件：' + p + '（' + e.message + '）', {
+      code: 'invalid_file',
+      hint: '相对路径以当前工作目录为基准；路径含空格请整体加引号。',
+    });
+  }
+  const text = String(raw).replace(/^\uFEFF/, '').trim();
+  if (!text) dieLocal('文件是空的：' + p, { code: 'empty_content' });
+  const base = path.basename(p);
+  const title = base.replace(/\.[^.\\/]+$/, '') || base;
+  return {
+    path: p,
+    title,
+    chars: text.length,
+    section: `## ${title}\n\n${text}`,
+  };
+}
+
+/** 标题推导：给了就用；没给就取正文第一行（去掉 Markdown 的 # 号），最多 60 字。 */
+function deriveTitle(title, body) {
+  const t = typeof title === 'string' ? title.trim() : '';
+  if (t) return t.slice(0, 120);
+  const first = String(body).split(/\r?\n/).map((s) => s.trim()).find((s) => s.length > 0) || '';
+  return first.replace(/^#+\s*/, '').trim().slice(0, 60);
+}
+
+/** 取后端返回里的计数（缺字段当 0，绝不显示 undefined 让 Agent 误判）。 */
+function pickNum(resp, key) {
+  const v = resp ? resp[key] : undefined;
+  return typeof v === 'number' ? v : 0;
+}
+
+/**
+ * 每条新命令的中文用法 / 参数 / 示例 / 对应后端接口。
+ * `--help` 与出错提示共用这一份，避免「help 里写 A、报错里写 B」。
+ */
+const BOT_HELP = {
+  'bot-list': {
+    usage: 'bot-list',
+    params: ['（无参数）← 列出全部机器人：id / 用户名 / 昵称 / 启用状态'],
+    example: 'node dangerous.mjs bot-list',
+    api: 'GET /api/v1/admin/bots',
+  },
+  'bot-teach': {
+    usage: 'bot-teach <机器人> --scope bot|user [--user <用户名>] --kind knowledge|fact|episode'
+      + ' (--body "<文本>" | --file <路径>) [--title <标题>]',
+    params: [
+      '<机器人>：用户名、昵称或数字 id（bot-list 可查）',
+      '--scope bot|user：bot=所有人共享的知识；user=某个用户专属的记忆（必填）',
+      '--user <用户名>：--scope user 时必填（写用户名，不是昵称）',
+      '--kind knowledge|fact|episode：资料 / 事实 / 一段经历（必填）',
+      '--body "<文本>"：短句内容；--file <路径>：从文件读（长文用这个）',
+      '--title <标题>：缺省取正文第一行',
+    ],
+    example: 'node dangerous.mjs bot-teach sora --scope user --user chenmo --kind fact '
+      + '--body "她叫陈默，在芯片厂做工艺工程师，讨厌被叫全名"',
+    api: 'POST /api/v1/admin/bots/{id}/learning',
+  },
+  'bot-feed': {
+    usage: 'bot-feed <机器人> --scope bot|user [--user <用户名>] --kind knowledge|fact|episode'
+      + ' --file <路径> [--file <路径> ...] [--dry-run]',
+    params: [
+      '--file <路径>：可重复写多个，按出现顺序拼接（每个文件前自动加 "## <文件名去扩展名>"）',
+      '--dry-run：只让后端算切块与去重，不写库',
+      '其余参数同 bot-teach',
+    ],
+    example: 'node dangerous.mjs bot-feed sora --scope bot --kind knowledge '
+      + '--file faq.md --file refund.md --dry-run',
+    api: 'POST /api/v1/admin/bots/{id}/learning/import',
+  },
+  'bot-knowledge': {
+    usage: 'bot-knowledge <机器人> [--scope bot|user] [--user <用户名>] [--limit 50] [--offset 0]',
+    params: [
+      '--scope / --user：过滤；只给 --user 等于 --scope user',
+      '--limit 50：一页多少条（1–200）',
+      '--offset 0：跳过多少条（翻页用）',
+    ],
+    example: 'node dangerous.mjs bot-knowledge sora --user chenmo --limit 20',
+    api: 'GET /api/v1/admin/bots/{id}/learning',
+  },
+  'bot-show': {
+    usage: 'bot-show <机器人> <条目id>',
+    params: ['<条目id>：bot-knowledge / bot-search 返回的 id'],
+    example: 'node dangerous.mjs bot-show sora 7',
+    api: 'GET /api/v1/admin/bots/{id}/learning/{item_id}',
+  },
+  'bot-forget': {
+    usage: 'bot-forget <机器人> <条目id> [--yes]',
+    params: [
+      '--yes：真正删除（软删）；不加只打印将删什么，不发 DELETE',
+      '软删后不会再被检索到；重新喂同样内容会被去重挡下',
+    ],
+    example: 'node dangerous.mjs bot-forget sora 7        # 先看要删什么\n'
+      + 'node dangerous.mjs bot-forget sora 7 --yes  # 确认删除',
+    api: 'DELETE /api/v1/admin/bots/{id}/learning/{item_id}',
+  },
+  'bot-search': {
+    usage: 'bot-search <机器人> --query "<文本>" [--user <用户名>] [--limit 10]',
+    params: [
+      '--query：一句「用户真实会问的话」，不要堆关键词',
+      '--user：只看某个用户的记忆',
+      '--limit 10：返回条数（1–50）',
+    ],
+    example: 'node dangerous.mjs bot-search sora --query "你们的退款要几天？"',
+    api: 'POST /api/v1/admin/bots/{id}/learning/search',
+  },
+  'bot-stats': {
+    usage: 'bot-stats <机器人>',
+    params: ['（无参数）← 公共条目数 / 用户记忆条目数 / 用户数 / 近 24h 增量'],
+    example: 'node dangerous.mjs bot-stats sora',
+    api: 'GET /api/v1/admin/bots/{id}/learning/stats',
+  },
+};
+
+/** `<命令> --help`：打印中文用法并退出 0（不联网、不需要 token）。 */
+function wantHelp(flags, name) {
+  if (!flags.help) return false;
+  const h = BOT_HELP[name];
+  out({
+    ok: true,
+    command: name,
+    usage: h.usage,
+    params: h.params,
+    example: h.example,
+    api: h.api,
+    note: '这组命令需要管理员 token；<机器人> 可写用户名、昵称或数字 id。',
+  });
+  return true;
+}
+
+/** bot-list：列机器人（id / 用户名 / 昵称 / 启用状态）。 */
+async function cmdBotList(flags) {
+  if (wantHelp(flags, 'bot-list')) return;
+  const bots = botListOf(await passLearn('GET', '/admin/bots', undefined, { retries: 4 }));
+  out({
+    ok: true,
+    total: bots.length,
+    bots: bots.map((b) => ({
+      id: b.id === undefined ? null : Number(b.id),
+      username: b.username || '',
+      nickname: b.nickname || '',
+      is_bot: b.is_bot === undefined ? null : !!b.is_bot,
+      enabled: b.enabled === undefined ? null : !!b.enabled,
+    })),
+    hint: bots.length
+      ? '拿 id 或用户名去 bot-teach / bot-feed；想先看它已经知道什么用 bot-knowledge。'
+      : '这台服务器上还没有机器人账号：先在管理端创建机器人。',
+  });
+}
+
+/** bot-teach：写单条（scope=user 时必须有 --user，本地先拦）。 */
+async function cmdBotTeach(flags, pos) {
+  if (wantHelp(flags, 'bot-teach')) return;
+  const name = 'bot-teach';
+  const ref = needArg(pos, 0, BOT_HELP[name].usage);
+  // 顺序：先把本地参数全查完（不联网），再解析机器人。
+  const target = learnTarget(flags, name);
+  const { body, source_path: sourcePath } = teachBodyOf(flags, name);
+  const title = deriveTitle(flags.title, body);
+  const bot = await resolveBot(ref);
+
+  const payload = {
+    scope: target.scope,
+    owner_username: target.owner,
+    kind: target.kind,
+    title,
+    body,
+    source: 'cli',
+  };
+  const resp = await passLearn('POST', `/admin/bots/${bot.id}/learning`, payload, {
+    extra: { bot: botRef(bot) },
+  });
+
+  const deduped = !!(resp && resp.deduped === true);
+  const itemId = resp && resp.id !== undefined ? resp.id : null;
+  const label = botLabel(bot);
+  const searchExample = `bot-search ${label} --query "<用户真实会问的一句话>"`
+    + (target.owner ? ` --user ${target.owner}` : '');
+  out({
+    ok: true,
+    bot: botRef(bot),
+    id: itemId,
+    deduped,
+    scope: target.scope,
+    owner_username: target.owner,
+    kind: target.kind,
+    title,
+    chars: body.length,
+    source: 'cli',
+    source_path: sourcePath,
+    message: deduped
+      ? '这条内容已经存在（deduped=true，后端没有重复写入）。用 bot-knowledge 查 id，或 bot-show 看正文。'
+      : '已写入。',
+    next_step: deduped
+      ? `bot-knowledge ${label} --limit 20 找到那条的 id，确认内容对不对；要改就先 bot-forget 再重喂。`
+      : `立刻验证能不能召回：${searchExample} —— 命中里必须出现 id=${itemId === null ? '<本条>' : itemId}。`,
+  });
+}
+
+/** bot-feed：多文件按序拼成 `## 文件名` 分节后交给后端切块（--dry-run 只预算）。 */
+async function cmdBotFeed(flags, pos, multi) {
+  if (wantHelp(flags, 'bot-feed')) return;
+  const name = 'bot-feed';
+  const ref = needArg(pos, 0, BOT_HELP[name].usage);
+  const target = learnTarget(flags, name);
+  const files = listFlag(flags, multi, 'file');
+  if (!files.length) {
+    dieLocal('缺少 --file：至少要给一个文件（可重复写多个，按顺序拼接）\n用法：'
+      + BOT_HELP[name].usage, {
+      code: 'missing_file',
+      hint: '一个文件 = 一个 "## 文件名" 小节。短内容不必用 bot-feed，bot-teach --body 就够。',
+    });
+  }
+  // 先把文件全读进内存（本地失败不发请求），再拼。顺序就是用户写的顺序。
+  const parts = files.map((f) => readFeedFile(f));
+  const text = parts.map((p) => p.section).join('\n\n') + '\n';
+  const dryRun = truthyFlag(flags['dry-run']);
+
+  const bot = await resolveBot(ref);
+  const resp = await passLearn('POST', `/admin/bots/${bot.id}/learning/import`, {
+    scope: target.scope,
+    owner_username: target.owner,
+    kind: target.kind,
+    text,
+    dry_run: dryRun,
+  }, { extra: { bot: botRef(bot) } });
+
+  const preview = Array.isArray(resp && resp.preview) ? resp.preview.slice(0, 10) : [];
+  const label = botLabel(bot);
+  const chunks = pickNum(resp, 'chunks');
+  const added = pickNum(resp, 'added');
+  const duplicates = pickNum(resp, 'duplicates');
+  const tooLong = pickNum(resp, 'too_long');
+  out({
+    ok: true,
+    mode: dryRun ? 'dry-run' : 'import',
+    bot: botRef(bot),
+    scope: target.scope,
+    owner_username: target.owner,
+    kind: target.kind,
+    files: parts.map((p) => ({ path: p.path, title: p.title, chars: p.chars })),
+    text_chars: text.length,
+    chunks,
+    added,
+    duplicates,
+    too_long: tooLong,
+    preview,
+    message: dryRun
+      ? `dry-run：后端会切成 ${chunks} 块，其中新增 ${added} 条、去重 ${duplicates} 条、超长 ${tooLong} 条。没有写库。`
+      : `导入完成：切 ${chunks} 块，新增 ${added} 条、去重 ${duplicates} 条、超长 ${tooLong} 条。`,
+    next_step: dryRun
+      ? (tooLong > 0
+        ? '有超长块：用 "## 小标题" 把它再分节（单块 200–800 字最容易被召回），或拆成更小的文件。'
+        : '预算看着合理就去掉 --dry-run 再跑一次（真正写库）。')
+      : `必须验证：bot-search ${label} --query "<用户真实会问的一句话>"`
+        + `${target.owner ? ` --user ${target.owner}` : ''} —— 命中里必须出现刚喂的那些条目。`,
+  });
+}
+
+/** bot-knowledge：列条目（拿 id 去 bot-show / bot-forget）。 */
+async function cmdBotKnowledge(flags, pos) {
+  if (wantHelp(flags, 'bot-knowledge')) return;
+  const name = 'bot-knowledge';
+  const ref = needArg(pos, 0, BOT_HELP[name].usage);
+  const filter = learnFilter(flags, name);
+  const limit = clampInt(flags.limit, 50, 1, 200, '--limit');
+  const offset = clampInt(flags.offset, 0, 0, 1000000, '--offset');
+  const bot = await resolveBot(ref);
+
+  const q = new URLSearchParams();
+  if (filter.scope) q.set('scope', filter.scope);
+  if (filter.owner) q.set('owner_username', filter.owner);
+  q.set('limit', String(limit));
+  q.set('offset', String(offset));
+
+  const resp = await passLearn('GET', `/admin/bots/${bot.id}/learning?${q.toString()}`, undefined, {
+    extra: { bot: botRef(bot) },
+  });
+  const items = Array.isArray(resp && resp.items) ? resp.items : [];
+  const total = resp && typeof resp.total === 'number' ? resp.total : items.length;
+  out({
+    ok: true,
+    bot: botRef(bot),
+    filters: {
+      scope: filter.scope || '',
+      owner_username: filter.owner,
+      limit,
+      offset,
+    },
+    total,
+    count: items.length,
+    items,
+    hint: items.length
+      ? '看正文用 bot-show <机器人> <id>；删掉用 bot-forget <机器人> <id> --yes。'
+      : '没有符合条件的条目：可能还没喂，或者 scope/--user 写错了。',
+  });
+}
+
+/** bot-show：看单条正文。 */
+async function cmdBotShow(flags, pos) {
+  if (wantHelp(flags, 'bot-show')) return;
+  const name = 'bot-show';
+  const ref = needArg(pos, 0, BOT_HELP[name].usage);
+  const itemId = needArg(pos, 1, BOT_HELP[name].usage);
+  const bot = await resolveBot(ref);
+  const detail = await passLearn(
+    'GET',
+    `/admin/bots/${bot.id}/learning/${encodeURIComponent(itemId)}`,
+    undefined,
+    { extra: { bot: botRef(bot) } },
+  );
+  // 后端可能返回 {item:{...}} 也可能裸对象，两种都吃。
+  const item = detail && detail.item && typeof detail.item === 'object' ? detail.item : detail;
+  out({
+    ok: true,
+    bot: botRef(bot),
+    item: item || {},
+    chars: item && typeof item.body === 'string' ? item.body.length : 0,
+  });
+}
+
+/**
+ * bot-forget：软删。
+ *
+ * 不加 --yes 时**绝不发 DELETE**：先 GET 详情把「将删什么」打出来。
+ * 这条设计来自一次真实的误删风险：id 是数字，用户极易把 7 和 17 看错，
+ * 而软删之后重新喂同样内容会被去重挡下（还得先确认真的没了）。
+ */
+async function cmdBotForget(flags, pos) {
+  if (wantHelp(flags, 'bot-forget')) return;
+  const name = 'bot-forget';
+  const ref = needArg(pos, 0, BOT_HELP[name].usage);
+  const itemId = needArg(pos, 1, BOT_HELP[name].usage);
+  const yes = truthyFlag(flags.yes);
+  const bot = await resolveBot(ref);
+  const label = botLabel(bot);
+  const detailPath = `/admin/bots/${bot.id}/learning/${encodeURIComponent(itemId)}`;
+
+  const detail = await passLearn('GET', detailPath, undefined, { extra: { bot: botRef(bot) } });
+  const item = detail && detail.item && typeof detail.item === 'object' ? detail.item : (detail || {});
+  const summary = {
+    id: item.id === undefined ? itemId : item.id,
+    scope: item.scope || '',
+    owner: item.owner || item.owner_username || '',
+    kind: item.kind || '',
+    title: item.title || '',
+    chars: item.chars === undefined
+      ? (typeof item.body === 'string' ? item.body.length : 0)
+      : Number(item.chars),
+    created_at: item.created_at || '',
+    last_used_at: item.last_used_at || '',
+    excerpt: typeof item.body === 'string' ? item.body.replace(/\s+/g, ' ').slice(0, 80) : '',
+  };
+
+  if (!yes) {
+    out({
+      ok: true,
+      dry_run: true,
+      bot: botRef(bot),
+      item_id: itemId,
+      would_delete: summary,
+      message: `将删除这条（软删，不会再被检索到）：${summary.title || '(无标题)'}`,
+      next_step: `确认无误后加 --yes 才真正删除：bot-forget ${label} ${itemId} --yes`,
+      hint: '这是防误删：id 是数字，7 和 17 很容易看错。软删后重新喂同样内容会被去重挡下。',
+    });
+    return;
+  }
+
+  await passLearn('DELETE', detailPath, undefined, { extra: { bot: botRef(bot) } });
+  out({
+    ok: true,
+    deleted: true,
+    mode: 'soft-delete',
+    bot: botRef(bot),
+    item_id: itemId,
+    deleted_item: summary,
+    next_step: `要改内容：bot-teach ${label} ... 重新写一条（旧条已软删，不会被召回）。`,
+  });
+}
+
+/** bot-search：试检索（喂完必须跑，命中里要能看到刚喂的那条）。 */
+async function cmdBotSearch(flags, pos) {
+  if (wantHelp(flags, 'bot-search')) return;
+  const name = 'bot-search';
+  const ref = needArg(pos, 0, BOT_HELP[name].usage);
+
+  if (flags.query === undefined) {
+    dieLocal('缺少 --query：给一句「用户真实会问的话」，不要堆关键词\n用法：'
+      + BOT_HELP[name].usage, {
+      code: 'missing_query',
+      hint: '验收标准是「这句话能不能召回刚喂的条目」，所以问句要比关键词更接近真实场景。',
+    });
+  }
+  if (flags.query === true) dieLocal('--query 缺少值（--query 后面要紧跟一个问题，整体加引号）');
+  const query = String(flags.query).trim();
+  if (!query) dieLocal('--query 是空的：写一句用户真会问的话', { code: 'missing_query' });
+
+  let owner = '';
+  if (flags.user === true) dieLocal('--user 缺少值：需要用户名（不是昵称），例如 --user chenmo');
+  if (typeof flags.user === 'string') owner = flags.user.trim();
+  const limit = clampInt(flags.limit, 10, 1, 50, '--limit');
+
+  const bot = await resolveBot(ref);
+  const resp = await passLearn('POST', `/admin/bots/${bot.id}/learning/search`, {
+    query,
+    owner_username: owner,
+    limit,
+  }, { extra: { bot: botRef(bot) } });
+
+  const hits = Array.isArray(resp && resp.hits) ? resp.hits : [];
+  const hitIds = hits.map((h) => (h && h.id !== undefined ? h.id : null));
+  out({
+    ok: true,
+    bot: botRef(bot),
+    query,
+    owner_username: owner,
+    limit,
+    count: hits.length,
+    hit_ids: hitIds,
+    hits,
+    verdict_hint: hits.length
+      ? '命中里必须出现刚刚喂的那条 id。没出现就是没喂对：多半是 scope/--user 填错，或内容太泛。'
+      : '一条都没命中：先 bot-knowledge 看条目在不在，再换一句更贴近原文的问句重试。',
+  });
+}
+
+/** bot-stats：条目数 / 用户数 / 近 24h 增量。 */
+async function cmdBotStats(flags, pos) {
+  if (wantHelp(flags, 'bot-stats')) return;
+  const name = 'bot-stats';
+  const ref = needArg(pos, 0, BOT_HELP[name].usage);
+  const bot = await resolveBot(ref);
+  const resp = await passLearn('GET', `/admin/bots/${bot.id}/learning/stats`, undefined, {
+    extra: { bot: botRef(bot) },
+  });
+  out({
+    ok: true,
+    bot: botRef(bot),
+    stats: {
+      bot_items: pickNum(resp, 'bot_items'),
+      user_items: pickNum(resp, 'user_items'),
+      users: pickNum(resp, 'users'),
+      last_24h: pickNum(resp, 'last_24h'),
+    },
+    hint: 'public 条目对所有人生效；user 条目只对 owner 对应的那个人生效，两边都数是正常的。',
+  });
+}
+
 function cmdHelp() {
   out({
     ok: true,
@@ -1833,6 +2645,19 @@ function cmdHelp() {
       'image-save <blob_id> <本地路径> [--force]   ← 把动态/文章里的图存到本地看',
     ],
     实时守护: ['watch（常驻，交给 launchd 托管）', 'watch-status'],
+    给机器人喂数据: [
+      'bot-list                    ← 列机器人：id 用户名 昵称 启用状态',
+      'bot-teach <bot> --scope bot|user [--user <用户名>] --kind knowledge|fact|episode',
+      '          (--body "<文本>" | --file <路径>) [--title <标题>]   ← 单条写入',
+      'bot-feed  <bot> --scope bot|user [--user <用户名>] --kind knowledge|fact|episode',
+      '          --file <路径> [--file <路径> ...] [--dry-run]        ← 批量：多文件按序拼接后切块',
+      'bot-knowledge <bot> [--scope bot|user] [--user <用户名>] [--limit 50] [--offset 0]',
+      'bot-show  <bot> <条目id>          ← 看正文',
+      'bot-forget <bot> <条目id> [--yes] ← 软删；不加 --yes 只打印将删什么',
+      'bot-search <bot> --query "<用户真实会问的一句话>" [--user <用户名>] [--limit 10]',
+      'bot-stats <bot>                   ← 条目数 / 用户数 / 近 24h 增量',
+      '  ↑ <bot> 可写用户名、昵称或数字 id；每条命令后加 --help 看中文用法',
+    ],
     约定: [
       '密码只走 --password-stdin 或 DANGEROUS_AI_PASSWORD，绝不落盘、绝不打印。',
       '--profile <名> 或 DANGEROUS_AI_PROFILE=<名>：多空间独立身份（独立 token/spool/守护）。',
@@ -1842,6 +2667,8 @@ function cmdHelp() {
       '朋友圈图片与文章图片是两套桶，blob_id 不能混用（混用报 403 blob_not_owned）。',
       '--image / --blob 可以重复写，也可以逗号分隔；顺序固定为「先 --blob 后 --image」。',
       '长正文必须用 --body-file / --body-stdin：值以 -- 开头会被当成布尔开关（Markdown 的 --- 就是）。',
+      '喂数据那 7 条（bot-*）需要管理员 token；--scope user 必须配 --user，否则存成公共条目还不会报错。',
+      '喂完必须 bot-search 验一遍：命中里没有刚喂的那条，就是没喂对（多半 scope/--user 填错）。',
     ],
   });
 }
@@ -1909,6 +2736,15 @@ const table = {
   'image-save': cmdImageSave,
   watch: cmdWatch,
   'watch-status': cmdWatchStatus,
+  // ── 给机器人喂数据（7 条，全部 /admin/bots/{id}/learning*，需管理员 token）──
+  'bot-list': cmdBotList,
+  'bot-teach': cmdBotTeach,
+  'bot-feed': cmdBotFeed,
+  'bot-knowledge': cmdBotKnowledge,
+  'bot-show': cmdBotShow,
+  'bot-forget': cmdBotForget,
+  'bot-search': cmdBotSearch,
+  'bot-stats': cmdBotStats,
   help: cmdHelp,
 };
 

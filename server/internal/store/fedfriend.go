@@ -133,6 +133,51 @@ func (s *Store) UpsertRemoteFriendship(ctx context.Context, peerNode int16, r Fr
 // 判据选「反向那一行是否仍然 active」而不是「行是不是刚建的」：前者是
 // 关系本身的状态，与两台的时钟、同步间隔、重试退避全都无关。而且它自愈 ——
 // 真的解除时反向行会先变成 dissolved，守卫随之失效，下一轮照删不误。
+//
+// 🔴 第三段（v0.52.0）：**反向守卫本身的漏洞 —— 用镜像证明镜像，永远成立。**
+//
+// v0.27.1 那条守卫有个前提没写出来：反向行得是「本节点能作证的」关系。
+// 当一对脏行的两个方向都是远端副本时，这条前提不成立：
+//
+//	候选 (473→472)：反向 (472→473) 本地仍 active → 保留
+//	候选 (472→473)：反向 (473→472) 本地仍 active → 保留
+//	→ 两条互为挡箭牌，谁都不删，下一轮同样 → **永久**
+//
+// 真现场（n1，v0.51.1）：472 的镜像 9 对，而 n0 只服务其中 4 对 ——
+// 多出来的 473/474/476/477/478 是「账号在 n0 已硬删、n1 只剩墓碑」的脏行，
+// 近 6 小时 journal 里 prune 的「本地副本已删除」日志 **0 次**。
+// 也就是说它们不是「等着被清」，是「永远不会被清」。
+//
+// 三处改动，都不改 v0.27.1 的语义，只是把它的前提补上。
+// 共同点：**每一处都只多删「证明得了是垃圾」的行**，没有一处放宽作用域，
+// 也没有一处越过下面那条 `NOT EXISTS(本轮键集)` —— 对端本轮声明过的键永远免疫。
+//
+//	A. 反向行**不能是同一个对端的镜像**（`ra.home_node <> $1`）。
+//	   同一个对端的另一行也是等对端声明的副本，它 active 只能证明「我也还没被清」，
+//	   不能证明「这个关系还有意义」。真的关系由 owner 的归属节点声明 ——
+//	   谁的行谁作证，别的节点的镜像不作证。
+//	   这不影响 v0.27.1 守的那段时序：那里反向行是**本地**用户写的
+//	   （bob 在 n1 点同意），`home_node` 是本节点 ≠ $1，照样受保护。
+//
+//	B. 反向行还得涉及**两个都健在的账号**（`la.deleted_at IS NULL`，另一端是
+//	   候选行自己的 owner，由 a.deleted_at 覆盖）。这是「关系还有意义」的另一半：
+//	   本端那个账号都注销了，反向行还 active 只说明「没人来清过它」，
+//	   不构成「这条关系可能只是我这边先到了」的证据。
+//	   现场另一类形状正是这样：owner 是墓碑、反向行却是本地 active
+//	   （本地那个用户的好友列表里还留着这个人）。
+//
+//	C. 候选行的 owner 已经**注销**（`a.deleted_at IS NOT NULL`）→ 无条件清，
+//	   不必再看反向行。墓碑行不可能代表任何还有效的关系。
+//
+// A 与 B 是并存的、不是二选一：A 管「镜像不能给镜像作证」（两个远端副本互保），
+// B 管「注销的账号不能给关系作证」（一端已死还留着 active 反向行）。
+// 只上 A 会在「反向行是本地 active、但那个本地账号已注销」上留垃圾；
+// 只上 B 会在「两边账号都健在、两个方向都是同一个对端的镜像」上继续互保。
+//
+// 为什么不做「双向成对判定」：互保的根因是「拿镜像当证据」，把证据的标准改对
+// 之后每一行的去留都能独立算出来，一条 DELETE 就同时删掉两条 ——
+// 反过来为「成对」再写一次双向查询，等于把「谁和谁是一对」这个新概念引进
+// 这条唯一会物理删好友行的路径里，风险比收益大得多。
 const pruneRemoteFriendshipsSQL = `
 		DELETE FROM friendships f
 		 USING accounts a
@@ -140,14 +185,23 @@ const pruneRemoteFriendshipsSQL = `
 		   AND a.home_node = $1
 		   AND NOT EXISTS (
 		       SELECT 1
-		         FROM friendships rev
-		        WHERE rev.owner_id = f.friend_id
-		          AND rev.friend_id = f.owner_id
-		          AND rev.status = 'active')
-		   AND NOT EXISTS (
-		       SELECT 1
 		         FROM unnest($2::bigint[], $3::bigint[]) AS k(owner_id, friend_id)
-		        WHERE k.owner_id = f.owner_id AND k.friend_id = f.friend_id)`
+		        WHERE k.owner_id = f.owner_id AND k.friend_id = f.friend_id)
+		   AND (
+		       a.deleted_at IS NOT NULL
+		       OR NOT EXISTS (
+		           SELECT 1
+		             FROM friendships rev
+		             JOIN accounts ra ON ra.id = rev.owner_id
+		            WHERE rev.owner_id = f.friend_id
+		              AND rev.friend_id = f.owner_id
+		              AND rev.status = 'active'
+		              AND ra.home_node <> $1
+		              AND EXISTS (
+		                  SELECT 1
+		                    FROM accounts la
+		                   WHERE la.id = f.friend_id
+		                     AND la.deleted_at IS NULL)))`
 
 // PruneRemoteFriendships 把本轮没拉到的远端关系副本删掉（对端已解除或删除）。
 //

@@ -624,7 +624,11 @@ func (s *Syncer) syncPeer(ctx context.Context, nodeID int16, n federation.NodeEn
 	// 账号还没落库时 INSERT 会直接撞外键。它每轮全量，所以失败也只是"晚一轮"，
 	// 不需要游标也不需要补拉队列。
 	if fc, ferr := s.syncFriendships(ctx, nodeID, n.API); ferr != nil {
-		s.log.Warn("联邦：好友关系同步失败", "node", n.ID, "err", ferr)
+		// 🔴 "written" 必须打出来：失败时下面的 else 分支不会执行，于是
+		// res.Friends 恒为 0 —— 只看结果字段永远分不清「一条都没写进去」
+		// 和「写了 199 条卡在第 200 条」，而这两种情况的处置完全不同。
+		// 这条 WARN 是唯一能看出现场的位置（FriendsError 也不落库）。
+		s.log.Warn("联邦：好友关系同步失败", "node", n.ID, "written", fc, "err", ferr)
 		res.FriendsError = ferr.Error()
 	} else {
 		res.Friends = fc

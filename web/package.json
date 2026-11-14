@@ -10,12 +10,13 @@
   "scripts": {
     "dev": "vite",
     "typecheck": "tsc --noEmit",
-    "build": "npm run test:av && npm run test:fed && npm run test:persona && npm run test:bot && tsc --noEmit && vite build && node --experimental-strip-types scripts/version-meta.selftest.ts",
+    "build": "npm run test:av && npm run test:fed && npm run test:persona && npm run test:bot && npm run test:guard && tsc --noEmit && vite build && node --experimental-strip-types scripts/version-meta.selftest.ts",
     "preview": "vite preview",
     "test:av": "node --experimental-strip-types scripts/av-pipeline.selftest.ts && node --experimental-strip-types scripts/av-callmachine.selftest.ts && node --experimental-strip-types scripts/av-ice.selftest.ts && node --experimental-strip-types scripts/av-voice.selftest.ts && node --experimental-strip-types scripts/av-logic-qa.selftest.ts && node --experimental-strip-types scripts/av-coverage.selftest.ts",
     "test:fed": "node --experimental-strip-types scripts/federation-canonical.selftest.ts && node --experimental-strip-types scripts/federation-roster.selftest.ts && node --experimental-strip-types scripts/rescue-inline.selftest.ts && node --experimental-strip-types scripts/install.selftest.ts && node --experimental-strip-types scripts/version-sentinel.selftest.ts && node --experimental-strip-types scripts/push-entry.selftest.ts",
     "test:persona": "node --experimental-strip-types scripts/persona-logic.selftest.ts",
-    "test:bot": "node --experimental-strip-types scripts/bot-ui-logic.selftest.ts"
+    "test:bot": "node --experimental-strip-types scripts/bot-ui-logic.selftest.ts",
+    "test:guard": "node --experimental-strip-types scripts/bot-patch-guard.selftest.ts"
   },
   "devDependencies": {
     "@types/qrcode": "^1.5.5",

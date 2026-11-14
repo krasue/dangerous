@@ -1,6 +1,7 @@
 package bot
 
 import (
+	"crypto/sha256"
 	"fmt"
 	"regexp"
 	"sort"
@@ -195,6 +196,20 @@ type Persona struct {
 	// 全文作 ## 身份，name 取文件名 slug，需管理员二次确认（§3.4）。
 	Degraded bool
 
+	// NormalizedBody 是按 §3.4 归一化后的**完整 md 文本**（BOM 已剥、CRLF→LF、
+	// 行尾空白已清）。它是解析的唯一输入，也是 ScanHit.Offset 的坐标系。
+	//
+	// 🔴 落库口径（T04 注意，两者故意不是同一串字节）：
+	//   - bot_personas.body_cipher  ← 管理员**上传的原始字节**（§4「整份原文字节，
+	//     保证导出一致」）；
+	//   - bot_personas.body_sha256  ← 本字段的 sha256（见 BodySHA256），
+	//   - bot_personas.byte_size    ← len(本字段)。
+	// 为什么 sha256 不用原始字节：同一张卡从 Windows 记事本另存一次就多了 BOM
+	// 与 CRLF，字节完全不同，判重会失效（§8.3 第 4 条要的就是「归一化后相等」）。
+	// 为什么 body_cipher 不用本字段：导出要给管理员「他当初上传的那份」，
+	// 而不是我们改写过的版本。
+	NormalizedBody []byte
+
 	// Front 是 front-matter 的原始行（按文档原序）；渲染时按固定键序输出。
 	Front []FrontField
 	// Sections 是白名单内的分区，按文档原序。
@@ -220,6 +235,14 @@ func (p Persona) Section(title string) (string, bool) {
 // HasBlockingErrors 判断错误清单里是否有「必须拒绝」的错误。
 // 目前所有 ParseError 都是拒绝级 —— 警告走 Warnings，不混进错误清单。
 func HasBlockingErrors(errs []ParseError) bool { return len(errs) > 0 }
+
+// BodySHA256 返回归一化正文的 sha256（32 字节），直接对应
+// bot_personas.body_sha256。封装成方法是为了让「用哪串字节算」只有一种写法：
+// 调用方若自己 sha256.Sum256(上传的原始字节)，BOM/CRLF 差一点就会算成两张卡。
+func (p Persona) BodySHA256() []byte {
+	sum := sha256.Sum256(p.NormalizedBody)
+	return sum[:]
+}
 
 // ── 分区白名单与固定顺序（§3.3）──────────────────────────────────
 
@@ -317,6 +340,8 @@ func ParseWithSlug(data []byte, fallbackSlug string) (Persona, []ParseError) {
 	if len(normErrs) > 0 {
 		return p, append(errs, normErrs...)
 	}
+	// 归一化后的文本是后续一切的输入（解析、扫描偏移、sha256、byte_size）。
+	p.NormalizedBody = []byte(text)
 
 	lines := strings.Split(text, "\n")
 	fields, body, frontLines, degraded := splitFrontMatter(lines)

@@ -1,6 +1,7 @@
 package bot
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"strings"
 	"testing"
@@ -494,6 +495,41 @@ func TestPersonaRenderMarkdownRoundTrip(t *testing.T) {
 	}
 	if p2.Name != p.Name || len(p2.Sections) != len(p.Sections) {
 		t.Error("二次解析结果漂移")
+	}
+}
+
+// TestPersonaNormalizedBodyIsStorageBasis 钉住「落库口径」（T04 的接口契约）。
+//
+// 三列分别是：
+//
+//	body_cipher ← 上传的**原始**字节（导出要给管理员他当初那份）
+//	body_sha256 ← Persona.BodySHA256()（归一化后的，判重靠它）
+//	byte_size   ← len(Persona.NormalizedBody)
+//
+// 这条用例存在的理由：body_cipher 与 body_sha256 故意不是同一串字节。
+// 只要有人把 sha256 算在原始字节上，「同一张卡从记事本另存一次」就会变成
+// 两条互不相干的记录，而这件事在单机上永远测不出来（要两个不同编码的
+// 副本才会暴露）。
+func TestPersonaNormalizedBodyIsStorageBasis(t *testing.T) {
+	bomCRLF := "\ufeff" + strings.ReplaceAll(samplePersonaCard, "\n", "\r\n")
+	plain := mustParse(t, samplePersonaCard)
+	other := mustParse(t, bomCRLF)
+
+	if string(plain.NormalizedBody) != samplePersonaCard {
+		t.Fatal("NormalizedBody 应与归一化后的原文一致")
+	}
+	if !bytes.Equal(plain.BodySHA256(), other.BodySHA256()) {
+		t.Fatal("BOM/CRLF 变体的 body_sha256 必须相同（否则重复上传无法判重）")
+	}
+	if len(plain.BodySHA256()) != 32 {
+		t.Fatalf("body_sha256 长度 = %d，期望 32（bot_personas_sha256_check 要求）", len(plain.BodySHA256()))
+	}
+	if len(plain.NormalizedBody) >= len([]byte(bomCRLF)) {
+		t.Error("归一化应比 BOM+CRLF 原文更短")
+	}
+	// 归一化后不得残留 CR / BOM。
+	if bytes.ContainsRune(plain.NormalizedBody, '\r') || bytes.HasPrefix(plain.NormalizedBody, []byte("\xef\xbb\xbf")) {
+		t.Error("NormalizedBody 残留 CR 或 BOM")
 	}
 }
 

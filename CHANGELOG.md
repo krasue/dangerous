@@ -2,7 +2,79 @@
 
 > 格式：每个发布版本一节，倒序。版本号真源在 `VERSION`；打 tag 前必须先更新本文件。
 
-## v0.49.1 — 待发
+## v0.49.2 — 待发
+
+> **零 DDL。一条 SQL 的谓词改了三个字符的位置，修的是一个时序问题。**
+
+### 现场
+
+v0.49.1 上线后重跑验收，A1b 已经能自己报出 `402|quota`（那一版的目的达成）。
+但 C1「机器人所在节点有双向好友行」仍然红：
+
+```
+n0 上找到 1 条 active：['8796093022331|472|active']     ← 缺 472|8796093022331
+n1 上（加好友发生地）  ：473|472、472|473 两行齐全
+```
+
+### 根因：两条路都到同一个人，谁先到不由我们决定
+
+好友关系有**两条**复制通道：
+- **accept 事件**走 outbox（秒级）→ 触发 `ConfirmRemoteFriendAccept` 自愈
+- **friendships 行**走全量复制（分钟级）
+
+n1 上加机器人 → n1 本地插双向 + 广播 accept。
+到 n0 这边，如果是 **friendships 复制先到**（只带了 `8796093022331 → 472` 这一行，
+因为导出按 owner 归属过滤），accept 事件随后到达时，自愈语句的谓词是：
+
+```sql
+WHERE NOT EXISTS (SELECT 1 FROM friendships f
+                   WHERE (f.owner_id = $1 AND f.friend_id = $2)
+                      OR (f.owner_id = $2 AND f.friend_id = $1))
+```
+
+任一方向存在 → **两行都不插** → 零行 → 反方向永久缺失。
+而这条谓词是 v0.49.0 故意写成「两行绑定」的：为了让「单边 dissolved」不产出半关系。
+
+**两个正确的目标撞在一起了**：一个要求「要么都插要么都不插」，一个要求「复制不完整时把缺的补上」。
+原写法只能满足前者。
+
+### 改法：逐行判断 + 反方向非 active 才拦
+
+```sql
+ WHERE NOT EXISTS (SELECT 1 FROM friendships x
+                    WHERE x.owner_id = v.o AND x.friend_id = v.f)      -- 本方向不存在才插
+   AND NOT EXISTS (SELECT 1 FROM friendships y
+                    WHERE y.owner_id = v.f AND y.friend_id = v.o
+                      AND y.status <> 'active')                        -- 反方向 dissolved 才拦
+```
+
+三种情形（真库逐条验过）：
+
+| 现场状态 | 行为 | 目的 |
+|---|---|---|
+| 两方向都无 | 插两行 | 原行为不变 |
+| 一行 active、一行缺 | **补上缺的那行** | v0.49.2 修的就是它 |
+| 任一方向 dissolved | 零行 | 不复活、不产生半关系 |
+
+关键在第二条谓词带了 `status <> 'active'`：**「补全」只发生在对方已经是 active 好友的前提下**
+——那是复制不完整，不是关系变更。原注释担心的「一方已删除、另一方 active」
+仍被拦住，`AreFriends` 的单向判定也不会被绕过。
+
+### 守卫
+
+- `TestHealSQLRequiresBothDirectionsAbsent` 重写为钉**三条**语义
+  （逐行用 `v.o/v.f`、反方向也查、反方向带 `status <> 'active'`）。
+  它第一次跑就红了 —— 红的正是旧形状。守卫的有效性再次由它自己证明
+- 真库新增两条：「复制先到（只有一边 active）→ 补上缺的那边」、
+  「复制先到但另一边 dissolved → 不补（尊重删除）」
+- 真库全 11 条子用例在 PostgreSQL 上 PASS（`dangerous_qa49`，迁移到 0040）
+
+### 遗留
+
+- **机器人回话仍阻塞在 MiniMax 账户余额**（402），两版都没变，也不是代码能修的
+- 本版不改变任何对外的接口与文案
+
+## v0.49.1 — 已发（2026-11-14 20:17 双节点上线，tag `65e0e6d`）
 
 > **零 DDL、零行为变化、零新特性：只把「上游说了什么」原样留住。**
 > 起因是 v0.49.0 上线后的第一次真跑 —— 见下。回滚只需换二进制。

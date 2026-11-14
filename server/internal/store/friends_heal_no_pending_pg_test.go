@@ -67,6 +67,16 @@ func healInsertDissolved(t *testing.T, st *Store, owner, friend int64) {
 	}
 }
 
+// healInsertActive 直接造一条 active 行（模拟「联邦复制先带来了一半」的状态）。
+func healInsertActive(t *testing.T, st *Store, owner, friend int64) {
+	t.Helper()
+	if _, err := st.pool.Exec(context.Background(), `
+		INSERT INTO friendships (owner_id, friend_id, status) VALUES ($1, $2, 'active')`,
+		owner, friend); err != nil {
+		t.Fatalf("造 active 行失败：%v", err)
+	}
+}
+
 // TestConfirmRemoteFriendAcceptHeal 无 pending 时的幂等自愈。
 func TestConfirmRemoteFriendAcceptHeal(t *testing.T) {
 	st := openRecallTestStore(t)
@@ -177,6 +187,52 @@ func TestConfirmRemoteFriendAcceptHeal(t *testing.T) {
 		}
 		if ok, _ := st.AreFriends(ctx, a, b); ok {
 			t.Fatal("🔴 AreFriends(a,b) = true：半关系已经生效")
+		}
+	})
+
+	t.Run("复制先到（只有一边 active）→ 补上缺的那边（v0.49.2）", func(t *testing.T) {
+		a := insertFriendTestAccount(t, st, "human")
+		b := insertFriendTestAccount(t, st, "bot")
+		// 现场复刻：n0 上只存在 `8796093022331 → 472`（联邦好友行复制先到），
+		// 随后 accept 事件到达。旧判据「任一方向存在 → 两行都不插」→ 零行，
+		// 于是 `472 → 8796093022331` 永远缺失，机器人侧的好友列表在 n0 上不完整。
+		healInsertActive(t, st, a, b)
+
+		changed, err := st.ConfirmRemoteFriendAccept(ctx, b, a)
+		if err != nil {
+			t.Fatalf("报错了：%v", err)
+		}
+		if !changed {
+			t.Fatal("🔴 返回 false：已存在一边 active 时应当补全另一边，否则复制先到的时序会永久留半关系")
+		}
+		for _, pair := range [][2]int64{{a, b}, {b, a}} {
+			if got := healTestFriendStatus(t, st, pair[0], pair[1]); got != "active" {
+				t.Fatalf("🔴 %d → %d 的状态 = %q，期望 active（缺的那边要被补上，已有的那边不动）",
+					pair[0], pair[1], got)
+			}
+		}
+		if ok, _ := st.AreFriends(ctx, b, a); !ok {
+			t.Fatal("🔴 补全后 AreFriends(b,a) 仍为 false：机器人侧还是发不出去")
+		}
+	})
+
+	t.Run("复制先到但另一边 dissolved → 不补（尊重删除）", func(t *testing.T) {
+		a := insertFriendTestAccount(t, st, "human")
+		b := insertFriendTestAccount(t, st, "bot")
+		// a→b active（复制带来的）、b→a dissolved（用户删过）：
+		// 这不是「复制不完整」，是两个人当前对彼此的关系不同，不许补。
+		healInsertActive(t, st, a, b)
+		healInsertDissolved(t, st, b, a)
+
+		changed, err := st.ConfirmRemoteFriendAccept(ctx, b, a)
+		if err != nil {
+			t.Fatalf("报错了：%v", err)
+		}
+		if changed {
+			t.Fatal("🔴 返回 true：dissolved 的那边被当成「缺失」补掉了，用户会看到删了又回来")
+		}
+		if got := healTestFriendStatus(t, st, b, a); got != "dissolved" {
+			t.Fatalf("🔴 b → a 被改成了 %q，期望仍是 dissolved", got)
 		}
 	})
 

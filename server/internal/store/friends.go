@@ -293,21 +293,38 @@ func acceptFriendRequestFromBot(ctx context.Context, tx pgx.Tx, fromID, toID int
 // 反过来说，insertFriendshipPair 的 DO UPDATE 在「用户主动再加一次」的场景是对的（有 pending 行
 // 为证），两者不可互换。
 //
-// 🔴 为什么 NOT EXISTS 不能省（哪怕有 DO NOTHING 兜底）：两行是**同一条语句的两行 VALUES**，
-// 但 DO NOTHING 是**逐行**判定的。一种历史/并发脏状态会漏进来：a→b 已 dissolved、b→a 没有行，
+// 🔴 为什么 NOT EXISTS 不能省（哪怕有 DO NOTHING 兜底）：DO NOTHING 是**逐行**判定的。
+// 一种历史/并发脏状态会漏进来：a→b 已 dissolved、b→a 没有行，
 // 则 a→b 被 DO NOTHING 挡下、b→a 却插了进去 —— 结果是「一方已删除、另一方 active」，
 // 而 AreFriends 是单向判定，b 反而能给刚删掉他的 a 发消息。
-// NOT EXISTS 把两行绑在同一个谓词上：要么两行都插，要么一行都不插；DO NOTHING 只兜并发窗口
-// （快照里还没有、语句执行期间被别人插了），保证不会凭空复活一条刚被解除的关系。
+//
+// 🔴 v0.49.2 改判据：从「两行绑在同一个谓词上」改成「逐行判断 + 反方向非 active 才拦」。
+//
+//	原写法（任一方向存在 → 两行都不插）在**复制先到**的时序下会漏：
+//	联邦好友行复制把 a→b 先带了过来，accept 事件随后到达时谓词为假 → 零行插入，
+//	  b→a 永远缺失。实测现场（n0）：只剩 `8796093022331|472`，缺 `472|8796093022331`。
+//	  这不是理论竞态 —— 事件走 outbox（秒级）、关系表另有全量复制，两条路都到同一个人。
+//
+//	新判据逐行判断，因此分三种情形：
+//	  两方向都无        → 都插（原行为不变）
+//	  一行 active 一行缺 → 补上缺的那行（v0.49.2 修的就是这个）
+//	  一行 dissolved     → 只插不出（保住「不复活」与「不产生半关系」）
+//
+// 原注释担心的「一方已删除、另一方 active」仍被第二条 NOT EXISTS 拦住：
+// 反方向存在且 status <> 'active' 时不插。所以「补全」只发生在
+// 「对方已经是 active 好友」的前提下 —— 那是复制不完整，不是关系变更。
 const insertFriendshipPairIfAbsentSQL = `
 		INSERT INTO friendships (owner_id, friend_id, status)
-		SELECT v.owner_id, v.friend_id, 'active'
+		SELECT v.o, v.f, 'active'
 		  FROM (VALUES ($1::bigint, $2::bigint), ($2::bigint, $1::bigint))
-		       AS v(owner_id, friend_id)
+		       AS v(o, f)
 		 WHERE NOT EXISTS (
-		       SELECT 1 FROM friendships f
-		        WHERE (f.owner_id = $1 AND f.friend_id = $2)
-		           OR (f.owner_id = $2 AND f.friend_id = $1))
+		       SELECT 1 FROM friendships x
+		        WHERE x.owner_id = v.o AND x.friend_id = v.f)
+		   AND NOT EXISTS (
+		       SELECT 1 FROM friendships y
+		        WHERE y.owner_id = v.f AND y.friend_id = v.o
+		          AND y.status <> 'active')
 		ON CONFLICT (owner_id, friend_id) DO NOTHING`
 
 // insertFriendshipPair 在同一事务内写双向两行（ON CONFLICT 恢复 dissolved 关系）。

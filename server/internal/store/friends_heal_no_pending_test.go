@@ -97,11 +97,25 @@ func TestHealSQLNeverUpdatesExistingRows(t *testing.T) {
 	}
 }
 
-// TestHealSQLRequiresBothDirectionsAbsent NOT EXISTS 必须同时覆盖两个方向，且绑在两行上。
+// TestHealSQLRequiresBothDirectionsAbsent 自愈语句必须「逐行判断、但不产生半关系」。
 //
-// 只有 DO NOTHING 是不够的：它逐行判定。若 a→b 已 dissolved、b→a 没有行，
-// a→b 被挡下而 b→a 插进去 → 「一方已删除、另一方 active」，而 AreFriends 是
-// 单向判定，b 反而能给刚删掉他的 a 发消息。
+// 这条断言钉了两次改动，两次都是真跑出来的：
+//
+//	v0.49.0：只有 DO NOTHING 不够 —— 它逐行判定。若 a→b 已 dissolved、b→a 没有行，
+//	         a→b 被挡下而 b→a 插进去 → 「一方已删除、另一方 active」，
+//	         而 AreFriends 是单向判定，b 反而能给刚删掉他的 a 发消息。
+//	         所以必须有 NOT EXISTS。
+//
+//	v0.49.2：「任一方向存在就两行都不插」在**复制先到**的时序下会漏行。
+//	         联邦好友行复制把 a→b 先带过来，accept 事件随后到达 → 谓词为假 →
+//	         零行插入，b→a 永远缺失。实测现场（n0）只剩 `8796093022331|472`，
+//	         缺 `472|8796093022331`。事件走 outbox（秒级）、关系表另有全量复制，
+//	         两条路都到同一个人，谁先到不由我们决定。
+//
+// 所以现在的判据是三条，缺一条就会退化成已知缺陷：
+//  1. 本方向不存在才插（幂等）
+//  2. 反方向**不存在**才插（两行同来同去）
+//  3. 反方向存在且 status <> 'active' 时**不插**（不复活、不产生半关系）
 func TestHealSQLRequiresBothDirectionsAbsent(t *testing.T) {
 	code := healStripLineComments(mustReadFriendsSource(t))
 	sql := healConstBlock(t, code, "const insertFriendshipPairIfAbsentSQL = `")
@@ -109,11 +123,19 @@ func TestHealSQLRequiresBothDirectionsAbsent(t *testing.T) {
 	if !strings.Contains(sql, "WHERE NOT EXISTS") {
 		t.Fatalf("🔴 缺少 WHERE NOT EXISTS：已存在的关系行（尤其 dissolved）必须原样不动\nSQL:\n%s", sql)
 	}
-	if !strings.Contains(sql, "(f.owner_id = $1 AND f.friend_id = $2)") ||
-		!strings.Contains(sql, "(f.owner_id = $2 AND f.friend_id = $1)") {
-		t.Fatalf("🔴 NOT EXISTS 必须把两个方向都查一遍：只查一个方向会留下「单边 dissolved、单边 active」的半关系\nSQL:\n%s", sql)
+	// 谓词必须按 v 的每一行判定（v.o / v.f），而不是拿 $1/$2 写死一个方向。
+	// 写死 $1/$2 就退化成「任一方向存在 → 两行都不插」，也就是 v0.49.2 修掉的那个漏行。
+	if !strings.Contains(sql, "x.owner_id = v.o AND x.friend_id = v.f") {
+		t.Fatalf("🔴 第一条 NOT EXISTS 必须逐行判定（用 v.o / v.f），拿 $1/$2 写死方向会在复制先到时漏行\nSQL:\n%s", sql)
 	}
-	// 两行必须来自同一条语句（VALUES 两行）：这是「要么都插、要么都不插」的物理前提。
+	if !strings.Contains(sql, "y.owner_id = v.f AND y.friend_id = v.o") {
+		t.Fatalf("🔴 第二条 NOT EXISTS 必须查反方向：少了它就会出现「单边 dissolved、单边 active」的半关系\nSQL:\n%s", sql)
+	}
+	if !strings.Contains(sql, "y.status <> 'active'") {
+		t.Fatalf("🔴 反方向判定必须带 `status <> 'active'`：反方向是 active 时应当补全缺失行，\n"+
+			"只有反方向非 active（dissolved）才拦住。少了这个条件会把 v0.49.2 的修复又退回去\nSQL:\n%s", sql)
+	}
+	// 两行必须来自同一条语句（VALUES 两行）：补全要落在同一个快照里。
 	if strings.Count(sql, "INSERT INTO friendships") != 1 ||
 		!strings.Contains(sql, "(VALUES ($1::bigint, $2::bigint), ($2::bigint, $1::bigint))") {
 		t.Fatalf("🔴 双向两行必须是同一条 INSERT 的两行 VALUES：拆成两条语句就会出现半关系，\n"+

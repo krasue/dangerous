@@ -83,6 +83,38 @@
 真库集成（`DANGEROUS_TEST_DATABASE_URL` 未设时 skip）：0041 已应用 + 索引/序列齐全、
 唯一索去重、`PickCandidates` 过滤 `scope/owner/state`、归档后同正文可重写、跨 bot 读 404。
 
+### 五、CLI 与 Skill：agent 能真把数据喂进去
+
+库和接口有了不等于有人会用。这一节是「谁来喂」的部分。
+
+| 命令 | 作用 |
+|---|---|
+| `bot-list` | 列出机器人（拿 bot id / 用户名 / 是否启用） |
+| `bot-teach` | 短内容直喂（标题 + 正文，或带 `#` 分块的短文档） |
+| `bot-feed` | 整份 Markdown 切块批量喂（认 `#` 与 `##`，丢空块） |
+| `bot-knowledge` | 列已学条目（`--scope bot\|user`） |
+| `bot-show` | 看单条解密后的正文 |
+| `bot-forget` | 归档（软删）：默认只 GET 并打印将删什么，`--yes` 才发 DELETE |
+| `bot-search` | 用一段话召回 —— **喂完必须跑这一条** |
+| `bot-stats` | `{bot_items, user_items, users, last_24h}` |
+
+三条**按后端真实实现纠正过**的语义（原任务书写错了，以代码为准）：
+
+1. 软删后重喂同样内容**不会**被去重挡下 —— 唯一索引带 `WHERE state='active'`。
+2. 切块认 `#` 也认 `##`，空块丢弃。
+3. 单条正文硬上限 **4000 字符**，超了是 **400 而不是自动切** ——
+   所以 `bot-teach` 只适合短内容，整份文档必须走 `bot-feed`。
+
+新 Skill `skills/dangerous-bot-teach/SKILL.md`（293 行）：三种任务的可执行 shell 序列、
+切块建议、边界、十行故障表。**§5 是一条硬要求**：喂完必须 `bot-search`，
+命中里必须出现刚喂的 id，否则不许向用户报「已学会」。CLI 返回 201 只证明落库，
+不证明机器人能想起来 —— 这两件事必须分开验。
+
+文档 `docs/CLI-bot-learn-v1.0.md`（286 行）记录命令签名、退出码与故障对照。
+
+自测：`skills/dangerous-im/scripts/e2e-bot-learn.mjs` 本地假服务器 **25 条断言全过**；
+`e2e-social.mjs` **37/0 无回归**。
+
 ## v0.50.3 — 已发（2026-11-14 23:36，双节点）
 
 > **部署实测**：tag `v0.50.3` @ `df7ca4f`，快照 `releases/v0.50.3_20261114_233532`；双端 `check-live.sh` 全绿。

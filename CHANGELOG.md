@@ -2,6 +2,87 @@
 
 > 格式：每个发布版本一节，倒序。版本号真源在 `VERSION`；打 tag 前必须先更新本文件。
 
+## v0.51.0 — 待发
+
+> **一句话：给机器人喂数据 —— 知识（FAQ / 政策 / 设定）与记忆（某个人的事实）存进库，
+> 回话时按当前消息检索命中项拼进 system。存储、检索、注入共用一套，注入内容全部来自库，
+> 程序一个字都不加。**
+
+### 一、迁移 `0041_bot_learning.sql`
+
+| 对象 | 说明 |
+|---|---|
+| `bot_learning_items` | 知识与记忆**共用一张表**，靠 `scope`（bot / user）+ `kind`（knowledge / fact / episode / relation）区分 |
+| `bot_learning_items_id_seq` | 显式序列：`id` 是裸 `BIGINT PRIMARY KEY`，插入时按 `(node_id<<43)\|nextval(...)` 合成全局 ID（与 `bot_personas` 逐字同构） |
+| `bot_learning_bot_uniq` | 部分唯一索引 `(bot_id, body_sha256) WHERE state='active' AND scope='bot'` |
+| `bot_learning_user_uniq` | 部分唯一索引 `(bot_id, owner_user_id, body_sha256) WHERE state='active' AND scope='user'` |
+| `bot_learning_pick` | `(bot_id, scope, state) WHERE state='active'` —— 检索取候选走它 |
+| `admin_audit_action_check` | 整体重建：既有 **58** 值逐字保留 + 3 个新动作（`bot_learning_add/delete/import`）= **61** 值 |
+
+- **零扩展**：目标库是「一个扩展都没装」的 PG 17，不引入 `pgvector` / `zhparser`，
+  检索用 Go 内字符级 2-gram BM25（`server/internal/bot/learn/bm25.go`）。
+- **加密**：正文 / 标题走 AES-GCM（复用现有 KEK），AAD 命名空间
+  `learn:<bot_id>:<item_id>:body` / `:title`。明文列只有结构性字段
+  （`bot_id/scope/owner_user_id/kind/source/confidence/state/body_sha256/body_chars/home_node/fed_seq`/时间列）。
+- **软删**：`state='archived'`，行与密文保留；归档行不占去重键，
+  所以「删掉一条、再喂同样一条」能正常写回去。
+- `scope` 与 `owner_user_id` 的一致性由库层 `bot_learning_scope_ck` 兜住
+  （知识必须无主、记忆必须有主）。
+
+### 二、检索与注入
+
+新包 `server/internal/bot/learn/`：
+
+| 文件 | 职责 |
+|---|---|
+| `store.go` | `Create`（撞唯一索引 → 查回既有 id、`deduped=true`，不报错）/ `List`（不返回正文）/ `Get`（解密正文）/ `Archive` / `Stats` / `PickCandidates`（`created_at DESC LIMIT 400`，解密后返回） |
+| `bm25.go` | 字符级 2-gram BM25（中文免分词）。最终分 `0.7*相关性 + 0.2*新鲜度 + 0.1*置信度`，`recency = exp(-Δdays/90)`；query 为空 → 按 `created_at DESC` 取前 k |
+| `budget.go` | 按字符预算贪心装填：知识 ≤ **1200**、记忆 ≤ **800**，单条超预算**跳过**（不截断——截断会产生半句话），单块最多 8 条 |
+| `split.go` | import 切块：`## ` / `# ` 标题 → 空行分段 → 单段 >4000 字符硬切 |
+
+**system 段序**（`buildSystemSegment`，段间 `"\n"`）：
+
+```
+角色卡分区 → 知识块（scope=bot） → 记忆块（scope=user, owner=发送者） → 槽位提示词（buildCallParams 追加）
+```
+
+- 签名改为 `buildSystemSegment(ctx, target, query string, ownerUserID uint64)`，
+  `query = stripMentions(ev.Text)`、`ownerUserID = ev.SenderID`（唯一调用点 `buildContext`）。
+- 🔴 **改掉一条旧行为**：v0.50.3 在 `persona_id == NULL` 时直接 `return ""`。
+  现在三段各自独立判断 —— **没配角色卡但有知识/记忆时，仍然只输出知识/记忆块**。
+- 全空 → 空串 → **不产生 system 消息**（v0.50.3 契约不变）。
+- 检索 / 解密任一步失败 → `slog.Warn`（`bot_id` + scope + 错误分类）→ 跳过该块，
+  **不阻断回话**；错误文本与 id 绝不进 prompt。
+- **零硬编码提示**：注入文本 = 条目正文按 `"\n"` 连接，没有前缀 / 序号 / 标签。
+  `TestBuildSegmentAddsNothingOfItsOwn` 与 `TestNoHardcodedSystemPrompt` 各钉一次。
+
+### 三、后台接口（7 条，全部 `withAdmin`，全部留痕）
+
+| 方法 路径 | 说明 |
+|---|---|
+| `POST /api/v1/admin/bots/{id}/learning` | 新增一条 → 201 `{id, deduped}` |
+| `POST /api/v1/admin/bots/{id}/learning/import` | 按 Markdown 切块批量导入，`dry_run=true` 只算不写 |
+| `GET /api/v1/admin/bots/{id}/learning` | 列表，**不返回正文**（只有标题 / 字数 / 时间） |
+| `GET /api/v1/admin/bots/{id}/learning/{item_id}` | 详情（解密后的正文） |
+| `DELETE /api/v1/admin/bots/{id}/learning/{item_id}` | 归档（软删）→ 204 |
+| `POST /api/v1/admin/bots/{id}/learning/search` | 用**与运行时相同**的 BM25 回答「这条消息会命中什么」 |
+| `GET /api/v1/admin/bots/{id}/learning/stats` | `{bot_items, user_items, users, last_24h}` |
+
+- 这 7 条注册在 `GET /admin/bots/{id}` **之前**（与 settings / personas / avatar 三批同规矩）。
+- `scope=user` 必须给现存账号（`account_status='active' AND deleted_at IS NULL`）：
+  400 `owner_required` / 404 `owner_not_found`。
+- 审计 detail 只放 `id / scope / kind / 字数`，**绝不放正文**。
+
+### 四、测试
+
+单测：BM25 排序（中文 2-gram 命中优先）、预算「跳过超长条目不截断」、AAD 换 owner /
+换 item / 换字段解密失败、去重（二次 `Create` 返回 `deduped=true` 且不新增行）、
+加密落库（`bytes.Contains(body_cipher, 明文)` 必须为 false）、
+注入顺序三条（无角色卡只有知识 / 角色卡+知识+记忆 / 全空无 system）。
+
+真库集成（`DANGEROUS_TEST_DATABASE_URL` 未设时 skip）：0041 已应用 + 索引/序列齐全、
+唯一索去重、`PickCandidates` 过滤 `scope/owner/state`、归档后同正文可重写、跨 bot 读 404。
+
 ## v0.50.3 — 已发（2026-11-14 23:36，双节点）
 
 > **部署实测**：tag `v0.50.3` @ `df7ca4f`，快照 `releases/v0.50.3_20261114_233532`；双端 `check-live.sh` 全绿。

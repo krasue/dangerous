@@ -221,3 +221,24 @@ func BotCredentialAAD(botID int64, slot int, field string) []byte {
 func PersonaAAD(botID, personaID int64, field string) []byte {
 	return []byte(fmt.Sprintf("persona:%d:%d:%s", botID, personaID, field))
 }
+
+// LearnAAD 生成学习条目某个字段密文的上下文绑定串：
+// learn:<bot_id>:<item_id>:<field>（v0.51.0，迁移 0041）。
+// field 取 "body"（正文）/ "title"（标题；无标题时该列整列为 NULL，不产生密文）。
+//
+// 🔴 命名空间为什么必须与 persona: / botcred: / message: 分开：
+//
+//	学习条目的正文是**会被拼进 prompt 的一段内容**，与角色卡正文同类，
+//	但它跟角色卡的生命周期、权限、检索路径完全不同。共用命名空间意味着
+//	一张角色卡的 body_cipher 可以被搬进 bot_learning_items.body_cipher
+//	并在解密时**正常通过 GCM 认证** —— 结果是「人设里的一段话变成了某个人的
+//	记忆」，而两者在管理端看起来都只是「一条内容」，谁也不会去比对来源。
+//
+//	item_id 必须在 AAD 里：条目被归档后重新喂同样一条会拿到新 id，
+//	旧行的密文不该能解到新行上（否则「删了又加」之后读到的是上一版的字节）。
+//
+//	title / body 分两个 field：两列互换会「形状对、内容错」——
+//	不破坏保密性，却让标题栏显示正文、prompt 里出现标题，最难查。
+func LearnAAD(botID, itemID int64, field string) []byte {
+	return []byte(fmt.Sprintf("learn:%d:%d:%s", botID, itemID, field))
+}

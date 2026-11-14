@@ -24,6 +24,7 @@ import (
 
 	"github.com/qclaw/dangerous/internal/avcall"
 	"github.com/qclaw/dangerous/internal/bot"
+	"github.com/qclaw/dangerous/internal/bot/learn"
 	"github.com/qclaw/dangerous/internal/config"
 	"github.com/qclaw/dangerous/internal/crypto"
 	"github.com/qclaw/dangerous/internal/federation"
@@ -291,6 +292,17 @@ func main() {
 		// 机器人也是账号，也要进目录：归属必须落在本节点，否则别的节点
 		// 只看到「一个不存在的 id」在群里说话。
 		botStore.SetNode(cfg.NodeID, cfg.Realm)
+		// v0.51.0：学习条目（知识 + 记忆）。同一个实例给两条路径用：
+		//   · 运行时 —— bot.ServiceDeps.Learn（回话时按当前消息检索、注入 system）
+		//   · 后台 —— app.Learn（7 条管理接口）
+		// 两处必须是同一个 Store：分开构造也「能用」，但对象各持一份 nodeID 与
+		// 密文配置，读到的行没有区别 —— 直到有人改了其中一份的构造参数，
+		// 而那种不一致的表现是「后台看得见、运行时查不到」，最难查。
+		//
+		// nodeID 传 0 是合法的（n0）：它参与 id = (node<<43)|seq 的合成，
+		// 绝不能拿 0 当「未初始化」哨兵（见 learn/store.go 的文件头）。
+		learnStore := learn.NewStore(db.DB(), msgCipher, cfg.NodeID)
+		app.Learn = learnStore
 		botService = bot.NewService(bot.ServiceDeps{
 			Store:  botStore,
 			Chat:   db,
@@ -301,13 +313,15 @@ func main() {
 			// *push.Dispatcher 的 Enqueue 自身也判了 nil 接收者，所以这里
 			// 不需要再包一层 nil 检查，也不需要造一个空实现。
 			Push:   webPush,
+			Learn:  learnStore,
 			Build:  app.BuildMessageViews,
 			Config: cfg,
 			Logger: slog.Default(),
 		})
 		app.Bot = botService
 		slog.Info("AI 机器人子系统已启用", "queue_size", cfg.BotQueueSize,
-			"web_push", webPush != nil && webPush.Enabled())
+			"web_push", webPush != nil && webPush.Enabled(),
+			"node_id", cfg.NodeID)
 	} else {
 		// kill switch / 无 DB / 未配消息 KEK：机器人完全停机，真人链路零影响。
 		slog.Info("AI 机器人子系统未启用",

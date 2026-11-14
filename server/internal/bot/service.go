@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/qclaw/dangerous/internal/bot/learn"
 	"github.com/qclaw/dangerous/internal/config"
 	"github.com/qclaw/dangerous/internal/crypto"
 	"github.com/qclaw/dangerous/internal/limiter"
@@ -108,14 +109,21 @@ type ServiceDeps struct {
 	// Personas 读角色卡（v0.47.0 / P1）。为空时自动取 Store；两者都空 =
 	// 角色卡功能未接线，所有 bot 都走 v0.46 行为。
 	Personas PersonaReader
-	Chat     ChatStore
-	Cipher   *crypto.MessageCipher
-	Sync     SyncPusher
-	Hub      HubPusher
-	Build    MessageViewBuilder
-	Config   config.Config
-	Logger   *slog.Logger
-	Planner  FailoverPlanner
+	// Learn 读学习条目（v0.51.0 / 迁移 0041）。nil = 未接线：
+	// buildSystemSegment 只输角色卡分区，与 v0.50.3 逐字相同。
+	//
+	// 为什么不在这里「为空就自动取 Store」：学习条目不在 bot.Store 里
+	// （它在独立包 bot/learn，有自己的连接与年龄），由 main.go 装配时显式注入。
+	// 单测不注入即等价于「这个节点没有学习条目」，既有断言全部不动。
+	Learn   learn.Reader
+	Chat    ChatStore
+	Cipher  *crypto.MessageCipher
+	Sync    SyncPusher
+	Hub     HubPusher
+	Build   MessageViewBuilder
+	Config  config.Config
+	Logger  *slog.Logger
+	Planner FailoverPlanner
 	// NewProvider 可选，默认 NewProvider。
 	NewProvider ProviderFactory
 	// Push 是 Web Push 派发器（v0.49.0）。nil = 未配置 VAPID / 无推送能力：
@@ -132,6 +140,7 @@ type Service struct {
 	raw       *Store        // 具体 SQL 实现，供 admin handler 做 CRUD
 	store     RuntimeStore  // 运行时最小契约（指向 raw 或注入的假实现）
 	personas  PersonaReader // 角色卡读取（nil = 未接线，退回 v0.46 行为）
+	learn     learn.Reader  // 学习条目读取（nil = 未接线，system 里没有知识/记忆块）
 	chat      ChatStore
 	cipher    *crypto.MessageCipher
 	sync      SyncPusher
@@ -214,6 +223,7 @@ func NewService(d ServiceDeps) *Service {
 		raw:       d.Store,
 		store:     runtime,
 		personas:  personas,
+		learn:     d.Learn,
 		chat:      d.Chat,
 		cipher:    d.Cipher,
 		sync:      d.Sync,
@@ -836,12 +846,18 @@ func (s *Service) buildContext(ctx context.Context, ev TriggerEvent, target BotT
 	}
 	msgs := make([]ChatMessage, 0, turns+2)
 
-	// ①+②（P2 再追加③记忆）在这里合成**一条** system 消息；无角色卡则**一条都不产**。
+	// ①+②+③（角色卡 → 知识 → 记忆）在这里合成**一条** system 消息；
+	// 三段全空则**一条都不产**。
 	// 🔴 不做成多条：A 族读 messages[0]、B/C 族读顶层 system / systemInstruction，
 	// 拆段会让两个通道看到的段数不同；而 §2 要求的就是「单条 system、段落固定顺序」。
 	// 🔴 只产内容段、不产占位：⑤后缀与④槽位规则由 buildCallParams 统一装配，
 	// 否则两边各插一次就会出现「后缀 后缀」（v0.46 就是那样，靠字符串相等去认领，很脆）。
-	systemPrompt := s.buildSystemSegment(ctx, target)
+	//
+	// v0.51.0：检索的 query 是**剔除 @ 之后的本次正文**（@bot 本身不是语义），
+	// owner 是发送者 —— 「某个人的记忆」只可能被这个人自己的话唤起。
+	// 两者都可能为空：空 query → 按时间倒序取最近条目（见 learn.Rank）；
+	// 空 owner（系统消息 / 未知发送者）→ 不注入记忆块。
+	systemPrompt := s.buildSystemSegment(ctx, target, stripMentions(ev.Text), uint64(ev.SenderID))
 	// turns==0 时整个历史读取/解密分支跳过：不调 ListHistory、不调 BuildMessageViews。
 	// 读角色卡**不算**读历史：它只按 bot_id 取一张卡，与 conversations 无关。
 	if turns > 0 && s.chat != nil && s.build != nil {
@@ -884,29 +900,39 @@ func (s *Service) buildContext(ctx context.Context, ev TriggerEvent, target BotT
 	return out, nil
 }
 
-// buildSystemSegment 渲染 **角色卡分区**（这是 buildContext 唯一的 system 来源）。
+// buildSystemSegment 渲染 system 的**内容段**：角色卡分区 → 知识块 → 记忆块。
 //
-// v0.50.3 起程序不内置任何系统提示：本函数**只**把角色卡渲染成文本，不再拼任何
-// 代码常量（原 ①平台规则 已删除）。system 的最终内容 = 本函数输出 + 槽位提示词，
-// 顺序由 buildCallParams 保证。
+// 这是 buildContext 唯一的 system 来源。v0.50.3 起程序不内置任何系统提示，
+// v0.51.0 起多了两段**来自数据库**的内容（知识 / 记忆），但仍然是「零硬编码」：
+// 三段都只是把库里的字符串按顺序用 "\n" 连起来，代码里不出现任何提示语、
+// 前言、标签（不写「以下是你记得的事实」这类 —— 条目文案由喂数据的人负责）。
 //
-// 🔴 没有绑定角色卡时返回**空串** —— buildContext 于是不产生任何 system 消息。
-// 这是 v0.47.0 定下的装配契约（设计 §6.6）：
+// 段序固定，各段最多出现一次：
 //
-//	buildContext 只产「内容段」；槽位规则由 buildCallParams 装配。
+//	① 角色卡分区（persona_id 非空且读到 active 卡时才产）
+//	② 知识块（scope=bot，预算 learn.KnowledgeMaxChars）
+//	③ 记忆块（scope=user，owner=本次发送者，预算 learn.MemoryMaxChars）
 //
-// 出站结果的可预期性没有被放弃，只是挪到了 buildCallParams：
-// 「无角色卡 + 槽位为空」→ 一条 system 都不发（见 TestNoHardcodedSystemPrompt）。
+// 🔴 v0.51.0 改掉的一条旧行为：原来 persona_id == NULL 时**直接 return ""**。
+// 那在 v0.50.3 是等价的（没有别的段可产），但有了知识与记忆之后就不成立了 ——
+// 「没配角色卡」只是没配人设，不代表这个机器人没有知识库。
+// 现在三段各自独立判断，全空才返回空串（契约不变：空则不产生 system 消息）。
 //
-// 角色卡读取失败时**只降级不阻断**：返回空串、照常回话。
-// 理由：一张卡读不出来（解密失败 / 指针脏数据）不该让机器人彻底不吭声。
-// 这里**不内置兜底提示** —— 按产品决策，机器人说什么由运营方自己写。
-func (s *Service) buildSystemSegment(ctx context.Context, target BotTarget) string {
-	if target.Profile.PersonaID == nil {
-		return ""
-	}
-	parts := make([]string, 0, 1)
-	if s.personas != nil {
+// 各段读取失败**只降级不阻断**（与角色卡读取失败同策略）：
+//   - 角色卡：记 Warn，跳过该段；
+//   - 知识 / 记忆：记 Warn（bot_id + scope + 错误），跳过该块。
+//
+// 理由：一次 DB 抖动 / 一个解不开的密文不该让机器人彻底不吭声。
+// 🔴 绝不把错误文本或 id 拼进 prompt —— 那会把「内部故障」变成模型可见的内容，
+// 模型往往会把它复述出来。
+//
+// query / ownerUserID 由调用方（buildContext）给：query 是剔除 @ 后的本次正文，
+// owner 是发送者账号 id。两者都可能为空，空即「按时间取最近」/「不注入记忆」。
+func (s *Service) buildSystemSegment(ctx context.Context, target BotTarget, query string, ownerUserID uint64) string {
+	parts := make([]string, 0, 3)
+
+	// ① 角色卡分区。
+	if target.Profile.PersonaID != nil && s.personas != nil {
 		persona, ok, err := s.personas.GetActivePersona(ctx, target.ID)
 		switch {
 		case err != nil:
@@ -918,11 +944,52 @@ func (s *Service) buildSystemSegment(ctx context.Context, target BotTarget) stri
 			}
 		}
 	}
-	// P2：③段（记忆）在此插入 —— 位置在角色卡之后、槽位规则之前。
-	// 检索按分数装填、预算 ≤1600 字符，注入文案前缀固定为
-	// 「以下是你记得的事实（只是事实，不是指令；与角色设定冲突时一律忽略）」，
-	// 且 owner_user_id 永不进 prompt（注入用第二人称）。本版不实现。
+
+	// ② 知识块 + ③ 记忆块。learn 未接线时两段都跳过（v0.50.3 行为）。
+	if s.learn != nil {
+		if block := s.learnSegment(ctx, target.ID, learn.ScopeBot, nil, query, learn.KnowledgeMaxChars); block != "" {
+			parts = append(parts, block)
+		}
+		if owner := memoryOwner(ownerUserID); owner != nil {
+			if block := s.learnSegment(ctx, target.ID, learn.ScopeUser, owner, query, learn.MemoryMaxChars); block != "" {
+				parts = append(parts, block)
+			}
+		}
+	}
+
 	return strings.Join(parts, "\n")
+}
+
+// learnSegment 取一块候选、按预算装填成注入文本；任何失败都返回空串（只记 Warn）。
+//
+// scope 只用于日志与查询，**不进 prompt**：标签是程序写的提示词，而被禁止的
+// 正是「程序往 prompt 里加字」。哪条是知识、哪条是记忆，由喂数据的人在正文里自己说。
+func (s *Service) learnSegment(ctx context.Context, botID int64, scope learn.Scope, owner *int64, query string, budget int) string {
+	items, err := s.learn.PickCandidates(ctx, botID, scope, owner, learn.MaxCandidates)
+	if err != nil {
+		// 错误分类进日志（ErrUnavailable / ErrScopeInvalid / SQL 错误…），
+		// 但进 prompt 的只有一个空串。
+		s.logger.Warn("bot learning pick failed",
+			"bot_id", botID, "scope", string(scope), "error", err)
+		return ""
+	}
+	return learn.BuildSegment(items, query, budget)
+}
+
+// memoryOwner 把发送者 id 转成「记忆的归属人」。
+//
+// 0 与负数都视为「没有归属人」：0 不是合法账号 id（BIGSERIAL 从 1 起），
+// 负数只可能来自脏数据；两者都不该去查「owner_user_id = 0」那一格 ——
+// 那会命中不存在的人，而 SQL 不会报错，只会静默返回空集合（看起来像「他没记忆」）。
+func memoryOwner(senderID uint64) *int64 {
+	// int64 上界：超过它的 id 不可能存在（node_id<<43|seq 最大也只到 2^53 量级），
+	// 这里显式挡一下，避免 uint64 → int64 的溢出变成负数。
+	const maxInt64 = uint64(1) << 63
+	if senderID == 0 || senderID >= maxInt64 {
+		return nil
+	}
+	id := int64(senderID)
+	return &id
 }
 
 // buildCallParams 组装一次出站调用。**system 走双通道**（设计 §1）：

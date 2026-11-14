@@ -13,6 +13,7 @@ import (
 
 	"github.com/qclaw/dangerous/internal/avcall"
 	"github.com/qclaw/dangerous/internal/bot"
+	"github.com/qclaw/dangerous/internal/bot/learn"
 	"github.com/qclaw/dangerous/internal/config"
 	"github.com/qclaw/dangerous/internal/crypto"
 	"github.com/qclaw/dangerous/internal/federation"
@@ -68,6 +69,12 @@ type App struct {
 	// v0.19.0：服务端内置 AI 机器人服务。未装配（无 DB / kill switch 关闭）时为 nil，
 	// handleSendMessage 的旁路 Enqueue 与全部 /admin/bots 接口都按「可能不存在」处理。
 	Bot *bot.Service
+
+	// v0.51.0：学习条目（知识 + 记忆）数据层，与 bot.ServiceDeps.Learn 注入的是
+	// **同一个实例**（运行时按它检索、后台按它增删查）。
+	// nil（无 DB / 未迁移到 0041 / 单测）时 7 条接口一律 503 db_unavailable，
+	// 而机器人照常回话 —— 只是 system 里没有知识与记忆块。
+	Learn *learn.Store
 
 	// v0.22.0：本节点 ed25519 私钥，常驻内存，**绝不落日志、绝不序列化**。
 	// 为空表示密钥未加载（无 DB 开发模式 / 加载失败）——此时 /federation/manifest
@@ -466,6 +473,26 @@ func NewRouter(app *App) http.Handler {
 		app.withAdmin(app.handleAdminBotAvatarUpload))
 	mux.HandleFunc("DELETE /api/v1/admin/bots/{id}/avatar",
 		app.withAdmin(app.handleAdminBotAvatarDelete))
+	// ── v0.51.0：学习条目 7 条（迁移 0041，全部 withAdmin、全部留痕）──
+	// 🔴 同样必须注册在 GET /admin/bots/{id} **之前**：全部是 /admin/bots/{id}/learning…
+	// 前缀，把具体前缀写在前面，就不必依赖 ServeMux「更具体优先」的隐含规则。
+	// 顺序再细一层：`/learning` 与 `/learning/import`、`/learning/search`、`/learning/stats`
+	// 都是字面量段，`/learning/{item_id}` 带通配 —— 先注册字面量，
+	// 免得将来改接口时 {item_id} 吃掉 import / search / stats。
+	mux.HandleFunc("POST /api/v1/admin/bots/{id}/learning/import",
+		app.withAdmin(app.handleAdminLearningImport))
+	mux.HandleFunc("POST /api/v1/admin/bots/{id}/learning/search",
+		app.withAdmin(app.handleAdminLearningSearch))
+	mux.HandleFunc("GET /api/v1/admin/bots/{id}/learning/stats",
+		app.withAdmin(app.handleAdminLearningStats))
+	mux.HandleFunc("GET /api/v1/admin/bots/{id}/learning",
+		app.withAdmin(app.handleAdminLearningList))
+	mux.HandleFunc("POST /api/v1/admin/bots/{id}/learning",
+		app.withAdmin(app.handleAdminLearningCreate))
+	mux.HandleFunc("GET /api/v1/admin/bots/{id}/learning/{item_id}",
+		app.withAdmin(app.handleAdminLearningGet))
+	mux.HandleFunc("DELETE /api/v1/admin/bots/{id}/learning/{item_id}",
+		app.withAdmin(app.handleAdminLearningDelete))
 	mux.HandleFunc("GET /api/v1/admin/bots/{id}", app.withAdmin(app.handleAdminGetBot))
 	mux.HandleFunc("PATCH /api/v1/admin/bots/{id}", app.withAdmin(app.handleAdminUpdateBot))
 	mux.HandleFunc("DELETE /api/v1/admin/bots/{id}", app.withAdmin(app.handleAdminDeleteBot))

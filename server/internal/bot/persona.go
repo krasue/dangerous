@@ -166,11 +166,16 @@ func (e ParseError) Error() string {
 // 🔴 只有 rule_id / 偏移 / 长度，**绝不带命中片段**（§3.5）：
 // 命中片段往往就是越狱原文，把它存进 scan_result 等于把最不该明文留的东西
 // 二次落库，而且是明文 JSONB。
+//
+// json tag 与 bot_personas.scan_result 的列注释一致（0039 文件头写的
+// `[{rule_id, offset, level}]`）：直接把 []ScanHit 序列化就落库，
+// 不要在下游另写一套字段名 —— 两边不一致时，管理端会拿到一份读不出偏移的
+// 命中清单，而它看起来只是「没啥问题」。
 type ScanHit struct {
-	RuleID string
-	Offset int    // 起始偏移，按 rune 计（不是字节）
-	Length int    // 命中长度，按 rune 计
-	Level  string // PersonaScanLevelBlock / PersonaScanLevelWarn
+	RuleID string `json:"rule_id"`
+	Offset int    `json:"offset"` // 起始偏移，按 rune 计（不是字节）
+	Length int    `json:"length"` // 命中长度，按 rune 计
+	Level  string `json:"level"`  // PersonaScanLevelBlock / PersonaScanLevelWarn
 }
 
 // Persona 是解析后的角色卡。
@@ -1090,8 +1095,12 @@ func splitSpeaker(line string) (label, text string, ok bool) {
 //
 //	1 星（口头禅 / 世界观 / 关系与称呼）先整段丢，从后往前丢；
 //	仍超则 2 星（性格 / 禁忌 / 示例对话）；
-//	仍超则 3 星（说话风格 / 身份）—— 3 星被裁说明这张卡本身写爆了，
-//	最后兜底按 rune 硬截断，绝不把半个字符切出来。
+//	仍超则**不再整段丢**，直接对剩下的内容按 rune 硬截断。
+//
+// 🔴 3 星（身份 / 说话风格）永远不整段丢：把它们丢完，这段 system 就是空的 ——
+// 模型收到「没有人设的人设卡」，比收到一段被截断的人设更糟（后者至少还像这个角色）。
+// 这条是自审时发现的真实缺陷：早先的实现对 1/2/3 星一视同仁地丢，
+// 一张「身份写了 8000 字符」的卡会被裁成空字符串，而且全程不报错。
 //
 // 已知取舍：被裁掉的分区不会有任何标记进 prompt（模型不知道少了一段）。
 // 调用方（T05）若要提示管理员，用 PersonaPromptRunes 与 Section 自行比对长度。
@@ -1129,8 +1138,8 @@ func RenderSystemSection(p Persona) string {
 	}
 	runes := func(s string) int { return utf8.RuneCountInString(s) }
 
-	// 先按 1 星、再 2 星、最后 3 星，从尾部往前丢。
-	for stars := 1; stars <= 3; stars++ {
+	// 先按 1 星、再 2 星，从尾部往前丢。3 星不动 —— 见函数注释。
+	for stars := 1; stars <= 2; stars++ {
 		for runes(joined(blocks)) > PersonaMaxPromptRunes {
 			dropAt := -1
 			for i := len(blocks) - 1; i >= 0; i-- {

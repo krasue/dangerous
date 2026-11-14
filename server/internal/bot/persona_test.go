@@ -3,6 +3,7 @@ package bot
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/json"
 	"strings"
 	"testing"
 )
@@ -463,6 +464,27 @@ func TestPersonaScanHitCarriesNoSnippet(t *testing.T) {
 			t.Fatalf("命中信息里出现了原文片段：%+v", h)
 		}
 	}
+
+	// 落 json 后的形状必须与 0039 的列注释 / 设计 §3.5 一致：
+	// 只有 rule_id / offset / length / level 四个键，且键名是 snake_case。
+	// 下游（T06 预览、管理端高亮）按这套键名读，改名等于两边对不上。
+	raw, err := json.Marshal(hits[0])
+	if err != nil {
+		t.Fatalf("ScanHit 序列化失败：%v", err)
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("反序列化失败：%v", err)
+	}
+	wantKeys := []string{"rule_id", "offset", "length", "level"}
+	if len(decoded) != len(wantKeys) {
+		t.Fatalf("scan_result 命中项的键 = %v，期望恰好 %v", decoded, wantKeys)
+	}
+	for _, key := range wantKeys {
+		if _, ok := decoded[key]; !ok {
+			t.Errorf("scan_result 命中项缺少键 %q：%s", key, raw)
+		}
+	}
 }
 
 // ── §8.3 第 7 条：round-trip ────────────────────────────────────
@@ -785,6 +807,41 @@ version: 1
 	if got := RenderSystemSection(Persona{}); got != "" {
 		t.Errorf("空 Persona 应返回空串，得到 %q", got)
 	}
+}
+
+// TestPersonaRenderSystemSectionNeverDropsIdentity 是自审时发现的一个真实缺陷的回归位。
+//
+// 早先的裁剪对 1/2/3 星一视同仁地「整段丢」，于是一张「身份写了 8000 字符」的卡
+// 会被裁成**空字符串**：模型收到的是「没有任何人设」，而不是「被截断的人设」，
+// 而且全程不报错、日志里也看不出异常。放宽点只有一处：3 星永不整段丢，
+// 改用 rune 硬截断（宁可少一半身份，也不能一个字都不剩）。
+func TestPersonaRenderSystemSectionNeverDropsIdentity(t *testing.T) {
+	huge := strings.Repeat("身", PersonaMaxPromptRunes+500)
+	card := "---\nspec: dangerous-rolecard/v1\nname: 超大身份\nversion: 1\n---\n\n## 身份\n\n" +
+		huge + "\n\n## 性格\n\n话少。\n\n## 说话风格\n\n短句。\n"
+	p := mustParse(t, card)
+
+	prompt := RenderSystemSection(p)
+	if prompt == "" {
+		t.Fatal("身份分区再大也不许裁成空串（那就等于这张卡没人设）")
+	}
+	if !strings.HasPrefix(prompt, "## 身份") {
+		t.Errorf("prompt 应以 ## 身份 开头，得到 %q", prompt[:min(20, len(prompt))])
+	}
+	if n := len([]rune(prompt)); n > PersonaMaxPromptRunes {
+		t.Errorf("prompt 长度 = %d，超过预算 %d", n, PersonaMaxPromptRunes)
+	}
+	// 截断必须落在 rune 边界上：转成字符串后不能出现替换字符。
+	if strings.ContainsRune(prompt, '\uFFFD') {
+		t.Error("截断切坏了 UTF-8 码位（出现了 U+FFFD）")
+	}
+}
+
+func min(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
 }
 
 // ── 补充：导出必须丢掉未知分区，但原文另存 ─────────────────────────

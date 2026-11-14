@@ -186,6 +186,36 @@ curl -s -o /dev/null -w '%{http_code}\n' -X DELETE \
    ```
 3. 既有的 11 个 bot 审计动作仍能正常写入（**没有**因为本轮改动撞 23514）——随便改一次昵称，看 `bot_update` 是否照常落库。
 
+### C8 · PATCH 逐字段冒烟（12 个字段的写入侧闭环）
+
+**这一条是 `TestBotPatchFieldsAreWired` 的最终下游，必须做。** 那个守卫断言的是「`UpdateBot` 里存在 `patch.<字段> != nil` 分支」，**不断言那条分支真的把值拼进了 SQL** —— 理论上 `if patch.Foo != nil { _ = patch.Foo }` 也能让它绿。要堵住它，只能靠「写进去、读回来」这种真判据。
+
+对每个字段各做一次「改 → 读回」：
+
+```bash
+BOT=<bot_id>
+for f in 'context_turns:7' 'timeout_ms:45000' 'rate_per_min:9' 'room_rate_per_min:19' \
+         'max_triggers:2' 'enabled:false' 'enabled:true' 'failover_enabled:false' \
+         'failover_enabled:true' 'nickname:qa_r48_改名' 'gender:2' 'gender:1' \
+         'fallback_mode:message' 'fallback_mode:silent' 'fallback_text:qa_r48'; do
+  k=${f%%:*}; v=${f#*:}
+  curl -s -X PATCH https://<n0>/api/v1/admin/bots/$BOT \
+    -H "Authorization: Bearer $T_ADMIN" -H 'Content-Type: application/json' \
+    -d "{\"$k\":$([ "$v" = true -o "$v" = false -o "$v" -eq "$v" ] 2>/dev/null && echo "$v" || echo "\"$v\"")}" >/dev/null
+  echo -n "$k → "
+  curl -s https://<n0>/api/v1/admin/bots/$BOT -H "Authorization: Bearer $T_ADMIN" \
+    | grep -o "\"$k\":[^,}]*"
+done
+```
+
+**通过条件**：每一行回显的值**等于刚写进去的新值**。任何一个字段回显旧值 = 不通过，并在 §4 记下**具体字段名**（那正是守卫的盲区所在）。
+
+- `avatar_object` 不走 PATCH（它走 C6 的头像接口），本条的 11 个字段 + C6 的 1 个，合起来覆盖全部 12 个。
+- `username` 不在 `BotPatch` 里（创建后不可改），不参与。
+- 跑完把 `nickname` / `fallback_text` 改回原值，别留 `qa_r48` 前缀在界面上（G3）。
+
+**为什么不用 D7 替代**：D7 走的是界面，只能覆盖前端 `patchBody` 拼得出来的字段——本轮 `gender` 正是「类型里有、`patchBody` 里没有」，如果哪天反向出现「`patchBody` 有、类型没有」，D7 同样会漏。**C8 绕过前端直打接口，是唯一不受前端拼装影响的一层。**
+
 ---
 
 ## 2. D 组 · 前端真机
@@ -283,6 +313,7 @@ document.querySelectorAll('label label').length
 | C3 关闭时零调用 与 C4 打开时真的回话（**成对**） | **必须** —— 只验 C4 不验 C3，无法排除「开关根本没生效，回复来自别的原因」 |
 | C6 头像上传/读回/清除/换第二次不残留 | **必须** |
 | C5、C7 | 必须 |
+| C8 PATCH 逐字段冒烟（11 个走 PATCH 的字段回读等于新值） | **必须** —— `TestBotPatchFieldsAreWired` 只断言分支存在，不断言分支真把值拼进 SQL；C8 是它唯一的下游真判据 |
 | D1 / D2 / D6 / D7 | **必须** |
 | D3 / D4 / D5 | 必须 |
 | `cd server && go test ./... -count=1` 全绿 | **必须** |
@@ -322,6 +353,7 @@ ssh <N0_HOST> '/opt/dangerous/current/deploy/check-live.sh /opt/dangerous 8081'
 | C5 图片/语音不触发 | 待填 | | |
 | C6 头像四步 | 待填 | | |
 | C7 权限与审计 | 待填 | | |
+| C8 PATCH 逐字段冒烟 | 待填 | | |
 | D1 复选框尺寸 | 待填 | | |
 | D2 折叠不丢输入 | 待填 | | |
 | D3 新建页全展开 | 待填 | | |

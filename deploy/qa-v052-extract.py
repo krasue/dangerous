@@ -308,7 +308,8 @@ def group_p():
 # ── H 组 · 接口层三条（临时机器人 A）──────────────────────────
 def group_http(ctx):
     """接口层三条 + 23514 现场判据 + 「已删除」证据。全程只用临时 bot A。"""
-    print("\n=== H 组 · 接口层三条（临时机器人 A，n1）===")
+    print("\n=== H 组 · 接口层三条（%s，n1）==="
+          % ("既有 bot %d" % ctx["bot_a"] if ctx.get("external_bot") else "临时机器人 A"))
     node = "n1"
     bot, bot_name = ctx["bot_a"], ctx["bot_a_name"]
     tok = ctx["tok_n1"]
@@ -386,49 +387,61 @@ def group_http(ctx):
     except Exception as e:  # noqa: BLE001
         check("H4 库层密文检查", False, "%r" % e)
 
-    # H5 「只是打开」：有提示词的行上只发 enabled=true
-    try:
-        st, j, raw = api(base, "PUT", extract_path(bot), {"enabled": True}, tok)
-        check("H5 只打开开关（patch 只有 enabled）→ 200 且 enabled=true",
-              st == 200 and j.get("enabled") is True, "status=%s raw=%r" % (st, raw))
-        check("H5b 打开后提示词还在（has_prompt=true、prompt_chars=%d）" % len(SENTINEL),
-              j.get("has_prompt") is True and j.get("prompt_chars") == len(SENTINEL),
-              "raw=%r" % raw)
-    except Exception as e:  # noqa: BLE001
-        check("H5 只打开开关", False, "%r" % e)
+    if ctx.get("external_bot"):
+        # 🔴 线上真实 bot：**整轮都不许打开开关**。
+        # 一旦 enabled=true，下一轮真实对话就会真的调一次模型（而且用的是哨兵那条
+        # 假提示词），还可能往 bot_learning_items 里写进垃圾条目 —— 那比「留一条审计」
+        # 贵得多。真正需要 enabled=true 的只有 H5/H6 两条，它们已在临时 bot 上验过。
+        skip("H5/H6 只打开开关 + 只改 cooldown",
+             "目标是线上在用的真实 bot：任何一次 enabled=true 都会让它真的开始抽，"
+             "所以整轮保持 enabled=false（这两条已在临时 bot 上验过，见报告）")
+    else:
+        # H5 「只是打开」：有提示词的行上只发 enabled=true
+        try:
+            st, j, raw = api(base, "PUT", extract_path(bot), {"enabled": True}, tok)
+            check("H5 只打开开关（patch 只有 enabled）→ 200 且 enabled=true",
+                  st == 200 and j.get("enabled") is True, "status=%s raw=%r" % (st, raw))
+            check("H5b 打开后提示词还在（has_prompt=true、prompt_chars=%d）" % len(SENTINEL),
+                  j.get("has_prompt") is True and j.get("prompt_chars") == len(SENTINEL),
+                  "raw=%r" % raw)
+        except Exception as e:  # noqa: BLE001
+            check("H5 只打开开关", False, "%r" % e)
 
-    # H6 🔴 23514 现场判据：enabled=true 的行上只改 cooldown_sec
-    try:
-        st, j, raw = api(base, "PUT", extract_path(bot), {"cooldown_sec": 60}, tok)
-        check("H6 🔴 enabled=true 的行上只改 cooldown_sec → 200（修前是 500/23514）",
-              st == 200, "status=%s raw=%r" % (st, raw))
-        check("H6b 改完 cooldown_sec=60，且提示词三列没被顺手重写",
-              j.get("cooldown_sec") == 60 and j.get("prompt_chars") == len(SENTINEL)
-              and j.get("has_prompt") is True, "raw=%r" % raw)
-        rows = psql(node,
-                    "SELECT encode(prompt_cipher,'hex'), encode(prompt_sha256,'hex'), "
-                    "cooldown_sec FROM bot_extract_settings WHERE bot_id=%d;" % bot)
-        after = rows[0] if rows else ""
-        before = ctx.get("cipher_hex_before") or ""
-        after2 = "|".join(after.split("|")[:2])
-        check("H6c 改 cooldown 前后密文与摘要**逐字节**相同（连 nonce 都没换）",
-              bool(before) and before == after2,
-              "改前=%r…\n      改后=%r…" % (before[:64], after2[:64]))
-        note("H6d 改完后的库内基线",
-             "cipher=%d 字节（前 8 字节 %s）、sha=%d 字节、cooldown=%s"
-             % (len(before.split("|")[0]) // 2, before[:16],
-                len(before.split("|")[1]) // 2 if "|" in before else -1,
-                after.split("|")[2] if after.count("|") >= 2 else "?"))
-    except Exception as e:  # noqa: BLE001
-        check("H6 只改 cooldown_sec", False, "%r" % e)
+        # H6 🔴 23514 现场判据：enabled=true 的行上只改 cooldown_sec
+        try:
+            st, j, raw = api(base, "PUT", extract_path(bot), {"cooldown_sec": 60}, tok)
+            check("H6 🔴 enabled=true 的行上只改 cooldown_sec → 200（修前是 500/23514）",
+                  st == 200, "status=%s raw=%r" % (st, raw))
+            check("H6b 改完 cooldown_sec=60，且提示词三列没被顺手重写",
+                  j.get("cooldown_sec") == 60 and j.get("prompt_chars") == len(SENTINEL)
+                  and j.get("has_prompt") is True, "raw=%r" % raw)
+            rows = psql(node,
+                        "SELECT encode(prompt_cipher,'hex'), encode(prompt_sha256,'hex'), "
+                        "cooldown_sec FROM bot_extract_settings WHERE bot_id=%d;" % bot)
+            after = rows[0] if rows else ""
+            before = ctx.get("cipher_hex_before") or ""
+            after2 = "|".join(after.split("|")[:2])
+            check("H6c 改 cooldown 前后密文与摘要**逐字节**相同（连 nonce 都没换）",
+                  bool(before) and before == after2,
+                  "改前=%r…\n      改后=%r…" % (before[:64], after2[:64]))
+            note("H6d 改完后的库内基线",
+                 "cipher=%d 字节（前 8 字节 %s）、sha=%d 字节、cooldown=%s"
+                 % (len(before.split("|")[0]) // 2, before[:16],
+                    len(before.split("|")[1]) // 2 if "|" in before else -1,
+                    after.split("|")[2] if after.count("|") >= 2 else "?"))
+        except Exception as e:  # noqa: BLE001
+            check("H6 只改 cooldown_sec", False, "%r" % e)
 
     # H7 = 断言 3：审计 detail 恰好四键
     try:
         rows = psql(node,
                     "SELECT action, coalesce(detail,'') FROM admin_audit "
                     "WHERE target_id=%d AND action LIKE 'bot_extract%%' ORDER BY id;" % bot)
-        check("H7 三次 PUT 落了 bot_extract_update 审计行（>=3）",
-              len([r for r in rows if r.startswith("bot_extract_update")]) >= 3,
+        # 期望条数按模式算：临时 bot 流程发 3 次 update（写提示词 / 只开开关 / 只改 cooldown）；
+        # 既有 bot 模式只发 1 次（绝不打开开关），写成 >=3 会把自己判红 —— 那是断言错，不是产品错。
+        want_updates = 1 if ctx.get("external_bot") else 3
+        check("H7 %d 次 PUT 落了 bot_extract_update 审计行（>=%d）" % (want_updates, want_updates),
+              len([r for r in rows if r.startswith("bot_extract_update")]) >= want_updates,
               "查到 = %r" % (rows,))
         bad, leaked = [], []
         for r in rows:
@@ -661,11 +674,76 @@ def group_cli(ctx):
 
 
 # ── 清理与残留 ────────────────────────────────────────────────
+def cleanup_external(ctx):
+    """在**既有 bot** 上做完之后的收尾：撤配置行、撤本轮审计、撤本轮管理员。
+
+    🔴 只按 id 精确删三样东西，各一条 SQL，都在 n1：
+      1. `admin_audit.admin_id = <本轮管理员>`（他写的行，全是本轮产生的）；
+      2. `bot_extract_settings.bot_id = <目标 bot>`（本轮 PUT 出来的那一行）；
+      3. `accounts.id = <本轮管理员>`（没有审计行与配置行引用之后才能删）。
+    目标 bot 自己的账号 / 资料 / 好友 / 学习条目 **一行都不碰** ——
+    这就是「用 472 比新建临时 bot 更干净」的那一半理由。
+    """
+    print("\n=== Z 组 · 清理与残留（既有 bot 模式）===")
+    node, bot = "n1", ctx["bot_a"]
+    acc = ctx.get("acc_n1")
+    if acc is None:
+        note("清理", "本轮管理员没建起来，无需清理")
+        return
+    try:
+        before = psql(node,
+                      "SELECT 'cfg', count(*) FROM bot_extract_settings WHERE bot_id=%d;\n"
+                      "SELECT 'audit', count(*) FROM admin_audit WHERE admin_id=%d;\n"
+                      "SELECT 'learning', count(*) FROM bot_learning_items WHERE bot_id=%d;"
+                      % (bot, acc, bot))
+        print("  动手前：%r" % (before,))
+        rows = psql(node,
+                    "DELETE FROM admin_audit WHERE admin_id=%d;\n"
+                    "DELETE FROM bot_extract_settings WHERE bot_id=%d;\n"
+                    "DELETE FROM accounts WHERE id=%d;\n"
+                    "SELECT 'cfg_rows', count(*) FROM bot_extract_settings WHERE bot_id=%d;\n"
+                    "SELECT 'audit_rows', count(*) FROM admin_audit WHERE admin_id=%d;\n"
+                    "SELECT 'acc_rows', count(*) FROM accounts WHERE id=%d;\n"
+                    "SELECT 'bot_alive', count(*) FROM accounts WHERE id=%d;\n"
+                    "SELECT 'learning_rows', count(*) FROM bot_learning_items WHERE bot_id=%d;"
+                    % (acc, bot, acc, bot, acc, acc, bot, bot))
+        left = {}
+        for r in rows:
+            k, v = r.split("|", 1)
+            left[k] = int(v)
+        check("Z1 配置行已回到基线：bot_extract_settings 里 bot_id=%d 的行 = 0" % bot,
+              left.get("cfg_rows") == 0, "残留统计 = %r" % (left,))
+        check("Z2 本轮审计行 = 0（admin_audit 里没有我留下的 target_id=%d）" % bot,
+              left.get("audit_rows") == 0, "残留统计 = %r" % (left,))
+        check("Z3 本轮管理员账号已删 = 0", left.get("acc_rows") == 0, "残留统计 = %r" % (left,))
+        check("Z4 目标 bot 自己还在（证明清理没有把它一起带走）",
+              left.get("bot_alive") == 1, "残留统计 = %r" % (left,))
+        base = ctx.get("baseline_472_n1")
+        check("Z5 目标 bot 的学习条目数未变（验收前 %r）" % (base,),
+              base is not None and left.get("learning_rows") == base,
+              "现在 %r 行" % (left.get("learning_rows"),))
+
+        # 收尾原文：直接 SELECT 那一行，必须是零行。
+        tail = psql(node, "SELECT bot_id, enabled, prompt_chars FROM bot_extract_settings "
+                          "WHERE bot_id=%d;" % bot)
+        print("  SELECT ... WHERE bot_id=%d → %s" % (bot, tail if tail else "(0 rows)"))
+        check("Z6 收尾 SELECT 查出零行（cfg_rows=0 的原文证据）", not tail, "实得 %r" % (tail,))
+
+        time.sleep(5)
+        again = psql_int(node, "SELECT count(*) FROM bot_extract_settings WHERE bot_id=%d;" % bot)
+        note("Z7 5 秒后复查", "bot_id=%d 的配置行 = %d" % (bot, again))
+    except Exception as e:  # noqa: BLE001
+        check("清理（既有 bot 模式）", False, "清理失败：%r" % e)
+
+
 def cleanup(ctx, keep=False):
     print("\n=== Z 组 · 清理与残留 ===")
     if keep:
         note("清理", "--keep：保留本轮数据（bot_a=%r bot_b=%r acc=%r）"
              % (ctx.get("bot_a"), ctx.get("bot_b"), ctx.get("acc_n1")))
+        return
+    if ctx.get("external_bot"):
+        cleanup_external(ctx)
         return
     bots = [b for b in (ctx.get("bot_a"), ctx.get("bot_b")) if b]
     accs = [a for a in (ctx.get("acc_n1"),) if a]
@@ -758,6 +836,9 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--keep", action="store_true", help="不清理本轮造的临时机器人/账号")
     ap.add_argument("--skip-cli", action="store_true", help="只跑接口层三条 + 清理")
+    ap.add_argument("--target-bot", type=int, default=0,
+                    help="在既有 bot 上跑三条断言（不建临时 bot、不跑 CLI；"
+                         "整轮保持 enabled=false，绝不打开开关）")
     args = ap.parse_args()
 
     print("v0.52.0 抽取配置 · 部署后接口层验收  run=%s  哨兵=%s（%d 字符）"
@@ -781,8 +862,20 @@ def main():
 
     try:
         ctx["acc_n1"], ctx["acc_n1_name"], ctx["tok_n1"] = make_account("n1", "admin")
-        ctx["bot_a"], ctx["bot_a_name"] = create_bot("n1", ctx["tok_n1"], "a")
-        if not args.skip_cli:
+        if args.target_bot:
+            # 在**线上既有 bot** 上做：不建 bot、不跑 CLI。
+            # 为什么不是「造个临时 bot 更安全」：bot 账号会带进好友关系 / 会话 / 审计，
+            # 反而更难清干净；而这里只需要「一个当前没有配置行的 bot」，
+            # 收尾把配置行删掉就回到基线（见 cleanup 的 external 分支）。
+            ctx["bot_a"] = args.target_bot
+            ctx["bot_a_name"] = "(既有 bot，本轮未新建)"
+            ctx["external_bot"] = True
+            rows = psql("n1", "SELECT count(*) FROM bot_extract_settings WHERE bot_id=%d;"
+                        % args.target_bot)
+            print("  目标 bot=%d 动手前配置行数 = %s" % (args.target_bot, rows[0] if rows else "?"))
+        else:
+            ctx["bot_a"], ctx["bot_a_name"] = create_bot("n1", ctx["tok_n1"], "a")
+        if not args.skip_cli and not args.target_bot:
             ctx["bot_b"], ctx["bot_b_name"] = create_bot("n1", ctx["tok_n1"], "b")
     except SetupError as e:
         skip("全部 H/C 组", "前置没拿到：%s" % e)
@@ -791,8 +884,11 @@ def main():
 
     try:
         group_http(ctx)
-        group_real_bot(ctx)
-        if not args.skip_cli:
+        if not ctx.get("external_bot"):
+            # 既有 bot 模式里 target 就是 472 本人，R 组会读到本轮自己刚写的那一行，
+            # 那不是「运营方实况」而是我自己的痕迹，所以整组跳过。
+            group_real_bot(ctx)
+        if not args.skip_cli and not args.target_bot:
             group_cli(ctx)
     finally:
         cleanup(ctx, args.keep)

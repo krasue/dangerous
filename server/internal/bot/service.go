@@ -299,13 +299,21 @@ func (s *Service) dispatch(ev TriggerEvent) {
 		return // 全局 kill switch
 	}
 
-	// D8：私聊 d: 会话 P0 默认关闭、不实现、不建 friendships / 1:1 room。
-	// 无论开关如何，P0 一律零 AI 调用、零上下文读取（只保留开关与判定预留）。
+	// v0.48.0：私聊 d: 会话由 settings.DirectChatEnabled 控制。
+	//
+	// 这条分支在 v0.19–v0.47 是「无条件 return」（D8：P0 不承载 1:1）。
+	// 当时的前提是「好友关系建不起来」——机器人没有会话，没人点同意，
+	// friend_requests 永远停在 pending，人类发单聊在 messages.go 就被
+	// 403 not_friend 挡掉了。v0.48.0 让机器人自动通过好友申请，
+	// 那道门不存在了，所以这里也必须真的能回话，否则开关是个纯装饰。
+	//
+	// 🔴 不发 @ 也能触发：私聊里点名是多余的仪式（整个会话只有一个对象）。
+	//    dispatchDirect 因此放在 parseMentions 之前，不走 max_triggers 那套。
 	if ev.ConversationType == "direct" || strings.HasPrefix(ev.ConversationKey, "d:") {
 		if !settings.DirectChatEnabled {
 			return
 		}
-		// 预留分支：即使管理员打开开关，P0 也不承载 1:1 会话，仍零调用。
+		s.dispatchDirect(ctx, ev)
 		return
 	}
 
@@ -341,6 +349,45 @@ func (s *Service) dispatch(ev TriggerEvent) {
 				Outcome: "skipped", ErrorClass: "concurrency", ElapsedMS: 0,
 			})
 		}
+	}
+}
+
+// dispatchDirect 处理私聊 d: 会话的触发（v0.48.0）。
+//
+// 私聊里「谁是机器人」不由 @ 决定，由**收件人**决定：ev.PeerID 是这条消息的
+// 对端（messages.go 里 direct 分支的 peerID），人类发消息时它就是机器人。
+//
+// 🔴 job.PeerID = ev.SenderID 是这里唯一的正确性核心。sendAnswer 的非 room
+// 分支拿 ev.PeerID 当收件人（peerID = &pid; recipients = {pid, bot.ID}），
+// 沿用事件原值（=机器人自己）会把回答发给机器人自己 —— 写库成功、WS 推给自己、
+// 人类什么都收不到，且全程零报错。这类「发得出去但没人看见」的故障最难查，
+// 所以这一行必须有测试盯着（TestQA_DispatchDirectConversationTriggersBot）。
+//
+// ConversationKey 不重算：store.DirectConversationKey 是对称的，事件里的键
+// 已经是规范键，重算只会引入「两边算法漂移」这个新风险。
+func (s *Service) dispatchDirect(ctx context.Context, ev TriggerEvent) {
+	if ev.PeerID <= 0 || ev.PeerID == ev.SenderID {
+		return
+	}
+	// GetBot 走 botAccountJoin，已限定 account_kind='bot' 且 deleted_at IS NULL，
+	// 所以对端是真人时这里必然失败 —— 不需要额外判断种类。
+	t, err := s.store.GetBot(ctx, ev.PeerID)
+	if err != nil || !t.Profile.Enabled {
+		return
+	}
+	job := ev
+	job.PeerID = ev.SenderID // 回话收件人是发信人，不是机器人自己
+	job.RoomID = 0
+	w := s.workerFor(t.ID)
+	select {
+	case w.ch <- triggerJob{ev: job, target: BotTarget{BotAccount: t}}:
+	default:
+		// 与群聊同一套 R4 语义：并发 1 且占用中 → skipped，静默丢弃。
+		s.recordLog(ctx, BotCallLog{
+			BotID: t.ID, ConversationKey: ev.ConversationKey,
+			TriggerMessageID: ev.MessageID, Slot: t.Profile.PrimarySlot,
+			Outcome: "skipped", ErrorClass: "concurrency", ElapsedMS: 0,
+		})
 	}
 }
 

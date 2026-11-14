@@ -42,6 +42,16 @@ type qaRuntime struct {
 	primarySlotVal int // 记录「被改成什么」，任何降级都不得改动它
 	answerBySlot   map[int]string
 	errBySlot      map[int]error
+
+	// botByID 让 GetBot 能返回真实机器人（v0.48.0）。
+	//
+	// 为什么必须加：私聊触发走 dispatchDirect，它对「对端是不是机器人」的
+	// 判定完全依赖 GetBot。而本假实现原来恒返回 ErrBotNotFound，于是
+	// 「开关打开 → 入队」这条路径根本走不到 —— 测试会绿，但它绿的原因
+	// 是「永远查不到机器人」，和被测逻辑毫无关系。nil = 一律 not found，
+	// 既有用例的行为因此一字未变。
+	botByID     map[int64]BotAccount
+	getBotCalls int
 }
 
 func (q *qaRuntime) GetSettings(ctx context.Context) (BotSettings, error) {
@@ -87,6 +97,10 @@ func (q *qaRuntime) GetSlot(ctx context.Context, botID int64, slot int) (BotMode
 }
 
 func (q *qaRuntime) GetBot(ctx context.Context, id int64) (BotAccount, error) {
+	q.getBotCalls++
+	if b, ok := q.botByID[id]; ok {
+		return b, nil
+	}
 	return BotAccount{}, ErrBotNotFound
 }
 
@@ -606,30 +620,122 @@ func TestQA_RunRateLimitedProducesNoMessage(t *testing.T) {
 	}
 }
 
-// ── 触发判定：d: 零调用 / max_triggers / 队列 ─────────────────
+// ── 触发判定：d: 会话 / max_triggers / 队列 ─────────────────
+//
+// ⚠️ v0.48.0 契约变更（原 TestQA_DispatchDirectConversationZeroCalls 被拆成两条）：
+//
+//	v0.19–v0.47（D8）：私聊 d: 会话**无论开关如何**一律零调用。
+//	    前提是「好友关系建不起来」——机器人没有会话、没人点同意，
+//	    friend_requests 永远 pending，人类发单聊在 messages.go 就被
+//	    403 not_friend 挡住。也就是说「开关」当时是个纯装饰品。
+//	v0.48.0：机器人自动通过好友申请，那道门没了，开关必须真的生效。
+//	    于是拆成「关 → 零调用」「开 → 恰好一次入队」两条。
+//
+// 拆而不是删：原来那条断言里「关 = 零 worker / 零日志」这半句仍然有效，
+// 删掉它就等于放弃了「开关关掉时私聊不得消耗任何资源」这条保证。
 
-func TestQA_DispatchDirectConversationZeroCalls(t *testing.T) {
-	for _, enabled := range []bool{false, true} {
-		rt := &qaRuntime{
-			settings: BotSettings{Enabled: true, DirectChatEnabled: enabled},
-			targets:  []BotTarget{qaTarget(1)},
-		}
-		svc := qaService(t, rt, &qaChat{}, &qaSync{})
-		ev := TriggerEvent{
-			SenderKind: "human", ConversationType: "direct", ConversationKey: "d:55:100",
-			MessageID: "m1", Text: "@qa_bot 私聊提问", PeerID: 55,
-		}
-		svc.dispatch(ev)
-		if rt.resolveCalls != 0 {
-			t.Fatalf("direct_chat_enabled=%v：d: 会话发生了 %d 次 @ 解析", enabled, rt.resolveCalls)
-		}
-		if len(svc.workers) != 0 {
-			t.Fatalf("direct_chat_enabled=%v：d: 会话创建了 bot worker", enabled)
-		}
-		if len(rt.logs) != 0 {
-			t.Fatalf("direct_chat_enabled=%v：d: 会话写了调用日志", enabled)
-		}
-		svc.Close()
+// qaDirectTrigger 造一条「人类 → 机器人」的私聊事件（形状与 messages.go 一致）。
+func qaDirectTrigger() TriggerEvent {
+	return TriggerEvent{
+		SenderID: 100, SenderKind: "human", ConversationType: "direct",
+		ConversationKey: "d:100:55", MessageID: "qa_dm_1",
+		Text: "在吗", PeerID: 55,
+	}
+}
+
+// TestQA_DispatchDirectConversationDisabledStaysSilent 开关关 → 零 worker、零日志、零查库。
+func TestQA_DispatchDirectConversationDisabledStaysSilent(t *testing.T) {
+	bot := qaTarget(1)
+	rt := &qaRuntime{
+		settings: BotSettings{Enabled: true, DirectChatEnabled: false},
+		targets:  []BotTarget{bot},
+		botByID:  map[int64]BotAccount{bot.ID: bot.BotAccount},
+	}
+	svc := qaService(t, rt, &qaChat{}, &qaSync{})
+	defer svc.Close()
+
+	svc.dispatch(qaDirectTrigger())
+
+	if rt.resolveCalls != 0 {
+		t.Fatalf("私聊发生了 %d 次 @ 解析（私聊不看 @）", rt.resolveCalls)
+	}
+	if rt.getBotCalls != 0 {
+		t.Fatalf("开关关闭时仍查了 %d 次机器人资料", rt.getBotCalls)
+	}
+	if len(svc.workers) != 0 {
+		t.Fatalf("开关关闭时创建了 bot worker")
+	}
+	if len(rt.logs) != 0 {
+		t.Fatalf("开关关闭时写了调用日志")
+	}
+}
+
+// TestQA_DispatchDirectConversationTriggersBot 开关开 → 恰好一次入队，且收件人是发信人。
+//
+// 🔴 这两条断言是本轮最容易写错、也最难在线上发现的地方：
+//
+//	① 必须恰好一次 —— 入队两次会写两条一模一样的回答。
+//	② job.PeerID 必须等于 ev.SenderID。sendAnswer 的非 room 分支拿
+//	   ev.PeerID 当**收件人**；沿用事件原值（=机器人自己）会把回答发给机器人，
+//	   人类什么都收不到。全程零报错、消息也确实落库了，只是没人看得见。
+func TestQA_DispatchDirectConversationTriggersBot(t *testing.T) {
+	bot := qaTarget(1)
+	rt := &qaRuntime{
+		settings: BotSettings{Enabled: true, DirectChatEnabled: true},
+		botByID:  map[int64]BotAccount{bot.ID: bot.BotAccount},
+	}
+	svc := qaService(t, rt, &qaChat{}, &qaSync{})
+	defer svc.Close()
+
+	// 预置一个**没有 loop 协程**的 worker：dispatchDirect 里的 workerFor 会
+	// 直接返回它（不新建、不启协程），于是入队的 job 会留在 channel 里，
+	// 测试可以确定性地取出来断言。不这么做就只能靠 side effect 推断，
+	// 而「job 里的 PeerID 对不对」恰恰是唯一无法靠 side effect 观察的东西。
+	queue := make(chan triggerJob, 4)
+	svc.workers[bot.ID] = &botWorker{svc: svc, id: bot.ID, ch: queue}
+
+	ev := qaDirectTrigger()
+	svc.dispatch(ev)
+
+	if rt.getBotCalls != 1 {
+		t.Fatalf("GetBot 调用 %d 次，期望恰好 1 次", rt.getBotCalls)
+	}
+	if rt.resolveCalls != 0 {
+		t.Fatalf("私聊不该走 @ 解析，实际 %d 次", rt.resolveCalls)
+	}
+
+	var job triggerJob
+	select {
+	case job = <-queue:
+	default:
+		t.Fatal("开关打开时私聊必须入队（否则开关是个装饰品）")
+	}
+	if job.ev.PeerID != ev.SenderID {
+		t.Fatalf("job.PeerID = %d，期望 %d（发信人）。沿用事件原值会把回答发给机器人自己",
+			job.ev.PeerID, ev.SenderID)
+	}
+	if job.ev.ConversationType != "direct" {
+		t.Fatalf("ConversationType = %q，期望 direct（sendAnswer 靠它选分支）", job.ev.ConversationType)
+	}
+	if job.ev.ConversationKey != ev.ConversationKey {
+		t.Fatalf("ConversationKey 被改了：%q → %q（它已是规范键，重算只会引入算法漂移）",
+			ev.ConversationKey, job.ev.ConversationKey)
+	}
+	if job.ev.RoomID != 0 {
+		t.Fatalf("私聊的 RoomID 必须是 0，实际 %d", job.ev.RoomID)
+	}
+	if job.target.ID != bot.ID {
+		t.Fatalf("目标机器人 = %d，期望 %d", job.target.ID, bot.ID)
+	}
+	// ② 恰好一次：channel 里不能再有第二条。
+	select {
+	case extra := <-queue:
+		t.Fatalf("入队了不止一次（第二条 message_id=%s），会写出重复回答", extra.ev.MessageID)
+	default:
+	}
+	// 入队成功不该写 skipped 日志（那会让「跳过率」指标虚高）。
+	if len(rt.logs) != 0 {
+		t.Fatalf("正常入队却写了日志：%+v", rt.logs)
 	}
 }
 

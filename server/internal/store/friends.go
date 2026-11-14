@@ -279,6 +279,37 @@ func acceptFriendRequestFromBot(ctx context.Context, tx pgx.Tx, fromID, toID int
 	return id, nil
 }
 
+// insertFriendshipPairIfAbsentSQL 只在「两人之间一行 friendships 都没有」时建立双向两行。
+//
+// 与 insertFriendshipPair 的区别只有一个，但方向相反：
+//
+//	insertFriendshipPair            ON CONFLICT DO UPDATE SET status='active'（会**复活** dissolved）
+//	insertFriendshipPairIfAbsentSQL ON CONFLICT DO NOTHING                （把 dissolved 原样留着）
+//
+// 🔴 为什么这里必须用 DO NOTHING：这条语句只服务于联邦事件重放（ConfirmRemoteFriendAccept 的
+// 自愈分支）。而「A 删了 B」的终态就是 friendships 里的 dissolved —— 它不参与本地重新计算，
+// 只靠事件复制。事件会重试、关系表还有每轮全量拉取，只要有一次把 dissolved 翻回 active，
+// 用户看到的就是「删了又自己回来」。这类 bug 修复起来极难解释，代价远高于「这一轮少建两条行」。
+// 反过来说，insertFriendshipPair 的 DO UPDATE 在「用户主动再加一次」的场景是对的（有 pending 行
+// 为证），两者不可互换。
+//
+// 🔴 为什么 NOT EXISTS 不能省（哪怕有 DO NOTHING 兜底）：两行是**同一条语句的两行 VALUES**，
+// 但 DO NOTHING 是**逐行**判定的。一种历史/并发脏状态会漏进来：a→b 已 dissolved、b→a 没有行，
+// 则 a→b 被 DO NOTHING 挡下、b→a 却插了进去 —— 结果是「一方已删除、另一方 active」，
+// 而 AreFriends 是单向判定，b 反而能给刚删掉他的 a 发消息。
+// NOT EXISTS 把两行绑在同一个谓词上：要么两行都插，要么一行都不插；DO NOTHING 只兜并发窗口
+// （快照里还没有、语句执行期间被别人插了），保证不会凭空复活一条刚被解除的关系。
+const insertFriendshipPairIfAbsentSQL = `
+		INSERT INTO friendships (owner_id, friend_id, status)
+		SELECT v.owner_id, v.friend_id, 'active'
+		  FROM (VALUES ($1::bigint, $2::bigint), ($2::bigint, $1::bigint))
+		       AS v(owner_id, friend_id)
+		 WHERE NOT EXISTS (
+		       SELECT 1 FROM friendships f
+		        WHERE (f.owner_id = $1 AND f.friend_id = $2)
+		           OR (f.owner_id = $2 AND f.friend_id = $1))
+		ON CONFLICT (owner_id, friend_id) DO NOTHING`
+
 // insertFriendshipPair 在同一事务内写双向两行（ON CONFLICT 恢复 dissolved 关系）。
 func insertFriendshipPair(ctx context.Context, tx pgx.Tx, a, b int64) error {
 	const q = `
@@ -403,13 +434,25 @@ func (s *Store) CancelFriendRequest(ctx context.Context, reqID, operatorID int64
 // 为什么连 friendships 一起建：`AreFriends(a,b)` 是**单向**判定
 // （只看 owner_id = a 那一行）。A 要能给 B 发消息，就必须有 A→B 这一行。
 //
-// 幂等：重复事件只会命中已 accepted 的申请（RowsAffected=0），
-// 而 insertFriendshipPair 是 ON CONFLICT DO UPDATE，重复执行结果一致。
+// 幂等：重复事件要么命中已 accepted 的申请（RowsAffected=0，落到下面的自愈分支），
+// 要么在自愈分支里被 DO NOTHING 挡下 —— 两条路径重复执行的结果都一致，
+// 且第二次一律返回 false（「没有新动作」）。
 //
-// 🔴 建立关系**必须**以「真有一条待处理的申请」为前提。少了这个前提，
-// 任何一台同域节点推一条 accept 就能把两个毫无关系的人变成好友
-// （而好友关系是所有私聊权限的根）—— 签名只证明「是清单里那台机器发的」，
-// 不证明「它说的这件事发生过」。没有待处理申请时只回 false，不建关系。
+// 🔴 建立关系**必须**有事实依据。少了这条约束，任何一台同域节点推一条
+// accept 就能把两个毫无关系的人变成好友（而好友关系是所有私聊权限的根）——
+// 签名只证明「是清单里那台机器发的」，不证明「它说的这件事发生过」。
+// 事实依据有两种（v0.49.0 起）：
+//
+//	① 两人之间真有一条待处理申请 —— v0.24.0 起的原判据，见下方 UPDATE；
+//	② 两人之间**一行 friendships 都没有**，**至少一方是机器人**，且两账号
+//	   都 active 且未软删 —— 自愈分支，见 RowsAffected()==0 那段。
+//
+// ② 的「至少一方是机器人」不是优化，是把 ① 丢掉的证据补回来：本分支的唯一
+// 现实成因是「机器人自动通过 + friend_requests 不参与联邦复制」。真人之间的
+// accept 一定对应一条真申请（申请会复制），不需要自愈；而若允许真人-真人
+// 自愈，任意一台清单内节点签一条 accept 就能把两个素不相识的真人变成好友 ——
+// 那正是 ① 存在的原因。② 加上 bot 前提后，伪造 accept 最多造出「真人—机器人」，
+// 而机器人自动通过本来就是公开行为。
 //
 // v0.37.0：判据从「A→B 那条 pending」放宽到「**两人之间**任意一条 pending」。
 // 成因是「双方几乎同时互加」这个真实时序：B 的申请是从 n1 广播出来的，
@@ -440,9 +483,86 @@ func (s *Store) ConfirmRemoteFriendAccept(ctx context.Context, requesterID, targ
 		return false, fmt.Errorf("confirm remote accept: %w", err)
 	}
 	if tag.RowsAffected() == 0 {
-		// 没有待处理申请，或早就处理过。两种情况都不该新建关系，
-		// 也不该报错 —— 复制的事件重放会落到这里。
-		return false, nil
+		// ── 没有待处理申请：从「沉默放弃」改为「幂等自愈」（v0.49.0）───────────
+		//
+		// 以前这里直接 return false：判据是「必须先有一条待处理的申请」。
+		// 那个判据本身没错 —— 好友事件是全网广播的，签名只证明「是清单里那台
+		// 机器发的」，不证明「它说的这件事发生过」；没有 pending 就建关系，
+		// 等于允许任意一台同域节点凭空把两个人变成好友（而好友关系是所有
+		// 私聊权限的根）。但它在**机器人**这条路径上必然不成立：
+		//
+		//	A 在 n1 加机器人 B（home_node=0）→ n1 的自动通过逻辑在本地建好双向
+		//	两行 → 广播 accept(B→A)。而 friend_requests 从不参与联邦复制，
+		//	n0 上根本没有 B→A 这条申请行，于是这里 no-op，n0 缺 a→b 与 b→a
+		//	两条好友行。用户从 n0 的入口给机器人发单聊时，messages.go 的
+		//	AreFriends 判不过 → 403 not_friend —— 现象是「明明加了好友，
+		//	换个地方就说不是好友」。现场：accounts.id=472 × accounts.id=3。
+		//
+		// 自愈要成立，下面三道防线缺一不可（第四道是「上面的 pending 老路径
+		// 一个字都不改」，返回值语义也不变：真建了关系 → true）。
+		//
+		// ① 只在这对账号之间**完全没有** friendships 行时才建 —— 见
+		//    insertFriendshipPairIfAbsentSQL。已存在（active 或 dissolved）
+		//    一律不碰，直接 return false。原因：事件会重试、关系表还有每轮
+		//    全量拉取，无条件 upsert 会把用户主动删掉的好友又加回来。
+		//
+		// ② 两个账号必须都 active 且未软删。friendships 两侧外键都指向
+		//    accounts，对端目录还没同步过来时硬插会撞 23503，把整批好友同步
+		//    打成红灯。而目录慢一步是**瞬时且可重试**的 —— 下一轮重放就会补上，
+		//    所以这里不报错，只回 false。判据复用 accountActiveFilter 而不是
+		//    手抄条件：准入规则只能有一处定义，否则将来加一种「不可交互」状态
+		//    时，一定会漏掉这一处。
+		//
+		// ③ 至少一方必须是机器人。**这是安全边界，不是优化。**
+		//
+		//    把判据从「本地有一条 pending」放宽到「一行 friendships 都没有」，
+		//    换掉的是「这件事在本地发生过」这个证据；而好友关系是所有私聊权限
+		//    的根。若不加 ③，清单里任意一台节点只要签一条 accept(A,B)，就能把
+		//    两个素不相识的真人变成好友 —— 那正是旧注释要挡的那件事。
+		//
+		//    ③ 把被换掉的证据补了回来：本分支的**唯一现实成因**是「机器人自动
+		//    通过 + friend_requests 不参与联邦复制」。真人之间的 accept 一定对应
+		//    一条真申请，而申请本身是会复制的（v0.37.0 把判据放宽到「两人之间
+		//    任意一条 pending」正是为它），所以真人路径压根不需要自愈，回到
+		//    「必须有 pending」的原严格度即可。加了 ③ 之后，伪造一条 accept
+		//    也造不出真人之间的关系，最多造出「真人—机器人」，而机器人加好友
+		//    本来就是自动通过的公开行为，不会泄露谁的隐私。
+		var activeAccounts, botAccounts int
+		// 一次往返拿两个计数（比拆成两条同样的事务内查询少一次来回）。
+		// 两个计数的条件都是**故意**这样写的：
+		//   · active 计数复用 accountActiveFilter，不手抄一份状态判断；
+		//   · bot 计数**刻意不再叠加** accountActiveFilter —— 上一步已经确认
+		//     两个账号都 active 且未软删，这里再叠一遍只是噪音（而且会让
+		//     「为什么这条不写 active」变成后人反复怀疑的地方）。被禁用的机器人
+		//     在 active 计数那一步就已经被拦下了。
+		if err := tx.QueryRow(ctx, `
+			SELECT count(*) FILTER (WHERE `+accountActiveFilter+`),
+			       count(*) FILTER (WHERE account_kind = 'bot')
+			  FROM accounts WHERE id IN ($1, $2)`,
+			requesterID, targetID).Scan(&activeAccounts, &botAccounts); err != nil {
+			return false, fmt.Errorf("confirm remote accept: check accounts: %w", err)
+		}
+		if activeAccounts != 2 {
+			// 对端目录还没到 / 账号被封或软删。这不是失败，是「还没轮到它」。
+			return false, nil
+		}
+		if botAccounts == 0 {
+			// 两个真人：必须有 pending，没有就不建。见上面 ③。
+			return false, nil
+		}
+		healTag, err := tx.Exec(ctx, insertFriendshipPairIfAbsentSQL, requesterID, targetID)
+		if err != nil {
+			return false, fmt.Errorf("confirm remote accept: heal friendship: %w", err)
+		}
+		if healTag.RowsAffected() == 0 {
+			// 关系行已经存在（多半是 dissolved；也可能是并发路径刚建好）。
+			// 一行都不许动 —— 尤其不能把 dissolved 翻回 active。
+			return false, nil
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return false, err
+		}
+		return true, nil
 	}
 	if err := insertFriendshipPair(ctx, tx, requesterID, targetID); err != nil {
 		return false, err

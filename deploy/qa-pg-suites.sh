@@ -95,7 +95,7 @@ ssh -o ConnectTimeout=10 "$NODE" true || { echo "ssh 连不上 $NODE" >&2; exit 
 
 say "导出干净树 ref=${REF}（不用工作区：工作区随时会被别人改）"
 git -C "$REPO" archive "$REF" | tar -x -C "$TREE" || { echo "git archive $REF 失败" >&2; exit 2; }
-COMMIT="$(git -C "$REPO" rev-parse --short "$REF")"
+COMMIT="$(git -C "$REPO" rev-parse --short "${REF}^{commit}" 2>/dev/null || git -C "$REPO" rev-parse --short "$REF")"
 echo "commit=$COMMIT  tree=$TREE"
 
 say "建临时库 ${DB}（节点 ${NODE}，与线上库完全隔离）"

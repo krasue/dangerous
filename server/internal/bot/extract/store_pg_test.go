@@ -319,7 +319,7 @@ func TestExtractPromptCipherAtRest(t *testing.T) {
 	// 内联段跑过了也**看不见** —— 它失败只会让父用例 FAIL，而父用例 PASS 时
 	// 报告里既没有它的名字也没有它的耗时，翻验收记录的人会以为这条路没验。
 	// 「跑过了」和「能证明跑过了」不是一回事，证据链断的正是报告里那一行。
-	t.Run("只是打开", func(t *testing.T) {
+	t.Run("只是打开_enabled_单独翻转", func(t *testing.T) {
 		off := false
 		if _, err := st.Upsert(ctx, botA, Patch{Enabled: &off}); err != nil {
 			t.Fatalf("先关掉抽取失败：%v", err)
@@ -328,6 +328,7 @@ func TestExtractPromptCipherAtRest(t *testing.T) {
 		if !bytes.Equal(disabled.cipher, before.cipher) {
 			t.Fatal("关掉 enabled 就动了密文：关掉只是关开关，提示词必须留着（否则重新打开要重新贴一遍）")
 		}
+		t.Logf("关掉 enabled 后 prompt_cipher 逐字节相同：%d 字节", len(before.cipher))
 		settingsOff, _, err := st.Get(ctx, botA)
 		if err != nil {
 			t.Fatalf("Get: %v", err)
@@ -375,6 +376,12 @@ func readPromptCols(t *testing.T, pool *pgxpool.Pool, botID int64) promptCols {
 // 为什么必须逐字节而不是只看 has_prompt：密文被重新 Seal 一次（同一个明文、
 // 新 nonce）长度与 has_prompt 都不变，但「改个 cooldown 就把密文重写了一遍」
 // 会让审计里的 updated_at 与密文都对不上，也无谓地动了不该动的列。
+//
+// 为什么每个比较后面都跟一句 t.Logf：`-v` 只打用例名的时候，
+// `PASS 部分更新_cooldown_sec` 与 `PASS 只是打开_enabled_单独翻转` 长得一样，
+// 读报告的人看不出这条到底验了「逐字节」还是只验了「跑通了」。
+// 把三个值打到报告里，**报告本身就成了证据**，不依赖谁去翻源码。
+// 注意：只打长度与计数，**明文一个字节都不进日志**。
 func assertPromptUnchanged(t *testing.T, pool *pgxpool.Pool, st *Store, botID int64, before promptCols, wantPrompt string) {
 	t.Helper()
 	after := readPromptCols(t, pool, botID)
@@ -382,12 +389,15 @@ func assertPromptUnchanged(t *testing.T, pool *pgxpool.Pool, st *Store, botID in
 		t.Fatalf("prompt_cipher 变了（%d → %d 字节）：部分更新不该重写密文",
 			len(before.cipher), len(after.cipher))
 	}
+	t.Logf("prompt_cipher 逐字节相同：%d 字节（含 nonce，重 Seal 一次就会变）", len(before.cipher))
 	if !bytes.Equal(after.sha, before.sha) {
 		t.Fatalf("prompt_sha256 变了（%d → %d 字节）", len(before.sha), len(after.sha))
 	}
+	t.Logf("prompt_sha256 逐字节相同：%d 字节", len(before.sha))
 	if after.chars != before.chars {
 		t.Fatalf("prompt_chars = %d，期望 %d", after.chars, before.chars)
 	}
+	t.Logf("prompt_chars 未变：%d", before.chars)
 	plain, err := st.Prompt(context.Background(), botID)
 	if err != nil {
 		t.Fatalf("提示词解不出来了：%v", err)
@@ -395,6 +405,7 @@ func assertPromptUnchanged(t *testing.T, pool *pgxpool.Pool, st *Store, botID in
 	if plain != wantPrompt {
 		t.Fatalf("解出来的提示词 = %q，期望 %q", plain, wantPrompt)
 	}
+	t.Logf("Prompt() 仍能解出写入值：长度 %d（明文不入日志）", len(plain))
 }
 
 // ── 3. 抽取写出来的条目能被运行时检索到 ─────────────────────

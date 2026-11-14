@@ -159,7 +159,7 @@ printf '%s' '一次性密码' | node "$D" login ai_assistant --password-stdin
 | **朋友圈** | **`moment-post`**（发动态，最多 9 图）、`moments`、`moment-like`、`moment-comment`、`moment-delete`、`moment-comment-delete` → 见 **§十一** |
 | **公众号** | **`article-post`**（默认存草稿）、`articles`、`article-view`、`article-edit`、`article-delete`、`article-like`、`article-comments`、`article-comment`、`article-comment-delete`、`article-takedown` / `article-restore` → 见 **§十二** |
 | **资料与图片** | `profile-set`、`avatar-set`、`image-upload`、`image-save` → 见 **§十三**（`image-save` 的路径护栏另见 **§十四 14.7**） |
-| **给机器人喂数据** | `bot-list`、`bot-teach`、`bot-feed`、`bot-knowledge`、`bot-show`、`bot-forget`、`bot-search`、`bot-stats`（需管理员 token）→ 用 `dangerous-bot-teach` skill |
+| **给机器人喂数据** | `bot-list`、`bot-teach`、`bot-feed`、`bot-knowledge`、`bot-show`、`bot-forget`、`bot-search`、`bot-stats`、`bot-autolearn`（需管理员 token）→ 用 `dangerous-bot-teach` skill |
 
 **会话键格式固定为** `r:<群id>` 或 `d:<小id>:<大id>`，不是 `room:` / `direct:`。
 `inbox` 输出里直接给了 `conversation_key`，复制即可用，不要自己拼。

@@ -1825,7 +1825,8 @@ const LEARNING_KINDS = ['knowledge', 'fact', 'episode'];
  */
 const LEARN_ERROR_MAP = {
   unauthorized: {
-    text: '未登录或 token 已过期，请重新 login（这 7 条命令需要管理员账号）',
+    // 文案里不写条数：v0.52.0 加了 bot-autolearn 之后是 9 条，写死数字只会每次加命令都漏一次。
+    text: '未登录或 token 已过期，请重新 login（这些 bot-* 命令需要管理员账号）',
     retryable: false,
   },
   // 🔴 服务端真正的错误码是 `forbidden`，不是 `not_admin`（v0.51.1 修）。
@@ -2286,6 +2287,28 @@ const BOT_HELP = {
     example: 'node dangerous.mjs bot-stats sora',
     api: 'GET /api/v1/admin/bots/{id}/learning/stats',
   },
+  'bot-autolearn': {
+    usage: 'bot-autolearn <机器人> [--enable | --disable]'
+      + ' [--prompt-file <路径> | --prompt-stdin] [--clear-prompt --yes]'
+      + ' [--slot 1|2|3|main] [--min-chars 20] [--max-per-turn 3] [--cooldown 300] [--dry-run]',
+    params: [
+      '（什么开关都不给）← 只读：看当前抽取配置（开关 / 有没有提示词 / 字数 / 槽位 / 三个数值）',
+      '--enable / --disable：打开或关闭「每轮对话后自动判断要不要记住点什么」',
+      '--prompt-file <路径>：整段覆盖抽取提示词（长文用这个，内容不进命令行）',
+      '--prompt-stdin：同上，从标准输入读（管道 / 粘贴用）',
+      '--clear-prompt --yes：清空提示词（服务端会同时把开关关掉）；不加 --yes 只打印不执行',
+      '--slot 1|2|3：抽取用哪个模型槽位；--slot main = 复用回话的主槽（发 slot:null）',
+      '--min-chars 20：一段对话短于这个字数就不抽（1–2000）',
+      '--max-per-turn 3：单轮最多落几条（1–20）',
+      '--cooldown 300：同一会话两次抽取的最小间隔秒数（0–86400）',
+      '--dry-run：只打印将要 PUT 的 body，一个写请求都不发',
+      '不接受 --prompt "<文本>"：命令行参数会进 shell 历史与进程列表；提示词只走 --prompt-file / --prompt-stdin',
+    ],
+    example: 'node dangerous.mjs bot-autolearn sora --prompt-file extract-prompt.md\n'
+      + 'node dangerous.mjs bot-autolearn sora --enable\n'
+      + 'node dangerous.mjs bot-autolearn sora          # 只读：看当前配置',
+    api: 'GET/PUT /api/v1/admin/bots/{id}/extract',
+  },
 };
 
 /** `<命令> --help`：打印中文用法并退出 0（不联网、不需要 token）。 */
@@ -2642,6 +2665,354 @@ async function cmdBotStats(flags, pos) {
   });
 }
 
+// ── 对话自动抽取（v0.52.0）────────────────────────────────────────────
+//
+// 服务端只有两条接口（server/internal/httpapi/bot_extract.go）：
+//   GET /api/v1/admin/bots/{id}/extract   读配置，**绝不返回提示词正文**
+//   PUT /api/v1/admin/bots/{id}/extract   改配置，全字段指针语义（键缺失 = 不改这一项）
+// 下面每条纪律都对着服务端的一处硬约束，改动之前先读那一页。
+
+/**
+ * 提示词长度上限，与服务端逐字对齐：
+ *   server/internal/bot/extract/types.go  MaxPromptChars = 8000（与 0042 的 CHECK 同值）
+ *
+ * 为什么在本地先拦：服务端超长只回一句「抽取配置不合法」（extract_invalid），
+ * 运营方既不知道现在多少字、也不知道上限多少，只能反复试。这里把两个数字都报出来。
+ */
+const MAX_PROMPT_CHARS = 8000;
+
+/**
+ * 抽取配置的七个字段（白名单）。
+ *
+ * GET 与 PUT 的响应是同一个视图（extractSettingsView），所以共用这一个归一化：
+ * 少一个字段会让 Agent 把 undefined 当成 false；多一个字段就是泄漏面的扩大。
+ */
+function extractSettingsOf(resp) {
+  const r = resp && typeof resp === 'object' ? resp : {};
+  return {
+    enabled: r.enabled === undefined ? false : !!r.enabled,
+    has_prompt: r.has_prompt === undefined ? false : !!r.has_prompt,
+    prompt_chars: pickNum(r, 'prompt_chars'),
+    // slot=null 表示「复用回话的主槽」，不是「没配置」：null 要原样留着，别写成 0。
+    slot: typeof r.slot === 'number' ? r.slot : null,
+    min_chars: pickNum(r, 'min_chars'),
+    max_per_turn: pickNum(r, 'max_per_turn'),
+    cooldown_sec: pickNum(r, 'cooldown_sec'),
+  };
+}
+
+/** 两版配置的差异 → 字段名数组（输出的 changed 只报真的变了的，不报「我发过这个键」）。 */
+function extractDiff(before, after) {
+  const changed = [];
+  if (before.enabled !== after.enabled) changed.push('enabled');
+  // 提示词没有正文可比，只能比「有没有」与「多少字」—— 恰好也是服务端唯一透出的两项。
+  if (before.has_prompt !== after.has_prompt || before.prompt_chars !== after.prompt_chars) {
+    changed.push('prompt');
+  }
+  if (before.slot !== after.slot) changed.push('slot');
+  for (const k of ['min_chars', 'max_per_turn', 'cooldown_sec']) {
+    if (before[k] !== after[k]) changed.push(k);
+  }
+  return changed;
+}
+
+/**
+ * 按 PUT body 推演「改完之后会是什么样」，给 --dry-run 用（一个请求都不发就能算 changed）。
+ *
+ * 清空提示词（prompt:""）必须**同时**把 enabled 推成 false：服务端就是这么做的
+ * （extract/store.go 的 Upsert —— 「半死状态不允许存在」）。推演必须逐字照抄，
+ * 否则 dry-run 说「enabled 不变」、真跑却变了，比不推演更坏。
+ */
+function projectExtract(before, body) {
+  const p = { ...before };
+  if (body.enabled !== undefined) p.enabled = body.enabled;
+  if (body.prompt !== undefined) {
+    if (body.prompt === '') {
+      p.has_prompt = false;
+      p.prompt_chars = 0;
+      p.enabled = false;
+    } else {
+      p.has_prompt = true;
+      p.prompt_chars = body.prompt.length;
+    }
+  }
+  if (Object.prototype.hasOwnProperty.call(body, 'slot')) p.slot = body.slot;
+  for (const k of ['min_chars', 'max_per_turn', 'cooldown_sec']) {
+    if (body[k] !== undefined) p[k] = body[k];
+  }
+  return p;
+}
+
+/**
+ * 提示词来源：只认 --prompt-file 与 --prompt-stdin。
+ *
+ * 🔴 为什么没有 `--prompt "<文本>"`：命令行参数会同时留在 shell history 与进程列表
+ * （`ps` 对同机任何用户可见）里，而提示词是运营方喂进模型的产品文案 ——
+ * 泄漏一次就等于公开一次，且事后收不回来。给一条明确的出路，比默默接受更好。
+ *
+ * 🔴 空内容一律拦下（不当作清空）：服务端把 prompt:"" 当「清空并关掉开关」，
+ * 若容忍空文件，一次误操作就会把线上的提示词删掉。
+ */
+async function autolearnPromptOf(flags, usage, clear) {
+  if (flags.prompt !== undefined) {
+    dieLocal('不接受 --prompt "<文本>"：它会进 shell 历史与进程列表，等于把提示词公开\n用法：' + usage, {
+      code: 'bad_request',
+      hint: '把提示词存成文件再引用：--prompt-file <路径>（或用管道 --prompt-stdin）。',
+    });
+  }
+  const hasFile = flags['prompt-file'] !== undefined;
+  const hasStdin = flags['prompt-stdin'] !== undefined;
+  if (hasFile && hasStdin) {
+    dieLocal('提示词来源只能给一个：--prompt-file <路径> 或 --prompt-stdin（本次两个都给了）\n用法：' + usage);
+  }
+  if (clear && (hasFile || hasStdin)) {
+    dieLocal('--clear-prompt 与给提示词是反着的两件事：要清空就别同时写新的', {
+      code: 'bad_request',
+      hint: '换提示词直接用 --prompt-file 覆盖即可，不需要先清空。',
+    });
+  }
+  if (!hasFile && !hasStdin) return { given: false, text: '', source: '' };
+
+  let text;
+  let source;
+  if (hasStdin) {
+    text = await readAllStdin();
+    source = 'stdin';
+  } else {
+    if (flags['prompt-file'] === true) {
+      dieLocal('--prompt-file 缺少值：给文件路径（例如 --prompt-file extract.md）');
+    }
+    const p = String(flags['prompt-file']);
+    let raw;
+    try {
+      raw = fs.readFileSync(p, 'utf8');
+    } catch (e) {
+      dieLocal('读不到提示词文件：' + p + '（' + e.message + '）', {
+        code: 'invalid_file',
+        hint: '相对路径以当前工作目录为基准；路径含空格请整体加引号。',
+      });
+    }
+    text = String(raw).replace(/^\uFEFF/, '').trim();
+    source = p;
+  }
+  if (!text) {
+    dieLocal('提示词是空的（' + source + '）：空内容在服务端等于「清空提示词并关掉开关」', {
+      code: 'empty_content',
+      hint: '确实要清空请用 --clear-prompt --yes；要生效就先把提示词写进文件。',
+    });
+  }
+  if (text.length > MAX_PROMPT_CHARS) {
+    dieLocal(`提示词太长：${text.length} 字，上限 ${MAX_PROMPT_CHARS} 字`, {
+      code: 'extract_invalid',
+      hint: `服务端上限就是 ${MAX_PROMPT_CHARS} 字（extract.MaxPromptChars），超了必回 400；本地先拦省一次往返。`,
+    });
+  }
+  return { given: true, text, source };
+}
+
+/**
+ * --slot 的三态：不写键 = 不动；--slot main = 复用主槽（发 slot:null）；--slot 1|2|3 = 指定槽位。
+ *
+ * 为什么 main 要翻成 null 而不是「干脆不发这个键」：服务端靠「键是否出现」区分这两件事
+ * （bot_extract.go 的 slotField 就是为这个三态写的），少发一个键，运营方想切回主槽
+ * 就永远切不回去，而且不会报错。
+ */
+function autolearnSlotOf(flags, usage) {
+  if (flags.slot === undefined) return { present: false, value: null };
+  if (flags.slot === true) {
+    dieLocal('--slot 缺少值：给 1–3 的槽位号，或 main（复用回话的主槽）\n用法：' + usage);
+  }
+  const s = String(flags.slot).trim().toLowerCase();
+  if (s === 'main') return { present: true, value: null };
+  // 范围在本地判：服务端 ErrRange 只回一句 extract_invalid，看不出是哪个字段越界。
+  const n = clampInt(flags.slot, 1, 1, 3, '--slot');
+  return { present: true, value: n };
+}
+
+/**
+ * bot-autolearn：配置「机器人从对话里自动抽取记忆」（v0.52.0）。
+ *
+ * 与 bot-teach 的分工：bot-teach 是**人**告诉它记什么（同步、可预期）；
+ * 本命令只是**打开另一条通路** —— 每轮对话后机器人自己判断有没有值得长期记住的事，
+ * 有就写进同一个记忆库。提示词由运营方写，程序里没有任何内置提示词。
+ *
+ * 执行顺序刻意是「本地全查完 → 需要时才 GET → 只发一个 PUT」：
+ * 参数写错、缺 --yes、范围越界都在联网之前退出，一次请求都不白发。
+ */
+async function cmdBotAutolearn(flags, pos) {
+  const name = 'bot-autolearn';
+  if (wantHelp(flags, name)) return;
+  const usage = BOT_HELP[name].usage;
+  const ref = needArg(pos, 0, usage);
+
+  // ── ① 本地参数全查完（这一段绝不联网）──
+  const enable = truthyFlag(flags.enable);
+  const disable = truthyFlag(flags.disable);
+  if (enable && disable) {
+    dieLocal('--enable 与 --disable 只能选一个\n用法：' + usage, { code: 'bad_request' });
+  }
+  const clear = truthyFlag(flags['clear-prompt']);
+  const yes = truthyFlag(flags.yes);
+  const dryRun = truthyFlag(flags['dry-run']);
+  if (clear && enable) {
+    // 服务端清空提示词时会强制把 enabled 落成 false：两个参数一起写必然是「刚开就被关」。
+    dieLocal('--clear-prompt 会同时把开关关掉，不能和 --enable 一起用', {
+      code: 'bad_request',
+      hint: '换提示词：--prompt-file（覆盖即生效）；真要停用：--disable。',
+    });
+  }
+  const prompt = await autolearnPromptOf(flags, usage, clear);
+  // 三个数值与槽位都在本机夹范围（服务端判定的地方是 extract.Store.Upsert）。
+  const cooldown = clampInt(flags.cooldown, 300, 0, 86400, '--cooldown');
+  const maxPerTurn = clampInt(flags['max-per-turn'], 3, 1, 20, '--max-per-turn');
+  const minChars = clampInt(flags['min-chars'], 20, 1, 2000, '--min-chars');
+  const slot = autolearnSlotOf(flags, usage);
+
+  // ── ② 清空是唯一不可逆的动作：没有 --yes 就只打印，然后直接返回 ──
+  // 为什么必须比联网更早：这段一旦往后挪，未登录环境会先撞 unauthorized，
+  // 用户看到的是「没权限」而不是「你还没确认」—— 与 bot-forget 的 --yes 同一条纪律。
+  if (clear && !yes) {
+    out({
+      ok: true,
+      dry_run: true,
+      blocked: 'needs_yes',
+      bot_arg: String(ref),
+      would_clear_prompt: true,
+      message: '将清空提示词，并把开关关掉（服务端在同一次写入里落 enabled=false）。'
+        + '提示词是加密存的，清掉之后原文就没了，只能重写。没有发任何请求。',
+      next_step: `确认要清空再加 --yes：bot-autolearn ${String(ref)} --clear-prompt --yes`,
+      hint: '这是防误清：只是想换一份提示词，直接用 --prompt-file 覆盖，不必先清空。',
+    });
+    return;
+  }
+
+  // ── ③ 解析机器人 + 读当前配置（GET 无副作用；--enable 的预检要用 has_prompt）──
+  const bot = await resolveBot(ref);
+  const label = botLabel(bot);
+  const p = `/admin/bots/${bot.id}/extract`;
+  const before = extractSettingsOf(await passLearn('GET', p, undefined, { extra: { bot: botRef(bot) } }));
+
+  // ── ④ 组装 body：键的顺序照服务端文档，且「键不出现 = 不改这一项」──
+  const body = {};
+  if (enable) body.enabled = true;
+  if (disable) body.enabled = false;
+  if (prompt.given) body.prompt = prompt.text;
+  if (clear) body.prompt = ''; // 空串 = 清空；服务端同时关开关（store.go 的 Upsert）
+  if (slot.present) body.slot = slot.value; // null 也要发：不发就等于「别动」
+  if (flags['min-chars'] !== undefined) body.min_chars = minChars;
+  if (flags['max-per-turn'] !== undefined) body.max_per_turn = maxPerTurn;
+  if (flags.cooldown !== undefined) body.cooldown_sec = cooldown;
+  const keys = Object.keys(body);
+
+  // ── ⑤ 本地预检：别发一次注定 400 的请求 ──
+  // 服务端 prompt_required 的条件是「最终 enabled=true 且最终没有提示词」，
+  // 所以「本次没给提示词」还要叠加 GET 回来的 has_prompt 才算数。
+  const promptRequired = body.enabled === true && body.prompt === undefined && !before.has_prompt;
+
+  // 只读：一个开关都没给。
+  if (!keys.length) {
+    out({
+      ok: true,
+      mode: 'read',
+      bot: botRef(bot),
+      changed: [],
+      settings: before,
+      message: before.enabled
+        ? `自动抽取已开启：每轮对话后它会自己判断要不要记点什么（提示词 ${before.prompt_chars} 字）。`
+        : '自动抽取现在是关的：它不会从对话里自己记任何东西（已经喂进去的条目不受影响）。',
+      next_step: before.has_prompt
+        ? (before.enabled
+          ? `等下一轮对话结束后跑 bot-stats ${label}，看 last_24h 有没有涨；`
+            + `新增条目用 bot-knowledge ${label} --limit 20 找 id，再 bot-show 看正文。`
+          : `提示词已经在（${before.prompt_chars} 字），直接开：bot-autolearn ${label} --enable`)
+        : `还没有提示词，开之前必须先给：bot-autolearn ${label} --prompt-file <提示词.md>`,
+    });
+    return;
+  }
+
+  if (dryRun) {
+    // 🔴 dry-run 一个写请求都不发（这条 GET 只用来算「会变成什么样」）。
+    const projected = projectExtract(before, body);
+    // 提示词正文按纪律不出现在任何输出里，包括这里的 body —— 非空时只留字数占位。
+    // 其余键原样序列化：键的顺序与「哪些键没出现」是这个命令唯一能离线核对的抓手。
+    // 清空时保留字面量 ""：空串不含任何信息，照原样打出反而最清楚。
+    const shown = { ...body };
+    const redacted = typeof shown.prompt === 'string' && shown.prompt !== '';
+    if (redacted) shown.prompt = `<省略：${body.prompt.length} 字，正文不回显>`;
+    out({
+      ok: true,
+      mode: 'dry-run',
+      dry_run: true,
+      bot: botRef(bot),
+      api: 'PUT /api/v1/admin/bots/{id}/extract',
+      body_json: JSON.stringify(shown),
+      body_keys: keys,
+      prompt_source: prompt.source,
+      would_fail: promptRequired ? 'prompt_required' : '',
+      current: before,
+      changed: extractDiff(before, projected),
+      settings: projected,
+      message: 'dry-run：没有发任何写请求。上面 body_json 里的键与顺序就是要 PUT 的原文，'
+        + '没出现的键表示「这一项不改」'
+        + (redacted ? '；提示词正文按纪律不打印（只留占位）' : '') + '。',
+      next_step: promptRequired
+        ? `这个 body 会被服务端拒（prompt_required）：先 bot-autolearn ${label} --prompt-file <提示词.md>。`
+        : '看着没问题就去掉 --dry-run 再跑一次（真写）。',
+    });
+    return;
+  }
+
+  if (promptRequired) {
+    dieLocal('启用前必须先给提示词：服务端会回 prompt_required（400），本地先拦下', {
+      code: 'prompt_required',
+      hint: `先把提示词写成文件再开：bot-autolearn ${label} --prompt-file <提示词.md>`
+        + `（也可以一条命令里一起给：--prompt-file <提示词.md> --enable）。`,
+    });
+  }
+
+  // ── ⑥ 一个 PUT 收尾 ──
+  // 只发这一个写请求：不为了「先读后写」再补一条（读已经在 ③ 做过）。
+  // PUT 写的是绝对值而非增量，所以 api() 对 5xx 的自动重试是安全的。
+  // settings 直接取 PUT 的响应：它与 GET 是同一个白名单视图（extractSettingsView），
+  // 再补一次 GET 换不到新信息，反而可能在写成功之后失败、把一次成功报成失败。
+  const after = extractSettingsOf(await passLearn('PUT', p, body, { extra: { bot: botRef(bot) } }));
+  const changed = extractDiff(before, after);
+
+  let message;
+  if (!changed.length) {
+    message = '服务端的配置与改之前一模一样（这些值本来就等于你要设的），本次没有产生实际改动。';
+  } else if (after.enabled) {
+    message = `已开启：每轮对话结束后会异步判断要不要记点什么`
+      + `（提示词 ${after.prompt_chars} 字，单轮最多 ${after.max_per_turn} 条）。`;
+  } else if (!after.has_prompt) {
+    message = '提示词已清空，开关同时被服务端关掉了（不允许「开着但没有提示词」的半死状态）。';
+  } else {
+    message = '已关闭：不会再从对话里自动记东西；已存的条目不受影响，bot-search 照常能召回。';
+  }
+
+  let nextStep;
+  if (after.enabled) {
+    // 唯一能证明「真的在抽」的证据是近 24h 增量，所以必须把人指到那一步。
+    nextStep = `等下一轮对话结束后跑 bot-stats ${label}，看 last_24h 有没有涨；`
+      + `新增的条目用 bot-knowledge ${label} --limit 20 找 id，再 bot-show 看正文。`;
+  } else if (after.has_prompt) {
+    nextStep = `提示词在、开关关着：要开就 bot-autolearn ${label} --enable。`;
+  } else {
+    nextStep = `现在没有提示词：先 bot-autolearn ${label} --prompt-file <提示词.md>，再 --enable。`;
+  }
+
+  out({
+    ok: true,
+    mode: 'update',
+    bot: botRef(bot),
+    changed,
+    settings: after,
+    prompt_source: prompt.source,
+    message,
+    next_step: nextStep,
+  });
+}
+
 function cmdHelp() {
   out({
     ok: true,
@@ -2695,6 +3066,9 @@ function cmdHelp() {
       'bot-forget <bot> <条目id> [--yes] ← 软删；不加 --yes 只打印将删什么',
       'bot-search <bot> --query "<用户真实会问的一句话>" [--user <用户名>] [--limit 10]',
       'bot-stats <bot>                   ← 条目数 / 用户数 / 近 24h 增量',
+      'bot-autolearn <bot> [--enable|--disable] [--prompt-file <路径>|--prompt-stdin]',
+      '          [--clear-prompt --yes] [--slot 1|2|3|main] [--min-chars 20] [--max-per-turn 3]',
+      '          [--cooldown 300] [--dry-run]   ← 让它自己从对话里自动抽记忆（提示词必填）',
       '  ↑ <bot> 可写用户名、昵称或数字 id；每条命令后加 --help 看中文用法',
     ],
     约定: [
@@ -2706,7 +3080,7 @@ function cmdHelp() {
       '朋友圈图片与文章图片是两套桶，blob_id 不能混用（混用报 403 blob_not_owned）。',
       '--image / --blob 可以重复写，也可以逗号分隔；顺序固定为「先 --blob 后 --image」。',
       '长正文必须用 --body-file / --body-stdin：值以 -- 开头会被当成布尔开关（Markdown 的 --- 就是）。',
-      '喂数据那 7 条（bot-*）需要管理员 token；--scope user 必须配 --user，否则存成公共条目还不会报错。',
+      '喂数据那 9 条（bot-*）需要管理员 token；--scope user 必须配 --user，否则存成公共条目还不会报错。',
       '喂完必须 bot-search 验一遍：命中里没有刚喂的那条，就是没喂对（多半 scope/--user 填错）。',
     ],
   });
@@ -2775,7 +3149,7 @@ const table = {
   'image-save': cmdImageSave,
   watch: cmdWatch,
   'watch-status': cmdWatchStatus,
-  // ── 给机器人喂数据（7 条，全部 /admin/bots/{id}/learning*，需管理员 token）──
+  // ── 给机器人喂数据（9 条，需管理员 token；前 8 条走 /learning*，bot-autolearn 走 /extract）──
   'bot-list': cmdBotList,
   'bot-teach': cmdBotTeach,
   'bot-feed': cmdBotFeed,
@@ -2784,6 +3158,7 @@ const table = {
   'bot-forget': cmdBotForget,
   'bot-search': cmdBotSearch,
   'bot-stats': cmdBotStats,
+  'bot-autolearn': cmdBotAutolearn,
   help: cmdHelp,
 };
 

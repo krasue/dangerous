@@ -4,6 +4,8 @@ description: |
   把知识 / 记忆喂给「危险」(Dangerous) 服务器上指定的机器人，并验证它真的能召回。
   用户说「让机器人学会这些资料」「把这份 FAQ 教给它」「让它记住这个人的情况」
   「它怎么把我名字记错了，改一下」→ 用本 skill。
+  用户说「让它自己从聊天里记点东西」「开启自动学习 / 自动抽取记忆」→ 同样用本 skill，
+  但走 §4 的 `bot-autolearn`（自动抽取，不需要人事先写条目，但必须先给抽取提示词）。
 
   本 skill 操作的是用户自己那台危险服务器上的 bot 记忆库（bot scope = 所有人共享的知识，
   user scope = 某个用户专属的记忆），走 /api/v1/admin/bots/{id}/learning*，
@@ -22,7 +24,7 @@ metadata:
       Bearer token（~/.config/dangerous-ai/token，权限 600），只作为 Authorization 头发往该服务器。
       **本 skill 的任何命令都不需要、也不接受密码参数**；绝不打印、复述、记录 token。
       喂进知识库的正文会进入模型 prompt：所以不得把密码、密钥、身份证号、银行卡号等
-      凭据类内容写进知识条目（见 §6）。
+      凭据类内容写进知识条目（见 §7）。
     allowed_domains:
       - <N0_PUBLIC_HOST>
 ---
@@ -100,7 +102,7 @@ node "$D" bot-feed "$BOT" --scope bot --kind knowledge \
 node "$D" bot-feed "$BOT" --scope bot --kind knowledge \
   --file faq.md --file refund.md
 
-# 3) 必须验证（见 §5）：问一句用户真会问的话
+# 3) 必须验证（见 §6）：问一句用户真会问的话
 node "$D" bot-search "$BOT" --query "退款要几天到账？"
 ```
 
@@ -188,7 +190,99 @@ node "$D" bot-search sora --query "陈默是做什么的？" --user chenmo
 
 ---
 
-## 四、切块建议（决定能不能召回）
+## 四、自动学习（`bot-autolearn`）：让机器人自己从对话里拣
+
+前面的 `bot-teach` / `bot-feed` 都是**你告诉它记什么**。这一节是另一条路：
+**它自己从对话里拣**。两条路写进同一个记忆库，`bot-knowledge` 里都能看到，`bot-search` 都能召回。
+
+| | `bot-teach` / `bot-feed` | `bot-autolearn` |
+|---|---|---|
+| 谁决定记什么 | **人**（你写条目） | **机器人自己**（每轮对话后判断） |
+| 生效时机 | 下命令的那一刻 | 之后的每一轮对话结束后（异步） |
+| 内容从哪来 | 你给的正文 | 提示词 + 那段对话本身 |
+| 适合 | 产品知识、FAQ、某人的档案 | 「聊到的事它自己记着」，不需要人事先写条目 |
+
+### ① 与 bot-teach 的分工
+
+- 「这些资料你记住」→ `bot-teach` / `bot-feed`（确定、可验证、立刻生效）。
+- 「以后聊天里提到的事你自己记着」→ 先给一份**抽取提示词**，再 `--enable`，然后它自己干活。
+- 两者不冲突：自动抽取出来的条目本质上是**猜测**（模型可能记错），排序上会比人工条目靠后；
+  发现记错了就用 `bot-forget` 删掉，需要精确内容再 `bot-teach` 补一条。
+
+### ② 提示词由运营方写，程序里没有任何内置提示词
+
+**本仓库不含任何默认提示词：`--prompt-file` 给什么就用什么，服务端也不会替你补一句。**
+
+提示词决定「什么算值得记住、写成什么格式」，那是运营方的产品文案，不是程序该猜的东西
+（v0.50.3 就因为内置提示词被整段删过一次，别再往回加）。抽取输出的格式契约见
+`docs/EXTRACT-contract-v1.0.md` —— 提示词要把模型引到那份契约上，否则模型给的条目会被判非法直接丢弃。
+
+### ③ 开启前必须已有提示词
+
+服务端不允许「开着但没有提示词」这种半死状态，会回 `prompt_required`（400）。
+CLI 在本地就先拦（先 `GET` 一次看 `has_prompt`，为 false 直接报错，不白跑一次 400）。
+
+### 完整示例（可直接复制）
+
+```bash
+D=~/.workbuddy/skills/dangerous-im/scripts/dangerous.mjs
+BOT=sora                      # 换成 bot-list 里看到的用户名
+
+# 1) 把提示词写成文件。不要用 --prompt "<文本>"：会进 shell 历史与进程列表
+cat > /tmp/extract-prompt.md <<'EOF'
+你是客服机器人的记忆抽取器。读完这段对话，判断有没有值得长期记住的事实。
+- 有：按约定格式输出条目
+- 没有：输出空列表
+不要解释，不要寒暄。
+EOF
+
+# 2) 先 dry-run：打印将要 PUT 的 body，一个写请求都不发
+node "$D" bot-autolearn "$BOT" --prompt-file /tmp/extract-prompt.md --enable --dry-run
+
+# 3) 真写：写提示词 + 开启（一次只发一个 PUT）
+node "$D" bot-autolearn "$BOT" --prompt-file /tmp/extract-prompt.md --enable
+
+# 4) 回读配置（提示词正文永远不会被回显，只有 has_prompt / prompt_chars）
+node "$D" bot-autolearn "$BOT"
+
+# 5) 和它聊一轮，等这一轮结束，看增量
+node "$D" bot-stats "$BOT"                 # last_24h 应该开始涨
+
+# 6) 看它自己记下了什么
+node "$D" bot-knowledge "$BOT" --limit 20
+node "$D" bot-show "$BOT" <条目id>          # 确认内容对不对
+```
+
+> 第 1 步那份提示词只是**骨架**：真正能用的提示词要照 `docs/EXTRACT-contract-v1.0.md` 里的 JSON 契约写，
+> 措辞由运营方定 —— 本 skill 不提供、也不该塞任何「默认提示词」。
+
+### 参数
+
+| 参数 | 作用 | 范围 / 默认 |
+|---|---|---|
+| `--enable` / `--disable` | 打开 / 关闭自动抽取 | — |
+| `--prompt-file <路径>` | 整段覆盖提示词 | ≤ 8000 字（超了本机就拒） |
+| `--prompt-stdin` | 同上，从标准输入读（管道用） | 同上 |
+| `--clear-prompt --yes` | 清空提示词（服务端**同时**把开关关掉） | 不加 `--yes` 只打印、不发请求 |
+| `--min-chars 20` | 一段对话短于这个字数就不抽 | 1–2000 |
+| `--max-per-turn 3` | 单轮最多落几条 | 1–20 |
+| `--cooldown 300` | 同一会话两次抽取的最小间隔（秒） | 0–86400 |
+| `--slot 1\|2\|3` | 抽取用哪个模型槽位 | 1–3 |
+| `--slot main` | 复用回话的主槽（发 `slot:null`） | 默认就是这个 |
+| `--dry-run` | 只打印将 PUT 的 body | 一个写请求都不发 |
+
+### 三条硬纪律
+
+1. **提示词不走命令行**：只认 `--prompt-file` / `--prompt-stdin`。给 `--prompt "<文本>"` 会被本地拒掉
+   并指路 —— 命令行参数会留在 shell history 和 `ps` 的进程列表里，等于把运营方的文案公开。
+2. **提示词正文只进不出**：任何输出都不会打印正文（包括 `--dry-run` 的 body，那里只有字数占位），
+   服务端也只回 `has_prompt` / `prompt_chars`。要改就**整段覆盖**，没有「读回来改两个字」这条路。
+3. **`--clear-prompt` 必须配 `--yes`**：清空不可逆（密文覆盖后原文就没了），
+   不加 `--yes` 只打印「将清空提示词，并把开关关掉」，一个请求都不发。
+
+---
+
+## 五、切块建议（决定能不能召回）
 
 | 建议 | 数值 / 做法 | 理由 |
 |---|---|---|
@@ -202,7 +296,7 @@ node "$D" bot-search sora --query "陈默是做什么的？" --user chenmo
 
 ---
 
-## 五、必须验证（硬要求，不许跳）
+## 六、必须验证（硬要求，不许跳）
 
 **喂完立刻跑一次 `bot-search`，命中里必须出现刚喂的那条 `id`；不出现就是没喂对，不算完成。**
 
@@ -231,7 +325,7 @@ node "$D" bot-search "$BOT" --query "<用户真实会问的一句话>" [--user <
 
 ---
 
-## 六、边界（写死，不许自行放宽）
+## 七、边界（写死，不许自行放宽）
 
 1. **`--scope user` 必须给 `--user <用户名>`**。缺了 CLI 会本地报 `owner_required` 并拒绝发请求
    （后端漏 owner 只会安静地存成公共条目，那是最坏的结果：所有人的对话里都会冒出来）。
@@ -249,10 +343,12 @@ node "$D" bot-search "$BOT" --query "<用户真实会问的一句话>" [--user <
 8. **不要批量清库**。本组命令没有「删全部」，也不要写循环去逐条删——用户没明确要求就别删。
 9. **不替用户创作内容**。用户给什么喂什么；要润色先给用户看。
 10. **不打印 token / 密码**。CLI 输出里也不会出现，不要自己去 `cat` 那个 token 文件。
+11. **`bot-autolearn` 的提示词由运营方定**。本 skill 不含任何默认提示词，也不要自己编一段
+    「通用抽取提示词」偷偷塞进去 —— 用户要写就让内容先给用户确认，落成文件后走 `--prompt-file`。
 
 ---
 
-## 七、常见故障
+## 八、常见故障
 
 | 现象（`error.code` / 输出） | 含义 | 怎么办 |
 |---|---|---|
@@ -269,10 +365,12 @@ node "$D" bot-search "$BOT" --query "<用户真实会问的一句话>" [--user <
 | `db_unavailable` / 5xx（`retryable:true`） | 服务器瞬时故障 | 等几秒重试；CLI 已自动重试 4 次 |
 | `bot-feed` 报「读不到文件」 | 路径不对 / 相对路径基准是当前工作目录 | 用绝对路径，或先 `pwd` 确认；路径含空格要加引号 |
 | `bot-search` 命中为空但 `bot-knowledge` 有条目 | 问句和原文用词差太远，或 scope/owner 不对 | 换贴近原文的问句；核对 `scope` 与 `owner` |
+| `prompt_required` | 开着自动抽取但还没有提示词 | 先 `bot-autolearn <bot> --prompt-file <提示词.md>`，再 `--enable`（CLI 本地就会拦，不发请求） |
+| `extract_invalid` | 提示词超 8000 字，或 `--slot`/数值越界 | CLI 本地已带范围；提示词长了就压缩，别指望服务端兜 |
 
 ---
 
-## 八、命令速查
+## 九、命令速查
 
 | 命令 | 一行说明 |
 |---|---|
@@ -284,6 +382,7 @@ node "$D" bot-search "$BOT" --query "<用户真实会问的一句话>" [--user <
 | `bot-forget <bot> <条目id> [--yes]` | 软删；**不加 `--yes` 只打印将删什么** |
 | `bot-search <bot> --query "\<问句>" [--user <名>] [--limit 10]` | 试检索（**每次喂完必跑**） |
 | `bot-stats <bot>` | 条目数 / 用户数 / 近 24h 增量 |
+| `bot-autolearn <bot> [--enable\|--disable] [--prompt-file \<路径>\|--prompt-stdin] [--clear-prompt --yes] [--slot 1\|2\|3\|main] [--min-chars 20] [--max-per-turn 3] [--cooldown 300] [--dry-run]` | **自动**学习：让它自己从对话里抽记忆（**必须先有提示词**，见 §4） |
 
 每条都支持 `--help`（中文用法，不联网、不需要 token）：
 

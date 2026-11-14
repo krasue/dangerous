@@ -324,8 +324,10 @@ func TestClassifyHTTPFailoverMatrix(t *testing.T) {
 		{404, "", ErrModelMissing},
 		{400, "model_not_found", ErrModelMissing},
 		{400, "content_filter triggered", ErrContentRefused},
-		{400, "bad request", ErrUnknown},
-		{422, "", ErrUnknown},
+		// v0.49.5：400/422 从 unknown 提升为 invalid_request。
+		// 原来归 unknown 的后果是「上游说了 missing field role，而界面只说未知错误」。
+		{400, "bad request", ErrInvalidRequest},
+		{422, "", ErrInvalidRequest},
 		{429, "", ErrRateLimit},
 		{500, "", ErrNetwork},
 		{503, "", ErrNetwork},

@@ -583,6 +583,11 @@ func (s *Service) run(job triggerJob) {
 				"slot", plan.UsedSlot,
 				"error_class", string(classOf(callErr)),
 				"http_status", intOrZero(httpStatus),
+				// v0.49.5：上游原话。只有分类与状态码时，
+				// 「missing field role」「insufficient balance」这类
+				// 唯一能指向根因的结论会被丢掉，人只能重新猜一遍。
+				// 已脱敏（抹 sk-/Bearer）、已截断，且只进日志。
+				"upstream", snippetOf(callErr),
 			)
 			s.recordLog(ctx, BotCallLog{
 				BotID: target.ID, ConversationKey: ev.ConversationKey,
@@ -687,6 +692,16 @@ func httpStatusOf(err error) *int {
 		return &n
 	}
 	return nil
+}
+
+// snippetOf 取上游摘要（只在日志里用）。非 CallError 一律空串 ——
+// 本地错误（解密失败、槽位未配置）没有「上游说了什么」这回事。
+func snippetOf(err error) string {
+	var ce *CallError
+	if errors.As(err, &ce) {
+		return ce.Snippet
+	}
+	return ""
 }
 
 // intOrZero 只用于日志字段：slog 对 nil 会打 null，而人读日志时 0/null 都不重要，

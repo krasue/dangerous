@@ -123,7 +123,11 @@ func (p *AnthropicMessagesProvider) Complete(ctx context.Context, call CallParam
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		snippet := readErrorSnippet(resp, 4096)
-		return &CallError{Class: classifyHTTP(resp.StatusCode, snippet), HTTPStatus: resp.StatusCode}
+		return &CallError{
+			Class:      classifyHTTP(resp.StatusCode, snippet),
+			HTTPStatus: resp.StatusCode,
+			Snippet:    upstreamSnippet(snippet, upstreamSnippetLimit),
+		}
 	}
 
 	handle := func(raw []byte) error {

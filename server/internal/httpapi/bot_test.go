@@ -379,9 +379,39 @@ func TestValidateSlotInputAndSlot1Required(t *testing.T) {
 		{"缺 base_url", slotInput{Protocol: bot.ProtocolOpenAIChat, Model: "m"}},
 		{"缺 model", slotInput{Protocol: bot.ProtocolOpenAIChat, BaseURL: "https://x"}},
 		{"非法协议", slotInput{Protocol: "bogus", BaseURL: "https://x", Model: "m"}},
+		// v0.49.5：能存下去但上游必然拒绝的值。真事故是 temperature=5
+		// 存进了库，上游回 400「valid range is [0, 2]」，而管理端只显示「未知错误」。
+		{"温度越上限", slotInput{Protocol: bot.ProtocolOpenAIChat, BaseURL: "https://x", Model: "m",
+			TemperaturePresent: true, Temperature: floatPtr(5)}},
+		{"温度为负", slotInput{Protocol: bot.ProtocolOpenAIChat, BaseURL: "https://x", Model: "m",
+			TemperaturePresent: true, Temperature: floatPtr(-0.1)}},
+		// Anthropic 上限是 1，1.5 在 OpenAI 合法、在 Anthropic 必然失败。
+		{"Anthropic 温度超 1", slotInput{Protocol: bot.ProtocolAnthropicMessages, BaseURL: "https://x", Model: "m",
+			TemperaturePresent: true, Temperature: floatPtr(1.5)}},
+		{"max_tokens 为 0", slotInput{Protocol: bot.ProtocolOpenAIChat, BaseURL: "https://x", Model: "m",
+			MaxTokens: intPtr(0)}},
+		{"超时过小", slotInput{Protocol: bot.ProtocolOpenAIChat, BaseURL: "https://x", Model: "m",
+			TimeoutMS: intPtr(10)}},
+		{"上下文轮数过大", slotInput{Protocol: bot.ProtocolOpenAIChat, BaseURL: "https://x", Model: "m",
+			ContextTurns: intPtr(51)}},
 	} {
 		if validateSlotInput(tc.in) == "" {
 			t.Errorf("%s 应被拒绝", tc.name)
+		}
+	}
+	// 边界值必须是**通过**的：0 与上限本身都合法，写死成 > 会误伤最常见的 0。
+	for _, ok := range []slotInput{
+		{Protocol: bot.ProtocolOpenAIChat, BaseURL: "https://x", Model: "m",
+			TemperaturePresent: true, Temperature: floatPtr(0)},
+		{Protocol: bot.ProtocolOpenAIChat, BaseURL: "https://x", Model: "m",
+			TemperaturePresent: true, Temperature: floatPtr(2)},
+		{Protocol: bot.ProtocolAnthropicMessages, BaseURL: "https://x", Model: "m",
+			TemperaturePresent: true, Temperature: floatPtr(1)},
+		{Protocol: bot.ProtocolOpenAIChat, BaseURL: "https://x", Model: "m",
+			ContextTurns: intPtr(0)},
+	} {
+		if got := validateSlotInput(ok); got != "" {
+			t.Errorf("边界值被误拒: %s", got)
 		}
 	}
 	// 槽 1 必填。

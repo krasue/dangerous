@@ -22,9 +22,21 @@ const (
 	ErrRateLimit      ErrorClass = "rate_limit"      // 429
 	ErrModelMissing   ErrorClass = "model_not_found" // 404 或 body 含 model_not_found
 	ErrContentRefused ErrorClass = "content_refused" // 400 + content_filter / safety，或 finish_reason=content_filter
+	ErrInvalidRequest ErrorClass = "invalid_request" // 400 / 422：参数不被上游接受（v0.49.5）
 	ErrNetwork        ErrorClass = "network"         // 连接错 / DNS / EOF / 5xx / 读 body 失败
 	ErrUnknown        ErrorClass = "unknown"         // 其它
 )
+
+// 🔴 ErrInvalidRequest 为什么必须单独一类（v0.49.5，真事故）：
+//
+//	出站报文的 messages 少了 json tag，发出去是 {"Role":"user","Content":"…"}，
+//	上游回 422 {"message":"Failed to deserialize the JSON body: messages[0]:
+//	missing field `role`"}。而 classifyHTTP 没有 400/422 分支 → unknown →
+//	管理端「测试连接」只显示「未知错误」，用户看到的就是「接不通」四个字。
+//
+//	这一类跟 auth / quota 的区别在于：它指向**请求体本身**，不是账户也不是网络。
+//	文案必须把这条线索点出来（模型名 / 温度 / 最大长度 / 报文格式），
+//	否则下一个人还会从网络和密钥查起。
 
 // 🔴 ErrQuota 为什么必须单独一类（v0.49.1，真事故）：
 //
@@ -42,6 +54,13 @@ type CallError struct {
 	Class      ErrorClass
 	HTTPStatus int
 	Cause      error
+	// Snippet 是上游错误摘要，**已脱敏、已截断**。
+	//
+	// 🔴 只进服务端日志（运维排障），绝不进 API 响应、绝不入库、绝不进 Error()。
+	// 加它的理由很具体：402 那次上游明明说了 "insufficient balance"，
+	// 422 那次上游明明说了 "missing field `role`"，而现场只有 unknown。
+	// 上游给了结论就该留住 —— 但留住的是「结论」，不是整段响应体。
+	Snippet string
 }
 
 func (e *CallError) Error() string {
@@ -68,6 +87,8 @@ func ErrorMessage(c ErrorClass) string {
 		return "模型不存在"
 	case ErrContentRefused:
 		return "内容被上游拒绝"
+	case ErrInvalidRequest:
+		return "上游拒绝了请求参数（模型名、温度、最大长度或报文格式不合法）"
 	case ErrNetwork:
 		return "网络错误"
 	default:
@@ -76,9 +97,18 @@ func ErrorMessage(c ErrorClass) string {
 }
 
 // ChatMessage 是发给模型的对话消息；不含昵称 / 用户名 / 手机号等身份元数据（Q11）。
+//
+// 🔴 json tag 不可省。这个结构体**直接**被序列化进 OpenAI 与 Anthropic 两族的
+// 出站报文（chatRequest.Messages / anthropicRequest.Messages），没有中间转换层。
+// 少了 tag，encoding/json 会用字段原名 "Role"/"Content"，而上游只认小写
+// role/content —— 上游于是报「missing field `role`」并回 422，机器人一句话都发不出去。
+//
+// 这个缺陷从 v0.19 就存在，一直没被发现，原因是所有单测都用 mock provider
+// （拿到的是 Go 结构体，不经过 JSON 往返），真机又从未真正接通过一次。
+// 守卫见 outbound_payload_keys_test.go。
 type ChatMessage struct {
-	Role    string // system | user | assistant
-	Content string
+	Role    string `json:"role"` // system | user | assistant
+	Content string `json:"content"`
 }
 
 // Usage 只记数值，不进答案、不展示、不屏蔽（T7）。
@@ -232,8 +262,12 @@ func classifyHTTP(status int, bodySnippet string) ErrorClass {
 		return ErrModelMissing
 	case status == 400 && (strings.Contains(lower, "content_filter") || strings.Contains(lower, "safety")):
 		return ErrContentRefused
-	case status == 400:
-		return ErrUnknown
+	// 400 / 422 排在 content_filter 之后：内容安全是更具体的结论，
+	// 命中关键词时仍归 content_refused，其余一律「参数不被接受」。
+	// 422 单独列出来是因为不少上游（含 DeepSeek）用它表达「报文结构不对」，
+	// 而这类错误的现场证据恰恰在报文里，不是账户也不是网络。
+	case status == 400 || status == 422:
+		return ErrInvalidRequest
 	default:
 		return ErrUnknown
 	}
@@ -312,4 +346,64 @@ func readErrorSnippet(r *http.Response, limit int) string {
 	buf := make([]byte, limit)
 	n, _ := r.Body.Read(buf)
 	return string(buf[:n])
+}
+
+// upstreamSnippetLimit 是进日志的上游摘要长度。300 字足够装下
+// 「Failed to deserialize the JSON body … missing field `role`」这类结论，
+// 又不会让一条日志变成半屏响应体。
+const upstreamSnippetLimit = 300
+
+// upstreamSnippet 把上游错误体压成一行、抹掉可能的凭据片段、截断。
+//
+// 只给服务端日志用（CallError.Snippet → slog），不进 API 响应、不入库。
+// 抹凭据不是因为上游错误体通常带 Key（一般不带），而是因为这是**唯一**
+// 一条把原始响应体往外带的路 —— 一旦开了这个口子，将来某个上游把请求头
+// 回显在错误里，Key 就跟着进了日志。防御放在入口，不放在「应该不会」。
+func upstreamSnippet(raw string, limit int) string {
+	s := strings.Join(strings.Fields(raw), " ")
+	if s == "" {
+		return ""
+	}
+	s = redactSecrets(s)
+	if limit > 0 && len(s) > limit {
+		s = s[:limit] + "…"
+	}
+	return s
+}
+
+// redactSecrets 把 sk-xxx / Bearer xxx 这类片段替换成 sk-*** / Bearer ***。
+func redactSecrets(s string) string {
+	for _, prefix := range []string{"sk-", "Bearer ", "bearer "} {
+		var b strings.Builder
+		rest := s
+		for {
+			i := strings.Index(rest, prefix)
+			if i < 0 {
+				b.WriteString(rest)
+				break
+			}
+			b.WriteString(rest[:i])
+			b.WriteString(prefix)
+			b.WriteString("***")
+			rest = rest[i+len(prefix):]
+			// 吞掉紧随其后的 token 字符，直到分隔符。
+			j := 0
+			for j < len(rest) && isTokenChar(rest[j]) {
+				j++
+			}
+			rest = rest[j:]
+		}
+		s = b.String()
+	}
+	return s
+}
+
+func isTokenChar(c byte) bool {
+	switch {
+	case c >= '0' && c <= '9', c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z':
+		return true
+	case c == '-', c == '_', c == '.':
+		return true
+	}
+	return false
 }

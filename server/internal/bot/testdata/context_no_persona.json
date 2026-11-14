@@ -1,6 +1,6 @@
 [
   {
-    "Role": "user",
-    "Content": "你好"
+    "role": "user",
+    "content": "你好"
   }
 ]

@@ -1,14 +1,14 @@
 [
   {
-    "Role": "user",
-    "Content": "上一轮我问了什么"
+    "role": "user",
+    "content": "上一轮我问了什么"
   },
   {
-    "Role": "assistant",
-    "Content": "上一轮的回答"
+    "role": "assistant",
+    "content": "上一轮的回答"
   },
   {
-    "Role": "user",
-    "Content": "在吗"
+    "role": "user",
+    "content": "在吗"
   }
 ]

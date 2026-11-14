@@ -2,7 +2,83 @@
 
 > 格式：每个发布版本一节，倒序。版本号真源在 `VERSION`；打 tag 前必须先更新本文件。
 
-## v0.49.4 — 待发
+## v0.49.5 — 待发
+
+> **一句话：出站报文的 messages 少了 json tag，机器人从 v0.19 起一句话都没发出去过。**
+
+### 现场
+
+用户报「按测试无法接通」，要求直接读<BOT_ACCOUNT>的配置看能不能接通。读出来的配置是
+DeepSeek（`deepseek-flash` + `api.deepseek.com`），然后用真实密钥直连上游做对照实验：
+
+```
+✗ 大写 Role/Content  → HTTP 422
+  {"error":{"message":"Failed to deserialize the JSON body into the target type:
+   messages[0]: missing field `role` at line 1 column 126"}}
+✓ 小写 role/content  → HTTP 200  正常返回
+```
+
+`ChatMessage` 没有 json tag，`encoding/json` 用 Go 字段原名序列化，
+发出去是 `{"Role":"user","Content":"…"}`。OpenAI 兼容协议只认小写 `role`/`content`。
+
+**受影响范围**：`chatRequest`（OpenAI 兼容）与 `anthropicRequest`（Anthropic）
+都**直接**序列化 `ChatMessage`，没有中间转换层 → 两族协议全都发不出去。
+Gemini 自己转成 `geminiContent`，不受影响（那是它唯一幸免的原因）。
+
+### 为什么一直没人发现
+
+三层同时失守，每一层单独看都合理：
+
+1. **单测走 mock provider** —— 断言在 Go 结构体层面，不经过 JSON 往返。
+   结构体里 `Role: "user"` 是对的，序列化之后才错。
+2. **context golden 忠实记录了错误输出** —— `testdata/context_no_persona.json`
+   里存的就是 `{"Role": …}`。黄金文件只保证「不变」，不保证「正确」，
+   于是这个 bug 被固化成契约，任何改动都会被它拦下来。
+3. **机器人从未真正接通过一次** —— n0 上 `count(*) FROM messages WHERE sender_id=472`
+   = 0。所以没有「以前能通、现在不能」的对比信号。
+
+这是一条该记住的：**黄金文件能防回归，不能防一开始就错。**
+
+### 改动
+
+- `ChatMessage` 补 `json:"role"` / `json:"content"`，注释写明为何不可省。
+- 新增 `ErrInvalidRequest`（400/422）：报文/参数被上游拒绝。
+  在此之前这类错误归 `unknown`，管理端只显示「未知错误」。
+  排在 `content_filter` 之后 —— 内容安全是更具体的结论，命中关键词仍归它。
+- `CallError.Snippet`：上游错误摘要，**已脱敏（抹 `sk-` / `Bearer`）、已截断 300 字**，
+  只进服务端 WARN 日志，绝不进 API 响应、绝不入库、绝不进 `Error()`。
+  402 那次上游说了「insufficient balance」、422 这次说了「missing field role」，
+  而现场只有 `unknown` —— 上游给了结论就必须留住结论。
+- 槽位保存校验：`temperature` 按协议给区间（OpenAI 系 [0,2]、Anthropic [0,1]）、
+  `max_tokens ≥ 1`、`timeout ∈ [1000,300000]`、`context_turns ∈ [0,50]`。
+  真事故的第一层就是 `temperature=5` 存进了库。边界值（0 与上限）必须通过 ——
+  写死成 `>` 会误伤最常见的 0。
+
+### 守卫
+
+- `TestOutboundMessagesUseLowercaseKeys`：序列化两族真实报文，断言含小写
+  `"role"`/`"content"`、不含 `"Role"`/`"Content"`。**钉的是字节，不是结构体。**
+- `TestChatMessageFieldsCarryJSONTags` + `TestOutboundRequestStructsAreFullyTagged`：
+  反射递归检查三族出站结构体，将来加字段忘 tag 也会被抓。
+  递归是必须的 —— `ChatMessage` 是被**嵌套**在 `messages` 里的，
+  只查顶层字段正好漏掉它（这就是当初漏掉的方式）。
+- `TestClassifyHTTPInvalidRequest`：10 条，其中**反向五项更重要**
+  （content_filter / 402 / 401 / 429 / 500 / 404 都不许被 invalid_request 吃掉）。
+  把「该充值」和「报文写错」合并成一类，等于把两条处置路径并成一条。
+- `TestUpstreamSnippetRedactsSecrets`：这是唯一把原始响应体往外带的路，
+  凭据防御放在入口。
+- `validateSlotInput` 的越界用例 + **边界值必须通过**的反向用例。
+
+变异验证：删 tag → 三条守卫真红；关掉温度校验 → 三条用例真红；改回 → 全绿。
+
+### 顺带发现（未修，另记）
+
+n0（树莓派）的用户级 journal 是空的（`systemctl --user` 报
+`No journal files were found`），unit 里明明配了 `StandardOutput=journal`。
+**n0 上的服务日志目前完全不可见** —— 这次排查全靠 DB 表和一次性探针，日志一条没用上。
+n1 正常。
+
+## v0.49.4 — 已发（2026-11-14 20:50 双节点上线，tag `29fb25e`）
 
 > **零 DDL。v0.49.3 修错了一半 —— 这一版把判据对齐。**
 

@@ -3,6 +3,7 @@ package httpapi
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -42,27 +43,27 @@ var botPersonaAuditActions = []string{
 
 // BotView 是机器人视图（§7 视图契约）。
 type BotView struct {
-	ID              int64      `json:"id"`
-	Username        string     `json:"username"`
-	Nickname        string     `json:"nickname"`
-	Gender          *int16     `json:"gender"`
-	AvatarObject    *string    `json:"avatar_object"`
-	IsBot           bool       `json:"is_bot"`
-	Enabled         bool       `json:"enabled"`
-	PrimarySlot     int        `json:"primary_slot"`
-	FailoverEnabled bool       `json:"failover_enabled"`
-	ContextTurns    int        `json:"context_turns"`
-	TimeoutMS       int        `json:"timeout_ms"`
-	RatePerMin      int        `json:"rate_per_min"`
-	RoomRatePerMin  int        `json:"room_rate_per_min"`
-	MaxTriggers     int        `json:"max_triggers"`
-	FallbackMode    string     `json:"fallback_mode"`
-	FallbackText    string     `json:"fallback_text"`
+	ID              int64   `json:"id"`
+	Username        string  `json:"username"`
+	Nickname        string  `json:"nickname"`
+	Gender          *int16  `json:"gender"`
+	AvatarObject    *string `json:"avatar_object"`
+	IsBot           bool    `json:"is_bot"`
+	Enabled         bool    `json:"enabled"`
+	PrimarySlot     int     `json:"primary_slot"`
+	FailoverEnabled bool    `json:"failover_enabled"`
+	ContextTurns    int     `json:"context_turns"`
+	TimeoutMS       int     `json:"timeout_ms"`
+	RatePerMin      int     `json:"rate_per_min"`
+	RoomRatePerMin  int     `json:"room_rate_per_min"`
+	MaxTriggers     int     `json:"max_triggers"`
+	FallbackMode    string  `json:"fallback_mode"`
+	FallbackText    string  `json:"fallback_text"`
 	// PersonaID 是当前绑定的角色卡（v0.47.0）。nil = 没有角色卡 = v0.46 行为。
 	PersonaID *int64     `json:"persona_id"`
 	Slots     []SlotView `json:"slots"`
-	CreatedAt       string     `json:"created_at"`
-	UpdatedAt       string     `json:"updated_at"`
+	CreatedAt string     `json:"created_at"`
+	UpdatedAt string     `json:"updated_at"`
 }
 
 // SlotView 是槽位视图；只有 api_key_set / 掩码后四位 / headers 的 key+value_set，
@@ -493,6 +494,32 @@ func validateSlotInput(in slotInput) string {
 	}
 	if !valid {
 		return "协议族不合法"
+	}
+	// 运行参数：能存下去但上游必然拒绝的值，必须在保存时就挡住。
+	//
+	// 🔴 v0.49.5 的真事故：temperature 存了 5，上游回
+	// 「Invalid temperature value, the valid range is [0, 2]」，
+	// 而「测试连接」只显示「未知错误」—— 用户在管理端看到的是「接不通」，
+	// 既不知道改哪儿，也不知道是参数问题。保存阶段拦下来，
+	// 比让人从「未知错误」倒推便宜得多。
+	if in.TemperaturePresent && in.Temperature != nil {
+		upper := 2.0
+		// Anthropic 的官方范围是 [0, 1]，用同一个上限会放过一个必然失败的配置。
+		if protocol == bot.ProtocolAnthropicMessages {
+			upper = 1.0
+		}
+		if t := *in.Temperature; t < 0 || t > upper {
+			return fmt.Sprintf("温度必须在 0 到 %g 之间（当前 %g）：超出范围时上游会直接拒绝请求", upper, t)
+		}
+	}
+	if in.MaxTokens != nil && *in.MaxTokens < 1 {
+		return "最大回复长度（max_tokens）必须大于 0"
+	}
+	if in.TimeoutMS != nil && (*in.TimeoutMS < 1000 || *in.TimeoutMS > 300000) {
+		return "超时必须在 1000 到 300000 毫秒之间"
+	}
+	if in.ContextTurns != nil && (*in.ContextTurns < 0 || *in.ContextTurns > 50) {
+		return "上下文轮数必须在 0 到 50 之间"
 	}
 	return ""
 }

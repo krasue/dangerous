@@ -2,13 +2,98 @@
 
 > 格式：每个发布版本一节，倒序。版本号真源在 `VERSION`；打 tag 前必须先更新本文件。
 
-## v0.48.0 — 待发（代码就绪，与 v0.47.0 同一次部署）
+## v0.49.0 — 待发
 
-> ⚠️ **状态：未打 tag。** 与 v0.47.0 合并为**一次部署**：v0.47.0 从未单独发版
-> （0039 至今没在 PostgreSQL 上执行过），所以两台机器上跑的是 v0.46.0 →
-> v0.48.0 这一跳。门禁分两份文档：`docs/QA-v0.47.0-gates-prereg.md`（A/B 组，
-> 迁移与角色卡）+ `docs/QA-v0.48.0-gates-prereg.md`（C/D 组，本版）。
+> **性质：不是加功能，是把「机器人」从一个只在归属节点成立的玩具，
+> 改成真正的联系人。** 用户的判据是产品级的：「和机器人聊天的感觉要跟人一样，
+> 不能有什么例外」。所以这一版没有一条新特性，只有五处「例外」和它们的补丁。
+> 含 **1 条迁移（0040，改列默认值 + 回填，无 DDL 结构变化）**。
+> 门禁见 `docs/QA-v0.49.0-gates-prereg.md`（P/A/B/C 四组），验收脚本
+> `deploy/qa-v049.py`。回滚：换二进制 + `current` 软链回指（0040 的默认值是
+> 方向的，回滚后 `DEFAULT TRUE` 仍在，但它只影响新建/缺省，老数据不动）。
+
+### 五处例外（全部有现场证据，不是推测）
+
+| # | 例外 | 用户看到的现象 | 根因 |
+|---|---|---|---|
+| E1 | 私聊总闸是关的 | 发过去没反应 | `bot_settings.direct_chat_enabled=false`，`dispatch` 第一行 return |
+| E2 | 机器人配置不跨节点 | 换个节点就不回 | `bot_profiles`/`slots`/`personas` **从不复制** |
+| E3 | 好友行在机器人侧缺失 | 加了机器人一直待验证 | `friend_requests` 不复制 → 对端找不到 pending → 静默放弃 |
+| E4 | 回复不推送 | 切后台/锁屏就收不到 | `sendAnswer` 只发 WS 帧 |
+| E5 | 不读历史 | 每轮都像第一次见面 | `context_turns=0`（**设置项，非缺陷**，建议调 10） |
+
+其中 E1–E4 已修；E5 是运维设置，在门禁文档 §6.3 里单独记了一笔 ——
+这四修一调的差别很重要：把设置项混进「已修复」清单，等于把「没配」说成「有 bug」。
+
+### 改动
+
+**federation：机器人配置跨节点复制**（`99fe67a`）
+- 新增 `GET /api/v1/federation/bots?after_account_id&limit`（S2S 鉴权 + realm 校验，
+  缺省 50、上限 200）、`Store.ListBotsForNode/UpsertRemoteBot/PruneRemoteBots`、
+  `fedsync/bots.go`（每轮全量拉，挂在 目录 → 好友 之后、房间 之前）
+- 单事务写三表；persona 先写、profile 后写（反了撞外键）；导出含**软删的角色卡**
+  （`profile.persona_id` 可能指着已软删的卡）；persona id 保留对端原值
+- `if !complete { return }`：只有整轮拉完才 prune。`keep==nil` 显式置空切片，
+  堵 `NULL = ANY($1)` 一行不匹配 → 删全部的陷阱
+- 每条 DELETE 都带 `a.home_node=$1 AND a.account_kind='bot'`，防删本地配置
+- `PeerResult.Bots` / `BotsError` 单独计数，**不进 `OK` 判定** —— 配置同步失败
+  该红它自己，不该把整轮联邦同步标红
+
+**bot：总闸默认开启 + 回复走推送**（`28ec65a`）
+- `0040_bot_direct_default.sql`：`SET DEFAULT TRUE` + 回填。回填**连手工关掉的一起开**
+  —— 前者的错误用户看得见，后者的错误看不见，不改就永远查不到
+- `DefaultDirectChatEnabled` / `GetSettings` 无 DB 分支同步改 true：
+  两个模式的字段语义必须一样，否则「本地能回、线上不回」会被误判成代码 bug
+- `PushNotifier`（直接 import push，不另造结构体：自造一份会静默丢字段）
+- `humanRecipients`：剔除 bot 自己 / `id<=0` / 去重 —— bot 收到自己的话，若消费端
+  是另一个 bot 就是环
+- `main.go` 里 Web Push 装配块**上移到机器人之前**：顺序反了 `Push` 是 nil，
+  nil 接口上调用不 panic 而是跳过，症状与没接一样
+- `dispatch` 两处静默 return 改限频 WARN（60s 一条）；`dispatchDirect` 的 GetBot
+  落空加 Debug（它是配置尚未同步的正常中间态）
+
+**friends：缺失好友行时幂等自愈**（`b695754`）
+- `ConfirmRemoteFriendAccept` 的 `RowsAffected==0` 从「沉默放弃」改为自愈，三道前提：
+  `activeAccounts==2`（停用/软删不建关系、返回 false 不报错）、
+  **至少一方 `account_kind='bot'`**、用 `insertFriendshipPairIfAbsentSQL`
+  （两方向 `NOT EXISTS` + `DO NOTHING`）而非 `insertFriendshipPair`
+  （后者带 `DO UPDATE SET status='active'`，会复活已 dissolved 的关系）
+- 🔴 「至少一方是 bot」**是安全边界不是优化**：把判据从「本地有 pending」放宽到
+  「一行 friendships 都没有」，任意同域节点推一条 accept 就能凭空造关系
+  （accept 事件不带凭据）。收窄理由：这个自愈唯一的现实成因是「机器人自动通过 +
+  申请不复制」，真人之间的 accept 一定对应真实申请、而申请会复制。注释里写死了，
+  防后人当冗余删掉
+- pending 老路径与返回值语义**完全不动**，只加分支
+
+**守卫（源码级）**
+- `TestBotReplyHasSingleEntryPoint`：全包扫 `Bot.Enqueue(` 必须恰好 1 次且在
+  `messages.go`。联邦入口也触发回复就是双回，而双回比不回更像故障
+- `TestFederationIngestDoesNotTriggerBotReply`：`federation_msg.go` 里不许出现
+  `Bot.Enqueue`/`app.Bot`，带自毁断言（函数被改名即 Fatal，不许静默变绿）
+- 两个守卫都先抹整行注释再匹配：`messages.go` 注释里就有 `app.Bot.Enqueue` 字样
+
+### 待办与已知限制
+
+- `rate_per_min` 计数是**每节点各一份** → 两节点同时 @ 同一机器人时实际速率接近
+  配置值的两倍。要做真限速得上共享计数（Redis 或联邦），本版不做
+- 机器人「输入中」指示未做：代码库里没有 typing 概念，要做得先加协议帧
+- `scan_result` 的 `DEFAULT` 仍是 `'{}'`，P2 收口（0041 起）
+- ⚠️ 旧验收脚本 `deploy/qa-v019.py` 会**无条件把总闸写回 false** —— 跑一次就把
+  线上功能关死。本版已改成「作废该节 + 恢复原值」，并且旧断言「默认关闭（D8）」
+  改为「默认开启」。**任何会写库的验收脚本都必须恢复原值**，这条要进规范
+
+## v0.48.0 — 已发（2026-11-14 19:29 双节点上线，tag `d10b077`）
+
+> ✅ **已上线。** 与 v0.47.0 合并为**一次部署**（v0.47.0 从未单独发版，0039 在
+> v0.48.0 这次部署里第一次被 PostgreSQL 执行）。两台机器从 v0.46.0 直接跳到
+> v0.48.0。门禁分两份文档：`docs/QA-v0.47.0-gates-prereg.md`（A/B 组，迁移与角色卡）
+> + `docs/QA-v0.48.0-gates-prereg.md`（C/D 组，本版）。
 > 本节**零 DDL**，回滚只需换二进制 + 回软链，见 `ROLLBACK.md`。
+>
+> 🔴 **发布过程暴露的一件事**：本节代码在 11-13 就写完了，但**从未部署**，
+> 而用户在 11-14 报的三个问题（加机器人不通过 / 没有头像入口 / AI 区不美观）
+> 全部是 v0.46.0 的症状。教训：用户说「你改了还是没好」时，第一个动作是
+> `curl <域名>/healthz` 看版本，不是重读代码。
 
 **性质：修通一条「每一步看起来都正常、实际完全断掉」的链路，并把机器人补成真正的联系人。**
 

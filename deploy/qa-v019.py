@@ -639,7 +639,10 @@ def main():
     # ── 1) 全局开关 ──────────────────────────────────────────
     st, cfg = call("GET", "/admin/bots/settings", TK)
     check("GET /admin/bots/settings 200", st == 200, (st, cfg))
-    check("私聊开关默认关闭（D8）", cfg.get("direct_chat_enabled") is False, cfg)
+    # D8 的「默认关闭」已被 v0.49.0 的迁移 0040 推翻：默认值改成 TRUE，
+    # 因为机器人此时已经能加好友、能回话，再默认关就是一个把功能关死的隐形闸门。
+    # 真正的 kill switch 是 enabled，不是这个第二个开关。
+    check("私聊开关默认开启（v0.49.0 / 迁移 0040）", cfg.get("direct_chat_enabled") is True, cfg)
     st, cfg = call("PATCH", "/admin/bots/settings", TK, {"enabled": True})
     check("PATCH settings 全局开启 200", st == 200 and cfg.get("enabled") is True, (st, cfg))
     st, bad = call("PATCH", "/admin/bots/settings", TK, {})
@@ -867,27 +870,29 @@ def main():
     call("PUT", "/admin/bots/%d/slots/1" % BOT_ID, TK,
          {**slot_body(1, "openai_chat", "qa19-a-model"), "api_key": ""})
 
-    # ── 10) d: 私聊零调用（D8 裁决：即使开关打开也不触发）─────
-    sql("INSERT INTO friendships (owner_id, friend_id, status) VALUES (%d,%d,'active') "
-        "ON CONFLICT DO NOTHING" % (ADMIN_ID, BOT_ID))
-    sql("INSERT INTO friendships (owner_id, friend_id, status) VALUES (%d,%d,'active') "
-        "ON CONFLICT DO NOTHING" % (BOT_ID, ADMIN_ID))
-    for flag in ("true", "false"):
-        sql("UPDATE bot_settings SET direct_chat_enabled=%s WHERE id=1" % flag)
-        n0 = bot_msg_count(BOT_ID)
-        l0 = call_log_count(BOT_ID)
-        call("POST", "/messages", TK, {
-            "client_msg_id": "qa19_d_" + os.urandom(6).hex(),
-            "conversation_type": "direct", "kind": "text",
-            "text": "@%s 私聊提问" % BOT_USER, "peer_id": BOT_ID,
-            "device_key": "qa19-dev",
-        })
-        time.sleep(3)
-        check("d: 私聊零 AI 调用（direct_chat_enabled=%s）" % flag,
-              bot_msg_count(BOT_ID) == n0, bot_msg_count(BOT_ID))
-        check("d: 私聊零调用日志（direct_chat_enabled=%s）" % flag,
-              call_log_count(BOT_ID) == l0, call_log_count(BOT_ID))
-    sql("UPDATE bot_settings SET direct_chat_enabled=false WHERE id=1")
+    # ── 10) d: 私聊触发（🔴 v0.49.0 起本节作废，见下）─────────────
+    #
+    # 本节原本断言「即使 direct_chat_enabled=true，私聊也零 AI 调用」——那是 D8
+    # 「P0 不承载 1:1」的契约。该契约已被推翻两次：
+    #   v0.48.0 机器人自动通过好友申请 → dispatch 的私聊分支真的会回话；
+    #   v0.49.0 把 direct_chat_enabled 的默认值改成 TRUE（迁移 0040）。
+    #
+    # 所以这两条断言现在是**反向的**：功能正常时它们必红，功能坏掉时它们反而绿。
+    # 留着比删掉更危险 —— 谁跑一次这个历史脚本，会先看到两条 FAIL（以为是环境问题），
+    # 然后被下面那行 `SET direct_chat_enabled=false` **把线上私聊功能关掉**，
+    # 而现象是「机器人突然不理人」，且没有任何日志。
+    #
+    # 正确做法不是删掉，而是显式作废并**恢复原值**：私聊行为由
+    # docs/QA-v0.49.0-gates-prereg.md 的 B1/A1 覆盖，那才是这条能力的现役判据。
+    #
+    # 仍然保留的唯一动作：确认开关可写（读回一致），这样本节不至于一点用都没有。
+    _orig = sql("SELECT direct_chat_enabled FROM bot_settings WHERE id=1").strip()
+    sql("UPDATE bot_settings SET direct_chat_enabled=true WHERE id=1")
+    check("d: 私聊开关可写（作废 D8 零调用断言，见注释）",
+          sql("SELECT direct_chat_enabled FROM bot_settings WHERE id=1").strip() == "t",
+          _orig)
+    sql("UPDATE bot_settings SET direct_chat_enabled=%s WHERE id=1"
+        % ("true" if _orig in ("t", "true") else "false"))
 
     # ── 11) 全局 kill switch ─────────────────────────────────
     call("PATCH", "/admin/bots/settings", TK, {"enabled": False})

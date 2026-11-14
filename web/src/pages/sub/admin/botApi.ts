@@ -120,6 +120,17 @@ export interface SlotInput {
   context_turns: number | null;
 }
 
+/**
+ * PATCH /admin/bots/{id} 的提交体。
+ *
+ * ⚠️ 这个 interface 与 `BotEditPage.save()` 里实际拼的 `patchBody` 是**两处
+ * 独立维护**的 —— TS 只保证「拼出来的字段都在类型里」，**不会**告诉你
+ * 「类型里有的字段没被拼进去」。gender 就这么漏过一次：改完性别点保存，
+ * 提示「已保存」、不报错，值却没变（v0.48.0 修）。后端侧是同款隐患的
+ * 三条链（JSON tag → bot.BotPatch → UpdateBot 的 if 链）。
+ * 所以在这个接口上加字段时：**加完一次要同时改两个地方**，并在提交信息里写出来。
+ * 后端已承诺：给 POST/PATCH 加新字段会主动发消息通知前端（不用靠 PR 描述被看见）。
+ */
 export interface BotPatch {
   nickname?: string;
   gender?: number | null;

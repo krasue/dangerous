@@ -14,7 +14,9 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { useSubNav } from '../../SubPage';
 import SubPage from '../../SubPage';
 import { Avatar } from '../../../components/Avatar';
+import { AvatarCropper } from '../../../components/AvatarCropper';
 import { ConfirmDialog } from '../../../components/ConfirmDialog';
+import { fileForUpload } from '../../../upload';
 import BotModelSlotCard from './BotModelSlotCard';
 import BotPersonaCard from './BotPersonaCard';
 import {
@@ -76,6 +78,8 @@ export default function BotEditPage() {
   const [avatarUploading, setAvatarUploading] = useState(false);
   const [avatarProgress, setAvatarProgress] = useState(0);
   const avatarFileRef = useRef<HTMLInputElement | null>(null);
+  /** 待裁剪的头像原图；非空即表示裁剪弹层打开（v0.50.0）。 */
+  const [avatarCrop, setAvatarCrop] = useState<File | null>(null);
 
   // B 三模型卡片：父组件统一持有输入值，互切主模型绝不清空。
   const [views, setViews] = useState<Record<number, SlotView | null>>({ 1: null, 2: null, 3: null });
@@ -179,9 +183,10 @@ export default function BotEditPage() {
    * 绝不再排一个 PATCH（BotPatch 里已经没有 avatar_object 了）。
    *
    * 本地归一化到长边 256 / ≤120KB 后才上传（手机相册原图动辄 8MB）。
+   * v0.50.0：传进来的是裁剪好的方图，不是相册原图 —— 选图后先过 AvatarCropper。
    */
-  async function doUploadAvatar(file: File | undefined): Promise<void> {
-    if (!file || botId == null) {
+  async function doUploadAvatar(file: File): Promise<void> {
+    if (botId == null) {
       if (avatarFileRef.current) avatarFileRef.current.value = '';
       return;
     }
@@ -204,6 +209,17 @@ export default function BotEditPage() {
       setAvatarUploading(false);
       setAvatarProgress(0);
     }
+  }
+
+  /** 选完图先进裁剪器（v0.50.0）。 */
+  function onPickAvatar(file: File | undefined): void {
+    if (!file) {
+      if (avatarFileRef.current) avatarFileRef.current.value = '';
+      return;
+    }
+    setError('');
+    setFeedback('');
+    setAvatarCrop(file);
   }
 
   /** 移除机器人头像（204）。同样立即生效，不需要点「保存」。 */
@@ -504,7 +520,7 @@ export default function BotEditPage() {
                           ) : null}
                         </div>
                         <div className="ui-hint">
-                          本地压到长边 256、≤120KB 再传；上传 / 移除立即生效，不用点下面的「保存」。
+                          选图后可拖动 / 双指缩放裁剪；本地压到长边 256、≤120KB 再传。上传 / 移除立即生效，不用点下面的「保存」。
                         </div>
                       </>
                     )}
@@ -515,7 +531,7 @@ export default function BotEditPage() {
                       type="file"
                       accept="image/*"
                       hidden
-                      onChange={(e) => void doUploadAvatar(e.target.files?.[0])}
+                      onChange={(e) => onPickAvatar(e.target.files?.[0])}
                     />
                   )}
                 </div>
@@ -761,6 +777,26 @@ export default function BotEditPage() {
           />
         </label>
       </ConfirmDialog>
+
+      {avatarCrop && (
+        <AvatarCropper
+          source={avatarCrop}
+          title="调整头像"
+          onCancel={() => {
+            setAvatarCrop(null);
+            if (avatarFileRef.current) avatarFileRef.current.value = '';
+          }}
+          onError={(err) => {
+            setAvatarCrop(null);
+            if (avatarFileRef.current) avatarFileRef.current.value = '';
+            setError(err instanceof Error ? err.message : '这张图片无法打开，请换一张');
+          }}
+          onConfirm={(blob) => {
+            setAvatarCrop(null);
+            void doUploadAvatar(fileForUpload(blob, 'bot-avatar'));
+          }}
+        />
+      )}
     </SubPage>
   );
 }

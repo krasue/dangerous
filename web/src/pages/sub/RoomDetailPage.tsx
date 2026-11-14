@@ -4,6 +4,9 @@
 // v0.13.0 增加两件事：
 //   1. 群公告 —— 全群可见的广播位，群主与群管理员都能改，成员只能看；
 //   2. 群管理员 —— 长按成员弹菜单设置 / 取消，此前 role='admin' 没有任何赋值入口。
+//
+// v0.50.0：群头像也走裁剪器（与个人头像、机器人头像同一套），
+// 否则「群名旁边的方图被自动居中裁掉一角」永远只能靠再传一张来碰运气。
 import { useEffect, useRef, useState } from 'react';
 import { api, uploadXHR, toApiError } from '../../api';
 import { AVATAR_IMAGE_OPTIONS, compressImage, fileForUpload } from '../../upload';
@@ -12,6 +15,7 @@ import { useRealtime } from '../../realtime';
 import { useSubNav } from '../SubPage';
 import SubPage from '../SubPage';
 import { Avatar } from '../../components/Avatar';
+import { AvatarCropper } from '../../components/AvatarCropper';
 import { ActionSheet } from '../../components/ActionSheet';
 import { ConfirmDialog } from '../../components/ConfirmDialog';
 import { SearchBox } from '../../components/SearchBox';
@@ -112,6 +116,8 @@ export default function RoomDetailPage() {
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [busy, setBusy] = useState(false);
+  /** 待裁剪的群头像原图；非空即表示裁剪弹层打开。 */
+  const [cropSource, setCropSource] = useState<File | null>(null);
 
   // 邀请：输入即匹配（昵称 / 账号 / 完整手机号），多选 → 点「邀请」才发出。
   // 上一版要先按回车才搜、而且必须搜全名，用户反馈"得把所有字打全"就是这里。
@@ -253,9 +259,10 @@ export default function RoomDetailPage() {
    * 这里此前是全站唯一「原图直传」的入口：手机拍的 8MB 照片要等整张传完，
    * 服务端再缩到 256 —— 白烧用户流量；超过 10MB 干脆直接 413。现在先本地
    * 归一化再传，GIF / PNG 透传时文件扩展名与 MIME 跟着实际格式走，不硬写 .jpg。
+   *
+   * v0.50.0：进来的是已经裁剪好的方图（见 CropAvatar 弹层），不再是原始照片。
    */
-  async function uploadRoomAvatar(file: File | undefined) {
-    if (!file) return;
+  async function uploadRoomAvatar(file: File) {
     setBusy(true);
     setError('');
     setNotice('');
@@ -273,6 +280,17 @@ export default function RoomDetailPage() {
       if (avatarRef.current) avatarRef.current.value = '';
       setBusy(false);
     }
+  }
+
+  /** 选完图先进裁剪器。 */
+  function onPickRoomAvatar(file: File | undefined) {
+    if (!file) {
+      if (avatarRef.current) avatarRef.current.value = '';
+      return;
+    }
+    setError('');
+    setNotice('');
+    setCropSource(file);
   }
 
   async function leave() {
@@ -486,7 +504,7 @@ export default function RoomDetailPage() {
             type="file"
             accept="image/*"
             hidden
-            onChange={(e) => void uploadRoomAvatar(e.target.files?.[0])}
+            onChange={(e) => onPickRoomAvatar(e.target.files?.[0])}
           />
           <div style={{ flex: '1 1 auto', minWidth: 0 }}>
             <div className="rm-hero-name">{room.name}</div>
@@ -807,6 +825,26 @@ export default function RoomDetailPage() {
       <ConfirmDialog open={confirmLeave} title="退出群聊" message="确定退出该群聊吗？" confirmText="退出" danger onConfirm={() => void leave()} onCancel={() => setConfirmLeave(false)} />
       <ConfirmDialog open={confirmDissolve} title="解散群聊" message="解散后所有成员将被移出，且不可恢复。" confirmText="解散" danger onConfirm={() => void dissolve()} onCancel={() => setConfirmDissolve(false)} />
       <ConfirmDialog open={memberToRemove != null} title="移除成员" message={`确定将 ${memberToRemove ? memberToRemove.user.nickname || memberToRemove.user.username : ''} 移出群聊吗？`} confirmText="移除" danger onConfirm={() => memberToRemove && void removeMember(memberToRemove.user.id)} onCancel={() => setMemberToRemove(null)} />
+
+      {cropSource && (
+        <AvatarCropper
+          source={cropSource}
+          title="调整群头像"
+          onCancel={() => {
+            setCropSource(null);
+            if (avatarRef.current) avatarRef.current.value = '';
+          }}
+          onError={(err) => {
+            setCropSource(null);
+            if (avatarRef.current) avatarRef.current.value = '';
+            setError(err instanceof Error ? err.message : '这张图片无法打开，请换一张');
+          }}
+          onConfirm={(blob) => {
+            setCropSource(null);
+            void uploadRoomAvatar(fileForUpload(blob, 'room-avatar'));
+          }}
+        />
+      )}
     </SubPage>
   );
 }

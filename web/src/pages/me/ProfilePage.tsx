@@ -1,5 +1,9 @@
 // 个人信息页：头像（真实上传 POST /me/avatar）、只读用户名/角色/账号状态，
 // 可编辑昵称与性别；保存走真实的 PATCH /api/v1/me/profile，成功后 refresh() 同步全局账号。
+//
+// v0.50.0：选完图先进裁剪器（AvatarCropper），用户自己拖位置 / 缩放，确认后
+// 才上传。之前是「选什么传什么」，服务端按中心切成方图 —— 合影里被截掉半张脸
+// 就是那时候的典型结果。
 import { useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import { api, ApiError } from '../../api';
@@ -7,7 +11,8 @@ import { useAuth } from '../../auth';
 import { roleLabel, statusLabel } from '../../types';
 import type { UpdateProfileRequest, UpdateProfileResponse } from '../../types';
 import { Avatar } from '../../components/Avatar';
-import { uploadAvatar } from '../../upload';
+import { AvatarCropper } from '../../components/AvatarCropper';
+import { fileForUpload, uploadAvatar } from '../../upload';
 import type { UploadProgress } from '../../api';
 import SubPage from '../SubPage';
 
@@ -27,15 +32,31 @@ export default function ProfilePage({ onBack }: { onBack: () => void }) {
   const [uploading, setUploading] = useState(false);
   const [progress, setProgress] = useState(0);
   const fileRef = useRef<HTMLInputElement | null>(null);
+  // 待裁剪的原图；非空即表示裁剪弹层打开。
+  const [cropSource, setCropSource] = useState<File | null>(null);
 
   if (!account) return null; // RequireAuth 保证非空，此处仅作类型收窄。
 
   const displayName = account.nickname || account.username;
 
-  async function onUpload(file: File | undefined) {
-    if (!file || uploading) return;
+  /** 选完图先开裁剪器，不直接上传。 */
+  function onPick(file: File | undefined) {
+    if (!file) {
+      // <input type="file"> 非受控：不清空的话重选同一张不触发 change。
+      if (fileRef.current) fileRef.current.value = '';
+      return;
+    }
+    setError('');
+    setSuccess('');
+    setCropSource(file);
+  }
+
+  /** 裁剪确认后真正上传（接的是原有那条「归一化 → POST /me/avatar」管线）。 */
+  async function onUpload(file: File) {
+    if (uploading) return;
     setUploading(true);
     setError('');
+    setSuccess('');
     setProgress(0);
     try {
       const res = await uploadAvatar(file, (p: UploadProgress) => {
@@ -116,9 +137,9 @@ export default function ProfilePage({ onBack }: { onBack: () => void }) {
               type="file"
               accept="image/*"
               hidden
-              onChange={(e) => void onUpload(e.target.files?.[0])}
+              onChange={(e) => onPick(e.target.files?.[0])}
             />
-            <span className="profile-hint">{uploading ? `上传中… ${progress}%` : '点击更换'}</span>
+            <span className="profile-hint">{uploading ? `上传中… ${progress}%` : '点击更换，可选裁剪'}</span>
           </div>
           <div className="profile-row">
             <span className="profile-label">用户名</span>
@@ -162,6 +183,28 @@ export default function ProfilePage({ onBack }: { onBack: () => void }) {
         {/* 供键盘回车与辅助技术触发表单提交，视觉上隐藏。 */}
         <button type="submit" className="sr-only" disabled={busy}>保存</button>
       </form>
+
+      {cropSource && (
+        <AvatarCropper
+          source={cropSource}
+          title="调整头像"
+          onCancel={() => {
+            setCropSource(null);
+            if (fileRef.current) fileRef.current.value = '';
+          }}
+          onError={(err) => {
+            // 连归一化都过不去（真 HEIC 解不开 / 0 字节 / 选错文件）：
+            // 关掉弹层，把原始错误原样交给上面的横幅，别让用户对着一个空框干等。
+            setCropSource(null);
+            if (fileRef.current) fileRef.current.value = '';
+            setError(err instanceof Error ? err.message : '这张图片无法打开，请换一张');
+          }}
+          onConfirm={(blob) => {
+            setCropSource(null);
+            void onUpload(fileForUpload(blob, 'avatar'));
+          }}
+        />
+      )}
     </SubPage>
   );
 }

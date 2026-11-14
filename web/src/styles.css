@@ -4468,3 +4468,80 @@ textarea.ui-input { height: auto; min-height: 84px; padding: 11px 12px; line-hei
   background: var(--panel);
   color: var(--text-3);
 }
+
+/* ── v0.50.0 头像手动裁剪 ───────────────────────────────────────
+   全屏弹层 + 正方形视口。层叠给到 100：要盖住 ActionSheet / ConfirmDialog（80）
+   与语音录制浮层（90），否则「选完图立刻点别的」会叠出两层交互。
+   兼容：不用 inset 简写；touch-action 之外还在 JS 里 preventDefault，
+   因为 iOS 11/12 对 touch-action 的支持不完整。 */
+.crop-mask {
+  position: fixed; top: 0; right: 0; bottom: 0; left: 0;
+  z-index: 100;
+  background: rgba(0, 0, 0, 0.86);
+  display: flex; align-items: center; justify-content: center;
+  padding: 16px;
+}
+.crop-panel {
+  width: 100%; max-width: 400px;
+  background: var(--panel);
+  border-radius: 14px;
+  padding: 14px;
+  /* 兜底在前、env 在后：安卓不认 env 时用上一行，不会把内边距整条丢掉。 */
+  padding-bottom: 14px;
+  padding-bottom: calc(14px + env(safe-area-inset-bottom, 0px));
+  display: flex; flex-direction: column; align-items: center; gap: 12px;
+  box-shadow: 0 12px 48px rgba(0, 0, 0, 0.35);
+}
+.crop-title { font-size: 16px; font-weight: 600; color: var(--text); }
+.crop-stage {
+  position: relative;
+  overflow: hidden;
+  border-radius: 6px;
+  background: #000;
+  /* 手势必须自己吃：否则「按住往上拖」会被识别成页面滚动，拖到一半就断。 */
+  touch-action: none;
+  -webkit-user-select: none;
+  user-select: none;
+  cursor: move;
+}
+.crop-img {
+  position: absolute; left: 50%; top: 50%;
+  /* 全局可能有 img{max-width:100%}，那会把 cover 布局压回视口尺寸、拖不动。 */
+  max-width: none; max-height: none;
+  pointer-events: none;
+  will-change: transform;
+}
+.crop-frame {
+  position: absolute; top: 0; right: 0; bottom: 0; left: 0;
+  pointer-events: none;
+  border: 1px solid rgba(255, 255, 255, 0.7);
+  background:
+    linear-gradient(rgba(255, 255, 255, 0.18), rgba(255, 255, 255, 0.18)) 33.33% 0 / 1px 100% no-repeat,
+    linear-gradient(rgba(255, 255, 255, 0.18), rgba(255, 255, 255, 0.18)) 66.66% 0 / 1px 100% no-repeat,
+    linear-gradient(rgba(255, 255, 255, 0.18), rgba(255, 255, 255, 0.18)) 0 33.33% / 100% 1px no-repeat,
+    linear-gradient(rgba(255, 255, 255, 0.18), rgba(255, 255, 255, 0.18)) 0 66.66% / 100% 1px no-repeat;
+}
+.crop-loading {
+  position: absolute; left: 50%; top: 50%;
+  transform: translate(-50%, -50%);
+  font-size: 13px; color: rgba(255, 255, 255, 0.7);
+}
+.crop-zoom { display: flex; align-items: center; gap: 8px; width: 100%; }
+.crop-zoom-icon { font-size: 14px; color: var(--text-3); }
+.crop-range {
+  flex: 1; min-width: 0; height: 28px;
+  /* 新内核吃到品牌绿；老内核忽略 accent-color，回退系统默认滑块，不会没有控件。 */
+  accent-color: var(--green);
+}
+.crop-hint { font-size: 12px; line-height: 1.5; color: var(--text-3); text-align: center; }
+.crop-error { font-size: 12px; line-height: 1.5; color: var(--red); text-align: center; }
+.crop-actions { display: flex; gap: 10px; width: 100%; }
+.crop-btn {
+  flex: 1; min-height: 44px;
+  border-radius: 8px;
+  font-size: 16px;
+  background: var(--panel-2); color: var(--text);
+}
+.crop-btn:active { opacity: 0.85; }
+.crop-btn:disabled { opacity: 0.5; }
+.crop-btn--primary { background: var(--green); color: #fff; }

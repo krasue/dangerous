@@ -312,8 +312,6 @@ function MessageItem({
   // 语音：kind 是唯一判据（服务端只在 kind==='voice' 时才下发 duration_ms）。
   // blob_id 为空 = 已被撤回 / 已清理，此时按普通文本兜底，不画一个点不动的播放器。
   const isVoice = m.kind === 'voice' && !!m.blob_id;
-  // v0.19.0 / R7：机器人 sender 恒定展示「AI」标识，不可关闭。
-  const fromBot = !!m.sender?.is_bot;
 
   // v0.20.0：引用对所有未撤回消息开放（图片也能引用 —— 引用的是「那条图」，
   // 不是图里的文字）。已撤回的消息在上面就 return 了，天然进不来。
@@ -354,14 +352,10 @@ function MessageItem({
           <Avatar objectKey={m.sender?.avatar_object ?? null} name={senderName} size={34} />
         )}
         <div className="msg-main">
+          {/* 群聊才显示发送者名。v0.50.0 起不再给机器人挂「AI」小标：
+              与真人对话的观感要一致（管理端列表仍保留标识，便于管理员识别）。 */}
           {!mine && isRoom && (
-            <div className="msg-sender">
-              {senderName}
-              {fromBot && <span className="bot-ai-chip">AI</span>}
-            </div>
-          )}
-          {!mine && !isRoom && fromBot && (
-            <div className="msg-sender"><span className="bot-ai-chip">AI</span></div>
+            <div className="msg-sender">{senderName}</div>
           )}
           <div
             className={`bubble lp-target${isImage ? ' bubble--img' : ''}${isVoice ? ' bubble--voice' : ''}`}
@@ -1344,7 +1338,6 @@ export default function ChatWindowPage() {
                   <Avatar objectKey={u.avatar_object} name={u.nickname || u.username} size={28} />
                   <span className="mention-item-name">
                     {u.nickname || u.username}
-                    {u.account_kind === 'bot' && <span className="bot-ai-chip">AI</span>}
                   </span>
                   <span className="mention-item-username">@{u.username}</span>
                 </button>

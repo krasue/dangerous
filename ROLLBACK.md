@@ -88,6 +88,42 @@ ssh user@host '/opt/dangerous/current/deploy/check-live.sh /opt/dangerous 8081'
 
 ---
 
+## v0.47.0 专项：角色卡有三层回退，别一上来就换二进制
+
+角色卡把「机器人行为」拆成了「表里一行指针」和「二进制代码」两半，所以回退有三档，**从轻到重依次试**。
+
+### 第 1 层 · 只关掉角色卡（不换二进制、不重启服务之外的动作）
+
+```bash
+# 在目标机执行（走 ssh + psql，同 qa 脚本的通道）
+UPDATE bot_profiles SET persona_id = NULL WHERE persona_id IS NOT NULL;
+```
+
+`persona_id IS NULL` 在代码里等价于「按 v0.46 的方式组装 system」——这是**结构上保证**的，不是约定：`buildContext` 看到 NULL 就不产内容段，装配退化成只有 ④⑤。
+
+这一层没有数据风险：`bot_personas` 的行还在，改回来只要重新 `UPDATE ... SET persona_id = <旧 id>`。
+
+### 第 2 层 · 回滚代码，保留 0039 的表
+
+按路径 B 切回上一份快照即可。旧代码的 `SELECT` 里没有 `persona_id`，`bot_personas` 表**留着不读就是零影响**——这是本次迁移只做「加表 / 加可空列 / 加索引」换来的。
+
+**不要**为了「干净」去 DROP 表：回滚再前滚时，表没了但 `bot_profiles.persona_id` 还指着它，指针会变成脏数据。
+
+### 第 3 层 · 彻底退回（连 0039 一起撤）
+
+只有确认永远不再前滚时才做。DROP 语句清单在 `server/internal/store/migrations/0039_bot_persona.sql` 的**文件末尾注释**里，按顺序执行即可。
+
+> ⚠️ **顺序不能反**：先删 `bot_profiles.persona_id` 这一列（连带外键），再删 `bot_personas` 表。反了会因外键依赖报错。
+> 然后必须把 `admin_audit_action_check` 按 `0038_version_announcements.sql` 的 54 值重建——否则库里留着 4 个代码已不再产生的动作值，不会报错，但白名单与代码不一致，下一次有人重建时会以为那 4 个是遗留脏数据而删掉。
+
+### ⚠️ 0039 尚未在真库执行过
+
+开发机没有 PostgreSQL，`0039_bot_persona.sql` **至今没有被任何 PostgreSQL 解析过**，`TestPersonaStoreAgainstPostgres` 也从未运行。本节的回滚步骤是按 DDL 静态推导的。
+
+**因此：在 n0 上跑通 `deploy/qa-v047.py` 之前，不要把本版当成「已验证可回滚」。** 执行 0039 之前先做一次库备份；若迁移中途失败，`store.Migrate` 的单事务会整体回滚，但「回滚成功」这件事本身也要在真库上确认一次。
+
+---
+
 ## 回滚后检查清单
 
 - [ ] `./deploy/verify-release.sh <快照>` 的 SHA256 全通过
@@ -97,6 +133,7 @@ ssh user@host '/opt/dangerous/current/deploy/check-live.sh /opt/dangerous 8081'
 - [ ] `VERSION` 文件与 `CHANGELOG.md` 已按实际状态回写（若走 revert 发新版）
 - [ ] 凭据未被快照携带（快照内只有 `*.example` 模板）
 - [ ] `releases/PREVIOUS` 仍指向更早一版，连续回滚能力未被破坏
+- [ ] **v0.47.0 起**：回退到 v0.46 后跑一次 `deploy/qa-v047.py --no-rerun`，确认 `bot_profiles.persona_id` 全 NULL（或愿意保留），且 `bot_personas` 表仍在——**不要 DROP 它**，否则指针变脏
 
 ## 禁止事项
 

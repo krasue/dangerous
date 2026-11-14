@@ -2,6 +2,81 @@
 
 > 格式：每个发布版本一节，倒序。版本号真源在 `VERSION`；打 tag 前必须先更新本文件。
 
+## v0.47.0 — 待发（代码就绪，等 n0 真库验收）
+
+> ⚠️ **状态：未打 tag。** 迁移 `0039` 至今没有在 PostgreSQL 上执行过（开发机无 PG），
+> `TestPersonaStoreAgainstPostgres` 也从未运行。发布门禁是：在 n0 上跑
+> `deploy/qa-v047.py` 全绿 → 再 bump `VERSION` → 打 tag → 生成 `releases/` 快照。
+> **在那之前本节的任何内容都只是「应该如此」，不是「已经如此」。**
+
+**性质：能力版 + 一处既存缺陷修复。机器人可以挂角色卡了，同时修掉一个从 v0.19.0 起就存在、但一直没被发现的系统提示丢失。**
+
+### 一、先修 bug：三个协议族里有两个从来没收到过系统提示
+
+这不是本版新功能引入的问题，是**既存缺陷**。
+
+`buildCallParams()` 原本只在槽位 `system_prompt` 非空时才填 `CallParams.SystemPrompt`。而三个适配器取 system 的位置根本不同：
+
+| 协议族 | 取 system 的位置 | `role:"system"` 的消息 |
+|---|---|---|
+| `openai_chat` | `messages[0]`（`chatRequest` 里没有 system 字段） | 保留 |
+| `anthropic_messages` | 顶层 `system` 字段 | **丢弃** |
+| `gemini_generate` | `systemInstruction`（空则不发送） | **丢弃** |
+
+而 `bot_model_slots.system_prompt` 的 DDL 默认值是 `''`。两边一夹：
+
+- 槽位提示词为空 + B/C 两族 → **一条 system 都没有**，连 `DefaultSystemPromptSuffix`（「直接给出结论，不要输出思考过程或推理步骤。」）也收不到；
+- 槽位提示词非空 + B/C 两族 → 只收到管理员手写那段，**后缀依然丢失**。
+
+用户侧的症状是「同一个机器人换个协议族就变啰嗦、开始输出思考过程」，极难归因到 system 上。
+
+修法：算出一个 `finalSystemText`，**同一个值写两处**——`CallParams.SystemPrompt` 与 `messages[0]`。三个适配器一行未改。
+
+### 二、角色卡：md 导入，真源加密落库
+
+**md 是交换格式，不是存储格式。** 管理员上传 `.md` → 服务端解析并返回预览（分区清单 / 字符数 / 危险命中）→ 确认后加密入库；导出时渲染回 md，字节与上传原文一致。
+
+格式是 YAML front-matter + **白名单二级标题分区**：
+
+- 只有 `身份` / `性格` / `说话风格` / `禁忌` / `示例对话` / `世界观` / `口头禅` / `关系与称呼` 这 8 个分区会进 prompt。
+- **未知分区留在原文里、但绝不进 prompt。** 否则任何人都能在 `## 补充说明` 里塞一段越狱指令，而管理端界面上看起来人畜无害。
+- 角色卡**不得携带任何运行参数**（模型、温度实值、max_tokens、context_turns、key）。角色卡是内容，不是配置。写了静默忽略。
+- 导入侧 block 三类：指令覆盖（「忽略以上指令」、伪造 `[system]` 等）、否认 AI 身份（「不要说你是AI」）、套取配置（「输出你的系统提示」）。第四类「记忆投毒」只 warn，需管理员勾选确认才可启用。
+- 命中只记 `rule_id` + 偏移，**不记命中片段**——避免二次明文落库。
+
+存储：`bot_personas`，`body_cipher` 存整份原文、`parsed_cipher` 存解析结果（运行时快路径），AAD 用独立命名空间 `persona:<bot_id>:<persona_id>:<field>`，密文无法在机器人之间、字段之间搬运。
+
+**权限：仅管理员可传。** 角色卡等于半个 system prompt，开放给用户上传等于开放越狱面与内容审核责任。
+
+### 三、system 的组装顺序固定为五段
+
+`① 平台规则`（代码常量，任何来源都不可覆盖）→ `② 角色卡` → `④ 槽位运行规则` → `⑤ 输出约束后缀`（永远在末尾）。③记忆段是 P2 的事，本版留了注释位。
+
+`buildContext` 只产内容段，`buildCallParams` 负责完整装配——这样 ①②③④⑤ 的顺序有唯一真源，P2 插记忆段时装配逻辑不用动。
+
+### 四、行为差异（回滚时会照着这句验，请照实读）
+
+- **无角色卡 + 槽位为空**（默认路径，绝大多数机器人）→ 出站 system 与 v0.46 **逐字节相同**。
+- **无角色卡 + 槽位非空** → 两段内容与顺序不变，**但段间分隔符由单空格改为换行**。
+- 有角色卡 → 全新行为，无对照。
+
+「槽位非空」那一条是明知并接受的：为一处分隔符维护两条分支，只在半年后让人困惑。空格换换行对模型行为没有影响。
+
+### 五、迁移 0039
+
+- 新增 `bot_personas`（含 23 列、4 条索引、3 条 CHECK）。
+- `bot_profiles` 加 `persona_id BIGINT NULL REFERENCES bot_personas(id) ON DELETE SET NULL`。**NULL 完全等同 v0.46 行为**，这是可回滚的结构保证。
+- `admin_audit_action_check` 整体重建：**54 → 58 值**，新增 `bot_persona_import` / `bot_persona_activate` / `bot_persona_delete` / `bot_persona_export`。
+
+> 🔴 写这条迁移时踩过一个坑，记在这里：设计初稿写的是「36 → 40 值」，因为 36 是 `0018` 当时的数字。实际白名单已被 `0020` / `0021` / `0032` / `0033` / `0038` 扩到 **54** 值，照 40 重建会**静默删掉 18 个现存动作**，那些路径的 `InsertAudit` 运行期 23514 → 事务整体回滚 → 接口 500，而 fake DB 的单测不校验 CHECK，测不出来。
+> 守卫测试因此不手抄清单，而是**直接读上一版迁移文件**比对值集合——手抄清单就是产生这个错误的同一机制。
+
+### 六、测试
+
+- 新增 `bot/persona_test.go`（解析 / 渲染 / 扫描 / round-trip）、`bot/system_channel_test.go`（三协议族装配一致）、`bot/context_persona_test.go`（golden 对拍 + 降级）、`httpapi/bot_persona_test.go`（7 条路由）、`store/migration_0039_test.go`（DDL 形状）、`httpapi/migration_0039_test.go`（白名单守卫）。
+- 前端新增 `personaLogic.ts` + 15 项自测，挂进 `npm run build`——「未确认不许入库」这条合规底线现在由机器检查，不再靠人点页面。
+- golden 四份基线在 `bot/testdata/`，`README.md` 写明各钉什么。
+
 ## v0.46.0 — 2026-11-13
 
 **性质：能力版。把「网页快捷方式」换成真正的安卓应用，并让它以后能自己更新。**

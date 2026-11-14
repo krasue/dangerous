@@ -636,22 +636,46 @@ func (s *Service) buildContext(ctx context.Context, ev TriggerEvent, target BotT
 	return out, nil
 }
 
+// buildCallParams 组装一次出站调用。**system 必须走双通道**（设计 §1）：
+//
+//	通道一 CallParams.SystemPrompt —— anthropic_messages 读顶层 system
+//	                                 （provider_anthropic.go:102）、
+//	                                 gemini_generate 读 systemInstruction
+//	                                 （provider_gemini.go:111-113，空则不发送）；
+//	通道二 messages[0] —— openai_chat 的 chatRequest **没有** system 字段，
+//	                      只能从 messages[0] 取（provider_openai.go:113-119）。
+//
+// 🔴 两个通道必须写**同一个** finalSystemText。此前的写法只在 slot.SystemPrompt
+// 非空时才填通道一，于是「槽位提示词为空」这条默认路径（DDL 的
+// system_prompt TEXT NOT NULL DEFAULT ''）下，B/C 两族拿不到任何 system：
+// 适配器会丢弃所有 role=="system" 的 message（anthropic :94-96 / gemini :105-107），
+// 而它们读的那个字段恰好是空的 —— 结果是 DefaultSystemPromptSuffix
+// （「直接给出结论，不要输出思考过程或推理步骤。」）**整条丢失**，
+// 模型开始输出思考过程。A 族没有这个问题（它读 messages），所以症状是
+// 「同一个 bot 换个协议族就变啰嗦」，很难归因。
+//
+// 另外：槽位提示词非空时，旧写法只把 DefaultSystemPromptSuffix 拼进了 messages，
+// 通道一仍是裸的管理员原文 —— B/C 两族同样丢后缀。现在两处都拼。
 func (s *Service) buildCallParams(ev TriggerEvent, target BotTarget, slot BotModelSlot, msgs []ChatMessage) CallParams {
 	_ = ev
-	system := slot.SystemPrompt
-	messages := msgs
-	if system != "" {
-		// 自定义 system_prompt 追加默认 T8 约束；把上下文里的默认 system 消息
-		// 显式过滤掉再重建，绝不依赖「第 0 条一定是 system」这种脆弱假设。
-		merged := make([]ChatMessage, 0, len(msgs)+1)
-		merged = append(merged, ChatMessage{Role: "system", Content: system + " " + DefaultSystemPromptSuffix})
-		for _, m := range msgs {
-			if m.Role == "system" {
-				continue
-			}
-			merged = append(merged, m)
+	// finalSystemText 是本次调用唯一的 system 文本，下面两处写的是同一个变量。
+	// 槽位提示词为空 → 只有默认后缀；非空 → 「管理员原文 + 空格 + 默认后缀」，
+	// 拼接方式与 v0.46 的 messages 分支逐字一致（单空格，不换行），
+	// 因此 A 族在「槽位提示词为空」时的出站 messages[0] 与改动前**逐字节相同**。
+	finalSystemText := DefaultSystemPromptSuffix
+	if slot.SystemPrompt != "" {
+		finalSystemText = slot.SystemPrompt + " " + DefaultSystemPromptSuffix
+	}
+	// 把上下文里的 system 消息**显式过滤掉再重建**，绝不依赖「第 0 条一定是 system」
+	// 这种脆弱假设（msgs 由 buildContext 组装，将来 §6.6 会插 ①/③ 两段）。
+	// 重建后 messages[0] 恒为本次唯一的 system，A 族读的就是它。
+	messages := make([]ChatMessage, 0, len(msgs)+1)
+	messages = append(messages, ChatMessage{Role: "system", Content: finalSystemText})
+	for _, m := range msgs {
+		if m.Role == "system" {
+			continue
 		}
-		messages = merged
+		messages = append(messages, m)
 	}
 	timeout := clampTimeout(slot.TimeoutMS, target.Profile.TimeoutMS, s.cfg.BotHTTPTimeoutCeilingMS)
 	return CallParams{
@@ -659,7 +683,7 @@ func (s *Service) buildCallParams(ev TriggerEvent, target BotTarget, slot BotMod
 		Messages:     messages,
 		Temperature:  floatIfPresent(slot.TemperaturePresent, slot.Temperature),
 		MaxTokens:    slot.MaxTokens,
-		SystemPrompt: system,
+		SystemPrompt: finalSystemText, // 通道一：B/C 族
 		Stream:       slot.Stream,
 		Timeout:      timeout,
 		BaseURL:      slot.BaseURL,

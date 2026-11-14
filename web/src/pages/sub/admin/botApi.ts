@@ -130,6 +130,11 @@ export interface BotPatch {
    * 头像接口会变成两个写者：管理员在页面上传完头像后随手点「保存」，PATCH
    * 里那份过期的本地 avatar_object 就会把刚上传的头像改回去。新建路径
    * BotCreate 仍保留该字段（此时恒为 null，机器人建出来还没有头像）。
+   *
+   * 后端同事确认的补充事实：PATCH 即使传 `avatar_object: null` 也**清不掉**头像 ——
+   * Go 侧该字段是 `*string`，JSON null 与「字段没出现」解出来都是 nil，
+   * 更新语句只在非 nil 时写那一列。「清除头像」只能走 DELETE /avatar。
+   * 所以将来谁想在保存流程里顺手清头像，改这里是改不出来的，别白试。
    */
   enabled?: boolean;
   failover_enabled?: boolean;

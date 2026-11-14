@@ -13,9 +13,10 @@
 只有「真打 HTTP + 真查库 + 把两边的数字对上」能同时排掉这四种。
 
 两条**回归护栏**（都是首验真红过、修完必须继续绿的点，别当成冗余删掉）：
-  · L9c / L9d：归档后详情必须 404、检索必须不再召回。详情走 Get、检索走
-    PickCandidates，是两条独立的读路径 —— 首验时 Get 漏了 state='active'，
-    表现为「删了还能读到全文」（v0.51.1 修）。
+  · L9c / L9d / L9e：归档后详情必须 404、检索必须不再召回、**再删一次也必须 404
+    （不是 204）**。详情走 Get、检索走 PickCandidates，是两条独立的读路径 ——
+    首验时 Get 漏了 state='active'，表现为「删了还能读到全文」（v0.51.1 修）。
+    「重复删 → 404」是设计而非缺陷：已删与不存在在这个接口上不区分。
   · CLI9：非管理员喂数据时的**文案**必须是「你不是管理员」，不能落到通用表的
     「无权操作：这条内容不是你发的」（v0.51.1 修）。这条只能从 CLI 侧验 ——
     服务端返回的是 403 forbidden，文案是 CLI 翻译出来的。
@@ -526,6 +527,17 @@ def group_l(ctx):
         hit_ids = [h.get("id") for h in (body.get("hits") or [])]
         check("L9d 归档后 search 不再召回该条", st == 200 and item1 not in hit_ids,
               "%s 期望 %d 不在命中里；实得 hit_ids=%r 原文=%s" % (st, item1, hit_ids, raw))
+        # 对**已归档**条目再删一次：必须是 404，不是 204。
+        # 这条是设计而不是缺陷 —— 「已删」与「不存在」在这个接口上不区分。
+        # v0.51.0 与 v0.51.1 都是 404，只是路径不同（前者：Archive 返回 ok=false；
+        # 后者：前置 Get 直接 ErrNotFound）。用真接口把这条钉住，省得下次靠读代码
+        # 互相说服。刻意不用 delete_learning()：那个 helper 会把「响应丢了但库里已
+        # archived」折算成 204，而这里期望的就是 404。
+        st, body, raw = api(base, "DELETE", learning_path(bot, "/%d" % item1), None, tok,
+                            retries=5)
+        check("L9e 对已归档条目再 DELETE → 404（已删与不存在不区分）",
+              st == 404 and (body.get("error") or {}).get("code") == "not_found",
+              "%s %s（期望 404 not_found；204 才是错的）" % (st, raw))
     except Exception as e:  # noqa: BLE001
         check("L9 软删", False, "异常：%r" % e)
 

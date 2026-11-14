@@ -62,7 +62,8 @@ D=~/.workbuddy/skills/dangerous-im/scripts/dangerous.mjs   # 按实际安装位�
 
 ## 二、先决条件（不满足就别往下走）
 
-1. **已登录，且这个账号是管理员**。这组命令走 `/api/v1/admin/bots/*`，普通账号必撞 403 `not_admin`。
+1. **已登录，且这个账号是管理员**。这组命令走 `/api/v1/admin/bots/*`，普通账号必撞 403 `forbidden`（**v0.51.1 更正**：服务端 `withAdmin` 用的码是 `forbidden`，
+   `not_admin` 只出现在旧文档里；CLI 两个码都认）。
 2. 先确认登录态还在：
 
 ```bash
@@ -263,7 +264,7 @@ node "$D" bot-search "$BOT" --query "<用户真实会问的一句话>" [--user <
 | `owner_forbidden` | `--scope bot` 却带了 `--user` | 两者互斥：公共知识去掉 `--user`；某人专属改 `--scope user` |
 | `duplicates` 很大（dry-run 里） | 这批内容和库里已有条目重复 | 正常，通常说明之前喂过；确认后可直接真喂（不会被写两遍） |
 | `unauthorized` / 401 | 没登录或 token 过期 | 请用户重新 `login`；不要猜密码 |
-| `not_admin` / 403 | 当前账号不是管理员 | 如实说「这组命令需要管理员」，不要重试、不要绕 |
+| `forbidden` / 403 | 当前账号不是管理员（`not_admin` 是旧文档的叫法，CLI 也认） | 如实说「这组命令需要管理员」，不要重试、不要绕 |
 | `learning_not_found` / 404 | 条目 id 不存在或已删 | `bot-knowledge` 重新取 id；别凭记忆里的 id 删 |
 | `db_unavailable` / 5xx（`retryable:true`） | 服务器瞬时故障 | 等几秒重试；CLI 已自动重试 4 次 |
 | `bot-feed` 报「读不到文件」 | 路径不对 / 相对路径基准是当前工作目录 | 用绝对路径，或先 `pwd` 确认；路径含空格要加引号 |

@@ -53,7 +53,11 @@ var (
 	ErrUnavailable = errors.New("learning store unavailable")
 	// ErrCipherMissing 表示没有消息密码器（未配消息 KEK）。
 	ErrCipherMissing = errors.New("learning cipher missing")
-	// ErrNotFound 表示条目不存在 / 不属于这个 bot / 已被归档。
+	// ErrNotFound 表示条目不存在 / 不属于这个 bot / **已被归档**。
+	//
+	// 「已被归档」也算不存在，是本层对外的统一口径：Get / List / PickCandidates /
+	// Archive 四处都按它执行。v0.51.0 的 Get 漏了 state 过滤（归档后仍能读到全文），
+	// v0.51.1 修回 —— 谁的 SQL 少了这个条件，就是谁的 bug。
 	ErrNotFound = errors.New("learning item not found")
 	// ErrBodyChars 表示正文字符数越界（1..4000，与 0041 的 CHECK 同值）。
 	ErrBodyChars = errors.New("learning body chars out of range")
@@ -433,10 +437,25 @@ func (s *Store) List(ctx context.Context, q ListQuery) ([]Item, int, error) {
 	return out, int(total), nil
 }
 
-// Get 按 (bot_id, id) 取一条，返回**解密后的**正文与标题。
+// Get 按 (bot_id, id) 取一条**未归档**的条目，返回解密后的正文与标题。
 //
 // 带 bot_id 是权限的一部分：条目 id 是全局唯一的，但「这个 bot 的条目」
 // 这个关系必须由 SQL 断言，否则管理端换个路径 id 就能读到别的机器人的知识。
+//
+// 🔴 必须带 state = 'active'（v0.51.1 修 BUG：此前漏了，软删形同虚设）。
+// 归档是**软删**，行的 body_cipher 仍在库 —— 少了这个条件，DELETE 之后
+// `GET .../learning/{id}` 照样 200 并把解密后的全文吐出来，于是：
+//
+//	· 管理端 / CLI 的「删除」不成立（CLI 一边说「已软删、检索不到」，一边还能读全文）；
+//	· scope=user 的记忆里可能有住址 / 病史原话，用户要求删掉后任何 admin token
+//	  都能无限期读到，与「软删 = 内容下线」的产品语义冲突。
+//
+// 本包的错误契约（见 ErrNotFound 注释）本来就写着「已被归档」算不存在，
+// List / PickCandidates / Archive 三处也都带了 state 过滤 —— 只有这里漏了，是 bug 不是设计。
+//
+// 为什么不在 SQL 里加一个「取归档也允许」的开关：v0.51.x 没有任何入口需要读归档条目
+// （List 也不给管理员看归档），多一个布尔开关只会让下一个人再漏一次。
+// 将来真要做「回收站」，请新增一个显式命名的 GetArchived / GetMeta，而不是放宽这里。
 func (s *Store) Get(ctx context.Context, botID, id int64) (Item, error) {
 	var it Item
 	if !s.available() {
@@ -447,7 +466,7 @@ func (s *Store) Get(ctx context.Context, botID, id int64) (Item, error) {
 	targets := append(m.targets(), &bodyCipher)
 	err := s.db.QueryRow(ctx, `
 		SELECT `+metaColumns+`, body_cipher FROM bot_learning_items
-		 WHERE id = $1 AND bot_id = $2`,
+		 WHERE id = $1 AND bot_id = $2 AND state = 'active'`,
 		id, botID,
 	).Scan(targets...)
 	if errors.Is(err, pgx.ErrNoRows) {

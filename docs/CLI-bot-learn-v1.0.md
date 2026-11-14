@@ -10,7 +10,7 @@
 
 | 问题 | 答案 |
 |---|---|
-| 谁能用 | **管理员账号**（普通账号必撞 403 `not_admin`），复用既有登录态与 `api()`，不新增任何凭据机制 |
+| 谁能用 | **管理员账号**（普通账号必撞 403 `forbidden`），复用既有登录态与 `api()`，不新增任何凭据机制 |
 | `<bot>` 写什么 | 用户名 / 昵称 / 数字 id **三者都可以**，CLI 内部用 `GET /admin/bots` 解析成数字 id |
 | 两类记忆 | `--scope bot` = 所有人共享的知识；`--scope user` = 某个用户专属的记忆（**必须** `--user`） |
 | 喂完怎么算成功 | **不是**「接口返回 200」，而是「`bot-search` 能召回刚喂的那条 id」（§5） |
@@ -25,14 +25,14 @@
 
 | 命令 | 参数 / flag（★必填） | 内部 HTTP | 成功输出 | 主要失败码 |
 |---|---|---|---|---|
-| **`bot-list`** | —（无参数） | `GET /admin/bots` | `{ok,total,bots:[{id,username,nickname,is_bot,enabled}],hint}` | `unauthorized` `not_admin` |
-| **`bot-teach <bot>`** | ★`--scope bot\|user`<br>★`--kind knowledge\|fact\|episode`<br>`--user <用户名>`（**scope=user 必填**）<br>正文二选一：`--body "<文本>"` / `--file <路径>`<br>`--title <标题>`（缺省取正文首行，≤60 字） | `POST /admin/bots/{id}/learning`<br>body `{scope,owner_username,kind,title,body,source:"cli"}` | `{ok,bot,id,deduped,scope,owner_username,kind,title,chars,source,source_path,message,next_step}` | `owner_required` `duplicate`(→`deduped:true`) `too_long` `unauthorized` `not_admin` |
+| **`bot-list`** | —（无参数） | `GET /admin/bots` | `{ok,total,bots:[{id,username,nickname,is_bot,enabled}],hint}` | `unauthorized` `forbidden` |
+| **`bot-teach <bot>`** | ★`--scope bot\|user`<br>★`--kind knowledge\|fact\|episode`<br>`--user <用户名>`（**scope=user 必填**）<br>正文二选一：`--body "<文本>"` / `--file <路径>`<br>`--title <标题>`（缺省取正文首行，≤60 字） | `POST /admin/bots/{id}/learning`<br>body `{scope,owner_username,kind,title,body,source:"cli"}` | `{ok,bot,id,deduped,scope,owner_username,kind,title,chars,source,source_path,message,next_step}` | `owner_required` `duplicate`(→`deduped:true`) `too_long` `unauthorized` `forbidden` |
 | **`bot-feed <bot>`** | ★`--scope`／★`--kind`／`--user`（同上）<br>★`--file <路径>` **可重复**（按出现顺序拼接）<br>`--dry-run` | ① 本地读文件并拼成带 `## <文件名>` 的整段<br>② `POST /admin/bots/{id}/learning/import`<br>body `{scope,owner_username,kind,text,dry_run}` | `{ok,mode:'dry-run'\|'import',bot,scope,owner_username,kind,files:[{path,title,chars}],text_chars,chunks,added,duplicates,too_long,preview,message,next_step}` | `missing_file` `empty_content` `invalid_file` `owner_required` `unauthorized` |
 | **`bot-knowledge <bot>`** | `--scope bot\|user`（可选）<br>`--user <用户名>`（只给它就等于 `--scope user`）<br>`--limit 50`（1–200）<br>`--offset 0` | `GET /admin/bots/{id}/learning?scope&owner_username&limit&offset` | `{ok,bot,filters:{scope,owner_username,limit,offset},total,count,items:[{id,scope,owner,kind,title,chars,source,created_at,last_used_at}],hint}`（**不含 body**） | `invalid_scope` `bad_request`（`--scope bot` 配 `--user`） |
 | **`bot-show <bot> <itemId>`** | `<itemId>` = `bot-knowledge` / `bot-search` 返回的 id | `GET /admin/bots/{id}/learning/{item_id}` | `{ok,bot,item:{...,body},chars}` | `learning_not_found`(404) |
-| **`bot-forget <bot> <itemId>`** | `--yes`（**不给就只预告，不发 DELETE**） | ① `GET …/learning/{item_id}`（**两个分支都先读**）<br>② 仅 `--yes` 时 `DELETE …/learning/{item_id}` | 不加 `--yes`：`{ok,dry_run:true,bot,item_id,would_delete:{id,scope,owner,kind,title,chars,created_at,last_used_at,excerpt},message,next_step,hint}`<br>加 `--yes`：`{ok,deleted:true,mode:'soft-delete',bot,item_id,deleted_item,next_step}` | `learning_not_found`(404) `unauthorized` `not_admin` |
+| **`bot-forget <bot> <itemId>`** | `--yes`（**不给就只预告，不发 DELETE**） | ① `GET …/learning/{item_id}`（**两个分支都先读**）<br>② 仅 `--yes` 时 `DELETE …/learning/{item_id}` | 不加 `--yes`：`{ok,dry_run:true,bot,item_id,would_delete:{id,scope,owner,kind,title,chars,created_at,last_used_at,excerpt},message,next_step,hint}`<br>加 `--yes`：`{ok,deleted:true,mode:'soft-delete',bot,item_id,deleted_item,next_step}` | `learning_not_found`(404) `unauthorized` `forbidden` |
 | **`bot-search <bot>`** | ★`--query "<问句>"`<br>`--user <用户名>`<br>`--limit 10`（1–50） | `POST /admin/bots/{id}/learning/search`<br>body `{query,owner_username,limit}` | `{ok,bot,query,owner_username,limit,count,hit_ids:[…],hits:[{id,kind,score,body}],verdict_hint}` | `missing_query` `unauthorized` |
-| **`bot-stats <bot>`** | — | `GET /admin/bots/{id}/learning/stats` | `{ok,bot,stats:{bot_items,user_items,users,last_24h},hint}` | `unauthorized` `not_admin` |
+| **`bot-stats <bot>`** | — | `GET /admin/bots/{id}/learning/stats` | `{ok,bot,stats:{bot_items,user_items,users,last_24h},hint}` | `unauthorized` `forbidden` |
 
 ### 1.1 可直接复制的示例
 
@@ -181,7 +181,7 @@ node "$D" bot-stats sora
 | `code` | `retryable` | 文案 / 处置 |
 |---|---|---|
 | `unauthorized` | false | 未登录或 token 过期，请重新 `login` |
-| `not_admin` | false | 只有管理员能给机器人喂数据 |
+| `forbidden` | false | 只有管理员能给机器人喂数据（**服务端真码是 `forbidden`**；`not_admin` 是旧文档叫法，CLI 也认，两个键文案相同） |
 | `owner_required` | false | scope=user 必须给 `--user` |
 | `owner_not_found` | false | 找不到这个用户（`--user` 要写用户名，不是昵称） |
 | `duplicate` | false | 已存在，用 `bot-knowledge` 查 id，别重复喂 |

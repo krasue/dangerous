@@ -1828,6 +1828,15 @@ const LEARN_ERROR_MAP = {
     text: '未登录或 token 已过期，请重新 login（这 7 条命令需要管理员账号）',
     retryable: false,
   },
+  // 🔴 服务端真正的错误码是 `forbidden`，不是 `not_admin`（v0.51.1 修）。
+  // `httpapi/app.go:616` 的 withAdmin 写的是 `writeError(403, "forbidden", "需要管理员权限")`，
+  // `not_admin` 只在文档里存在过 —— 于是这一条是死代码，而 `forbidden` 会回落到
+  // ERROR_MAP.forbidden（「无权操作：这条内容不是你发的」），用户看到的和我实际遇到的
+  // 是两件事。两个键都留：`forbidden` 是真码，`not_admin` 兼容旧服务端与旧文档。
+  forbidden: {
+    text: '只有管理员能给机器人喂数据（当前账号不是管理员）',
+    retryable: false,
+  },
   not_admin: {
     text: '只有管理员能给机器人喂数据（当前账号不是管理员）',
     retryable: false,

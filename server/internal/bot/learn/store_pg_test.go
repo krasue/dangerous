@@ -238,6 +238,13 @@ func TestLearningStoreAgainstPostgres(t *testing.T) {
 	if len(pickedAfter) != 0 {
 		t.Fatalf("归档条目仍在候选里：%+v", pickedAfter)
 	}
+	// 🔴 归档后 Get 必须 ErrNotFound（v0.51.1 修的 BUG：v0.51.0 这里会返回 200 + 解密后的全文）。
+	// 这条是「软删 = 内容下线」的唯一真库证据 —— 行还在（body_cipher 未删），
+	// 但任何读路径都不该再把它交出去。管理端详情接口与 CLI 的 bot-show 都走这个 Get。
+	if _, err := st.Get(ctx, botID, id1); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("🔴 归档后 Get 应 ErrNotFound，实得 err=%v（软删失效：DELETE 之后仍能读全文）", err)
+	}
+	// 归档条目仍然占着主键，但同正文可以重新写入（部分唯一索引让位）。
 	id3, deduped3, err := st.Create(ctx, Item{
 		BotID: botID, Scope: ScopeBot, Kind: KindKnowledge,
 		Body: "下单后七天内可申请退款。", Source: SourceCLI, Confidence: 1,

@@ -74,6 +74,13 @@ function matches(str, re, label) {
   }
 }
 
+/** 反向断言：文案里**不能**出现某串。用于「别套错表」这类判据。 */
+function excludes(haystack, needle, label) {
+  if (typeof haystack !== 'string' || haystack.includes(needle)) {
+    throw new Error(`${label}\n        期望不含: ${JSON.stringify(needle)}\n        实际: ${JSON.stringify(haystack)}`);
+  }
+}
+
 function trunc(s, n = 400) {
   const t = String(s || '').replace(/\s+$/, '');
   return t.length > n ? t.slice(0, n) + '…' : t;
@@ -867,6 +874,20 @@ const tests = [
       const r2 = await cliFail(['bot-list']);
       assertLearnError(r2, { code: 'not_admin', status: 403, retryable: false }, 'not_admin');
       includes(r2.json.error.message, '管理员', '应提示需要管理员');
+    },
+  },
+  {
+    name: '403 forbidden 也提示需要管理员（服务端真码是 forbidden，不是 not_admin）',
+    // v0.51.1：QA 在真接口上打出来的 —— withAdmin 写的是 403 {"code":"forbidden"}，
+    // 于是老实现回落到 ERROR_MAP.forbidden（「无权操作：这条内容不是你发的」），
+    // 用户看到的原因和实际撞的墙完全两回事。这里钉住「真码也要有对的文案」。
+    fn: async () => {
+      resetState();
+      failRule('GET', /^\/api\/v1\/admin\/bots$/, 403, 'forbidden', '需要管理员权限');
+      const r = await cliFail(['bot-list']);
+      assertLearnError(r, { code: 'forbidden', status: 403, retryable: false }, 'forbidden');
+      includes(r.json.error.message, '管理员', '应提示需要管理员');
+      excludes(r.json.error.message, '不是你发的', '不能套用朋友圈/公众号那条归属文案');
     },
   },
   {

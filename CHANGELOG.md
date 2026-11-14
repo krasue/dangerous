@@ -2,7 +2,127 @@
 
 > 格式：每个发布版本一节，倒序。版本号真源在 `VERSION`；打 tag 前必须先更新本文件。
 
-## v0.51.0 — 待发
+## v0.51.1 — 待发
+
+> **一句话：修一个真 bug —— 学习条目软删（归档）之后，详情接口仍返回 200 + 解密后的全文。**
+
+QA 在真库双节点验收里打出来的唯一 FAIL（run=1115002129）。属于 v0.51.0 的源码缺陷，
+不是环境问题。
+
+### 一、BUG：归档后 `GET /admin/bots/{id}/learning/{id}` 仍 200
+
+**复现**（n1 真库）：
+1. `POST .../learning` 建一条 → 201；
+2. `DELETE .../learning/{id}` → 204（归档，`state='archived'`，`body_cipher` 保留 —— 软删就该这样）；
+3. `GET .../learning/{id}` → **期望 404 not_found，实得 200 + 解密后的正文全文**。
+
+**根因**：`server/internal/bot/learn/store.go` 的 `Get()` 只按 `id = $1 AND bot_id = $2` 取行，
+**没有 state 过滤**。而 List / PickCandidates / Archive 三处都带了 `state = 'active'`，
+只有 Get 漏了 —— 是漏写，不是设计（`ErrNotFound` 的注释本来就写着「条目不存在 /
+不属于这个 bot / **已被归档**」）。
+
+**为什么必须修，而不是「让管理员看归档也挺好」**：
+
+1. 「删除」在管理端与 CLI 上不成立：`bot-show <bot> <id>` 走同一个 Get，删完照样打印全文 ——
+   CLI 一边说「已软删、不会再被检索到」，一边还能读。
+2. `scope=user` 的记忆里可能是某个人的住址 / 病史原话。用户要求删掉之后，
+   `state='archived'` 但任何 admin token 都能无限期读到全文，与「软删 = 内容下线」冲突。
+3. 归档语义本身要求「不可读」：`Archive` 的注释写明归档把它从检索与去重键里摘出去，
+   只有「读不到」这一半漏了。
+
+**运行时注入不受影响**（`PickCandidates` 带 `state='active'`，归档条目不会进任何人的 prompt），
+风险面限于管理端 API 与 CLI。
+
+### 二、改法：Get 的 WHERE 加 `AND state = 'active'`
+
+一行 SQL + 一段注释。选它而不是「新增 GetMeta 给审计用」，理由写在代码注释里：
+v0.51.x 没有任何入口需要读归档条目（List 也不给管理员看归档），多一个布尔开关只会让
+下一个人再漏一次；将来真要做回收站，请新增显式命名的 `GetArchived` / `GetMeta`，
+而不是放宽 `Get`。
+
+**连带行为变化（都是期望的）**：
+- `GET .../learning/{id}` 对归档条目 → 404 `not_found`；
+- `DELETE .../learning/{id}` 对已归档条目 → 404（DELETE 的前置读取走的也是 Get；
+  这个分支原本就注释着「已经归档过也要能回 404」）；
+- CLI `bot-show` / `bot-forget` 对已归档 id → 落到既有的 `not_found` / `learning_not_found` 中文文案。
+
+### 三、测试
+
+| 用例 | 层 | 断言 |
+|---|---|---|
+| `TestGetFiltersOutArchived`（新增，`store_test.go`） | 纯内存 | 查不到 → `ErrNotFound`；SQL 必须含 `state = 'active'` 与 `bot_id = $2`；参数顺序必须是 `(id, bot_id)` |
+| `TestLearningStoreAgainstPostgres` 第 5 步（补一条） | 真库 | 归档后 `Get` 必须 `ErrNotFound` —— 「软删 = 内容下线」的唯一端到端证据 |
+
+真库那条在未设 `DANGEROUS_TEST_DATABASE_URL` 时照旧 SKIP；本地只有单元层那条在跑，
+所以这里刻意把 SQL 文本也钉住 —— fake DB 不执行 SQL，「过滤真的生效」只能靠行为断言（真库）+ 文本判据（单元）两半合起来。
+
+### 四、同版本内的另一处修正
+
+CLI 侧 403 文案：`withAdmin` 返回的是 `forbidden`，而 `LEARN_ERROR_MAP` 里只有 `not_admin`，
+于是非管理员跑 `bot-teach` 会落到通用表 `ERROR_MAP.forbidden`（「无权操作：这条内容不是你发的」）——
+与「你不是管理员」完全两件事。该修正落在 `skills/dangerous-im/scripts/dangerous.mjs`，
+由 CLI 侧负责，不在本提交内。
+
+## v0.51.1 — 待发
+
+> **一句话：修 v0.51.0 的软删不生效 —— `DELETE` 之后 `GET` 详情仍 200 并吐出解密后的全文，
+> 「归档」这个词在接口层是空的。顺带修正 403 错误码口径（服务端是 `forbidden`，文档写的 `not_admin`）。**
+
+两处都是 QA 在**真接口**上打出来的，不是单测能发现的：单测跑的是假 DB / 假服务器，
+它证明「代码按我理解的方式运行」，不证明「我理解的方式是对的」。
+
+### 一、🔴 `learn.Store.Get` 漏了 `state = 'active'`（真缺陷）
+
+**症状**：`DELETE /api/v1/admin/bots/{id}/learning/{item_id}` 返回 204，库里该行确实变成
+`state='archived'`、检索也确实取不到它（`PickCandidates` 有过滤）——
+但紧接着 `GET` 同一 id 仍然 **200**，`body` 是解密后的全文。CLI 的 `bot-show` 走同一个 GET。
+
+**为什么必须修**：`scope=user` 的记忆里可能是某个人的住址、病史、原话。运营方点过删除之后，
+任何管理员 token 仍能无限期读到它 —— 这不是「多给一个便利」，而是**删除不成立**。
+本包自己的错误契约（`ErrNotFound` 注释）早就写着「已被归档算不存在」，
+`List` / `PickCandidates` / `Archive` / `Stats` 四处也都带了 state 过滤，只有 `Get` 漏了。
+
+**改法**：`WHERE id = $1 AND bot_id = $2 AND state = 'active'`。
+不加「取归档也允许」的开关 —— v0.51.x 没有任何入口需要读归档条目，多一个布尔开关
+只会让下一个人再漏一次。将来真要做回收站，请新增显式命名的 `GetArchived`。
+
+**两层回归守卫**（缺一层就会复发）：
+
+| 层次 | 用例 | 钉住什么 |
+|---|---|---|
+| 单元（不需要库） | `store_test.go` `TestGetFiltersOutArchived`，假 DB 记 SQL 与参数 | ① 查不到 → `ErrNotFound`；② SQL 里必须出现 `state = 'active'`；③ `bot_id = $2` 仍在；④ 参数顺序是 `(id, bot_id)` |
+| 真库 | `store_pg_test.go` 第 5 步追加 | 归档后 `Get` → `ErrNotFound`（「行还在、密文没删、但读不出来」的唯一真证） |
+
+### 二、403 错误码口径：服务端是 `forbidden`，不是 `not_admin`
+
+`httpapi/app.go:616` 的 `withAdmin` 写的是 `writeError(403, "forbidden", "需要管理员权限")`；
+`not_admin` **从未在服务端出现过**，只活在任务书、SKILL.md、CLI 文档里。
+
+后果是真实的：非管理员跑 `bot-teach` 时，`forbidden` 回落到 `ERROR_MAP.forbidden`
+（「无权操作：这条内容不是你发的」）—— 用户看到的原因和实际撞的墙完全是两件事，
+而真正该显示的那条 `LEARN_ERROR_MAP.not_admin`（「只有管理员能给机器人喂数据」）是死代码。
+
+**改法（不动服务端契约）**：`LEARN_ERROR_MAP` 加 `forbidden` 键（`not_admin` 保留作旧文档别名，
+两个键文案相同）。改服务端要让 `withAdmin` 换码，波及 20 处 `forbidden` 语义与前端一处映射，
+与「修一个软删 bug」不成比例 —— 记在待办里，不塞进 patch 版。
+
+文档同步：`skills/dangerous-bot-teach/SKILL.md`（§二、§七 故障表）、
+`docs/CLI-bot-learn-v1.0.md`（§谁能用、错误码表、7 条命令的「可能错误」列）。
+
+### 三、测试
+
+- `e2e-bot-learn.mjs` 新增一条：403 `forbidden` 文案必须含「管理员」、**不得**含「不是你发的」
+  （反向断言，防套错表）。新增 `excludes()` 辅助函数。**26 PASS / 0 FAIL**（原 25 条全保留）。
+- `go test ./internal/bot/... ./internal/httpapi/...` 全绿。
+
+## v0.51.0 — 已发（2026-11-15 00:09，双节点）
+
+> **部署实测**：tag `v0.51.0` @ `3bc7481`，快照 `releases/v0.51.0_20261115_000734`；
+> 双端 `check-live.sh` 全绿；两端 `schema_migrations` 均含 `0041_bot_learning.sql`，
+> 17 列 / 4 索引 / 7 CHECK / 序列齐全，`admin_audit_action_check` = **61 值且互不重复**。
+> `TestLearningStoreAgainstPostgres` 在 Pi 真库 PASS。
+> QA 真接口验收 `deploy/qa-v051.py`：**51 PASS / 1 FAIL / 4 SKIP**，
+> 唯一的 FAIL 是 `Get` 漏 state 过滤（v0.51.1 修）。
 
 > **一句话：给机器人喂数据 —— 知识（FAQ / 政策 / 设定）与记忆（某个人的事实）存进库，
 > 回话时按当前消息检索命中项拼进 system。存储、检索、注入共用一套，注入内容全部来自库，

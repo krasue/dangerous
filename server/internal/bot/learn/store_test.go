@@ -351,3 +351,60 @@ func TestNodeIDZeroIsValid(t *testing.T) {
 		t.Fatalf("home_node 参数 = %v，期望 int16(0)", db.lastArgs[12])
 	}
 }
+
+// ── 归档即不可读（v0.51.1 修 BUG：Get 曾漏 state 过滤）─────────────
+
+// getDB 只服务 Get：记录 SQL 与参数，并模拟「查不到」（0 行 → pgx.ErrNoRows）。
+//
+// 为什么不模拟「查到一行」：那需要按 metaColumns 的顺序填 metaScan 的十几个
+// 目标，而本用例要证明的是**相反**的事（归档后一行都不该返回）。
+type getDB struct {
+	fakeDB
+	sql  string
+	args []any
+}
+
+func (d *getDB) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
+	d.sql = sql
+	d.args = args
+	return fakeRow{} // scan == nil → pgx.ErrNoRows
+}
+
+// TestGetFiltersOutArchived 钉住「归档后 Get 必须 404」这条契约。
+//
+// 背景（v0.51.0 的真 bug，QA 在真库上打出来的）：Get 的 WHERE 只有
+// `id = $1 AND bot_id = $2`，没有 state 过滤，于是 DELETE（软删）之后
+// `GET .../learning/{id}` 照样 200 并把解密后的全文吐出来 —— 管理端与 CLI 的
+// 「删除」形同虚设，而 scope=user 的记忆里可能是住址 / 病史原话。
+//
+// 两层断言各管一半：
+//  1. 行为层：查不到 → ErrNotFound（HTTP 层据此回 404，不再吐正文）；
+//  2. SQL 层：WHERE 里必须出现 state = 'active'。fake DB 不执行 SQL，
+//     所以「过滤真的生效」只能靠这一条文本判据在单元层表达；
+//     真库上「归档 → Get 404」的端到端证据在 store_pg_test.go 第 5 步。
+func TestGetFiltersOutArchived(t *testing.T) {
+	db := &getDB{}
+	st := NewStore(db, testCipher(t), 0)
+	const itemID int64 = 1<<43 | 5
+
+	_, err := st.Get(context.Background(), 7, itemID)
+	if !errors.Is(err, ErrNotFound) {
+		t.Fatalf("查不到时应 ErrNotFound，得到 %v", err)
+	}
+	if !strings.Contains(db.sql, "state = 'active'") {
+		t.Fatalf("🔴 Get 的 SQL 没有 state 过滤 —— 归档条目仍会被读出来（软删失效）\nSQL: %s", db.sql)
+	}
+	if !strings.Contains(db.sql, "bot_id = $2") {
+		t.Fatalf("🔴 Get 的 SQL 没有 bot_id 条件（换个 id 就能读别人的条目）\nSQL: %s", db.sql)
+	}
+	// 参数顺序必须是 (id, bot_id)：反了就是「按 bot 号查条目 id」。
+	if len(db.args) != 2 {
+		t.Fatalf("Get 参数个数 = %d，期望 2：%+v", len(db.args), db.args)
+	}
+	if got, _ := db.args[0].(int64); got != itemID {
+		t.Fatalf("Get 第一个参数 = %v，期望 id=%d", db.args[0], itemID)
+	}
+	if got, _ := db.args[1].(int64); got != 7 {
+		t.Fatalf("Get 第二个参数 = %v，期望 bot_id=7", db.args[1])
+	}
+}

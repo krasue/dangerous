@@ -7,13 +7,28 @@ package extract
 // 不是可用的示例内容（示例内容也是提示词的一种，v0.50.3 的教训）。
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
 	"github.com/qclaw/dangerous/internal/bot/learn"
 	"github.com/qclaw/dangerous/internal/crypto"
 )
+
+// promptFingerprint 是「不该被打印出来的明文」的替身：只给字数与前 8 位 sha256。
+//
+// 为什么失败分支也不打 %q：`go test -v` 的输出会被整段贴进验收报告、聊天记录、issue，
+// 而提示词是**运营方写的产品文案**，不属于程序。一次失败分支就足以把它带出去 ——
+// 而且恰恰是在「出问题」的时候，那时人最容易把整段输出原样保存下来。
+//
+// 指纹够回答「是同一个东西吗」这个问题（诊断需要的正是这个），又不泄漏一个字。
+func promptFingerprint(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return fmt.Sprintf("%d 字/sha %s", len([]rune(s)), hex.EncodeToString(sum[:4]))
+}
 
 func TestParseModelOutputAcceptsValidShapes(t *testing.T) {
 	cases := []struct {
@@ -283,7 +298,8 @@ func TestSealPromptIsNonDeterministicAndBound(t *testing.T) {
 		t.Fatalf("自己的 AAD 打不开：%v", err)
 	}
 	if string(plain) != "p-u-t" {
-		t.Fatalf("明文 = %q", plain)
+		t.Fatalf("明文与写入值不同：得到 %s，期望 %s（明文不入日志）",
+			promptFingerprint(string(plain)), promptFingerprint("p-u-t"))
 	}
 	// 同 bot 换个 field 也不行（防止「把提示词当正文用」）。
 	if _, err := cipher.Open(ct1, crypto.ExtractAAD(7, "body")); err == nil {

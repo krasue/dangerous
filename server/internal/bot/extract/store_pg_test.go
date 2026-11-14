@@ -215,7 +215,13 @@ func TestExtractPromptCipherAtRest(t *testing.T) {
 		t.Fatalf("Prompt: %v", err)
 	}
 	if plain != sentinel {
-		t.Fatalf("解出的提示词 = %q", plain)
+		// 不打明文：`plain` 是**解密出来的提示词**，性质上是运营方的产品文案。
+		// 今天夹具是占位串，但同一个断言明天可能被贴上真文案去测长度上限，
+		// 而这段失败信息会被完整贴进 issue / 验收文档 / 聊天记录。
+		// 指纹（字数 + sha 前 8 位）足够定位「解错了 / 解空了 / 解成别的等长串」，
+		// 内容一个字都不进日志 —— 比只打长度多一层：等长但内容不同的情况也能分辨。
+		t.Fatalf("解出的提示词与写入值不一致：得到 %s，期望 %s（提示词明文不入日志）",
+			promptFingerprint(plain), promptFingerprint(sentinel))
 	}
 
 	// 「开着但没有提示词」在写库前就被拒（不能让 23514 冒到接口上）。

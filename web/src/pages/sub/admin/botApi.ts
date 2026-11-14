@@ -2,7 +2,9 @@
 // 字段全 snake_case，与后端 httpapi/bot.go 的 json tag 逐字对齐，绝不做 camelCase 转换。
 // 🔴 凭据纪律：API Key / 自定义头的值只出不进 —— 后端只回显 api_key_set /
 // api_key_last4（掩码后四位）与 headers:[{key, value_set}]，前端提交时留空 = 不修改。
-import { api, apiBlob, getToken } from '../../../api';
+import { api, apiBlob, getToken, toApiError, uploadXHR } from '../../../api';
+import type { UploadProgress } from '../../../api';
+import { AVATAR_IMAGE_OPTIONS, compressImage, fileForUpload } from '../../../upload';
 
 export type BotProtocol = 'openai_chat' | 'anthropic_messages' | 'gemini_generate';
 
@@ -121,7 +123,14 @@ export interface SlotInput {
 export interface BotPatch {
   nickname?: string;
   gender?: number | null;
-  avatar_object?: string | null;
+  /**
+   * 🔴 刻意**没有** avatar_object。
+   *
+   * 头像只留一个写入口（POST/DELETE /admin/bots/{id}/avatar），否则 PATCH 和
+   * 头像接口会变成两个写者：管理员在页面上传完头像后随手点「保存」，PATCH
+   * 里那份过期的本地 avatar_object 就会把刚上传的头像改回去。新建路径
+   * BotCreate 仍保留该字段（此时恒为 null，机器人建出来还没有头像）。
+   */
   enabled?: boolean;
   failover_enabled?: boolean;
   context_turns?: number;
@@ -189,6 +198,37 @@ export function upsertSlot(botId: number, slot: number, body: SlotInput): Promis
 
 export function deleteSlot(botId: number, slot: number): Promise<void> {
   return api<void>(`${BASE}/${botId}/slots/${slot}`, { method: 'DELETE' });
+}
+
+/**
+ * 上传机器人头像：与个人头像**同一条**本地归一化管线（长边 256、≤120KB），
+ * 服务端再统一缩一次并返回新的 avatar_object。
+ *
+ * 字段名固定 `file`，与 `/me/avatar`、`/rooms/{id}/avatar`、聊天图片全部一致 ——
+ * 后端 uploadMaxBytes / DecodeAutoOrient 那套是按字段名找文件的，改成别的名字
+ * 会得到 400 missing_file。
+ *
+ * 🔴 这个接口是**立即生效**的：后端收到就把 bots.avatar_object 换成新的并返回。
+ * 它不参与编辑页底部那个「保存」事务，所以调用成功后只需同步本地 state 即可，
+ * 不要再去排队一个 PATCH（那也是 BotPatch 里去掉 avatar_object 的原因）。
+ */
+export async function uploadBotAvatar(
+  botId: number,
+  file: File,
+  onProgress?: (p: UploadProgress) => void,
+): Promise<{ avatar_object: string }> {
+  const compressed = await compressImage(file, AVATAR_IMAGE_OPTIONS);
+  const form = new FormData();
+  form.append('file', fileForUpload(compressed.blob, 'bot-avatar'));
+  // uploadXHR 自己拼 /api/v1 前缀，这里传的路径**不含**前缀。
+  const res = await uploadXHR(`${BASE}/${botId}/avatar`, form, onProgress);
+  if (!res.ok) throw await toApiError(res);
+  return (await res.json()) as { avatar_object: string };
+}
+
+/** 清空机器人头像（204）。同样立即生效，不等页面「保存」。 */
+export function clearBotAvatar(botId: number): Promise<void> {
+  return api<void>(`${BASE}/${botId}/avatar`, { method: 'DELETE' });
 }
 
 export function switchPrimary(botId: number, slot: number): Promise<{ primary_slot: number; from_slot: number }> {

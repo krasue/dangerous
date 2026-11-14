@@ -8,6 +8,7 @@ import SubPage from '../SubPage';
 import { Avatar } from '../../components/Avatar';
 import { ConfirmDialog } from '../../components/ConfirmDialog';
 import type { FriendView, PublicUser, RoomView } from '../../types';
+import { friendApplyOutcome } from './friendApplyLogic';
 
 export default function UserProfilePage() {
   const nav = useSubNav();
@@ -35,6 +36,8 @@ export default function UserProfilePage() {
   const [inviteRoomId, setInviteRoomId] = useState<number | null>(null);
   const [inviteMsg, setInviteMsg] = useState('');
   const [inviteNotice, setInviteNotice] = useState('');
+  /** 加好友的当场结果提示（机器人自动通过时留在本页显示）。 */
+  const [applyNotice, setApplyNotice] = useState('');
 
   // 展示优先级：我给对方起的备注 > 对方昵称 > 用户名。
   const name = alias || baseName;
@@ -54,15 +57,24 @@ export default function UserProfilePage() {
     if (!accountId) return;
     setBusy(true);
     setError('');
+    setApplyNotice('');
     try {
-      await api<unknown>('/friend-requests', {
+      const res = await api<{ request_id?: number; status?: string }>('/friend-requests', {
         method: 'POST',
         body: JSON.stringify({ to_account_id: accountId, note: note.slice(0, 200) }),
       });
       setApplying(false);
       setNote('');
-      setError('');
-      nav.pop();
+      if (friendApplyOutcome(res) === 'accepted') {
+        // 机器人会自动通过（对方此前已向我申请过也会当场互为好友）。
+        // 这种结局绝不能 nav.pop()：用户点完「发送申请」页面直接弹走，
+        // 根本看不出到底加上没有 —— 就留在本页把好友态与成功提示摆出来。
+        setIsFriend(true);
+        setApplyNotice('已添加为好友');
+      } else {
+        // 待对方同意：沿用原有行为（返回上一页，申请出现在消息页的新申请里）。
+        nav.pop();
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -147,6 +159,7 @@ export default function UserProfilePage() {
   return (
     <SubPage title="资料" onBack={nav.pop}>
       {error && <div className="banner sub-banner" data-kind="error">{error}</div>}
+      {applyNotice && <div className="banner sub-banner" data-kind="info">{applyNotice}</div>}
       {inviteNotice && <div className="banner sub-banner" data-kind="info">{inviteNotice}</div>}
 
       <div className="profile-card">

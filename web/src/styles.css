@@ -2256,12 +2256,39 @@ textarea.ui-input { height: auto; min-height: 84px; padding: 11px 12px; line-hei
 .bot-slot-card { margin-bottom: 10px; }
 .bot-slot-card + .bot-slot-card { margin-top: 0; }
 .bot-slot-head {
-  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  display: flex; align-items: center; gap: 8px 6px; flex-wrap: wrap;
   padding: 12px 14px; border-bottom: 1px solid var(--ui-card-line);
+}
+/* 收起时卡片只剩卡头，不该再吊着一根分隔线。 */
+.bot-slot-head--closed { border-bottom: 0; }
+/* 卡头主体（模型 N + chip + 收起）整块就是一个按钮：点哪儿都能折叠。
+   占满一整行，好让「收起 / 展开」落在卡片的右边缘。 */
+.bot-slot-head-main {
+  display: flex; align-items: center; gap: 8px 6px; flex-wrap: wrap;
+  flex: 1 1 100%; min-width: 0;
+  padding: 0; margin: 0;
+  background: none; border: 0; color: inherit; font: inherit;
+  text-align: left; cursor: pointer;
+}
+.bot-slot-caret {
+  margin-left: auto; flex: 0 0 auto;
+  font-size: 12px; color: var(--text-3); white-space: nowrap;
+}
+/* 第二行：左边摘要（仅收起态）+ 右边「设为主模型 / 已为主模型」。 */
+.bot-slot-head-sub {
+  display: flex; align-items: center; justify-content: space-between;
+  gap: 8px; flex: 1 1 100%; min-width: 0;
+}
+/* 收起态的一行摘要：模型名 · 主机（无协议前缀），一行放不下就省略。 */
+.bot-slot-summary {
+  flex: 1 1 auto; min-width: 0;
+  font-size: 12px; line-height: 1.5; color: var(--text-3);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 .bot-slot-head .ui-title { font-size: 15px; font-weight: 600; }
 .bot-slot-primary-tag {
-  margin-left: auto; font-size: 12px; color: var(--text-3);
+  margin-left: auto; flex: 0 0 auto; white-space: nowrap;
+  font-size: 12px; color: var(--text-3);
 }
 .bot-slot-seg { flex-wrap: wrap; }
 .bot-slot-seg .ui-seg-item {
@@ -2283,8 +2310,11 @@ textarea.ui-input { height: auto; min-height: 84px; padding: 11px 12px; line-hei
 }
 .bot-header-row .ui-input { flex: 1 1 140px; min-width: 0; }
 .bot-header-row .ui-btn { flex: 0 0 auto; }
+/* 数值行：原来是固定两列（每格里还有 label + input），窄屏挤成一团。
+   auto-fit + minmax 让它在宽屏自动排 3–4 列、窄屏自动落成一列，
+   480px 那条单列覆盖保留作为兜底。 */
 .bot-slot-num-row {
-  display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
   gap: 0 10px;
 }
 .bot-slot-switches {
@@ -2295,7 +2325,23 @@ textarea.ui-input { height: auto; min-height: 84px; padding: 11px 12px; line-hei
   display: flex; align-items: center; gap: 8px;
   font-size: 13px; line-height: 1.5; color: var(--text-2);
 }
-.bot-check input[type="checkbox"] { flex: 0 0 auto; }
+/* 🔴 这里必须显式收回 width / min-height。
+   styles.css:191 有一条为文本框写的兜底 `input, select, textarea { width: 100%;
+   min-height: 46px; }`，它同样命中裸的复选框：复选框拿到 width:100% 后被
+   `flex: 0 0 auto` 锁住（flex-basis: auto → 用 width），于是它撑满整行、
+   把后面的标签文字挤成「一行一个字」并溢出卡片 —— 整块 AI 配置区看上去就是
+   「一个大蓝勾 + 一列竖排的字」。`.field.checkbox input` 早就这么绕过了，
+   `.bot-check` 一直漏着。 */
+.bot-check input[type="checkbox"] {
+  flex: 0 0 auto;
+  width: auto;
+  min-height: auto;
+  height: auto;
+  padding: 0;
+  margin: 0;
+  background: none;
+  border: 0;
+}
 .bot-slot-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 12px; }
 .bot-test-result {
   display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
@@ -2319,6 +2365,24 @@ textarea.ui-input { height: auto; min-height: 84px; padding: 11px 12px; line-hei
   border-bottom: 1px solid var(--ui-card-line);
   font-size: 12px; text-align: left;
 }
+/* 全页只留一处的小字单行声明：不做成卡片，只用左侧竖线表示「这是注脚」。 */
+.bot-warn--compact {
+  margin: 0 0 10px; padding: 6px 0 6px 10px;
+  border-radius: 0;
+  background: none;
+  border-left: 2px solid var(--ui-card-line);
+  font-size: 12px; line-height: 1.5; color: var(--text-3);
+}
+/* 机器人头像：左预览、右按钮 + 一行小字；窄屏自动落下不挤压。 */
+.bot-avatar-row {
+  display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+}
+.bot-avatar-main {
+  display: flex; flex-direction: column; gap: 6px;
+  flex: 1 1 180px; min-width: 0;
+}
+.bot-avatar-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.bot-avatar-actions .ui-btn { flex: 0 1 auto; }
 .bot-identity { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .bot-list-row { padding: 14px; }
 .bot-list-row + .bot-list-row { border-top: 1px solid var(--ui-card-line); }
@@ -2331,7 +2395,8 @@ textarea.ui-input { height: auto; min-height: 84px; padding: 11px 12px; line-hei
 .bot-list-actions .ui-btn { flex: 0 1 auto; }
 .bot-edit-actions { flex-wrap: wrap; }
 .bot-edit-actions .ui-btn { flex: 1 1 auto; }
-.bot-direct-toggle { margin-top: 12px; }
+/* 私聊全局开关已挪进「运行策略」的 ui-field 里，label 自带 7px 下边距，这里不再叠。 */
+.bot-direct-toggle { margin-top: 0; }
 
 /* 最近调用（只读、可折叠）：零正文 / 零 thinking / 零凭据。 */
 .bot-calls-head {

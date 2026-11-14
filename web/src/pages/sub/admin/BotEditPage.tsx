@@ -2,24 +2,35 @@
 // D2：切换主模型只改指针 —— 三张卡片的所有输入值一个都不清空、不重填。
 // D13：沿用 .ui-* / SubPage / ConfirmDialog；宽屏限宽由 .sub-inner 保证；
 // 全屏覆盖层走 ConfirmDialog 自带的 createPortal(..., document.body)。
-import { useCallback, useEffect, useState } from 'react';
+//
+// v0.48.0 三处修正（都来自管理员实测）：
+//   1. 「头像对象键（可选）」文本框删掉，换成真正的头像上传（此前全站没有任何
+//      头像上传 UI，只有人肉填写 av_xxx 这种不透明对象键）。头像接口立即生效，
+//      不进本页「保存」事务。
+//   2. AI 配置区三张卡改为可折叠：编辑页默认只展开主模型那张，新建页全展开。
+//   3. 同一段隐私声明原本在本页出现 5 次（三张卡各一次 + 页面两处），现在只留
+//      一次，放在「运行策略」上方的小字行。
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useSubNav } from '../../SubPage';
 import SubPage from '../../SubPage';
+import { Avatar } from '../../../components/Avatar';
 import { ConfirmDialog } from '../../../components/ConfirmDialog';
 import BotModelSlotCard from './BotModelSlotCard';
 import BotPersonaCard from './BotPersonaCard';
 import {
   BOT_PRIVACY_NOTICE,
-  callOutcomeLabel, createBot, deleteBot, deleteSlot, disableBot, emptySlotInput, enableBot, getBot,
-  getBotSettings, listBotCalls, patchBotSettings, slotToInput, switchPrimary, testConnection,
-  updateBot, upsertSlot, validateBotUsername,
+  callOutcomeLabel, clearBotAvatar, createBot, deleteBot, deleteSlot, disableBot,
+  emptySlotInput, enableBot, getBot, getBotSettings, listBotCalls, patchBotSettings,
+  slotToInput, switchPrimary, testConnection, updateBot, uploadBotAvatar, upsertSlot,
+  validateBotUsername,
 } from './botApi';
 import type {
   BotCallView, BotCreate, BotPatch, BotSettingsView, BotView, SlotInput, SlotView, TestResult,
 } from './botApi';
+import { BOT_SLOTS, defaultSlotOpenMap } from './botUiLogic';
 import { fmtDateTime } from '../../../format';
 
-const SLOTS = [1, 2, 3];
+const SLOTS = BOT_SLOTS;
 
 interface ProfileForm {
   context_turns: string;
@@ -61,6 +72,10 @@ export default function BotEditPage() {
   const [nickname, setNickname] = useState('');
   const [gender, setGender] = useState<string>('');
   const [avatarObject, setAvatarObject] = useState('');
+  // 头像上传是**立即生效**的独立事务（后端收到就写库），不走页面底部「保存」。
+  const [avatarUploading, setAvatarUploading] = useState(false);
+  const [avatarProgress, setAvatarProgress] = useState(0);
+  const avatarFileRef = useRef<HTMLInputElement | null>(null);
 
   // B 三模型卡片：父组件统一持有输入值，互切主模型绝不清空。
   const [views, setViews] = useState<Record<number, SlotView | null>>({ 1: null, 2: null, 3: null });
@@ -68,6 +83,15 @@ export default function BotEditPage() {
     1: emptySlotInput(), 2: emptySlotInput(), 3: emptySlotInput(),
   });
   const [primarySlot, setPrimarySlot] = useState(1);
+  // 折叠态也由本组件持有：卡片是受控的，折叠只是切 UI，绝不碰 inputs。
+  // 新建页三张全展开（否则用户看不到槽 1 该填什么）；编辑页等到 load() 拿到
+  // 真实 primary_slot 后再按默认值铺一次。
+  const [openSlots, setOpenSlots] = useState<Record<number, boolean>>(
+    () => defaultSlotOpenMap(SLOTS, 1, isNew),
+  );
+  // 默认展开只在**首次**拿到数据时铺一次：save() / 清除凭据都会再调 load()，
+  // 那几次不能把用户手动收起/展开的选择覆盖掉。
+  const openSlotsInit = useRef(false);
 
   // C 运行策略
   const [enabled, setEnabled] = useState(true);
@@ -121,6 +145,11 @@ export default function BotEditPage() {
       }
       setViews(nextViews);
       setInputs(nextInputs);
+      // 首次拿到 primary_slot 后铺一次默认展开表；后续 load() 不再覆盖。
+      if (!openSlotsInit.current) {
+        openSlotsInit.current = true;
+        setOpenSlots(defaultSlotOpenMap(SLOTS, b.primary_slot, false));
+      }
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -135,6 +164,64 @@ export default function BotEditPage() {
 
   function patchProfile(p: Partial<ProfileForm>): void {
     setProfile((prev) => ({ ...prev, ...p }));
+  }
+
+  /** 折叠/展开某张模型卡。只切 UI —— 不读不写 inputs，不发任何请求。 */
+  function toggleSlotOpen(slot: number): void {
+    setOpenSlots((prev) => ({ ...prev, [slot]: !prev[slot] }));
+  }
+
+  /**
+   * 上传机器人头像。
+   *
+   * 与页面底部「保存」无关：后端 POST /admin/bots/{id}/avatar 收到就把库里
+   * 的 avatar_object 换掉并返回新值，所以成功后只同步本地 state + 给一句提示，
+   * 绝不再排一个 PATCH（BotPatch 里已经没有 avatar_object 了）。
+   *
+   * 本地归一化到长边 256 / ≤120KB 后才上传（手机相册原图动辄 8MB）。
+   */
+  async function doUploadAvatar(file: File | undefined): Promise<void> {
+    if (!file || botId == null) {
+      if (avatarFileRef.current) avatarFileRef.current.value = '';
+      return;
+    }
+    setAvatarUploading(true);
+    setAvatarProgress(0);
+    setError('');
+    setFeedback('');
+    try {
+      const res = await uploadBotAvatar(botId, file, (p) => {
+        setAvatarProgress(p.total > 0 ? Math.min(100, Math.round((p.loaded / p.total) * 100)) : 0);
+      });
+      setAvatarObject(res.avatar_object);
+      setFeedback('头像已更新（立即生效）');
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      // <input type="file"> 是非受控的：不清空 value 的话，重新选同一张图
+      // 不会触发 change（用户会以为按钮坏了）。
+      if (avatarFileRef.current) avatarFileRef.current.value = '';
+      setAvatarUploading(false);
+      setAvatarProgress(0);
+    }
+  }
+
+  /** 移除机器人头像（204）。同样立即生效，不需要点「保存」。 */
+  async function doClearAvatar(): Promise<void> {
+    if (botId == null) return;
+    setAvatarUploading(true);
+    setError('');
+    setFeedback('');
+    try {
+      await clearBotAvatar(botId);
+      setAvatarObject('');
+      setFeedback('头像已移除（立即生效）');
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setAvatarUploading(false);
+      setAvatarProgress(0);
+    }
   }
 
   /** 拉「最近调用」：只读、零正文。失败只在折叠区内提示，绝不影响主表单。 */
@@ -192,7 +279,9 @@ export default function BotEditPage() {
         const body: BotCreate = {
           username: username.trim(), nickname: nickname.trim(),
           gender: gender === '' ? null : Number(gender),
-          avatar_object: avatarObject.trim() || null,
+          // 新建时恒为 null：头像接口需要 bot_id，所以只能建完再传
+          // （创建成功后下面立刻 nav.push 到编辑页，那里就有上传按钮了）。
+          avatar_object: null,
           primary_slot: primarySlot, slots: slotsToCreate,
           enabled, failover_enabled: failoverEnabled,
           ...numeric, fallback_mode: profile.fallback_mode,
@@ -374,13 +463,56 @@ export default function BotEditPage() {
                   ))}
                 </div>
               </div>
-              <label className="ui-field">
-                <span className="ui-label">头像对象键（可选）</span>
-                <input className="ui-input" value={avatarObject}
-                  onChange={(e) => setAvatarObject(e.target.value)}
-                  placeholder="留空用默认机器人占位图" autoComplete="off" />
-              </label>
-              <div className="bot-warn">{BOT_PRIVACY_NOTICE}</div>
+              <div className="ui-field">
+                <span className="ui-label">头像</span>
+                <div className="bot-avatar-row">
+                  <Avatar
+                    objectKey={avatarObject || null}
+                    name={nickname || username || '机器人'}
+                    size={64}
+                  />
+                  <div className="bot-avatar-main">
+                    {isNew ? (
+                      <div className="ui-hint">保存后可上传头像（头像接口需要机器人 ID）。</div>
+                    ) : (
+                      <>
+                        <div className="bot-avatar-actions">
+                          <button
+                            type="button"
+                            className="ui-btn ui-btn--ghost ui-btn--sm"
+                            disabled={avatarUploading || busy}
+                            onClick={() => avatarFileRef.current?.click()}
+                          >
+                            {avatarUploading ? `上传中… ${avatarProgress}%` : '上传头像'}
+                          </button>
+                          {avatarObject ? (
+                            <button
+                              type="button"
+                              className="ui-btn ui-btn--ghost ui-btn--sm"
+                              disabled={avatarUploading || busy}
+                              onClick={() => void doClearAvatar()}
+                            >
+                              移除头像
+                            </button>
+                          ) : null}
+                        </div>
+                        <div className="ui-hint">
+                          本地压到长边 256、≤120KB 再传；上传 / 移除立即生效，不用点下面的「保存」。
+                        </div>
+                      </>
+                    )}
+                  </div>
+                  {!isNew && (
+                    <input
+                      ref={avatarFileRef}
+                      type="file"
+                      accept="image/*"
+                      hidden
+                      onChange={(e) => void doUploadAvatar(e.target.files?.[0])}
+                    />
+                  )}
+                </div>
+              </div>
             </div>
           </div>
 
@@ -401,8 +533,13 @@ export default function BotEditPage() {
               onClearKey={(s) => setConfirmClear(s)}
               onDeleteSlot={(s) => void doDeleteSlot(s)}
               busy={busy}
+              open={!!openSlots[n]}
+              onToggleOpen={() => toggleSlotOpen(n)}
             />
           ))}
+
+          {/* D8 全局性话术：全页只出现这一次（此前三张卡各一遍 + 本页两处 = 5 遍）。 */}
+          <div className="bot-warn bot-warn--compact">{BOT_PRIVACY_NOTICE}</div>
 
           {/* C 运行策略 */}
           <div className="ui-sec"><span className="ui-sec-title">运行策略</span></div>
@@ -410,7 +547,7 @@ export default function BotEditPage() {
             <div className="ui-form">
               <div className="ui-field">
                 <span className="ui-label">触发方式</span>
-                <div className="ui-hint">P0 仅群聊 @&lt;机器人用户名&gt; 精确点名；机器人之间不互相触发；单条消息默认最多触发 1 个。</div>
+                <div className="ui-hint">群聊中 @&lt;机器人用户名&gt; 精确点名触发；私聊 1:1 由下方的全局开关控制。机器人之间不互相触发，单条消息默认最多触发 1 个。</div>
               </div>
               <div className="bot-slot-num-row">
                 <label className="ui-field"><span className="ui-label">上下文条数（0–50）</span>
@@ -454,6 +591,26 @@ export default function BotEditPage() {
                   onChange={() => { if (isNew) setEnabled(!enabled); else void toggleEnabled(); }} />
                   启用该机器人</label>
               </div>
+
+              {/* 私聊 1:1 开关：settings 来自 GET /admin/bots/settings，
+                  是全局 bot_settings 单行 —— 对**所有**机器人同时生效，
+                  不是本机器人单独的设置。文案必须照实说（后端这一轮已实现私聊触发）。 */}
+              <div className="ui-field">
+                <span className="ui-label">私聊 1:1 回复（全局开关）</span>
+                {settings == null ? (
+                  <div className="ui-hint">全局开关加载失败，暂不可修改（不影响本页其它配置）。</div>
+                ) : (
+                  <label className="bot-check bot-direct-toggle">
+                    <input type="checkbox" checked={settings.direct_chat_enabled}
+                      disabled={busy}
+                      onChange={() => void toggleDirectChat()} />
+                    允许机器人在私聊 1:1 中回复（全局开关，影响所有机器人）
+                  </label>
+                )}
+                <div className="ui-hint">
+                  开启后，与机器人单聊的每条文本都会转给第三方 AI 服务处理；关闭时单聊不触发任何调用、不消耗额度。
+                </div>
+              </div>
             </div>
           </div>
 
@@ -466,20 +623,12 @@ export default function BotEditPage() {
             <span className="ui-sec-note">先预览再入库 · 内容加密存储</span></div>
           <BotPersonaCard botId={botId} />
 
-          {/* D 测试连接 / 全局开关 */}
-          <div className="ui-sec"><span className="ui-sec-title">测试连接与开关</span>
+          {/* D 测试连接：私聊开关已挪进「运行策略」，这里只留说明。 */}
+          <div className="ui-sec"><span className="ui-sec-title">测试连接</span>
             <span className="ui-sec-note">探针固定，不含聊天内容</span></div>
           <div className="ui-card">
             <div className="ui-form">
-              <div className="ui-hint">每张模型卡片都有独立「测试连接」，只发固定探针，不落库、不写审计正文。</div>
-              {settings && (
-                <label className="bot-check bot-direct-toggle">
-                  <input type="checkbox" checked={settings.direct_chat_enabled}
-                    onChange={() => void toggleDirectChat()} />
-                  私聊 1:1 开关（P0 默认关闭、暂不承载；这是产品隐私最小化选择，与密码学能力无关）
-                </label>
-              )}
-              <div className="bot-warn">{BOT_PRIVACY_NOTICE}</div>
+              <div className="ui-hint">每张模型卡片（展开后）都有独立「测试连接」，只发固定探针，不落库、不写审计正文。</div>
             </div>
           </div>
 

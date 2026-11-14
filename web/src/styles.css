@@ -193,6 +193,25 @@ input, select, textarea {
   font-size: 16px; color: var(--text);
   background: var(--panel-2); border: 1px solid var(--line); border-radius: 6px;
 }
+/* ⚠️ 上面那条是给**文本框**写的兜底（v0.38.5 为 iOS 聚焦放大而加），但它选择器
+   里有裸 `input`，同样命中 <input type="checkbox"> / radio —— 复选框会拿到
+   width:100% + min-height:46px + 背景色，在真机上表现为「一个 46px 高的大方块，
+   标签文字被挤成一列竖排」。这不是新增需求，是从机器人设置页那条 bug 反查出来
+   的同类缺陷：`.bot-check` 当时单独绕过了，`.fed-check` / `.md-task` 一直漏着
+   （实测 .fed-check 18×46、.md-task 422×46，见提交信息）。
+   统一在这里收口，而不是逐个类名打补丁 —— 以后新加一处复选框不必再记得这件事。
+   特异度 0,1,1 > 上面那条的 0,0,1，且源码位置在后，能稳定压住。
+   `margin` 刻意不写：默认外边距不是这条规则带来的污染，写 0 会让
+   `.field.checkbox`（:1143 那套）的复选框整体左移 4px / 上移 3px ——
+   那页本来是好的，不该为了统一去动它。 */
+input[type="checkbox"], input[type="radio"] {
+  width: auto;
+  min-height: auto;
+  height: auto;
+  padding: 0;
+  background: none;
+  border: 0;
+}
 input::placeholder { color: var(--text-3); }
 input:focus-visible, select:focus-visible {
   outline: none; border-color: var(--green);
@@ -2325,22 +2344,14 @@ textarea.ui-input { height: auto; min-height: 84px; padding: 11px 12px; line-hei
   display: flex; align-items: center; gap: 8px;
   font-size: 13px; line-height: 1.5; color: var(--text-2);
 }
-/* 🔴 这里必须显式收回 width / min-height。
-   styles.css:191 有一条为文本框写的兜底 `input, select, textarea { width: 100%;
-   min-height: 46px; }`，它同样命中裸的复选框：复选框拿到 width:100% 后被
-   `flex: 0 0 auto` 锁住（flex-basis: auto → 用 width），于是它撑满整行、
-   把后面的标签文字挤成「一行一个字」并溢出卡片 —— 整块 AI 配置区看上去就是
-   「一个大蓝勾 + 一列竖排的字」。`.field.checkbox input` 早就这么绕过了，
-   `.bot-check` 一直漏着。 */
+/* 复位值（width/min-height/height/padding/background/border）现在由 :196 那条
+   通用 `input[type="checkbox"], input[type="radio"]` 规则统一给出，这里**只补**
+   通用规则刻意不含的两项：flex 布局下的 `flex: 0 0 auto`，以及 margin: 0
+   （`.bot-check` 靠 gap 控制间距，留着浏览器默认的 3px/4px 会让复选框下沉右移）。
+   别以为这是全站唯一一处复选框复位 —— 那是通用规则在管。 */
 .bot-check input[type="checkbox"] {
   flex: 0 0 auto;
-  width: auto;
-  min-height: auto;
-  height: auto;
-  padding: 0;
   margin: 0;
-  background: none;
-  border: 0;
 }
 .bot-slot-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 12px; }
 .bot-test-result {

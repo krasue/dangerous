@@ -255,26 +255,57 @@ func (s *Store) Upsert(ctx context.Context, botID int64, p Patch) (Settings, err
 		return cur, ErrPromptRequired
 	}
 
+	// ④ 写库。**一条语句、一次快照**，不需要事务：所有「不替换提示词」时的
+	//    回退值都在 SQL 里就地取（见下面 $3/$4/$5 的 ELSE 分支）。
+	//
+	// 🔴 为什么回退值必须写在 VALUES 里，而不是写在 ON CONFLICT DO UPDATE 里
+	//    （v0.52.0 真库验收打出来的 BUG）：
+	//
+	//      PostgreSQL 对 INSERT ... ON CONFLICT 的执行顺序是
+	//      「**先**校验待插入的那一行（含 CHECK），**再**做冲突消解」。
+	//      原来的写法在「只改 cooldown」时提议行是
+	//         (bot_id, enabled=true, prompt_cipher=NULL, ...)
+	//      —— 而库里 bot_extract_prompt_ck 是
+	//         CHECK ((NOT enabled) OR prompt_cipher IS NOT NULL)
+	//      于是 23514 在 DO UPDATE 之前就抛了，那句
+	//         CASE WHEN $11 THEN ... ELSE bot_extract_settings.prompt_cipher END
+	//      根本没机会执行。症状极难查：PUT {"cooldown_sec":60} 对
+	//      「已经开着抽取」的 bot 一律 500，而同一句对 enabled=false 的 bot 正常。
+	//
+	//      修法：让**提议行本身就是合法的** —— 不替换时直接取存量列值。
+	//      这样 DO UPDATE 里全是 EXCLUDED，不再需要任何 CASE。
+	//
+	//     ⚠️ 别把它改回「先在 Go 里读一次再拼参数」：那是读-改-写，
+	//     两个管理员同时保存会互相覆盖（后写的把前一个的提示词带回旧版本）。
+	//     单语句快照没有这个窗口。
 	_, err = s.db.Exec(ctx, `
 		INSERT INTO bot_extract_settings
 			(bot_id, enabled, prompt_cipher, prompt_sha256, prompt_chars,
 			 slot, min_chars, max_per_turn, cooldown_sec, home_node)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+		VALUES (
+			$1, $2,
+			CASE WHEN $11 THEN $3::bytea
+			     ELSE (SELECT prompt_cipher FROM bot_extract_settings WHERE bot_id = $1) END,
+			CASE WHEN $11 THEN $4::bytea
+			     ELSE (SELECT prompt_sha256 FROM bot_extract_settings WHERE bot_id = $1) END,
+			CASE WHEN $11 THEN $5::integer
+			     ELSE COALESCE((SELECT prompt_chars FROM bot_extract_settings WHERE bot_id = $1), 0) END,
+			$6::smallint, $7::integer, $8::integer, $9::integer, $10::smallint
+		)
 		ON CONFLICT (bot_id) DO UPDATE SET
-			enabled = EXCLUDED.enabled,
-			prompt_cipher = CASE WHEN $11 THEN EXCLUDED.prompt_cipher ELSE bot_extract_settings.prompt_cipher END,
-			prompt_sha256 = CASE WHEN $11 THEN EXCLUDED.prompt_sha256 ELSE bot_extract_settings.prompt_sha256 END,
-			prompt_chars  = CASE WHEN $11 THEN EXCLUDED.prompt_chars  ELSE bot_extract_settings.prompt_chars  END,
-			slot = EXCLUDED.slot,
-			min_chars = EXCLUDED.min_chars,
-			max_per_turn = EXCLUDED.max_per_turn,
-			cooldown_sec = EXCLUDED.cooldown_sec,
-			updated_at = now()`,
+			enabled       = EXCLUDED.enabled,
+			prompt_cipher = EXCLUDED.prompt_cipher,
+			prompt_sha256 = EXCLUDED.prompt_sha256,
+			prompt_chars  = EXCLUDED.prompt_chars,
+			slot          = EXCLUDED.slot,
+			min_chars     = EXCLUDED.min_chars,
+			max_per_turn  = EXCLUDED.max_per_turn,
+			cooldown_sec  = EXCLUDED.cooldown_sec,
+			updated_at    = now()`,
 		botID, cur.Enabled, nullable(promptCipher), nullable(promptSHA), promptChars,
 		cur.Slot, cur.MinChars, cur.MaxPerTurn, cur.CooldownSec, s.nodeID,
-		// $11 = 「本次是否替换提示词三列」。不更新提示词时，INSERT 分支的 NULL
-		// 不能覆盖存量（否则「只改 cooldown」会把提示词抹掉 —— 那是最典型的
-		// 「改配置改坏了功能」）。
+		// $11 = 「本次是否替换提示词三列」。false 时三列取存量值，
+		// 于是提议行与库里的行同形 —— 改别的字段永远不会碰到提示词。
 		p.ClearPrompt || p.Prompt != nil,
 	)
 	if err != nil {

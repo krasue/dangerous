@@ -137,7 +137,57 @@
 往上找最近的函数调用，函数名必须落在「日志 / 错误」白名单里 —— **代码里的中文只能是日志或错误，
 除此之外出现的只能是内容，而内容归运营方**。守卫的实效已注入实证：往源码塞一句真提示词 → 红 → 撤掉。
 
-### 八、边界
+### 八、真库验收打出的 BUG：`enabled=true` 的行做部分更新一律 23514
+
+QA 在 n1 隔离临时库跑三条真库用例，`TestExtractPromptCipherAtRest` 最后一段红：
+
+```
+upsert extract settings: ERROR: new row for relation "bot_extract_settings"
+violates check constraint "bot_extract_prompt_ck" (SQLSTATE 23514)
+DETAIL: Failing row contains (990001, t, null, null, 1, null, 20, 3, 60, 0, ...)
+```
+
+**根因**（不是用例写错，是 `store.go` 的 upsert）：PostgreSQL 对 `INSERT ... ON CONFLICT` 的顺序是
+**先校验待插入的那一行（含 CHECK），再做冲突消解**。原来「不替换提示词」时 `VALUES` 里三列给的是
+`NULL`、而 `$2` 传的是库里的 `enabled=true`，于是提议行本身就是非法行 —— 23514 在 `DO UPDATE`
+之前抛出，写在 `DO UPDATE` 里的 `CASE WHEN $11 THEN ... ELSE bot_extract_settings.prompt_cipher END`
+**永远执行不到**。
+
+**影响面比这条用例大**：只要目标行 `enabled=true`，所有**不带 `prompt`** 的 PUT 都会 500 ——
+`{"cooldown_sec":60}`、`{"max_per_turn":2}`、`{"min_chars":30}`、`{"slot":1}`，
+以及「提示词早就配好、只想打开」的 `{"enabled":true}`。反过来这几个是好的：清空提示词
+（`prompt:""` 一起落 false）、首次配置（同一次给 prompt）、`enabled:false` 的任意更新 ——
+所以这个洞在「先配提示词、再调参数」这条最正常的管理路径上必现。
+
+**改法**：让**提议行本身合法** —— 不替换时三列直接在 `VALUES` 里取存量值，
+`DO UPDATE` 里全部用 `EXCLUDED`，不再有任何 `CASE`：
+
+```sql
+VALUES ($1, $2,
+        CASE WHEN $11 THEN $3::bytea
+             ELSE (SELECT prompt_cipher FROM bot_extract_settings WHERE bot_id = $1) END,
+        ...  -- sha256 / prompt_chars 同构
+)
+ON CONFLICT (bot_id) DO UPDATE SET
+  enabled = EXCLUDED.enabled, prompt_cipher = EXCLUDED.prompt_cipher, ... 
+```
+
+**为什么不是「先在 Go 里读一次再拼参数」**：那是读-改-写，两个管理员同时保存会互相覆盖
+（后写的把前一个刚改的提示词带回旧版本）。单语句只有一个快照，没有这个窗口。
+
+**为什么这条洞单测抓不到**：`bot_extract_prompt_ck` 是库层约束，本机没有 PostgreSQL 时
+整条路径不会被执行。补了两层：
+
+| 层 | 用例 | 判据 |
+|---|---|---|
+| 无库（形状） | `TestUpsertWithoutPromptReusesExistingCipherInProposedRow` | 假 DB 抓 `Exec` 的 SQL 与参数：三列必须有「取存量」的 `ELSE (SELECT ...)`；`DO UPDATE` 里**不许**再有 `CASE WHEN $11 THEN EXCLUDED`；`$11=false`、`$2` 原样带 `enabled=true`、`$3/$4` 为 NULL |
+| 真库（语义） | `store_pg_test.go` 的「只改 cooldown 不抹提示词」 | `enabled=true` 与 `enabled=false` 两种行上，同一个 patch 序列都必须成功，且改完 `prompt_cipher` / `prompt_sha256` / `prompt_chars` 不变 |
+
+另补 `store_test.go` 其余 6 条无库用例（不替换/替换/清空三种 $11 取值、半死状态在写库前被拒
+且**不发写语句**、范围校验 8 个越界值、无 DB/无密码器的错误分类、无行时的默认值与
+`ErrNoPrompt`）。
+
+### 九、边界
 
 - 不碰 `web/`、`skills/`、`deploy/check-live.sh`；不动 `<BOT_ACCOUNT>`（`accounts.id=472`）线上数据。
 - `enabled` 默认 false：**这一版上线后不配提示词就不产生任何费用**，行为与 v0.51.1 逐字相同。

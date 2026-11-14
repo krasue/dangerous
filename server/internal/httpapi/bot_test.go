@@ -514,11 +514,22 @@ func TestR1AsyncHookShapeInMessages(t *testing.T) {
 	}
 }
 
-// TestV2PrivacyWordingIsGlobalAndVerbatim 是 T04.4 / v2 §1.2.1-2 新增判据：
-// 所有新增 UI 文案逐字采用统一全局性话术，零例外式表述、零暗示其他会话是 E2EE、
-// 零把「默认关闭 / 不读历史」解释成密码学限制。
-func TestV2PrivacyWordingIsGlobalAndVerbatim(t *testing.T) {
-	const sentence = "本产品消息为服务端加密存储、非端到端加密；与机器人对话的内容将发送给第三方 AI 服务处理"
+// TestPrivacyDisclosureLivesOnlyInPrivacyPage 取代 v2 时代的
+// TestV2PrivacyWordingIsGlobalAndVerbatim（T04.4 / v2 §1.2.1-2）。
+//
+// 为什么语义反转：v2 时代的要求是「统一话术**必须常驻**在三处界面（聊天窗口横幅 +
+// 机器人列表 + 机器人编辑）并逐字采用」。v0.50.2 起产品方要求界面上一律不再显示这句
+// 常驻横幅，但「与机器人对话的内容会发送给第三方 AI 服务处理」这个**事实不能消失**
+// —— 它是《个人信息保护法》第 23 条「向第三方提供个人信息须告知」的落点，
+// 只是从「常驻横幅」降为「一次性可查告知」，落点收敛到《隐私说明》页一处。
+//
+// 所以这条用例保护的**是两件事，缺一不可**：
+//  1. 界面不许再有横幅 —— 那 5 个 web 文件里不得再出现该长句的任一关键片段；
+//  2. 告知不许整体消失 —— 《隐私说明》页必须仍然讲清第三方 AI 处理与机器人。
+//
+// 用片段断言而不是整句断言：整句只要被轻微改写（换标点、改语序）就会漏检，
+// 而漏检的方向恰好是「横幅复活但测试全绿」，正是要防的那种回归。
+func TestPrivacyDisclosureLivesOnlyInPrivacyPage(t *testing.T) {
 	root := filepath.Join("..", "..", "..", "web", "src")
 	files := []string{
 		filepath.Join("pages", "sub", "admin", "botApi.ts"),
@@ -527,12 +538,18 @@ func TestV2PrivacyWordingIsGlobalAndVerbatim(t *testing.T) {
 		filepath.Join("pages", "sub", "admin", "BotModelSlotCard.tsx"),
 		filepath.Join("pages", "sub", "ChatWindowPage.tsx"),
 	}
-	// 明令禁止的例外式 / 误导性表述（v2 §8.3 / T04.4）。
+	// 已撤除话术的关键片段：任一命中即说明横幅（或它的常量）回来了。
+	// 不含整句，避免「换个标点就通过」。
+	goneFragments := []string{
+		"非端到端加密",
+		"发送给第三方 AI 服务处理",
+		"BOT_PRIVACY_NOTICE",
+	}
+	// 明令禁止的例外式 / 误导性表述（v2 §8.3 / T04.4，v0.50.2 原样保留）。
 	banned := []string{
 		"本会话非 E2EE", "本会话服务端可见", "本会话内容将发送给第三方",
 		"本会话含 AI 机器人", "打破 E2EE", "服务端解不开", "技术上不可能",
 	}
-	foundSentence := 0
 	for _, rel := range files {
 		path := filepath.Join(root, rel)
 		data, err := os.ReadFile(path)
@@ -540,8 +557,10 @@ func TestV2PrivacyWordingIsGlobalAndVerbatim(t *testing.T) {
 			t.Fatalf("读取 %s: %v", rel, err)
 		}
 		text := string(data)
-		if strings.Contains(text, sentence) {
-			foundSentence++
+		for _, frag := range goneFragments {
+			if strings.Contains(text, frag) {
+				t.Errorf("%s 仍出现已撤除的隐私话术片段 %q（v0.50.2 起界面不得再有常驻横幅）", rel, frag)
+			}
 		}
 		for _, phrase := range banned {
 			if strings.Contains(text, phrase) {
@@ -549,19 +568,20 @@ func TestV2PrivacyWordingIsGlobalAndVerbatim(t *testing.T) {
 			}
 		}
 	}
-	// 统一话术常量在 botApi.ts 定义，ChatWindowPage 直接复用该常量 → 至少 2 处命中
-	// （常量定义 + 三张管理页的 {BOT_PRIVACY_NOTICE} 引用 / 注释）。
-	if foundSentence < 1 {
-		t.Fatal("统一全局性话术未逐字出现在新增 UI 中")
-	}
-	// botApi.ts 的常量必须逐字等于裁决原文（不带句号、不带任何前后缀）。
-	apiSrc, err := os.ReadFile(filepath.Join(root, "pages", "sub", "admin", "botApi.ts"))
+
+	// 告知的落点：《隐私说明》页必须同时讲到「第三方 AI」与「机器人」。
+	// 两个关键词任一缺失，都意味着告知被顺手删干净了 —— 那比横幅复活更严重。
+	noticeSrc, err := os.ReadFile(filepath.Join(root, "pages", "sub", "PrivacyNoticePage.tsx"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(apiSrc), "'"+sentence+"'") {
-		t.Fatal("BOT_PRIVACY_NOTICE 常量未逐字采用统一话术")
+	notice := string(noticeSrc)
+	for _, kw := range []string{"第三方 AI", "机器人"} {
+		if !strings.Contains(notice, kw) {
+			t.Errorf("PrivacyNoticePage.tsx 缺少关键词 %q：第三方 AI 处理的告知被整体删掉了", kw)
+		}
 	}
+
 	// 前端默认 context_turns 必须为 '0'。
 	editSrc, err := os.ReadFile(filepath.Join(root, "pages", "sub", "admin", "BotEditPage.tsx"))
 	if err != nil {

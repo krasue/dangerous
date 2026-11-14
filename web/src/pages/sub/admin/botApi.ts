@@ -333,10 +333,6 @@ export function slotRoleLabel(slot: number, primarySlot: number): string {
   return '备用 3';
 }
 
-/** v2 / §1.2.1-2 / D8 统一全局性隐私话术，逐字采用，禁止改写为例外式表述。 */
-export const BOT_PRIVACY_NOTICE =
-  '本产品消息为服务端加密存储、非端到端加密；与机器人对话的内容将发送给第三方 AI 服务处理';
-
 /**
  * 与后端 bot/service.go 的 mentionTerminators + usernameUnsafeExtra **逐字对齐**的
  * 用户名禁用字符集。后端是唯一真源（校验在后端做），这里只为即时提示，

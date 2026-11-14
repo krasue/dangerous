@@ -797,8 +797,8 @@ func applyFrontMatter(p *Persona, fields []FrontField) []ParseError {
 				p.RequiresNotice = true
 			case "false":
 				// §3.2：必须 true 或缺省；写 false 直接拒绝。
-				// 这个字段承载的是**界面层告知**（会话顶部的 BOT_PRIVACY_NOTICE /
-				// 机器人账号上的可见标识），不是 prompt 里的身份声明 ——
+				// 这个字段承载的是**界面层告知**（机器人账号上的可见标识 /
+				// 《隐私说明》页的第三方 AI 处理告知），不是 prompt 里的身份声明 ——
 				// v0.50.1 起①段已改为身份中性口径，模型不再自报身份，但
 				// 「用户能被明确告知这是机器人」这件事不允许由角色卡关掉：
 				// 写 requires_notice: false 就是想让人以为在跟真人说话。

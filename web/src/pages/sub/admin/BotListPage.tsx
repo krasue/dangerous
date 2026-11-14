@@ -9,7 +9,7 @@ import { Avatar } from '../../../components/Avatar';
 import { ConfirmDialog } from '../../../components/ConfirmDialog';
 import { fmtDateTime } from '../../../format';
 import {
-  BOT_PRIVACY_NOTICE, disableBot, enableBot, getBot, listBots, switchPrimary,
+  disableBot, enableBot, getBot, listBots, switchPrimary,
 } from './botApi';
 import type { BotView } from './botApi';
 
@@ -177,7 +177,6 @@ export default function BotListPage() {
         </div>
       )}
 
-      <div className="bot-warn">{BOT_PRIVACY_NOTICE}</div>
       <div className="ui-foot">机器人为服务端内置账号，永不登录；配置变更全部留痕审计</div>
 
       <ConfirmDialog

@@ -8,8 +8,9 @@
 //      头像上传 UI，只有人肉填写 av_xxx 这种不透明对象键）。头像接口立即生效，
 //      不进本页「保存」事务。
 //   2. AI 配置区三张卡改为可折叠：编辑页默认只展开主模型那张，新建页全展开。
-//   3. 同一段隐私声明原本在本页出现 5 次（三张卡各一次 + 页面两处），现在只留
-//      一次，放在「运行策略」上方的小字行。
+//   3. 同一段隐私声明原本在本页出现 5 次（三张卡各一次 + 页面两处），v0.48.0 收敛到
+//      一处；v0.50.2 起本页这一处也撤掉 —— 告知统一落在《隐私说明》页（设置 → 隐私说明），
+//      管理端界面不再承载「第三方 AI 处理」的常驻告知。
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useSubNav } from '../../SubPage';
 import SubPage from '../../SubPage';
@@ -20,7 +21,6 @@ import { fileForUpload } from '../../../upload';
 import BotModelSlotCard from './BotModelSlotCard';
 import BotPersonaCard from './BotPersonaCard';
 import {
-  BOT_PRIVACY_NOTICE,
   callOutcomeLabel, clearBotAvatar, createBot, deleteBot, deleteSlot, disableBot,
   emptySlotInput, enableBot, getBot, getBotSettings, listBotCalls, patchBotSettings,
   slotToInput, switchPrimary, testConnection, updateBot, uploadBotAvatar, upsertSlot,
@@ -560,9 +560,6 @@ export default function BotEditPage() {
               onToggleOpen={() => toggleSlotOpen(n)}
             />
           ))}
-
-          {/* D8 全局性话术：全页只出现这一次（此前三张卡各一遍 + 本页两处 = 5 遍）。 */}
-          <div className="bot-warn bot-warn--compact">{BOT_PRIVACY_NOTICE}</div>
 
           {/* C 运行策略 */}
           <div className="ui-sec"><span className="ui-sec-title">运行策略</span></div>

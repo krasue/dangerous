@@ -14,7 +14,6 @@ import { useAuth } from '../../auth';
 import { useRealtime } from '../../realtime';
 import { useSubNav } from '../SubPage';
 import SubPage from '../SubPage';
-import { BOT_PRIVACY_NOTICE } from './admin/botApi';
 import { Avatar } from '../../components/Avatar';
 import { ImageMessage } from '../../components/ImageMessage';
 import { ActionSheet } from '../../components/ActionSheet';
@@ -756,9 +755,6 @@ export default function ChatWindowPage() {
     (key ? '聊天' : '加载中…');
   // 群聊要渲染发送者身份；私聊只有对方一个人，不必重复昵称。
   const isRoom = conversationType === 'room';
-  // v0.19.0 / v2：含机器人的会话展示统一全局性隐私话术；
-  // 不写例外式表述、不暗示其他会话是端到端加密、不把默认关闭解释成密码学限制。
-  const hasBotMessages = messages.some((m) => !!(m.sender && m.sender.is_bot));
   // 群公告优先取会话列表里的房间视图（/conversations 的每个房间项都带最新公告）；
   // 从群详情点「进入聊天」进来时该群可能还没有任何消息、也就没有会话项，
   // 这时用群详情页传来的 announce 兜底 —— 省掉一次「打开聊天就拉全量成员」的请求。
@@ -1103,12 +1099,9 @@ export default function ChatWindowPage() {
       )}
       {muted && <div className="mute-banner">你已被禁言，暂时无法发送消息</div>}
 
-      {/* v0.19.0 / v2 §1.2.1-2：含机器人的会话恒定展示全局性隐私说明（不可关闭）。
-          逐字采用统一话术，不写例外式表述、不暗示其他会话是端到端加密。
-          本次新增的隐私变化是「内容发送给第三方 AI 厂商」，与加密模型无关。 */}
-      {hasBotMessages && (
-        <div className="bot-warn bot-warn--chat">{BOT_PRIVACY_NOTICE}</div>
-      )}
+      {/* v0.50.2（产品决策）：机器人会话**不再**常驻隐私横幅。「对话内容会交给外部
+          AI 服务商处理」这件事，告知收敛到唯一一处 —— 《隐私说明》页（设置 → 隐私说明）。
+          界面层对「这是机器人」的识别仍由 PublicUser.is_bot 与后台 account_kind 承担，未改动。 */}
 
       {/* 群公告条：只占一行，点一下展开全文。不做自动滚动跑马灯 ——
           公告是「需要时看一眼」的信息，不该在眼前一直动。 */}

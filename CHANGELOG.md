@@ -2,6 +2,47 @@
 
 > 格式：每个发布版本一节，倒序。版本号真源在 `VERSION`；打 tag 前必须先更新本文件。
 
+## v0.50.2 — 待发
+
+> **一句话：三处界面上的隐私横幅全撤，告知收敛到《隐私说明》页一处 —— 常驻横幅降为一次性可查告知。**
+
+### 一、三处界面横幅全撤（零后端改动、零接口变更）
+
+原来 `BOT_PRIVACY_NOTICE` 这条常量（`web/src/pages/sub/admin/botApi.ts`）被三处界面引用，
+现在常量本身删除，三处引用一并撤掉：
+
+- **聊天窗口**（`web/src/pages/sub/ChatWindowPage.tsx`）：机器人会话恒定的 `.bot-warn--chat` 横幅删除，
+  随之只服务该横幅的 `hasBotMessages` 派生变量一并删除（否则 `tsc --noEmit` 报未使用变量）。
+- **机器人列表**（`web/src/pages/sub/admin/BotListPage.tsx`）：页脚上方的 `.bot-warn` 行删除。
+- **机器人编辑**（`web/src/pages/sub/admin/BotEditPage.tsx`）：「运行策略」上方的 `.bot-warn--compact` 行删除。
+
+### 二、告知收敛到《隐私说明》页（唯一的告知落点）
+
+`web/src/pages/sub/PrivacyNoticePage.tsx` 在「服务端可读」之后、「如果你不希望内容被服务端读取……」之前
+补两段，讲清三件事：①与机器人对话时消息内容会发送给第三方 AI 模型服务商处理；②具体服务商由运营方
+在机器人配置中指定，**不写死厂商名**（配置里可能是 DeepSeek，也可能换成别家）；③机器人回复由该服务商
+生成，同样以服务端加密形式存储。
+
+**为什么必须留这一段**：这是《个人信息保护法》第 23 条「向第三方提供个人信息须告知」的落点。
+删干净横幅**不是**「搬个位置」，是「把常驻横幅降为一次性可查告知」—— 事实告知不能消失，形态可以变。
+
+### 三、守卫测试由「必须常驻」反转为「不得回归 + 告知不得消失」
+
+`server/internal/httpapi/bot_test.go` 的 `TestV2PrivacyWordingIsGlobalAndVerbatim` 改名为
+`TestPrivacyDisclosureLivesOnlyInPrivacyPage`，断言反转：
+
+- 那 5 个 web 文件（`botApi.ts` / `BotEditPage.tsx` / `BotListPage.tsx` / `BotModelSlotCard.tsx` /
+  `ChatWindowPage.tsx`）**都不得再出现**该长句的任一关键片段：`非端到端加密`、
+  `发送给第三方 AI 服务处理`、`BOT_PRIVACY_NOTICE`（用片段而非整句，避免「换个标点就通过」）。
+- `PrivacyNoticePage.tsx` **必须包含**「第三方 AI」与「机器人」—— 告知不许整体消失。
+- 原有用例保留：6 条例外式话术在这 5 个文件里不得出现；`BotEditPage.tsx` 的 `context_turns: '0'` 默认值仍在。
+
+### 四、未改动
+
+界面层对「这是机器人」的识别仍由 `PublicUser.is_bot` 与后台 `account_kind` 承担，本版未动；
+三个「隐私说明」入口（`web/src/pages/me/SettingsPage.tsx` 等）不变；`bot/service.go` 的 `PlatformRules`
+与 `persona.go` 扫描规则不动（上一版 v0.50.1 刚改完，只把注释里对已删常量的引用换成《隐私说明》页）。
+
 ## v0.50.1 — 已发（2026-11-14 22:50，双节点）
 
 > **部署实测**：tag `v0.50.1` @ `9836e46`，快照 `releases/v0.50.1_20261114_224910`；n0/n1 同版本切链重启，

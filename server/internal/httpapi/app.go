@@ -246,6 +246,11 @@ func NewRouter(app *App) http.Handler {
 	// 而"谁能和谁说话"本身比消息内容更敏感（内容是密文，图谱不是）。
 	mux.HandleFunc("GET /api/v1/federation/friendships", app.handleFederationFriendships)
 
+	// v0.49.0：机器人配置导出。🔴 同样必须签名 —— 响应里带模型 API Key 的密文
+	// 与人设正文的密文，而两端共享同一把 KEK，拿到它等于拿到明文。
+	// 只导出本节点自己拥有的机器人（另一个节点复制来的副本不再吐回去）。
+	mux.HandleFunc("GET /api/v1/federation/bots", app.handleFederationBots)
+
 	// v0.24.0：好友事件（申请 / 同意 / 拒绝 / 撤销 / 解除）。同样必须签名。
 	// 没有它，两个节点上的人永远加不上好友 —— 而"加不上好友"会让整套
 	// 消息互通变成没用的东西（消息通道只在好友之间才开）。

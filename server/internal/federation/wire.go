@@ -14,7 +14,10 @@
 // 因此该端点只接受已签名清单里同 realm 节点的请求，且逐请求验签 + 防重放。
 package federation
 
-import "time"
+import (
+	"encoding/json"
+	"time"
+)
 
 // PushMessage 是 POST /api/v1/federation/message 的请求体。
 //
@@ -538,4 +541,152 @@ func KnownCallResult(r string) bool {
 	default:
 		return false
 	}
+}
+
+// ────────────── 机器人配置复制（v0.49.0）──────────────
+//
+// 为什么需要这条通道：账号行是跨节点同步的（accounts 表），但机器人的配置
+// 全在**另外三张从不同步的表**里 —— bot_profiles / bot_model_slots /
+// bot_personas。于是用户在 n1 私聊一台住在 n0 的机器人时，n1 的
+// bot.Service.dispatchDirect 调 GetBot 拿不到行（GetBot 是
+// `accounts JOIN bot_profiles`），直接 return —— 一声不吭，两边日志都干净。
+//
+// 🔴 与消息 / 文章 / 朋友圈的**关键区别**：这里传的是**密文原样**，不是明文。
+// 前提是两端共享同一把 DANGEROUS_MESSAGE_KEK（部署时人工核对过 sha256）。
+// 密文列（api_key_cipher / headers_json_cipher / body_cipher / parsed_cipher /
+// front_cipher）逐字节搬运，接收端用本机 KEK 就能解开 —— 因为
+// crypto.BotCredentialAAD 只绑 (bot_id, slot, field)，PersonaAAD 只绑
+// (bot_id, persona_id, field)，两者都不含节点号、也不含消息 id，所以搬过去
+// 之后 AAD 仍然成立。
+//
+// 不要"顺手"改成"传明文 + 接收端重加密"：API Key 是**长期凭据**，一旦以明文
+// 出现在第二个进程的堆上、日志里、错误串里，泄露面立刻翻倍；而密文搬运的
+// 额外成本是零。真出现两端 KEK 不一致，症状是"解密失败"（可定位、可修复），
+// 比"凭据在另一台机器的日志里"好查一万倍。
+//
+// 为什么一个机器人一页一个对象、三张表捆在一起：接收端要求「一个机器人的
+// 三张表在同一事务里写完」（见 store.UpsertRemoteBot）。拆成三个端点就会
+// 出现「profile 有、slot 还没到」的中间态 —— 那时 GetBot 成功、调用必然失败，
+// 症状是「机器人收到消息但不回」，是本项目最难查的一类。
+
+// WireBotProfile 是 bot_profiles 一行的线上格式。
+//
+// 逐字段写而不是复用 bot.BotProfile：线上格式与内部模型解耦，内部加一列
+// 不该悄悄变成协议变更（真要改协议必须动这个结构体，改不动就说明不改）。
+type WireBotProfile struct {
+	AccountID int64 `json:"account_id"`
+	// HomeNode 是归属节点。接收端必须校验它等于签名者 —— 一条「归属为 n0」
+	// 的配置由 n1 送来，说明要么对端有 bug，要么有人在伪造请求。
+	HomeNode        int16  `json:"home_node"`
+	Enabled         bool   `json:"enabled"`
+	PrimarySlot     int    `json:"primary_slot"`
+	FailoverEnabled bool   `json:"failover_enabled"`
+	ContextTurns    int    `json:"context_turns"`
+	TimeoutMS       int    `json:"timeout_ms"`
+	RatePerMin      int    `json:"rate_per_min"`
+	RoomRatePerMin  int    `json:"room_rate_per_min"`
+	MaxTriggers     int    `json:"max_triggers"`
+	FallbackMode    string `json:"fallback_mode"`
+	FallbackText    string `json:"fallback_text"`
+	// PersonaID 可空：nil = 这台机器人没有角色卡（v0.46 行为）。
+	//
+	// 🔴 接收端写它之前必须**先**把 persona 行落库，否则会撞
+	// bot_profiles.persona_id → bot_personas(id) 的外键，整个事务回滚，
+	// 结果是「这台机器人一条配置都没有」。
+	PersonaID *int64    `json:"persona_id,omitempty"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+// WireBotSlot 是 bot_model_slots 一行的线上格式（含密文）。
+//
+// api_key_cipher / headers_json_cipher 是 **base64 的密文字节**（Go 对 []byte
+// 的默认 JSON 编码），nil 与空串都表示"没设置"。
+type WireBotSlot struct {
+	Slot        int    `json:"slot"`
+	Enabled     bool   `json:"enabled"`
+	Protocol    string `json:"protocol"`
+	ProviderKey string `json:"provider_key"`
+	BaseURL     string `json:"base_url"`
+	Model       string `json:"model"`
+	// APIKeyCipher 是 BotCredentialAAD(bot_id, slot, "api_key") 下的密文。
+	APIKeyCipher  []byte `json:"api_key_cipher,omitempty"`
+	APIKeyLast4   string `json:"api_key_last4"`
+	APIKeyVersion int    `json:"api_key_version"`
+	// HeadersJSONCipher 是 BotCredentialAAD(bot_id, slot, "headers") 下的密文。
+	HeadersJSONCipher []byte `json:"headers_json_cipher,omitempty"`
+	HeadersKeyVersion int    `json:"headers_key_version"`
+	// TemperaturePresent 与 Temperature 必须成对看：前者为假时后者即使有值
+	// 也不生效（与库里的 temperature_present 语义一致，见 0018 迁移）。
+	TemperaturePresent bool      `json:"temperature_present"`
+	Temperature        *float64  `json:"temperature,omitempty"`
+	MaxTokens          *int      `json:"max_tokens,omitempty"`
+	SystemPrompt       string    `json:"system_prompt"`
+	Stream             bool      `json:"stream"`
+	TimeoutMS          *int      `json:"timeout_ms,omitempty"`
+	ContextTurns       *int      `json:"context_turns,omitempty"`
+	CreatedAt          time.Time `json:"created_at"`
+	UpdatedAt          time.Time `json:"updated_at"`
+}
+
+// WireBotPersona 是 bot_personas 一行的线上格式（含三份密文）。
+//
+// 🔴 ID 必须原样保留对端给的值：(node_id << 43) | local_seq 是全局 ID 规则
+// （见 0039 迁移的文件头）。接收端若用本地序列重新生成，两端 id 就不同，
+// 而 bot_profiles.persona_id 指向的是源节点的那个 id —— 结果是"卡同步过来了，
+// 但指针指向一张不存在的卡"，运行时永远读不到人设，且没有任何报错。
+//
+// 三份密文的 AAD 都含 persona_id（PersonaAAD），所以 id 一旦变了，密文也解不开了。
+type WireBotPersona struct {
+	ID            int64  `json:"id"`
+	BotID         int64  `json:"bot_id"`
+	Slug          string `json:"slug"`
+	Title         string `json:"title"`
+	SpecVersion   string `json:"spec_version"`
+	CardVersion   int    `json:"card_version"`
+	BodyCipher    []byte `json:"body_cipher"`
+	ParsedCipher  []byte `json:"parsed_cipher"`
+	FrontCipher   []byte `json:"front_cipher,omitempty"`
+	ContentRating string `json:"content_rating"`
+	ByteSize      int    `json:"byte_size"`
+	BodySHA256    []byte `json:"body_sha256"`
+	// ScanResult 是原样的 JSON（库里是 jsonb）。用 RawMessage 而不是 string：
+	// 接收端要把它写成 jsonb，包一层字符串就得先转义再转义回来。
+	ScanResult json.RawMessage `json:"scan_result"`
+	ScanAck    bool            `json:"scan_ack"`
+	IsActive   bool            `json:"is_active"`
+	HomeNode   int16           `json:"home_node"`
+	FedSeq     int64           `json:"fed_seq"`
+	// OriginNode 是副本来源节点：NULL 表示源节点自己产生的行。
+	OriginNode *int16     `json:"origin_node,omitempty"`
+	CreatedBy  *int64     `json:"created_by,omitempty"`
+	UpdatedBy  *int64     `json:"updated_by,omitempty"`
+	CreatedAt  time.Time  `json:"created_at"`
+	UpdatedAt  time.Time  `json:"updated_at"`
+	DeletedAt  *time.Time `json:"deleted_at,omitempty"`
+}
+
+// WireBot 是一台机器人的完整配置（三张表捆成一个对象）。
+type WireBot struct {
+	Profile  WireBotProfile   `json:"profile"`
+	Slots    []WireBotSlot    `json:"slots"`
+	Personas []WireBotPersona `json:"personas"`
+}
+
+// BotPage 是 GET /api/v1/federation/bots 的响应体。
+//
+// 分页用键集游标 after_account_id（按 account_id 升序），不用 offset：
+// 同步过程中对端随时可能新建/删除机器人，offset 会漏行或重复行。
+//
+// More=true 时 Bots 必非空 —— 空页 + more=true 是对端游标算错，调用方必须
+// 停手（并跳过 prune），而不是空转。
+//
+// Personas 带 **deleted_at 非空的历史卡**：它们是软删的，接收端保留它们才能
+// 满足 bot_profiles.persona_id 的外键（指针可能正好指向一张被软删的卡），
+// 也才能让"回滚到上一版人设"在镜像节点上不是空的。
+type BotPage struct {
+	Node  string    `json:"node"`
+	Realm string    `json:"realm"`
+	Bots  []WireBot `json:"bots"`
+	More  bool      `json:"more"`
 }

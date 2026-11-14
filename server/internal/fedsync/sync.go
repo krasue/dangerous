@@ -56,6 +56,12 @@ type PeerResult struct {
 	FriendsError string `json:"friends_error,omitempty"`
 	// RoomsError 同理。群同步炸了不该让人以为"跨节点登录坏了"。
 	RoomsError string `json:"rooms_error,omitempty"`
+	// Bots 是本轮写入的机器人配置副本数（v0.49.0）。
+	// 与 Friends 一样单独计数：它和账号目录是不同的量纲，加在一起看不出进度。
+	Bots int `json:"bots"`
+	// BotsError 同理单独放：机器人配置同步失败不该把 OK 打成 false ——
+	// 登录、聊天、好友都还能用，只是那几台机器人不回话。
+	BotsError string `json:"bots_error,omitempty"`
 	// Articles 是本轮写入的文章副本数（v0.33.0）。同样单独计数与单独报错。
 	Articles      int    `json:"articles"`
 	ArticlesError string `json:"articles_error,omitempty"`
@@ -244,6 +250,7 @@ func (s *Syncer) runOnce(ctx context.Context) RunStatus {
 		res.Pulled += r.Pulled
 		res.Friends += r.Friends
 		res.Rooms += r.Rooms
+		res.Bots += r.Bots
 	}
 	// 只有「被取消/超时」才算中断。单个对端失败已经在 PeerResult.Error 里，
 	// 把它算成整轮中断会让「一台挂了别人还在」这条前提失效。
@@ -584,6 +591,19 @@ func (s *Syncer) syncPeer(ctx context.Context, nodeID int16, n federation.NodeEn
 		res.FriendsError = ferr.Error()
 	} else {
 		res.Friends = fc
+	}
+
+	// 机器人配置（v0.49.0）。位置在目录之后、房间之前：
+	//   - **必须在目录之后**：bot_profiles.account_id 有外键指向 accounts，
+	//     账号没落库就插不进去（这一条写错了症状是「机器人配置永远同步不过来」，
+	//     而日志里只有外键冲突，看不出是顺序问题）；
+	//   - 放在房间/文章/朋友圈之前，是因为它是「机器人能不能回话」的直接前提，
+	//     比那几项更接近核心聊天体验，而体量只有几十 KB。
+	if bc, berr := s.syncBots(ctx, nodeID, n.API); berr != nil {
+		s.log.Warn("联邦：机器人配置同步失败", "node", n.ID, "err", berr)
+		res.BotsError = berr.Error()
+	} else {
+		res.Bots = bc
 	}
 
 	// 房间目录放在好友之后：两者都依赖账号先落库（room_members.account_id

@@ -601,6 +601,24 @@ func (c *Client) FetchFriendships(ctx context.Context, apiBase string,
 	return page, nil
 }
 
+// FetchBots 拉一页本节点的机器人配置（v0.49.0）。
+//
+// afterAccountID 为键集游标，传 0 表示第一页；调用方一直拉到 more=false，
+// **中途失败就整轮放弃**（只有完整拉完才允许 prune，半份数据 prune 等于
+// 把对端机器人的配置删光，那台机器人从此在本地一声不吭）。
+func (c *Client) FetchBots(ctx context.Context, apiBase string, afterAccountID int64, limit int) (BotPage, error) {
+	var page BotPage
+	q := url.Values{}
+	q.Set("after_account_id", fmt.Sprintf("%d", afterAccountID))
+	if limit > 0 {
+		q.Set("limit", fmt.Sprintf("%d", limit))
+	}
+	if err := c.do(ctx, apiBase, "/api/v1/federation/bots", q, &page); err != nil {
+		return BotPage{}, err
+	}
+	return page, nil
+}
+
 // PushFriendEvent 把一条好友事件推给对端（v0.24.0）。
 //
 // 不做重试：重试是 outbox 的职责（与消息投递同一分工）。

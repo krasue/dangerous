@@ -7,6 +7,7 @@ import { useSubNav } from '../../SubPage';
 import SubPage from '../../SubPage';
 import { ConfirmDialog } from '../../../components/ConfirmDialog';
 import BotModelSlotCard from './BotModelSlotCard';
+import BotPersonaCard from './BotPersonaCard';
 import {
   BOT_PRIVACY_NOTICE,
   callOutcomeLabel, createBot, deleteBot, deleteSlot, disableBot, emptySlotInput, enableBot, getBot,
@@ -75,6 +76,7 @@ export default function BotEditPage() {
 
   // D 测试连接（由卡片内部结果行展示，这里只做转发）
   const [settings, setSettings] = useState<BotSettingsView | null>(null);
+
 
   // 二次确认
   const [confirmPrimary, setConfirmPrimary] = useState<number | null>(null);
@@ -454,6 +456,15 @@ export default function BotEditPage() {
               </div>
             </div>
           </div>
+
+          {/* E 角色卡（P1）：插在「运行策略」之后。
+              整个分区状态自洽（上传 / 预览 / 列表 / 启用 / 导出都在组件内），
+              刻意**不**回调父组件重拉：本页的 A/B/C 表单有未保存的本地编辑，
+              一次 load() 就会把它们静默覆盖掉。「哪张卡生效」看列表里的
+              is_active 即可，不需要跨组件同步。 */}
+          <div className="ui-sec"><span className="ui-sec-title">角色卡</span>
+            <span className="ui-sec-note">先预览再入库 · 内容加密存储</span></div>
+          <BotPersonaCard botId={botId} />
 
           {/* D 测试连接 / 全局开关 */}
           <div className="ui-sec"><span className="ui-sec-title">测试连接与开关</span>

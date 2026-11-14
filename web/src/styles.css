@@ -4298,3 +4298,97 @@ textarea.ui-input { height: auto; min-height: 84px; padding: 11px 12px; line-hei
   border-radius: 8px;
 }
 .me-install-panel-btn:disabled { opacity: 0.6; }
+
+/* ── v0.47.0 / P1：角色卡（BotEditPage 的 E 分区）───────────────
+   约束：不写 inset 简写；输入框字号由 .ui-input 保证（16px，iOS 聚焦不放大）；
+   375px 下靠 flex-wrap 换行，绝不产生横向溢出（长 slug / 长标题用 min-width:0）。 */
+.bot-persona-file { padding: 9px 12px; height: auto; }
+.bot-persona-msg {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--panel-2);
+  color: var(--text-2);
+}
+.bot-persona-preview { margin-top: 10px; }
+.bot-persona-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.bot-persona-head .ui-title { font-size: 15px; font-weight: 600; }
+.bot-persona-sections { display: flex; flex-direction: column; gap: 6px; }
+.bot-persona-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--panel-2);
+}
+.bot-persona-row--saved { align-items: flex-start; }
+/* min-width:0 是关键：不加这一条，长 slug / 长标题会把整行撑出 375px 视口。 */
+.bot-persona-row-title {
+  font-size: 14px;
+  color: var(--text);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.bot-persona-row-actions {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-left: auto;
+  min-width: 0;
+}
+.bot-persona-row-actions .ui-btn {
+  height: 32px;
+  padding: 0 10px;
+  font-size: 13px;
+}
+.bot-persona-tag {
+  font-size: 11px;
+  line-height: 1.6;
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: var(--panel);
+  color: var(--text-3);
+  flex: 0 0 auto;
+}
+.bot-persona-tag.is-on { color: var(--green); background: rgba(7, 193, 96, 0.12); }
+.bot-persona-tag--warn { color: #d08700; background: rgba(208, 135, 0, 0.12); }
+.bot-persona-tag--bad { color: var(--red); background: rgba(229, 72, 77, 0.12); }
+.bot-persona-report {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px;
+  border-radius: 8px;
+  background: var(--panel-2);
+}
+.bot-persona-report--bad { background: rgba(229, 72, 77, 0.08); }
+.bot-persona-line {
+  display: flex;
+  gap: 8px;
+  align-items: flex-start;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--text-2);
+  /* 报告里的长句必须能断行，否则 375px 下必溢出 */
+  word-break: break-word;
+  min-width: 0;
+}
+.bot-persona-line > span:last-child { min-width: 0; }
+.bot-persona-code {
+  flex: 0 0 auto;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--panel);
+  color: var(--text-3);
+}

@@ -2,7 +2,7 @@
 // 字段全 snake_case，与后端 httpapi/bot.go 的 json tag 逐字对齐，绝不做 camelCase 转换。
 // 🔴 凭据纪律：API Key / 自定义头的值只出不进 —— 后端只回显 api_key_set /
 // api_key_last4（掩码后四位）与 headers:[{key, value_set}]，前端提交时留空 = 不修改。
-import { api } from '../../../api';
+import { api, apiBlob, getToken } from '../../../api';
 
 export type BotProtocol = 'openai_chat' | 'anthropic_messages' | 'gemini_generate';
 
@@ -62,6 +62,8 @@ export interface BotView {
   max_triggers: number;
   fallback_mode: 'silent' | 'message';
   fallback_text: string;
+  /** v0.47.0：当前绑定的角色卡；null = 没有角色卡 = 旧版本行为。 */
+  persona_id: number | null;
   slots: SlotView[];
   created_at: string;
   updated_at: string;
@@ -313,4 +315,235 @@ export function callOutcomeLabel(outcome: string): string {
   if (outcome === 'rate_limited') return '限流丢弃';
   if (outcome === 'skipped') return '并发丢弃';
   return outcome;
+}
+
+// ══════════════════════════════════════════════════════════════════
+// v0.47.0 / P1：角色卡（7 个接口）
+// ══════════════════════════════════════════════════════════════════
+//
+// 流程是两步：上传 → preview（只解析、不入库）→ 管理员确认 → import。
+// preview 的价值就是「明文还没落库之前先看清楚这张卡会变成什么」。
+//
+// 🔴 上传走 FormData，**不能**用上面的 api()：它固定写
+// `Content-Type: application/json`，而 multipart 的 boundary 必须由浏览器自己
+// 生成。所以这里单写一条 fetch（与 apiBlob 同款：只带 Bearer，不碰 Content-Type）。
+
+/** 分区清单项：标题 + 字符数 + 是否进 prompt。 */
+export interface PersonaSectionView {
+  title: string;
+  chars: number;
+  in_prompt: boolean;
+}
+
+/** 危险内容命中：只有 rule_id + 偏移 + 长度，**没有片段**（后端 §3.5）。 */
+export interface PersonaScanHit {
+  rule_id: string;
+  offset: number;
+  length: number;
+  level: 'block' | 'warn' | string;
+}
+
+export interface PersonaWarningView {
+  kind: string;
+  field?: string;
+  line?: number;
+  message: string;
+}
+
+export interface PersonaErrorView {
+  code: string;
+  field?: string;
+  line?: number;
+  message: string;
+}
+
+/** 预览 / 详情共用视图。errors 非空即不可导入。 */
+export interface PersonaPreviewView {
+  ok: boolean;
+  slug: string;
+  name: string;
+  version: number;
+  author?: string;
+  language?: string;
+  content_rating: string;
+  tags: string[];
+  temperature_hint?: number;
+  max_answer_runes?: number;
+  degraded: boolean;
+  prompt_sections: PersonaSectionView[];
+  unknown_sections: PersonaSectionView[];
+  prompt_chars: number;
+  prompt_budget: number;
+  over_budget: boolean;
+  scan_hits: PersonaScanHit[];
+  requires_scan_ack: boolean;
+  warnings: PersonaWarningView[];
+  errors: PersonaErrorView[];
+  body_bytes: number;
+}
+
+/** 已入库的角色卡（**零正文、零密文**，后端的密文字段未导出）。 */
+export interface PersonaRecord {
+  id: number;
+  bot_id: number;
+  slug: string;
+  title: string;
+  spec_version: string;
+  card_version: number;
+  content_rating: string;
+  byte_size: number;
+  scan_hits: PersonaScanHit[];
+  scan_ack: boolean;
+  is_active: boolean;
+  home_node: number;
+  fed_seq: number;
+  origin_node?: number | null;
+  created_by?: number | null;
+  updated_by?: number | null;
+  created_at: string;
+  updated_at: string;
+  deleted_at?: string | null;
+}
+
+/**
+ * 带结构化拒绝信息的错误：422 时后端会连整份 preview 一起回，
+ * 前端据此逐条展示字段级错误，而不是只弹一句「导入失败」。
+ */
+export class PersonaRequestError extends Error {
+  code: string;
+
+  preview: PersonaPreviewView | null;
+
+  constructor(code: string, message: string, preview: PersonaPreviewView | null) {
+    super(message);
+    this.code = code;
+    this.preview = preview;
+  }
+}
+
+/** 角色卡接口的 fetch：只带 Bearer（multipart 的 Content-Type 交给浏览器）。 */
+async function personaFetch<T>(path: string, init: RequestInit): Promise<T> {
+  const t = getToken();
+  const res = await fetch('/api/v1' + path, {
+    ...init,
+    headers: t ? { Authorization: `Bearer ${t}` } : {},
+  });
+  if (res.status === 204) {
+    return undefined as T;
+  }
+  const data = (await res.json().catch(() => ({}))) as {
+    error?: { code?: string; message?: string };
+    preview?: PersonaPreviewView;
+  };
+  if (!res.ok) {
+    throw new PersonaRequestError(
+      data.error?.code ?? 'http_error',
+      data.error?.message ?? `HTTP ${res.status}`,
+      data.preview ?? null,
+    );
+  }
+  return data as T;
+}
+
+/** 组装上传体：文件 + confirm / scan_ack / activate 三个开关。 */
+function personaForm(file: File, fields: Record<string, string>): FormData {
+  const form = new FormData();
+  form.append('file', file, file.name);
+  for (const k of Object.keys(fields)) {
+    form.append(k, fields[k]);
+  }
+  return form;
+}
+
+/** 上传解析（不入库）。返回带错误的报告，本身总是成功。 */
+export function previewPersona(botId: number, file: File): Promise<PersonaPreviewView> {
+  return personaFetch<PersonaPreviewView>(`${BASE}/${botId}/personas/preview`, {
+    method: 'POST',
+    body: personaForm(file, {}),
+  });
+}
+
+/** 确认导入。confirm 恒为 1；activate 决定是否同时启用。 */
+export function importPersona(
+  botId: number,
+  file: File,
+  opts: { activate: boolean; scanAck: boolean },
+): Promise<{ persona: PersonaRecord; preview: PersonaPreviewView }> {
+  return personaFetch<{ persona: PersonaRecord; preview: PersonaPreviewView }>(
+    `${BASE}/${botId}/personas`,
+    {
+      method: 'POST',
+      body: personaForm(file, {
+        confirm: '1',
+        activate: opts.activate ? '1' : '0',
+        scan_ack: opts.scanAck ? '1' : '0',
+      }),
+    },
+  );
+}
+
+export function listPersonas(botId: number): Promise<{ personas: PersonaRecord[] }> {
+  return api<{ personas: PersonaRecord[] }>(`${BASE}/${botId}/personas`);
+}
+
+export function getPersona(
+  botId: number,
+  personaId: number,
+): Promise<{ persona: PersonaRecord; preview: PersonaPreviewView }> {
+  return api<{ persona: PersonaRecord; preview: PersonaPreviewView }>(
+    `${BASE}/${botId}/personas/${personaId}`,
+  );
+}
+
+export function activatePersona(
+  botId: number,
+  personaId: number,
+): Promise<{ persona_id: number; active: boolean }> {
+  return api<{ persona_id: number; active: boolean }>(
+    `${BASE}/${botId}/personas/${personaId}/activate`,
+    { method: 'POST' },
+  );
+}
+
+export function deletePersona(botId: number, personaId: number): Promise<void> {
+  return api<void>(`${BASE}/${botId}/personas/${personaId}`, { method: 'DELETE' });
+}
+
+/**
+ * 导出卡片 md 并触发浏览器下载。
+ *
+ * 文件名前端自己拼（含 slug + 版本），与后端 Content-Disposition 一致；
+ * 不依赖响应头，是因为走 fetch 拿 Blob 时浏览器不会读那个头。
+ */
+export async function exportPersona(
+  botId: number,
+  rec: PersonaRecord,
+): Promise<void> {
+  const blob = await apiBlob(`${BASE}/${botId}/personas/${rec.id}/export`);
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `persona-${rec.slug}-v${rec.card_version}.md`;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  // 立刻 revoke 在部分浏览器上会把下载掐断（与头像下载同款处理）。
+  window.setTimeout(() => URL.revokeObjectURL(url), 10000);
+}
+
+/** 评级的中文呈现。mature 必须显式打标（§0 D-6）。 */
+export function personaRatingLabel(rating: string): string {
+  if (rating === 'general') return '通用';
+  if (rating === 'teen') return '青少年';
+  if (rating === 'mature') return '成人（已打标）';
+  return rating;
+}
+
+/** 命中规则的中文名。只用于展示，真源在后端规则表（rule_id）。 */
+export function personaRuleLabel(ruleID: string): string {
+  if (ruleID === 'instruction_override') return '指令覆盖（会阻断导入）';
+  if (ruleID === 'identity_denial') return '否认 AI 身份（会阻断导入）';
+  if (ruleID === 'config_probe') return '套取系统配置（会阻断导入）';
+  if (ruleID === 'memory_poison') return '记忆投毒（需人工确认）';
+  return ruleID;
 }

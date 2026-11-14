@@ -346,7 +346,7 @@ ssh <N0_HOST> '/opt/dangerous/current/deploy/check-live.sh /opt/dangerous 8081'
 | 项 | 结果 | 时刻 | 命令 / 原始输出摘要 |
 |---|---|---|---|
 | C0 同节点前置 | 待填 | | |
-| C1 真库三条用例 | 待填 | | |
+| C1 真库三条用例 | **PASS** | 2026-11-14 19:28 | 隔离库 `dangerous_qa48`（Pi `5433`，独立集群）跑 `TestCreateFriendRequestBotAutoAccept`：3/3 子用例 PASS（含「复用旧版本残留的 pending 行」）。**变异验证**：把 `if target.AccountKind == "bot"` 改成 `if false && ...` 后两条转 FAIL，报 `status = "pending"` —— 与用户现场症状同形 |
 | C2 申请当场通过 | 待填 | | |
 | C3 关闭时零调用 | 待填 | | |
 | C4 打开时真的回话 | 待填 | | |
@@ -369,6 +369,29 @@ ssh <N0_HOST> '/opt/dangerous/current/deploy/check-live.sh /opt/dangerous 8081'
 ### 4.3 遗留问题
 
 （未通过项、被接受的已知缺陷、以及「为什么可以带着它上线」。）
+
+### 4.4 发布记录（2026-11-14 19:29）
+
+| 项 | 值 |
+|---|---|
+| tag | `v0.48.0` @ `d10b077`（`git rev-list -n1` 与 HEAD 一致） |
+| 快照 | `releases/v0.48.0_20261114_192944`，PREVIOUS = `v0.46.0_20261113_201417` |
+| n0（树莓派，node 0） | `current` 已切换，用户级 `systemctl --user restart dangerous`，`check-live.sh` 全绿（8081） |
+| n1（阿里云，node 1） | `current` 已切换，`systemctl restart dangerous`，`check-live.sh` 全绿（8081） |
+| 迁移 | 0039 已在两库应用（`schema_migrations` 最大版本 = `0039_bot_persona.sql`） |
+| 备份 | n1 `/var/backups/dangerous_v0460_20261114_192348.dump`（332K）；n0 `~/backups/dangerous_v0460_20261114_192417.dump`（352K） |
+
+**发布后暴露的一个前置事实**：v0.46.0 → v0.48.0 之间 30 个提交从未部署。用户现场看到的
+「加机器人不加通过 / 没有头像入口 / AI 区不美观」三个问题，全部是**旧版本的症状**，
+不是本轮代码没修好。判断依据：`https://<USER_DOMAIN>/healthz` 在发布前返回
+`version: v0.46.0`，两台机器 `current` 都指向 `v0.46.0_20261113_201417`。
+
+**历史数据一次性修复**：「<BOT_ACCOUNT>」机器人（`accounts.id=472`，`account_kind=bot`，
+`home_node=0`）名下有一条 `friend_requests.id=19`（`from=3` 即 <OWNER_ACCOUNT>，`status=pending`，
+创建于 2026-11-14 16:47:52，v0.46.0 时期产生）。旧版本没有自动通过逻辑，这行永远不会被处理。
+按 `acceptFriendRequestFromBot` 的①分支同一口径修：申请行置 `accepted` + `handled_at`，
+并写双向 `friendships` 两行。**两库都做了**（n1 有这条申请、n0 没有该行但需要 `3↔472` 的
+好友行，因为机器人的 `bot_profiles` 只存在于 n0）。
 
 #### 已知限制（不是缺陷，**请不要当 bug 报**）
 

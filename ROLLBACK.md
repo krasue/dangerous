@@ -124,6 +124,44 @@ UPDATE bot_profiles SET persona_id = NULL WHERE persona_id IS NOT NULL;
 
 ---
 
+## v0.48.0 专项：零 DDL，只需换二进制
+
+v0.48.0（机器人加好友 / 单聊触发 / 机器人头像 / 两处前端静默失败）**没有任何迁移**，所以没有第 2 层、第 3 层之分：按路径 B 切回上一份快照即可，不需要碰数据库。
+
+```bash
+ssh <N0_HOST> 'ls -l /opt/dangerous/'
+# 切回上一份快照的软链（路径以 releases/PREVIOUS 为准）
+ssh <N0_HOST> 'ln -sfn /opt/dangerous/releases/<上一份快照目录> /opt/dangerous/current.new && mv -Tf /opt/dangerous/current.new /opt/dangerous/current'
+ssh <N0_HOST> 'sudo systemctl restart dangerous && sleep 3 && systemctl is-active dangerous'
+curl -s https://<n0>/healthz
+ssh <N0_HOST> '/opt/dangerous/current/deploy/check-live.sh /opt/dangerous 8081'
+```
+
+### 它写进库里的数据，旧代码读得懂
+
+回滚最容易忽略的不是 schema，是**新代码写下的行**。v0.48.0 只往两张既有表里写，且形状都是旧代码本来就认识的：
+
+| 写入 | 旧代码（v0.47 及以前）看到它是什么 |
+|---|---|
+| `friend_requests` 一行 `status='accepted'` + `handled_at` | 一条「已通过」的普通申请。列表照常渲染，无新列、无新枚举值 |
+| `friendships` 双向两行 `status='active'` | 一对正常好友。单聊/拉群照常 |
+
+所以**不需要**在回滚时清理这些行，也**不要**去手工把它们改回 `pending`：改回去只会让那一对账号重新变成「申请永远没人处理」的老状态。
+
+唯一的行为差异：回滚后机器人不再回复单聊（D8 恢复），但好友关系还在，重新加会被 `ErrAlreadyFriends` 挡回 409 —— 这是诚实的，不是故障。
+
+### 头像文件不会自动回退
+
+机器人的头像写在对象存储的 `avatars/<bot_id>/<object_key>.jpg`，与人类头像同一套清理器管。回滚后**头像仍然显示**（旧代码读同一列 `accounts.avatar_object`），这是预期行为，不要把它当成「回滚没生效」。
+
+若确实要清掉某张头像，用回滚前的 v0.48 二进制调 `DELETE /api/v1/admin/bots/{id}/avatar`，或直接在库里 `UPDATE accounts SET avatar_object = NULL WHERE id = <bot_id>`（对象文件留给 `file_delete_queue` / 清理器）。
+
+### 这一版不需要「先备份再试」
+
+0039 那节要求先 `pg_dump` 是因为要跑迁移。本版没有 DDL，库结构不会变，所以回滚不必以备份为前置——但**发布**仍然要走 A0 备份，因为同一次部署里带着 0039。
+
+---
+
 ## 回滚后检查清单
 
 - [ ] `./deploy/verify-release.sh <快照>` 的 SHA256 全通过

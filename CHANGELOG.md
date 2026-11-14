@@ -2,6 +2,92 @@
 
 > 格式：每个发布版本一节，倒序。版本号真源在 `VERSION`；打 tag 前必须先更新本文件。
 
+## v0.48.0 — 待发（代码就绪，与 v0.47.0 同一次部署）
+
+> ⚠️ **状态：未打 tag。** 与 v0.47.0 合并为**一次部署**：v0.47.0 从未单独发版
+> （0039 至今没在 PostgreSQL 上执行过），所以两台机器上跑的是 v0.46.0 →
+> v0.48.0 这一跳。门禁分两份文档：`docs/QA-v0.47.0-gates-prereg.md`（A/B 组，
+> 迁移与角色卡）+ `docs/QA-v0.48.0-gates-prereg.md`（C/D 组，本版）。
+> 本节**零 DDL**，回滚只需换二进制 + 回软链，见 `ROLLBACK.md`。
+
+**性质：修通一条「每一步看起来都正常、实际完全断掉」的链路，并把机器人补成真正的联系人。**
+
+### 一、机器人加好友：申请永远没有人点同意
+
+用户报的现象是「建了机器人，没法加好友，加好友不知道怎么通过」。逐段查下来，链路上每一步都成立，合起来却不通：
+
+| 环节 | 实际行为 |
+|---|---|
+| 搜索 | 机器人是 `accounts` 里的普通行（`account_kind='bot'`、`searchable_*` 默认 TRUE）→ **能搜到** |
+| 发申请 | `friend_requests` 插一行 `pending` → **能发出** |
+| 通过 | 机器人没有 WS 会话，没有任何人会点「同意」→ **永远停在 pending** |
+| 发单聊 | `messages.go:192-196` 判 `AreFriends` 失败 → **403 `not_friend`** |
+
+所以「加不上」不是某一个接口坏了，是**缺一个动作的主体**。
+
+修法（`store/friends.go: CreateFriendRequest`）：接收方资料不再只用来验证存在性，按 `target.AccountKind` 分流。目标是机器人时，在**提交申请那一刻**就算通过，复用 `insertFriendshipPair` 建双向两行。
+
+三个必须写下来的细节：
+
+- **先查同向 pending，命中就复用那一行置 `accepted`。** 旧版本下所有加过机器人的人的申请都还挂在 pending，且**永远消不掉**（机器人不会去点）。不复用就会变成「一条 accepted 新行 + 一条 pending 旧行」，列表里同一对账号同时显示「待处理」与「已通过」。这是纯历史数据触发的脏状态，测试库里复现不了，只有线上有。
+- **复用 `insertFriendshipPair` 而不是裸 INSERT。** 它带 `ON CONFLICT ... DO UPDATE`，能把 `dissolved` 的行恢复成 `active`；裸 INSERT 会让「删了好友再加回来」撞 23505。
+- **不走 `maxPendingRequests`。** 机器人不产生 pending 行，拿人类的上限去限制「加机器人」没意义，反而会让申请发满 100 条的人加不了机器人。
+
+同时纠正受理侧通知的收件人（`httpapi/friends.go`）：`status == "accepted"` 原本 `pushNotice(req.ToAccountID, ...)`，机器人自动通过时收件人就是机器人本身——没有 WS 连接，这一推彻底落空，而真正需要知道「你已经是好友了」的申请人永远收不到。改为推 `a.ID`。
+**这是一次 payload 口径变更**：`account_id` 由「申请人自己」改为「被申请人（新好友）」，与 `handleFriendRequestAction` 里两条 `NoticeFriendAccepted` 的口径一致（各自告诉对方「我加的是谁」）。当前前端不消费该字段（`realtime.tsx:157-175` 按事件名取固定文案），改动对现有 UI 无影响。
+
+### 二、单聊真正能触发机器人（推翻 D8）
+
+`bot/service.go` 的 `dispatch` 里，`d:` 会话原本是「开关关了 return、开关开了也 return」——D8 的契约是 P0 不承载 1:1。当时的前提成立：好友建不起来，人类在 `messages.go` 就被 403 挡住，那个开关是纯装饰品。上面那条修完之后门没有了，这里必须真的回话。
+
+改动本身很小，但有一行是全部正确性的来源：
+
+```go
+job.PeerID = ev.SenderID // 🔴 回话收件人是发信人，不是机器人自己
+```
+
+`sendAnswer` 的非 room 分支拿 `ev.PeerID` 当**收件人**（`peerID = &pid; recipients = {pid, bot.ID}`）。沿用事件原值会把回答发给机器人自己：写库成功、WS 推给自己、人类什么都收不到，**全程零报错**。这正是本项目反复踩过的「发得出去但没人看见」。
+
+`ConversationKey` 刻意不重算（`store.DirectConversationKey` 对称，事件里已是规范键），避免引入「两边算法漂移」。
+
+测试是**改写而不是删除**：原 `TestQA_DispatchDirectConversationZeroCalls` 断言「开关开与关都零调用」，那是 D8 旧契约。现在拆成两条——关 → 零 worker 零日志；开 → 恰好一次入队，并断言 `job.PeerID == ev.SenderID`、`ConversationType`、`ConversationKey` 未变、`RoomID == 0`。
+
+**默认值刻意没动**：`bot_settings.direct_chat_enabled` 仍是 `DEFAULT FALSE`。它是个全局开关，语义是「你和机器人的每条文本都转给第三方大模型」，不该为了「功能看起来能用」而替用户默认打开。管理员要自己去「运行策略」里勾。
+
+### 三、机器人头像
+
+此前唯一的上传入口 `POST /me/avatar` 鉴权是 `withAccount`，改的是**登录者本人**；借用它就得伪造「以机器人身份登录」的上下文，这条路不能开。
+
+- `media.go` 抽出共享内核 `saveAvatarFor(ctx, accountID, data)`，「归一化 → 缩 256 → 落对象存储 → 写 `avatars` 行 → 更新 `accounts.avatar_object` → 删旧对象」整条链路一份实现，人类与机器人共用。抽出来而不是复制：两份实现迟早在某环分叉（一边忘了删旧对象，磁盘慢慢涨；或忘了 `DeleteAvatarRecord`，头像时有时无），而这类缺陷只在「换第二次头像」之后才出现。
+- 新增 `POST / DELETE /api/v1/admin/bots/{id}/avatar`（均 `withAdmin`）。
+- **必须有 DELETE**：`BotPatch.AvatarObject` 是 `*string`，JSON `null` 解出来仍是 nil，与「字段没出现」无法区分，而更新语句只在非 nil 时写列——走 PATCH **永远清不掉头像**，返回 200、头像纹丝不动、零报错。
+- 审计复用已有的 `bot_update` 动作（新开 action 要扩 `admin_audit_action_check` 白名单，那是 DDL，本轮为零）。
+
+前端同时把「头像对象键（可选）」那个文本框换成了预览 + 上传/移除。那个输入框要求管理员手填 `av_xxx` 这类不透明键，本身就是「没有设置头像的地方」。
+
+### 四、两处前端静默失败
+
+1. **编辑页改性别不生效。** `patchBody` 的六个字段里唯独漏了 `gender`，而 `BotPatch` 类型里有、后端 `bot.go:583` 也支持写。用户侧是「改完点保存，提示已保存，性别没变」。
+   配套：PATCH 的 `null` 与「字段缺省」在 `*int16` 上不可区分，所以「改回未设置」**永远做不到**。编辑页据此去掉「未设置」选项（新建页保留），不给承诺不了的按钮。
+   顺带把 `Number('abc') === NaN` 也归到 null —— `JSON.stringify({gender: NaN})` 序列化成 `null`，症状与漏字段**一模一样**。
+2. **复选框被文本框兜底规则压扁。** `styles.css` 的 `input, select, textarea { width:100%; min-height:46px; padding:0 14px; background:...; border:... }` 是给文本框写的兜底（v0.38.5 为 iOS 聚焦放大而加），但它同样命中裸 `<input type="checkbox">`。实测：`.fed-check` 渲染成 18×46 的竖条、`md-task` 的复选框宽 422px 且**把任务文字挤成 0 宽**（文章/朋友圈正文里的 `- [ ]` 待办，文字直接看不见）、`.bot-check` 撑满整行导致标签文字竖排。
+   修法是在通用层补一条复位，而不是逐个类名打补丁（9 处复选框里 3 处坏的，`.field.checkbox` 早已单独绕过，`.bot-check` 是这次才补）。
+   刻意**不含** `margin: 0`：默认外边距不是这条兜底带来的污染，写进去会让本来正常的 `.field.checkbox` 左移 4px、上移 3px。
+
+这一条是「AI 配置区显示不美观」的真正主因——`<label>` 套 `<label>` 的非法嵌套只占一小部分，只修后者看不出区别。
+
+### 五、隐私披露措辞
+
+私聊开关旁的说明改成可被运维日志证伪的版本：每条**文本**消息触发一次处理并转给第三方 AI 服务，实际是否发出还受该机器人的启停、限流与并发上限约束；图片、语音、系统消息不触发；关闭时零调用零额度。
+
+**「表情不触发」这句话被删掉了**：`messages.kind` 是封闭四值集（`text/image/voice/system`），产品里没有「表情消息」这种类型，而输入法打出的 emoji 就是 `kind='text'`，会正常触发——那会是一句用户发个 😀 就能证伪的隐私承诺。
+
+### 六、已知限制（本版不修，写在这里免得下次重新查）
+
+1. **机器人只在它被创建的那台节点上工作。** `bot_profiles`（模型槽位、加密 Key、运行策略）从不同步，而触发只在**发消息的节点**发生（全仓 `Enqueue` 只有一个调用点）。机器人建在 n0、人在 n1，则群聊 @ 与单聊都不会有任何回应。
+2. **跨节点加机器人时，机器人那侧缺一条反向好友行。** 申请人在 n1 看到的是机器人的镜像行（`account_kind` 随目录同步），当场就通过了；广播出去的是 `Accept` 而非 `Request`，n0 的 `ConfirmRemoteFriendAccept` 找不到 pending 行即 no-op（`friends.go:442-446`）。影响面仅「机器人自己的好友列表少一条」与「n0 上 `AreFriends(机器人, 人)` 为假」，而机器人从不登录、`sendAnswer` 不校验好友——在当前架构下不可观测。
+3. **机器人回复不发 Web Push。** `sendAnswer` 只走 `Sync.NotifyNewMessage` / `Hub`。设备级抑制（`push/dispatcher.go:200-235`）与 `Tag` 折叠（:206/:216）都已存在，所以补齐只差接线；但它需要真机后台验证，本轮已有 5 项变更要过真机清单，故延到 v0.49。
+
 ## v0.47.0 — 待发（代码就绪，等 n0 真库验收）
 
 > ⚠️ **状态：未打 tag。** 迁移 `0039` 至今没有在 PostgreSQL 上执行过（开发机无 PG），

@@ -1,0 +1,324 @@
+# v0.48.0 发布门禁验收 —— 预登记（先写「什么算通过」）
+
+- 登记时刻：**2026-11-14T19:40:00+0800**
+- 登记时基准：`HEAD = e95b02e`（前端最后一个提交）
+- 登记时状态：`VERSION` 仍为 `v0.46.0`，未打 tag，`releases/` 未动
+- 执行人：QA（在 n0 / n1 上执行）
+- 主机与域名：沿用 `deploy/qa-v039.py` 顶部默认值（`SSH0=pi`、`SSH1`、`N0`、`N1`）。**n0 的公网域名走 cpolar 隧道，会变**——每次调用失败先重试一次，再判断是不是真的连不上。
+- 适用版本：v0.48.0（机器人加好友 / 单聊触发 / 机器人头像 / 两处前端静默失败）
+- **与 `QA-v0.47.0-gates-prereg.md` 的关系**：两份是**同一次部署**的两组门禁。v0.47.0 从未单独发版，机器上跑的是 v0.46.0 → v0.48.0 一跳到。**A/B 组在前，C/D 组在后**（C 组依赖 A 组跑完的库，D 组依赖服务已更新）。
+
+---
+
+## 0. 这份文件为什么存在，以及它和上一份的区别
+
+`QA-v0.47.0` 的核心矛盾是「0039 从未被 PostgreSQL 解析过」，所以那份文件的判据全部围绕「真库怎么反应」。
+
+本版矛盾不同：**v0.48.0 零 DDL，但它修的是一条「每一步都成功、整体不通」的链路**。这类缺陷的特征是——单元测试全绿、接口逐个调都返回 2xx，而用户侧依然「加了没反应」。所以本版判据的重点不是「库接受了吗」，而是**端到端有没有真的发生**。
+
+本版有三条本地绿灯**明确不能当证据**：
+
+1. `TestCreateFriendRequestBotAutoAccept` —— 开发机没有 PostgreSQL，**从未执行过**（无 DSN 时 SKIP）。它验的恰恰是修复的核心（写进去之后的状态）。
+2. 头像上传 / 清除 / 读回 —— 需要 PG + 对象存储 + 图片处理器，本机三者都没有。
+3. 单聊端到端 —— 需要真模型。本地只验到「任务入队且 `job.PeerID` 被改成发信人」。
+
+结构沿用上一份：§1~§2 是**判据**（一旦落地不许因为结果不好看而改）；§3 是发布判据；§4 是结果区（只追加）。
+
+## 0.1 通用判据（对下面每一项都成立）
+
+| 代号 | 判据 | 为什么 |
+|---|---|---|
+| G1 | **每条「红」必须配一条「绿」的对照**，对照只改一处 | 只证明「会红」的判据，与「无论输入都报错」的坏判据长得一样 |
+| G2 | **红要指名原因**：状态码是**那一个**、错误体里有**能指名原因**的字段 | 「非 2xx 就算拒绝」会把「服务 500 了」记成「拒绝生效」 |
+| G3 | **不在生产留垃圾**：测试账号带 `qa_r48_` 前缀；跑完按前缀复查计数归零 | 上一版遗留过跨轮残留的固定账号名，导致第二轮结论全错 |
+| G4 | **SKIP 不是通过**。任何一条被 SKIP，就先去补齐前置条件再重跑 | 跳过一条，等于那一条从没验过 |
+| G5 | **每条结论给可复制的命令 + 原始输出**，不写「符合预期」 | 「符合预期」无法复核，也无法证伪 |
+| G6 | **不许拿本地绿灯充当端到端证据** | 见 §0 那三条 |
+| G7 | **判据不许事后修改**；判据本身有误时在 §4 写「第 N 条第 k 款有误，原因是 X，改为 Y」，保留原文 | 「判据被我改好了」与「代码被我改好了」事后同形 |
+
+---
+
+## 1. C 组 · 后端行为（真库 + 真模型）
+
+### C0 · 前置：先确认账号和机器人在**同一台节点**上
+
+```bash
+# 机器人的 home_node
+ssh <N0_HOST> 'set -a; . ~/.config/dangerous/server.env; set +a; \
+  psql "$DANGEROUS_DB_DSN" -tAc "SELECT id, username, home_node FROM accounts WHERE account_kind='"'"'bot'"'"' AND deleted_at IS NULL;"'
+# 你的账号的 home_node（把 <你的用户名> 换成实际的）
+ssh <N0_HOST> '... psql "$DANGEROUS_DB_DSN" -tAc "SELECT id, username, home_node FROM accounts WHERE username='"'"'<你的用户名>'"'"';"'
+```
+
+**通过条件**：两行的 `home_node` **相同**。不同则本组**全部记 N/A**，并在 §4 写明「跨节点机器人本版不支持（见 CHANGELOG §六.1），未验」。
+
+**这不是可选项**：`bot_profiles`（模型槽位、加密 Key、运行策略）从不同步，触发又只在发消息的节点发生。机器人建在 n0、人在 n1，则怎么加好友都不会有人回话。别把它当成 bug 去查。
+
+### C1 · 真库：机器人自动通过
+
+```bash
+cd server
+DANGEROUS_TEST_DATABASE_URL='postgres://<user>:<pass>@127.0.0.1:5432/dangerous?sslmode=disable' \
+  go test ./internal/store/ -run TestCreateFriendRequestBotAutoAccept -v -count=1
+```
+
+**通过条件**：三个子用例全 PASS，**且输出里没有 `SKIP`**（G4）。
+- `目标是机器人 → accepted + 双向两行`
+- `复用旧版本残留的 pending 行`
+- `目标是真人 → 仍然 pending（防回归）`
+
+⚠️ 这三个用例会往**目标库**写两个 `qa_fr_*` 账号并在 `t.Cleanup` 里按 id 删除。要绝对零风险就先建一个临时库（`createdb dangerous_qa48 && pg_restore` ）再指 DSN 过去。
+
+### C2 · HTTP 层：申请当场通过，且列表里没有残留 pending
+
+用管理员或普通用户 token（`$T`）。
+
+```bash
+# 1) 发申请
+curl -s -X POST https://<n0>/api/v1/friend-requests \
+  -H "Authorization: Bearer $T" -H 'Content-Type: application/json' \
+  -d '{"to_account_id": <bot_id>, "note": "qa_r48"}'
+# 2) 好友列表
+curl -s https://<n0>/api/v1/friends -H "Authorization: Bearer $T" | grep -o '"id":[0-9]*' | head
+# 3) 申请列表
+curl -s https://<n0>/api/v1/friend-requests -H "Authorization: Bearer $T"
+```
+
+**通过条件**：
+1. 第 1 步返回 **201**，且体内 `"status":"accepted"`（**全小写**，前端只认这个值）；
+2. 第 2 步的好友列表**包含 `<bot_id>`**；
+3. 第 3 步里这条申请的 `status` 是 `accepted`，**同一对账号不存在第二条 `pending`**；
+4. 再发一次同一申请 → **409** `already_friends`（不是 500，也不是又建一条）。
+
+### C3 · 单聊开关关闭时零调用（G1 的红对照）
+
+先确认开关是关的：
+
+```bash
+curl -s https://<n0>/api/v1/admin/bots/settings -H "Authorization: Bearer $T_ADMIN"
+```
+
+**通过条件**：`direct_chat_enabled` 为 `false`（默认值，见 CHANGELOG §二 最后一段）。
+
+关闭状态下，在单聊里给机器人发一句文本。
+
+**通过条件**：
+1. 消息发送返回 **200**（好友关系已成立，发送侧不再 403）；
+2. `bot_call_logs` **没有**新行：
+   ```bash
+   ssh <N0_HOST> '... psql "$DANGEROUS_DB_DSN" -tAc "SELECT count(*) FROM bot_call_logs WHERE bot_id = <bot_id>;"'
+   ```
+3. 机器人**没有任何回复**。
+
+### C4 · 单聊开关打开后真的回话（本版最重要的一条）
+
+```bash
+curl -s -X PATCH https://<n0>/api/v1/admin/bots/settings \
+  -H "Authorization: Bearer $T_ADMIN" -H 'Content-Type: application/json' \
+  -d '{"direct_chat_enabled": true}'
+```
+
+然后在单聊里发一句**不含 @** 的文本（例如「在吗」）。
+
+**通过条件（全部满足）**：
+1. 机器人回复**出现在你和它的会话里**——这是本版唯一无法靠单测证明的点。`job.PeerID` 写错时，回复会写进机器人自己的会话，**接口全返回成功、日志零报错**，人类什么也看不到；
+2. 回复**不需要 @**；
+3. `bot_call_logs` 新增一行且 `outcome='ok'`；
+4. **负面：机器人自己发的消息不再触发机器人**（发一条由机器人产生的内容不会引出第二条回答——`Enqueue` 入口按 `SenderKind == "bot"` 硬过滤）。若不放心，可在群里让机器人回一句后观察 `bot_call_logs` 不出现连环新增。
+
+**若失败**：先看 `outcome`。`skipped/concurrency` = 单 worker 被占；`rate_limited` = 撞了 `rate_per_min`（默认 10/min），等一分钟重试；这两种都不是链路断了。真正的「链路断」是**日志里一行都没有**——那说明 `dispatch` 没进 `dispatchDirect`，回头查开关是否真的写进了 `bot_settings`。
+
+### C5 · 图片 / 语音 / 系统消息不触发
+
+在单聊里发一张图片、一条语音。
+
+**通过条件**：`bot_call_logs` **不新增**任何行。
+依据：`messages.go:505` 只对 `req.Kind == "text"` 入队。这条要验的理由是——隐私披露里对用户承诺了这句话（CHANGELOG §五）。
+
+### C6 · 机器人头像：上传 → 可读 → 清除 → 旧对象被删
+
+```bash
+# 1) 上传
+curl -s -X POST https://<n0>/api/v1/admin/bots/<bot_id>/avatar \
+  -H "Authorization: Bearer $T_ADMIN" -F 'file=@/tmp/qa_r48_avatar.jpg'
+# → {"avatar_object":"av_..."}
+
+# 2) 读回（注意：GET 是 /avatars/{object_key}，不是带 account_id 的路径）
+curl -s -o /tmp/qa_r48_back.jpg -w '%{http_code} %{size_download}\n' \
+  https://<n0>/api/v1/avatars/<avatar_object> -H "Authorization: Bearer $T"
+
+# 3) 清除
+curl -s -o /dev/null -w '%{http_code}\n' -X DELETE \
+  https://<n0>/api/v1/admin/bots/<bot_id>/avatar -H "Authorization: Bearer $T_ADMIN"
+```
+
+**通过条件**：
+1. 上传返回 200 且 `avatar_object` 非空；
+2. 读回 **200**，字节数 > 0，下载下来的图能打开（**不能只信状态码**——写错路径也会 200 返回错误页）；
+3. `GET /api/v1/admin/bots/<bot_id>` 的 `avatar_object` 等于第 1 步的值；
+4. DELETE 返回 **204**，之后 `avatar_object` 为 `null`；
+5. **换第二次头像后，旧文件不在了**（这是「两份实现会分叉」的那个坑，必须真验）：
+   ```bash
+   ssh <N0_HOST> 'ls -l /opt/dangerous/data/objects/avatars/<bot_id>/ 2>/dev/null || ls -l <对象存储根>/avatars/<bot_id>/'
+   ```
+   连续上传两次后，该目录下**只应有 1 个文件**（旧对象被删或已入 `file_delete_queue`；若在队列里，记下来但不判失败）。
+
+### C7 · 头像接口的权限与审计
+
+**通过条件**：
+1. 用**普通用户** token 打这两条接口，**全部 403**；
+2. `admin_audit` 里出现两条 `bot_update`，`detail` 分别含「修改机器人头像」「清除机器人头像」：
+   ```bash
+   ssh <N0_HOST> '... psql "$DANGEROUS_DB_DSN" -tAc "SELECT action, detail FROM admin_audit WHERE action='"'"'bot_update'"'"' ORDER BY id DESC LIMIT 4;"'
+   ```
+3. 既有的 11 个 bot 审计动作仍能正常写入（**没有**因为本轮改动撞 23514）——随便改一次昵称，看 `bot_update` 是否照常落库。
+
+---
+
+## 2. D 组 · 前端真机
+
+> 这一组的判据格式故意换成「**改完重新拉取、逐字段比对**」，因为本版连着三个 bug（头像 PATCH 清不掉、性别漏字段、复选框被兜底压扁）都是同一类：**操作成功但事情没发生**，且界面上没有任何提示。单看截图抓不到。
+
+### D1 · 复选框尺寸（四处）
+
+在浏览器 devtools 里对下列元素执行 `getBoundingClientRect()`：
+
+```js
+// 分别对每个用例执行
+const el = document.querySelector('<选择器>');
+const r = el.getBoundingClientRect();
+console.log(r.width, r.height, getComputedStyle(el).borderTopWidth);
+```
+
+| 用例 | 选择器 | 通过条件（宽×高） |
+|---|---|---|
+| 机器人编辑页 | `.bot-check input[type="checkbox"]` | **13×13**，border 0 |
+| 联邦节点页 | `.fed-check input[type="checkbox"]` | **18×18**，border 0（修前是 18×46） |
+| 文章/朋友圈正文里的 `- [ ]` | `.md-body li.md-task input[type="checkbox"]` | **≤20×≤20**，且**同一行右侧的文字可见**（修前文字被挤成 0 宽） |
+| 回归项 | `.field.checkbox input` | **13×13，margin 3px/4px**（与修前完全一致，不许变） |
+
+**为什么单列回归项**：通用复位刻意不含 `margin: 0`，正是为了不移动这一处。若它变了，说明有人后来加了 `margin: 0`，得回头看是不是想清楚了。
+
+### D2 · 折叠不丢输入
+
+1. 编辑页打开，确认**只有主模型那张卡默认展开**，其余两张是收起态（显示 `模型 N` + chip + 一行摘要）；
+2. 展开「模型 2」，填一个 Base URL 与模型名；
+3. 收起「模型 2」；
+4. 点页面底部「保存」；
+5. 刷新页面，重新展开「模型 2」。
+
+**通过条件**：第 5 步两个值都还在。
+**这一条钉的是**「折叠只切 UI、不动 state」——折叠时清空输入，是最容易犯又最难发现的回归（用户以为只是收起来了）。
+
+### D3 · 新建页三张全展开
+
+新建机器人（不传 `bot_id`）时三张卡**全部展开**。
+
+**通过条件**：能直接看到槽 1 的必填项，不需要先点展开。
+
+### D4 · 隐私声明只出现一次
+
+```js
+// 在任何页面上执行
+document.body.innerText.split('有第三方 AI 服务处理').length - 1
+```
+
+**通过条件**：机器人编辑页上 `BOT_PRIVACY_NOTICE` 这段文案出现 **1 次**（修前是 5 次：3 张卡各 1 次 + 基础资料 + 测试连接区）。
+另：私聊开关旁新增的那条披露与它**不是同一段文字**，不计入。所以正确计数是「页面级声明 1 次 + 开关旁披露 1 次」。
+
+### D5 · 没有非法的 `<label>` 嵌套
+
+```js
+document.querySelectorAll('label label').length
+```
+
+**通过条件**：机器人编辑页为 **0**。（`temperature` 那一格原本是 `label.ui-field` 套 `label.bot-check`。）
+
+### D6 · 加好友当场看到结果
+
+用一个普通账号搜到机器人 → 资料页 → 「添加好友」→ 填验证消息 → 「发送申请」。
+
+**通过条件**：
+1. **停留在资料页**，顶部出现「已添加为好友」，**不**直接弹回上一页；
+2. 该页立刻变成好友态：出现「发消息」「设置备注」「邀请加入聊天群」「删除好友」四项；
+3. 点「发消息」能进单聊并成功发出一条（修前这里会 403 `not_friend`）；
+4. 对照（G1）：给**另一个真人账号**发申请 → 仍然弹回上一页、对方状态仍是「等待验证」。证明判据不是「凡发申请都当场通过」。
+
+### D7 · 逐字段比对的保存回归（**本组最重要的一条**）
+
+这一条是给「静默失败」这个类别设的专用回归。做法：
+
+1. 打开机器人编辑页，把下列字段**一次性全改掉**（记下新值）：昵称、性别、上下文件数、超时、频率、会话频率、单条消息最多触发数、失败降级模式、兜底话术、启用/停用、failover 开关；
+2. 点「保存」；
+3. **刷新页面**（必须刷新，不能只看当前界面——当前界面的值来自本地 state，改没改库看不出来）；
+4. 逐字段与新值比对；再用 `curl -s .../admin/bots/<id>` 取一次 JSON 逐字段比对。
+
+**通过条件**：**每一个改动过的字段**都等于新值。任何一项回退成旧值 = 不通过，并在 §4 记下**具体哪个字段**。
+**为什么必须整组一起改**：本版的性别 bug 就是「六个字段漏了一个」，只改一个字段时恰好会通过。
+
+---
+
+## 3. 发布判据（什么条件下才允许 bump + tag）
+
+| 条件 | 是否必须 |
+|---|---|
+| `QA-v0.47.0` 的 A 组全部通过（含 A0 备份、A2 `0 FAIL / 0 SKIP`） | **必须** |
+| `QA-v0.47.0` 的 B3 真模型行为（含反向对照） | **必须** |
+| C0（同节点）为「相同」，或本组整体记 N/A 并写明 | **必须** |
+| C1 三条真库用例全 PASS **且无 SKIP** | **必须** |
+| C2 申请当场通过 + 无残留 pending | **必须** |
+| C3 关闭时零调用 与 C4 打开时真的回话（**成对**） | **必须** —— 只验 C4 不验 C3，无法排除「开关根本没生效，回复来自别的原因」 |
+| C6 头像上传/读回/清除/换第二次不残留 | **必须** |
+| C5、C7 | 必须 |
+| D1 / D2 / D6 / D7 | **必须** |
+| D3 / D4 / D5 | 必须 |
+
+全部满足后，才执行：
+
+```bash
+# 1) bump 版本（先改 VERSION，再 npm run build —— 顺序反了页脚版本号会错）
+echo v0.48.0 > VERSION
+cd web && npm run build && cd ..
+# 2) 打 tag 并核对真的落地（annotated tag 的 rev-parse 给的是 tag 对象）
+git tag -a v0.48.0 -m "v0.48.0 机器人加好友/单聊触发/头像 + 前端两处静默失败"
+git rev-list -n 1 v0.48.0
+# 3) 生成快照
+./deploy/make-release.sh
+# 4) 发布后必跑（web/dist 不在 Git 里，漏带就是 healthz 全绿而站点 404）
+ssh <N0_HOST> '/opt/dangerous/current/deploy/check-live.sh /opt/dangerous 8081'
+```
+
+> 🔴 `DANGEROUS_VERSION` 是 `server.env` 里的环境变量。换二进制必须**同步改 env + 重启**，否则 healthz 报旧版本。
+> 🔴 本版零 DDL，但**同一次部署带着 0039**，所以 A0 备份照做，不能因为「这版不改库」就跳过。
+
+---
+
+## 4. 结果区（执行后只追加，不改上面）
+
+### 4.1 逐项结果
+
+| 项 | 结果 | 时刻 | 命令 / 原始输出摘要 |
+|---|---|---|---|
+| C0 同节点前置 | 待填 | | |
+| C1 真库三条用例 | 待填 | | |
+| C2 申请当场通过 | 待填 | | |
+| C3 关闭时零调用 | 待填 | | |
+| C4 打开时真的回话 | 待填 | | |
+| C5 图片/语音不触发 | 待填 | | |
+| C6 头像四步 | 待填 | | |
+| C7 权限与审计 | 待填 | | |
+| D1 复选框尺寸 | 待填 | | |
+| D2 折叠不丢输入 | 待填 | | |
+| D3 新建页全展开 | 待填 | | |
+| D4 隐私声明计数 | 待填 | | |
+| D5 label 嵌套计数 | 待填 | | |
+| D6 加好友当场看到结果 | 待填 | | |
+| D7 逐字段比对 | 待填 | | |
+
+### 4.2 判据修订记录
+
+（若某条判据本身有误，在此写明「第 N 条第 k 款有误，原因是 X，改为 Y」，并保留原文。）
+
+### 4.3 遗留问题
+
+（未通过项、被接受的已知缺陷、以及「为什么可以带着它上线」。已知三条见 `CHANGELOG.md` v0.48.0 §六：节点亲和、跨节点好友行不对称、机器人回复不发推送。）

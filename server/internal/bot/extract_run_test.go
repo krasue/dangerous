@@ -653,8 +653,14 @@ func TestExtractSendsStoredPromptVerbatim(t *testing.T) {
 		t.Fatal("没有发出抽取调用")
 	}
 	// 逐字相等：多一个字符就说明程序在运营方的提示词外面加了前言 / 标签。
+	//
+	// 失败分支不打 %q：`got` 就是**运营方写的那段提示词**（外加可能的程序前言），
+	// 而 `go test -v` 的输出会被整段贴进验收报告 / 聊天记录 / issue ——
+	// 恰恰在「出问题」的时候，人最容易把整段输出原样保存下来。
+	// 只报两边的字符数：长度不等就已经说明「程序加了东西」，够定位了。
 	if got := f.provider.calls[0].SystemPrompt; got != extractTestPrompt {
-		t.Fatalf("抽取 system 与库里的提示词不逐字相等：%q", got)
+		t.Fatalf("抽取 system 与库里的提示词不逐字相等：得到 %d 字符，期望 %d 字符（提示词明文不入日志）",
+			len([]rune(got)), len([]rune(extractTestPrompt)))
 	}
 }
 

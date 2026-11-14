@@ -674,6 +674,49 @@ def group_cli(ctx):
 
 
 # ── 清理与残留 ────────────────────────────────────────────────
+def late_mirror_pass(names, tag):
+    """第二轮清理：联邦目录同步会把本轮造的**人类账号**镜像到对端，而且**晚到**。
+
+    本轮实测：n1 上删掉管理员之后约 40~60 秒，n0 才出现 `home_node=1` 的同名镜像行
+    （`account_status='disabled'`、无 bot_profiles）。5 秒复查时它还没到，所以 Z6/Z7
+    报的是「仍为 0 行 / 0 账号」—— 那不是假绿，是**那一刻真的还没有它**。
+    这条只等一轮、按**精确用户名**两端各删一次（绝不用 LIKE 'qa_%'：那会误伤别的
+    一轮或别人的数据）。
+    """
+    names = [n for n in names if n and not n.startswith("(")]
+    if not names:
+        return
+    time.sleep(20)
+    lit = ",".join(quote_lit(n) for n in names)
+    # 删**前**先数一遍：这才是「镜像到底有没有被推过来」的证据。
+    # 只报「删完是 0」等于什么都没证明 —— 从头到尾没有行的时候删完也是 0。
+    pre = {}
+    for nd in ("n1", "n0"):
+        try:
+            pre[nd] = psql_int(nd, "SELECT count(*) FROM accounts WHERE username IN (%s);" % lit)
+        except Exception as e:  # noqa: BLE001
+            pre[nd] = "查询失败：%r" % (e,)
+    left = {}
+    for nd in ("n1", "n0"):
+        try:
+            sub = "SELECT id FROM accounts WHERE username IN (%s)" % lit
+            rows = psql(nd,
+                        "DELETE FROM admin_audit WHERE admin_id IN (%s);\n"
+                        "DELETE FROM bot_extract_settings WHERE bot_id IN (%s);\n"
+                        "DELETE FROM bot_profiles WHERE account_id IN (%s);\n"
+                        "DELETE FROM accounts WHERE username IN (%s);\n"
+                        "SELECT 'left', count(*) FROM accounts WHERE username IN (%s);"
+                        % (sub, sub, sub, lit, lit))
+            left[nd] = int(rows[0].split("|", 1)[1]) if rows else -1
+        except Exception as e:  # noqa: BLE001
+            note("%s 迟到镜像清理 %s" % (tag, nd), "查询失败：%r" % (e,))
+            return
+    check("%s 迟到镜像也清了：两端同名账号 = 0（联邦同步的镜像晚到 40~60 秒）" % tag,
+          left.get("n1") == 0 and left.get("n0") == 0, "残留 = %r" % (left,))
+    note("%s 迟到镜像存在性证据（删前计数）" % tag,
+         "本轮用户名 = %r；删前两端账号数 = %r；删后两端残留 = %r" % (names, pre, left))
+
+
 def cleanup_external(ctx):
     """在**既有 bot** 上做完之后的收尾：撤配置行、撤本轮审计、撤本轮管理员。
 
@@ -732,6 +775,9 @@ def cleanup_external(ctx):
         time.sleep(5)
         again = psql_int(node, "SELECT count(*) FROM bot_extract_settings WHERE bot_id=%d;" % bot)
         note("Z7 5 秒后复查", "bot_id=%d 的配置行 = %d" % (bot, again))
+
+        # 本轮管理员会被联邦目录同步镜像到对端（晚到），5 秒复查看不见它。
+        late_mirror_pass([ctx.get("acc_n1_name")], "Z8")
     except Exception as e:  # noqa: BLE001
         check("清理（既有 bot 模式）", False, "清理失败：%r" % e)
 
@@ -829,6 +875,9 @@ def cleanup(ctx, keep=False):
                 note("Z6 %s 清理后 5 秒复查" % node, "仍为 0 行 / 0 账号")
         except Exception as e:  # noqa: BLE001
             note("Z6 %s 复查" % node, "查询失败：%r" % e)
+
+    # 迟到镜像（联邦目录同步晚到 40~60 秒）再清一轮，见 late_mirror_pass 的注释。
+    late_mirror_pass(names, "Z8")
 
 
 # ── 主流程 ────────────────────────────────────────────────────

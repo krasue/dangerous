@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""v0.51.0「给机器人喂数据」真接口端到端验收。
+"""v0.51.x「给机器人喂数据」真接口端到端验收（v0.51.0 首验，v0.51.1 回归同一条脚本）。
 
 本版要证的事只有一句话：**管理员喂进去的知识 / 记忆，机器人回话时能想得起来，
 而且正文只以密文落库、不从列表接口漏出去。** 这条链路上每一段都能单独「看起来
@@ -11,6 +11,14 @@
   · 软删只改了内存标记、没改 state → 删掉的知识继续被拼进 prompt。
 
 只有「真打 HTTP + 真查库 + 把两边的数字对上」能同时排掉这四种。
+
+两条**回归护栏**（都是首验真红过、修完必须继续绿的点，别当成冗余删掉）：
+  · L9c / L9d：归档后详情必须 404、检索必须不再召回。详情走 Get、检索走
+    PickCandidates，是两条独立的读路径 —— 首验时 Get 漏了 state='active'，
+    表现为「删了还能读到全文」（v0.51.1 修）。
+  · CLI9：非管理员喂数据时的**文案**必须是「你不是管理员」，不能落到通用表的
+    「无权操作：这条内容不是你发的」（v0.51.1 修）。这条只能从 CLI 侧验 ——
+    服务端返回的是 403 forbidden，文案是 CLI 翻译出来的。
 
 拓扑（2026-11-14 实测，两端均 >= v0.51.0）：
   n0 = 树莓派，ssh `pi`，env ~/.config/dangerous/server.env，入口 https://<N0_PUBLIC_HOST>
@@ -500,8 +508,15 @@ def group_l(ctx):
         st, body, raw = api(base, "GET", learning_path(bot, "/%d" % item1), None, tok)
         check("L9c 归档后再 GET 详情 → 404",
               st == 404 and (body.get("error") or {}).get("code") == "not_found",
-              "%s %s（期望 404 not_found：learn.ErrNotFound 的注释写的就是"
-              "「不存在 / 不属于这个 bot / 已被归档」）" % (st, raw))
+              "%s %s（契约：learn.ErrNotFound 的注释写明「不存在 / 不属于这个 bot / "
+              "已被归档」，与 bot_learning.go 删除路径的注释一致）" % (st, raw))
+        # 同一契约的另一面：归档后不再参与检索（PickCandidates 的 WHERE state='active'）。
+        # 只验详情 404 不够 —— 详情走 Get，检索走 PickCandidates，是两条独立的读路径。
+        st, body, raw = api(base, "POST", learning_path(bot, "/search"),
+                            {"query": "退款政策七天无理由 %s" % tok1, "limit": 10}, tok)
+        hit_ids = [h.get("id") for h in (body.get("hits") or [])]
+        check("L9d 归档后 search 不再召回该条", st == 200 and item1 not in hit_ids,
+              "%s 期望 %d 不在命中里；实得 hit_ids=%r 原文=%s" % (st, item1, hit_ids, raw))
     except Exception as e:  # noqa: BLE001
         check("L9 软删", False, "异常：%r" % e)
 
@@ -526,9 +541,9 @@ def group_l(ctx):
             code = (body.get("error") or {}).get("code")
             check("L14 非管理员 token 调 learning → 403",
                   st == 403, "%s %s" % (st, raw))
-            note("L14b 403 的错误码", "实测 code=%r message=%r；withAdmin 写的是 "
-                                     "'forbidden'，任务书口径与 CLI LEARN_ERROR_MAP 里写的是 "
-                                     "'not_admin'（CLI 那条中文文案永远不会命中）"
+            note("L14b 403 的错误码", "实测 code=%r message=%r。服务端契约仍是 withAdmin 的 "
+                                     "'forbidden'（v0.51.1 决定不动服务端），CLI 侧已加 "
+                                     "forbidden 键并保留 not_admin 作旧别名；真实文案见 CLI9"
                  % (code, (body.get("error") or {}).get("message")))
         except Exception as e:  # noqa: BLE001
             check("L14 非管理员 403", False, "异常：%r" % e)
@@ -641,11 +656,11 @@ def group_x(ctx):
 
 
 # ── CLI 组（8 条命令端到端）──────────────────────────────────
-def cli(args, stdin=None, timeout=120):
+def cli(args, stdin=None, timeout=120, profile="qa51"):
     env = dict(os.environ)
     env["DANGEROUS_AI_HOME"] = CLI_HOME
     r = subprocess.run(
-        ["node", "dangerous.mjs", "--profile", "qa51"] + args,
+        ["node", "dangerous.mjs", "--profile", profile] + args,
         cwd=CLI_DIR, capture_output=True, text=True, input=stdin,
         timeout=timeout, env=env)
     return r.returncode, r.stdout, r.stderr
@@ -775,6 +790,40 @@ def group_cli(ctx):
               "last_24h=%r 期望 %d" % (got.get("last_24h"), db[0] + db[1]))
     except Exception as e:  # noqa: BLE001
         check("CLI8 bot-stats", False, "%r" % e)
+
+    # CLI9 非管理员的错误文案：服务端给的是 403 forbidden，CLI 必须把它翻译成
+    # 「你不是管理员」，而不是通用表里的「无权操作：这条内容不是你发的」——
+    # 后者会让用户以为是自己发错了东西。用**独立 profile**，不污染 qa51 的 token。
+    if not ctx.get("acc_plain_name"):
+        skip("CLI9 非管理员文案", "没有可用的普通账号")
+        return
+    try:
+        cli(["configure", NODES["n1"]["base"]], profile="qa51user")
+        rc, out, err = cli(["login", ctx["acc_plain_name"], "--password-stdin"],
+                           stdin=PW, profile="qa51user")
+        jl = cli_json(rc, out, err)
+        if jl.get("ok") is not True:
+            check("CLI9 非管理员文案", False, "普通账号 CLI 登录失败：%r" % (out[:300],))
+            return
+        rc, out, err = cli(["bot-teach", str(bot), "--scope", "bot", "--kind", "knowledge",
+                            "--body", "非管理员尝试喂数据 %s" % RUN], profile="qa51user")
+        msg = out or ""
+        j = {}
+        try:
+            j = cli_json(rc, out, err)
+        except Exception:  # noqa: BLE001
+            pass
+        err_msg = ((j.get("error") or {}).get("message") or "")
+        text = err_msg or msg
+        check("CLI9 非管理员 bot-teach → 文案说「管理员」且不说「不是你发的」",
+              rc != 0 and j.get("ok") is False
+              and "管理员" in text and "不是你发的" not in text,
+              "rc=%s 文案=%r 完整 stdout=%r" % (rc, text[:200], msg[:400]))
+        check("CLI9b 403 原文码是 forbidden（CLI 侧按 forbidden 键翻译）",
+              (j.get("error") or {}).get("code") == "forbidden",
+              "error=%r" % (j.get("error"),))
+    except Exception as e:  # noqa: BLE001
+        check("CLI9 非管理员文案", False, "%r" % e)
 
 
 # ── n0 侧最小真跑（为审计与「两端都能用」取证）───────────────

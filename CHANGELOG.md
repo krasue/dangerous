@@ -2,9 +2,14 @@
 
 > 格式：每个发布版本一节，倒序。版本号真源在 `VERSION`；打 tag 前必须先更新本文件。
 
-## v0.51.1 — 待发
+## v0.51.1 — 已发（2026-11-15 00:27，双节点）
 
-> **一句话：修一个真 bug —— 学习条目软删（归档）之后，详情接口仍返回 200 + 解密后的全文。**
+> **部署实测**：tag `v0.51.1` @ `bc5ae18`，快照 `releases/v0.51.1_20261115_002618`；
+> 双端 `check-live.sh` 全绿，healthz 两端 `v0.51.1`。
+> QA 回归 `deploy/qa-v051.py` **55 PASS / 0 FAIL / 0 SKIP**（脚本 996 → 1054 行，
+> 提交 `8b02ada` / `4b8e1cf`）：L9c 直接转 PASS，另补 `L9d 归档后 search 不再召回`、
+> `CLI9 非管理员文案` 两条护栏。残留复查：两端 `bot_learning_items` 整表 0 行，
+> 472/<BOT_ACCOUNT> 的条目 0 → 0。
 
 QA 在真库双节点验收里打出来的唯一 FAIL（run=1115002129）。属于 v0.51.0 的源码缺陷，
 不是环境问题。
@@ -56,64 +61,29 @@ v0.51.x 没有任何入口需要读归档条目（List 也不给管理员看归�
 真库那条在未设 `DANGEROUS_TEST_DATABASE_URL` 时照旧 SKIP；本地只有单元层那条在跑，
 所以这里刻意把 SQL 文本也钉住 —— fake DB 不执行 SQL，「过滤真的生效」只能靠行为断言（真库）+ 文本判据（单元）两半合起来。
 
-### 四、同版本内的另一处修正
-
-CLI 侧 403 文案：`withAdmin` 返回的是 `forbidden`，而 `LEARN_ERROR_MAP` 里只有 `not_admin`，
-于是非管理员跑 `bot-teach` 会落到通用表 `ERROR_MAP.forbidden`（「无权操作：这条内容不是你发的」）——
-与「你不是管理员」完全两件事。该修正落在 `skills/dangerous-im/scripts/dangerous.mjs`，
-由 CLI 侧负责，不在本提交内。
-
-## v0.51.1 — 待发
-
-> **一句话：修 v0.51.0 的软删不生效 —— `DELETE` 之后 `GET` 详情仍 200 并吐出解密后的全文，
-> 「归档」这个词在接口层是空的。顺带修正 403 错误码口径（服务端是 `forbidden`，文档写的 `not_admin`）。**
-
-两处都是 QA 在**真接口**上打出来的，不是单测能发现的：单测跑的是假 DB / 假服务器，
-它证明「代码按我理解的方式运行」，不证明「我理解的方式是对的」。
-
-### 一、🔴 `learn.Store.Get` 漏了 `state = 'active'`（真缺陷）
-
-**症状**：`DELETE /api/v1/admin/bots/{id}/learning/{item_id}` 返回 204，库里该行确实变成
-`state='archived'`、检索也确实取不到它（`PickCandidates` 有过滤）——
-但紧接着 `GET` 同一 id 仍然 **200**，`body` 是解密后的全文。CLI 的 `bot-show` 走同一个 GET。
-
-**为什么必须修**：`scope=user` 的记忆里可能是某个人的住址、病史、原话。运营方点过删除之后，
-任何管理员 token 仍能无限期读到它 —— 这不是「多给一个便利」，而是**删除不成立**。
-本包自己的错误契约（`ErrNotFound` 注释）早就写着「已被归档算不存在」，
-`List` / `PickCandidates` / `Archive` / `Stats` 四处也都带了 state 过滤，只有 `Get` 漏了。
-
-**改法**：`WHERE id = $1 AND bot_id = $2 AND state = 'active'`。
-不加「取归档也允许」的开关 —— v0.51.x 没有任何入口需要读归档条目，多一个布尔开关
-只会让下一个人再漏一次。将来真要做回收站，请新增显式命名的 `GetArchived`。
-
-**两层回归守卫**（缺一层就会复发）：
-
-| 层次 | 用例 | 钉住什么 |
-|---|---|---|
-| 单元（不需要库） | `store_test.go` `TestGetFiltersOutArchived`，假 DB 记 SQL 与参数 | ① 查不到 → `ErrNotFound`；② SQL 里必须出现 `state = 'active'`；③ `bot_id = $2` 仍在；④ 参数顺序是 `(id, bot_id)` |
-| 真库 | `store_pg_test.go` 第 5 步追加 | 归档后 `Get` → `ErrNotFound`（「行还在、密文没删、但读不出来」的唯一真证） |
-
-### 二、403 错误码口径：服务端是 `forbidden`，不是 `not_admin`
+### 四、403 错误码口径：服务端是 `forbidden`，不是 `not_admin`（同版一并修）
 
 `httpapi/app.go:616` 的 `withAdmin` 写的是 `writeError(403, "forbidden", "需要管理员权限")`；
-`not_admin` **从未在服务端出现过**，只活在任务书、SKILL.md、CLI 文档里。
+`not_admin` **从未在服务端出现过**，只活在任务书、`SKILL.md`、CLI 文档里。
 
 后果是真实的：非管理员跑 `bot-teach` 时，`forbidden` 回落到 `ERROR_MAP.forbidden`
 （「无权操作：这条内容不是你发的」）—— 用户看到的原因和实际撞的墙完全是两件事，
-而真正该显示的那条 `LEARN_ERROR_MAP.not_admin`（「只有管理员能给机器人喂数据」）是死代码。
+而真正该显示的那条 `LEARN_ERROR_MAP.not_admin` 是死代码。QA 判它是 NOTE（安全性成立、
+只是文案错位），我判断值得在同版修掉：**错位的文案会让人往错的方向排查**。
 
 **改法（不动服务端契约）**：`LEARN_ERROR_MAP` 加 `forbidden` 键（`not_admin` 保留作旧文档别名，
-两个键文案相同）。改服务端要让 `withAdmin` 换码，波及 20 处 `forbidden` 语义与前端一处映射，
-与「修一个软删 bug」不成比例 —— 记在待办里，不塞进 patch 版。
+两键文案相同）。改 `withAdmin` 要换码，波及 20 处 `forbidden` 语义与前端一处映射，
+与「修一个软删 bug」不成比例 —— 记待办，不塞进 patch 版。
 
 文档同步：`skills/dangerous-bot-teach/SKILL.md`（§二、§七 故障表）、
-`docs/CLI-bot-learn-v1.0.md`（§谁能用、错误码表、7 条命令的「可能错误」列）。
+`docs/CLI-bot-learn-v1.0.md`（谁能用、错误码表、7 条命令的「可能错误」列）。
+`e2e-bot-learn.mjs` 加反向断言：403 `forbidden` 文案**必须含「管理员」、不得含「不是你发的」**
+（新增 `excludes()`），防的正是「套错表」这类回归。**26 PASS / 0 FAIL**。
 
-### 三、测试
-
-- `e2e-bot-learn.mjs` 新增一条：403 `forbidden` 文案必须含「管理员」、**不得**含「不是你发的」
-  （反向断言，防套错表）。新增 `excludes()` 辅助函数。**26 PASS / 0 FAIL**（原 25 条全保留）。
-- `go test ./internal/bot/... ./internal/httpapi/...` 全绿。
+**一条被提错的行为变化**（记录在此免得下次又当回归）：有人推断「DELETE 一个已归档条目会从
+204 变 404」。核过 handler：**前后都是 404** —— 它先 `Get` 拿 meta 再 `Archive`，
+而 `Archive` 本来就带 `state='active'`，老版本走到 `if !archived` 也是 404。
+本轮对外只变一处：`GET` 详情归档后 200 → 404。
 
 ## v0.51.0 — 已发（2026-11-15 00:09，双节点）
 

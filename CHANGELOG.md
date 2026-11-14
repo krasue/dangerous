@@ -2,6 +2,106 @@
 
 > 格式：每个发布版本一节，倒序。版本号真源在 `VERSION`；打 tag 前必须先更新本文件。
 
+## v0.52.0 — 未发（从对话里自动抽取记忆）
+
+> **一句话：机器人成功回话之后，异步看一小段最近的对话，按**运营方自己写的**提示词
+> 把值得长期记住的东西落成 v0.51.0 的记忆条目（`scope=user`、`owner=对话用户`、
+> `source=extract`）。默认关闭，没配提示词就一行代码路径都不跑。**
+
+> 🔴 **零内置提示词**：本版新增的代码 / 迁移 / 测试夹具 / 文档里**没有任何一句**
+> 「要发给模型的话」。抽取提示词存在 `bot_extract_settings.prompt_cipher`（密文），
+> system 段原样取出、原样发走。测试里只用无意义占位串（`prompt-under-test`）证明
+> 「传进去了 / 解密出来了 / 没进日志」。
+
+### 一、迁移 `0042_bot_extract.sql`
+
+| 对象 | 说明 |
+|---|---|
+| `bot_extract_settings` | 一个机器人一份（`bot_id` PK，`ON DELETE CASCADE`） |
+| `prompt_cipher` | 抽取提示词**密文**，AAD = `extract:<bot_id>:prompt`（`crypto.ExtractAAD`） |
+| `prompt_sha256` | 32 字节摘要：不解密就能判断「提示词改没改」（同明文两次加密密文不同，摘要相同） |
+| `prompt_chars` | 提示词字符数（明文列）。「长度不是内容」，读配置不必解密 |
+| `enabled` | 默认 `FALSE`。这个功能会产生模型费用，必须显式打开 |
+| `slot` / `min_chars` / `max_per_turn` / `cooldown_sec` | 槽位（NULL = 复用主槽）/ 太短不抽 / 单次落几条 / 同会话冷却 |
+| `bot_extract_prompt_ck` | `CHECK ((NOT enabled) OR prompt_cipher IS NOT NULL)` —— 「开着但没有提示词」这个半死状态在库层就写不进去 |
+| `admin_audit_action_check` | 整体重建：既有 **61** 值逐字保留 + 2 个新动作（`bot_extract_update` / `bot_extract_disable`）= **63** 值 |
+
+- 迁移自带 DO 块自检：12 列 / `bot_extract_prompt_ck` / 白名单约束唯一 /
+  **值数 = 63** / 两个新动作在 / 抽查既有动作没丢（`bot_learning_*`、`bot_persona_export`、
+  `version_announce`、`node_demote_admins`…）。
+- 回滚清单写在文件末注释块里：删表 + 白名单退回 61 值（中间不留空窗，否则 `InsertAudit` 23514）。
+
+### 二、输出契约（`docs/EXTRACT-contract-v1.0.md`）
+
+```json
+{"items":[{"kind":"fact|episode|relation","title":"≤60字","body":"≤500字","confidence":0.0}]}
+```
+
+| 行为 | 裁决 |
+|---|---|
+| 读取 | **宽容**：剥 markdown 围栏、剥前后废话、`items` 缺失 / `null` / `{}` 都当 0 条 |
+| 校验 | **严格**：单条非法（kind / title / body / confidence）只丢那一条，同批合法的照常落库 |
+| 超长 | **丢弃不截断**（截断会产生半句话，与 `learn/budget.go` 同一裁决） |
+| 非法 JSON | **不重试**，记 `error_class=extract_parse`（重试只再烧一次钱） |
+| `kind=knowledge` | 拒收：知识是 bot 级，不能从「某个人的对话」抽出来塞进他的记忆 |
+
+### 三、执行时机与护栏
+
+| 位置 | 事实 |
+|---|---|
+| 触发点 | `server/internal/bot/service.go` 的 `run()`：`recordLog(Outcome:"ok")` **之后** `enqueueExtract` —— 只有回复真的落库并推出去，才算一次有效对话 |
+| 异步 | 独立有界队列（128）+ 2 个 worker + 非阻塞 `select/default`。队列满只丢抽取任务，**绝不阻塞回话**（N1 的同一把尺子） |
+| 输入 | 最近 12 条文本消息（跳过撤回 / 注销 / 非文本），序列化成 `[{"role","text"}]` JSON；文本上限 **2000 字符**，从最近往前装、装不下丢最早的 |
+| 耗时 ctx | worker 用 `s.ctx` 派生，**不复用回话的 ctx**（回话结束不能把抽取一起掐死） |
+| 四层成本护栏 | ①`enabled`/有提示词 ②同会话 `cooldown_sec` ③单 bot 每日 200 次（进程内计数，超了静默 + WARN）④`min_chars` |
+| 归属 | `scope=user`、`owner=` 本次触发的 `ev.SenderID`、`source='extract'`；`SenderID<=0` 直接不入队 |
+| 去重 | 复用 `learn.Store.Create` 的部分唯一索引 |
+| 请求形状 | system **只有**运营方提示词；对话作为一条 user 消息的 JSON 数据；不流式、不走 failover、`max_tokens=1024` |
+
+### 四、后台接口（`withAdmin`，注册在 `GET /admin/bots/{id}` 之前）
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| `GET` | `/api/v1/admin/bots/{id}/extract` | `{enabled, has_prompt, prompt_chars, slot, min_chars, max_per_turn, cooldown_sec}` —— **绝不返回提示词全文**，连摘要都不返回 |
+| `PUT` | `/api/v1/admin/bots/{id}/extract` | 改配置。`prompt: ""` = 清空，**并同时把 `enabled` 落成 `false`** |
+
+- 审计 detail 只有 `enabled / prompt_chars / max_per_turn / cooldown_sec`，**绝不放正文**。
+- 动作放独立切片 `botExtractAuditActions`（不动 `botAuditActions`：`bot_test.go` 断言长度 11；
+  也不混进 `botLearningAuditActions`：迁移 0041 的白名单守卫按它算 58→61）。
+- 错误映射：`prompt_required` / `extract_invalid` → 400，`cipher_unavailable` / `extract_unavailable` → 503。
+
+### 五、测试
+
+单测（无库）覆盖 8 类：
+
+1. `enabled=false` → 模型调用 **0** 次（且不写库、不解密提示词、配置只读 1 次）；
+2. 没有配置行 / 提示词为空 / `prompt_chars` 越界 → 调用 **0** 次；
+3. 合法 JSON 逐字段落库 —— 🔴 断言 `json.Marshal` 之后的字节（`"Scope":"user"` /
+   `"OwnerUserID":1001` / `"Source":"extract"` / `"Confidence":0.9`），不是只测结构体字段；
+4. `items:null` / `{}` / 非法 JSON / `confidence` 越界 / 正文超长 → 0 条 + 恰好 1 条日志
+   （非法 JSON 只调 1 次，不重试）；单条非法只丢该条；
+5. 超 `max_per_turn` 只落前 N（顺序与模型给出的一致）；
+6. 跨 owner 隔离（两个 owner 各写各的，序列化后也不串）；
+7. 抽取失败不影响回话（`run()` 全链路：回复照常落库 + `outcome=ok`）；
+8. 审计不含正文（源码层断言四个键 + 不含 `prompt` 变量）。
+
+另含：队列满不阻塞、冷却 / 日上限、对话太短不抽、payload 是 JSON 数组而非拼接文案、
+`slot` 三态解析、响应体键集合白名单。
+
+真库（`DANGEROUS_TEST_DATABASE_URL`，未设置则 skip）3 条：
+
+1. `0042` 已应用 + 白名单 total / distinct 都 = **63** + 新动作在 + 既有动作没丢；
+2. 提示词**真的以密文落库**（`bytes.Contains(密文, 明文)` 为 false、摘要 32 字节、
+   换 bot 的 AAD 解不开）+ 「开着没提示词」被拒且不落痕 + 清空同时关掉 enabled +
+   只改 `cooldown` 不抹提示词；
+3. `Create(source='extract')` 写出来的条目**能被 `PickCandidates` 取到**，且别的 owner 与
+   `scope=bot` 都看不到它。
+
+### 六、边界
+
+- 不碰 `web/`、`skills/`、`deploy/check-live.sh`；不动 `<BOT_ACCOUNT>`（`accounts.id=472`）线上数据。
+- `enabled` 默认 false：**这一版上线后不配提示词就不产生任何费用**，行为与 v0.51.1 逐字相同。
+
 ## v0.51.1 — 已发（2026-11-15 00:27，双节点）
 
 > **部署实测**：tag `v0.51.1` @ `bc5ae18`，快照 `releases/v0.51.1_20261115_002618`；

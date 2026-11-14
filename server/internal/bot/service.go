@@ -115,7 +115,14 @@ type ServiceDeps struct {
 	// 为什么不在这里「为空就自动取 Store」：学习条目不在 bot.Store 里
 	// （它在独立包 bot/learn，有自己的连接与年龄），由 main.go 装配时显式注入。
 	// 单测不注入即等价于「这个节点没有学习条目」，既有断言全部不动。
-	Learn   learn.Reader
+	//
+	// v0.52.0：类型从 learn.Reader 放宽为 learn.ReaderWriter —— 抽取管线要**写**条目
+	// （Create），而回话路径只要读（PickCandidates）。既有假实现只实现了读，
+	// 所以抽取落地时它们编译不过 —— 这是**故意**的：写入必须显式接线。
+	Learn learn.ReaderWriter
+	// Extract 读写抽取配置（v0.52.0 / 迁移 0042）。nil = 未接线：
+	// 抽取管线一行代码都不跑（不建 worker、不入队、不读库、不调模型）。
+	Extract ExtractSettings
 	Chat    ChatStore
 	Cipher  *crypto.MessageCipher
 	Sync    SyncPusher
@@ -137,10 +144,11 @@ type ServiceDeps struct {
 // 🔴 N1 硬要求：Enqueue 完全异步 —— 绝不持有 r.Context()，绝不阻塞真人发送响应。
 // 内部一律用 context.Background() 派生的独立 ctx + 独立超时；有界队列 + 按 bot 单 worker。
 type Service struct {
-	raw       *Store        // 具体 SQL 实现，供 admin handler 做 CRUD
-	store     RuntimeStore  // 运行时最小契约（指向 raw 或注入的假实现）
-	personas  PersonaReader // 角色卡读取（nil = 未接线，退回 v0.46 行为）
-	learn     learn.Reader  // 学习条目读取（nil = 未接线，system 里没有知识/记忆块）
+	raw       *Store             // 具体 SQL 实现，供 admin handler 做 CRUD
+	store     RuntimeStore       // 运行时最小契约（指向 raw 或注入的假实现）
+	personas  PersonaReader      // 角色卡读取（nil = 未接线，退回 v0.46 行为）
+	learn     learn.ReaderWriter // 学习条目读写（nil = 未接线：无知识/记忆块，也不抽取）
+	extract   ExtractSettings    // 抽取配置读取（nil = 未接线：抽取管线完全不跑）
 	chat      ChatStore
 	cipher    *crypto.MessageCipher
 	sync      SyncPusher
@@ -163,6 +171,13 @@ type Service struct {
 	workers map[int64]*botWorker // 按 bot 单 worker
 	rates   *rateBuckets         // 复用 limiter.Limiter.Allow(key)
 	wg      sync.WaitGroup
+
+	// ── v0.52.0 抽取管线（与回话链路**完全解耦**：独立队列、独立 worker）──
+	//
+	// extractQueue 是有界队列（extractQueueSize），入队用非阻塞 select/default：
+	// 队列满就丢任务，绝不阻塞刚刚把回复发出去的那条线程（N1 的同一把尺子）。
+	extractQueue chan extractJob
+	extractState *extractState
 
 	// gateWarnAt 记录每道闸门上次告警的时间（纳秒），用于限频。
 	// 见 warnGateClosed：开关关掉时对每条消息都打日志等于没有日志。
@@ -224,6 +239,7 @@ func NewService(d ServiceDeps) *Service {
 		store:     runtime,
 		personas:  personas,
 		learn:     d.Learn,
+		extract:   d.Extract,
 		chat:      d.Chat,
 		cipher:    d.Cipher,
 		sync:      d.Sync,
@@ -240,6 +256,19 @@ func NewService(d ServiceDeps) *Service {
 		stop:      make(chan struct{}),
 		workers:   make(map[int64]*botWorker),
 		rates:     newRateBuckets(),
+	}
+	// v0.52.0：抽取管线只在「配置读写 + 条目读写」都接线时启动。
+	//
+	// 两者缺一就一个 goroutine 都不建：抽取的产物必须落到 learn，配置必须来自
+	// extract —— 只接一半的装配是配置错误，让它静默不跑比让它跑一半更安全
+	// （跑一半的后果是「调了模型但存不进去」，白烧钱）。
+	if s.extract != nil && s.learn != nil {
+		s.extractQueue = make(chan extractJob, extractQueueSize)
+		s.extractState = newExtractState()
+		for i := 0; i < extractWorkers; i++ {
+			s.wg.Add(1)
+			go s.extractLoop()
+		}
 	}
 	if d.Config.BotEnabled {
 		s.wg.Add(1)
@@ -629,6 +658,16 @@ func (s *Service) run(job triggerJob) {
 		AnswerRunes: len([]rune(answer)), Outcome: "ok",
 		ElapsedMS: int(time.Since(started).Milliseconds()),
 	})
+	// v0.52.0：抽取的**唯一触发点**。位置很重要 ——
+	//
+	//   - 放在这里，而不是 complete() 之后：只有「回复真的落库并推给用户」才算一次
+	//     有效对话，才值得花第二次钱去沉淀记忆；
+	//   - 放在 recordLog 之后：日志先落，抽取再慢也不会推迟「本次回话成功」的记账；
+	//   - 它内部是非阻塞 select/default，队列满只丢抽取任务，**绝不阻塞回话**。
+	//
+	// ctx 不传进去：ctx 属于本次回话（有超时、会被 cancel），而抽取是独立任务，
+	// worker 自己用 s.ctx 派生。传 ctx 就是「回话结束把抽取一起掐死」。
+	s.enqueueExtract(target, ev)
 }
 
 func minPositive(vals ...int) int {

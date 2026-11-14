@@ -13,6 +13,7 @@ import (
 
 	"github.com/qclaw/dangerous/internal/avcall"
 	"github.com/qclaw/dangerous/internal/bot"
+	"github.com/qclaw/dangerous/internal/bot/extract"
 	"github.com/qclaw/dangerous/internal/bot/learn"
 	"github.com/qclaw/dangerous/internal/config"
 	"github.com/qclaw/dangerous/internal/crypto"
@@ -75,6 +76,12 @@ type App struct {
 	// nil（无 DB / 未迁移到 0041 / 单测）时 7 条接口一律 503 db_unavailable，
 	// 而机器人照常回话 —— 只是 system 里没有知识与记忆块。
 	Learn *learn.Store
+
+	// v0.52.0：对话抽取配置数据层，与 bot.ServiceDeps.Extract 注入的是**同一个
+	// 实例**（运行时按它读配置、后台按它改配置）。
+	// nil（无 DB / 未迁移到 0042 / 单测）时 2 条接口一律 503 db_unavailable，
+	// 而机器人照常回话 —— 只是不会自动沉淀记忆。
+	Extract *extract.Store
 
 	// v0.22.0：本节点 ed25519 私钥，常驻内存，**绝不落日志、绝不序列化**。
 	// 为空表示密钥未加载（无 DB 开发模式 / 加载失败）——此时 /federation/manifest
@@ -493,6 +500,15 @@ func NewRouter(app *App) http.Handler {
 		app.withAdmin(app.handleAdminLearningGet))
 	mux.HandleFunc("DELETE /api/v1/admin/bots/{id}/learning/{item_id}",
 		app.withAdmin(app.handleAdminLearningDelete))
+	// ── v0.52.0：对话抽取配置 2 条（迁移 0042，全部 withAdmin、全部留痕）──
+	// 🔴 同样必须在 GET /admin/bots/{id} **之前**：两条都是
+	// /admin/bots/{id}/extract 前缀。这里只有字面量段，没有通配，
+	// 但仍然按同一顺序规则摆放 —— 与 learning 那批保持一致，避免下次加
+	// `/extract/{something}` 时踩到同样的坑。
+	mux.HandleFunc("GET /api/v1/admin/bots/{id}/extract",
+		app.withAdmin(app.handleAdminExtractGet))
+	mux.HandleFunc("PUT /api/v1/admin/bots/{id}/extract",
+		app.withAdmin(app.handleAdminExtractUpdate))
 	mux.HandleFunc("GET /api/v1/admin/bots/{id}", app.withAdmin(app.handleAdminGetBot))
 	mux.HandleFunc("PATCH /api/v1/admin/bots/{id}", app.withAdmin(app.handleAdminUpdateBot))
 	mux.HandleFunc("DELETE /api/v1/admin/bots/{id}", app.withAdmin(app.handleAdminDeleteBot))

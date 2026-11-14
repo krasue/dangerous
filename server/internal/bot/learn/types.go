@@ -68,9 +68,14 @@ const (
 	SourceCLI Source = "cli"
 	// SourceAdmin 是管理后台录入。
 	SourceAdmin Source = "admin"
-	// SourceExtract 是从文档批量抽取（import 接口）。
+	// SourceExtract 是「机器代为抽取」的两条入口共用：
+	//   · 管理端 import 接口按 Markdown 切块批量导入（v0.51.0）；
+	//   · 对话抽取管线（v0.52.0，server/internal/bot/extract_run.go）——
+	//     回话成功后按运营方的提示词从对话里沉淀。
+	// 两者都是 extract：管理端看到这个值就知道「不是我手喂的」。
 	SourceExtract Source = "extract"
-	// SourceChat 是对话过程中沉淀出来的（本版不写，留给后续）。
+	// SourceChat 是对话过程中沉淀出来的（预留给「不经模型、由规则直接落」的场景，
+	// 本版不写；v0.52.0 的抽取走 SourceExtract）。
 	SourceChat Source = "chat"
 )
 

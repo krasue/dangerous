@@ -24,6 +24,7 @@ import (
 
 	"github.com/qclaw/dangerous/internal/avcall"
 	"github.com/qclaw/dangerous/internal/bot"
+	"github.com/qclaw/dangerous/internal/bot/extract"
 	"github.com/qclaw/dangerous/internal/bot/learn"
 	"github.com/qclaw/dangerous/internal/config"
 	"github.com/qclaw/dangerous/internal/crypto"
@@ -303,6 +304,12 @@ func main() {
 		// 绝不能拿 0 当「未初始化」哨兵（见 learn/store.go 的文件头）。
 		learnStore := learn.NewStore(db.DB(), msgCipher, cfg.NodeID)
 		app.Learn = learnStore
+		// v0.52.0：对话抽取配置。同一个实例给两条路径用：
+		//   · 运行时 —— bot.ServiceDeps.Extract（回话成功后异步读配置、解密提示词）
+		//   · 后台 —— app.Extract（GET / PUT 两条接口）
+		// 与 learnStore 同理：必须是同一个实例，否则后台改了配置运行时看不到。
+		extractStore := extract.NewStore(db.DB(), msgCipher, cfg.NodeID)
+		app.Extract = extractStore
 		botService = bot.NewService(bot.ServiceDeps{
 			Store:  botStore,
 			Chat:   db,
@@ -312,16 +319,19 @@ func main() {
 			// nil（未配 VAPID）= 不推送；回答照常落库并走 WS。
 			// *push.Dispatcher 的 Enqueue 自身也判了 nil 接收者，所以这里
 			// 不需要再包一层 nil 检查，也不需要造一个空实现。
-			Push:   webPush,
-			Learn:  learnStore,
-			Build:  app.BuildMessageViews,
-			Config: cfg,
-			Logger: slog.Default(),
+			Push:    webPush,
+			Learn:   learnStore,
+			Extract: extractStore,
+			Build:   app.BuildMessageViews,
+			Config:  cfg,
+			Logger:  slog.Default(),
 		})
 		app.Bot = botService
 		slog.Info("AI 机器人子系统已启用", "queue_size", cfg.BotQueueSize,
 			"web_push", webPush != nil && webPush.Enabled(),
-			"node_id", cfg.NodeID)
+			"node_id", cfg.NodeID,
+			// 抽取默认关闭：这一行只是说「管线接线了」，不是说「会花钱」。
+			"extract_wired", true)
 	} else {
 		// kill switch / 无 DB / 未配消息 KEK：机器人完全停机，真人链路零影响。
 		slog.Info("AI 机器人子系统未启用",

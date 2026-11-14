@@ -25,6 +25,11 @@ import (
 
 // fakeLearnReader 是内存假实现，记录调用次数与最后一次的 scope / owner，
 // 用来断言「没有 owner 时根本不去查记忆」。
+//
+// v0.52.0：加了 Create，因为 ServiceDeps.Learn 的类型放宽成 learn.ReaderWriter
+// （抽取管线要写条目）。本文件的用例都只走注入路径，Create 一次都不会被调到 ——
+// 它在这里存在的意义只是「让假实现满足契约」，所以故意返回 error：
+// 万一将来有人在这些用例里顺手打开了抽取，会立刻看到失败而不是静默通过。
 type fakeLearnReader struct {
 	botItems  []learn.Item
 	userItems []learn.Item
@@ -32,6 +37,10 @@ type fakeLearnReader struct {
 	calls     int
 	scopes    []learn.Scope
 	owners    []*int64
+}
+
+func (f *fakeLearnReader) Create(ctx context.Context, it learn.Item) (int64, bool, error) {
+	return 0, false, errors.New("fakeLearnReader: Create 不该在注入用例里被调用")
 }
 
 func (f *fakeLearnReader) PickCandidates(ctx context.Context, botID int64, scope learn.Scope, ownerUserID *int64, limit int) ([]learn.Item, error) {

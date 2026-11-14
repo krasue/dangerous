@@ -242,3 +242,20 @@ func PersonaAAD(botID, personaID int64, field string) []byte {
 func LearnAAD(botID, itemID int64, field string) []byte {
 	return []byte(fmt.Sprintf("learn:%d:%d:%s", botID, itemID, field))
 }
+
+// ExtractAAD 生成抽取管线提示词密文的上下文绑定串：
+// extract:<bot_id>:<field>（v0.52.0，迁移 0042）。
+// field 目前只有 "prompt"（运营方写的抽取提示词）。
+//
+// 🔴 命名空间为什么必须与 persona: / botcred: / learn: 分开：
+//
+//	抽取提示词是**运营方的产品内容**（决定「什么算值得记住的事」），
+//	与角色卡正文同类但用途不同。共用命名空间意味着一条 bot 凭据的密文或
+//	一张角色卡的正文可以被搬进 prompt_cipher 并在解密时**正常通过 GCM 认证**，
+//	然后它会作为 system 发给上游厂商 —— 而管理端看到的只是「已配置提示词」。
+//
+//	这里没有 field 之外的 id（不像 learn: 带 item_id）：一个机器人只有一份
+//	提示词，bot_id + field 已经唯一确定「哪一份」。
+func ExtractAAD(botID int64, field string) []byte {
+	return []byte(fmt.Sprintf("extract:%d:%s", botID, field))
+}

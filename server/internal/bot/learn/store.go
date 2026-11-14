@@ -46,6 +46,23 @@ type Reader interface {
 	PickCandidates(ctx context.Context, botID int64, scope Scope, ownerUserID *int64, limit int) ([]Item, error)
 }
 
+// Writer 是写入契约（*Store 满足）。
+//
+// v0.52.0 抽出来的原因：抽取管线要**沉淀**条目（写），而回话路径只要检索（读）。
+// 把写权限单列，能让人一眼看出「谁有权限往记忆里写东西」——
+// 目前只有管理端接口与抽取管线两处。
+type Writer interface {
+	Create(ctx context.Context, it Item) (int64, bool, error)
+}
+
+// ReaderWriter 是读 + 写的合并契约，供「既检索又沉淀」的装配点使用
+// （v0.52.0 的提取管线：读候选是为了去重语义一致，写是为了落库 ——
+// 两者都是同一个 *Store，不能各造一份）。
+type ReaderWriter interface {
+	Reader
+	Writer
+}
+
 // 本包的错误分类。HTTP 层按它们映射状态码，绝不把 err.Error() 回给客户端
 // （错误串里可能带 SQL 片段或 body 摘要）。
 var (

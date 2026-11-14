@@ -314,34 +314,41 @@ func TestExtractPromptCipherAtRest(t *testing.T) {
 	// 这是管理员最常做的单个动作（「先配好提示词放着，需要的时候打开」），
 	// 也是 23514 覆盖的五条路径里唯一**不带任何数值字段**的：$11=false + $2=true，
 	// 而 cur 全部来自存量行 —— 同一根因的另一张脸，单独给它一条名字。
-	off := false
-	if _, err := st.Upsert(ctx, botA, Patch{Enabled: &off}); err != nil {
-		t.Fatalf("先关掉抽取失败：%v", err)
-	}
-	disabled := readPromptCols(t, pool, botA)
-	if !bytes.Equal(disabled.cipher, before.cipher) {
-		t.Fatal("关掉 enabled 就动了密文：关掉只是关开关，提示词必须留着（否则重新打开要重新贴一遍）")
-	}
-	settingsOff, _, err := st.Get(ctx, botA)
-	if err != nil {
-		t.Fatalf("Get: %v", err)
-	}
-	if settingsOff.Enabled {
-		t.Fatal("enabled 没被关掉")
-	}
+	//
+	// 为什么要 t.Run 而不是内联裸语句（v0.52.0 真库验收时 QA 指出的）：
+	// 内联段跑过了也**看不见** —— 它失败只会让父用例 FAIL，而父用例 PASS 时
+	// 报告里既没有它的名字也没有它的耗时，翻验收记录的人会以为这条路没验。
+	// 「跑过了」和「能证明跑过了」不是一回事，证据链断的正是报告里那一行。
+	t.Run("只是打开", func(t *testing.T) {
+		off := false
+		if _, err := st.Upsert(ctx, botA, Patch{Enabled: &off}); err != nil {
+			t.Fatalf("先关掉抽取失败：%v", err)
+		}
+		disabled := readPromptCols(t, pool, botA)
+		if !bytes.Equal(disabled.cipher, before.cipher) {
+			t.Fatal("关掉 enabled 就动了密文：关掉只是关开关，提示词必须留着（否则重新打开要重新贴一遍）")
+		}
+		settingsOff, _, err := st.Get(ctx, botA)
+		if err != nil {
+			t.Fatalf("Get: %v", err)
+		}
+		if settingsOff.Enabled {
+			t.Fatal("enabled 没被关掉")
+		}
 
-	on, err := st.Upsert(ctx, botA, Patch{Enabled: &enabled})
-	if err != nil {
-		t.Fatalf("`PUT {enabled:true}`（不带 prompt）失败：%v", err)
-	}
-	if !on.Enabled {
-		t.Fatal("enabled 没被打开")
-	}
-	if !on.HasPrompt || on.PromptChars != before.chars {
-		t.Fatalf("打开抽取后 has_prompt=%v prompt_chars=%d，期望 true / %d",
-			on.HasPrompt, on.PromptChars, before.chars)
-	}
-	assertPromptUnchanged(t, pool, st, botA, before, sentinel)
+		on, err := st.Upsert(ctx, botA, Patch{Enabled: &enabled})
+		if err != nil {
+			t.Fatalf("`PUT {enabled:true}`（不带 prompt）失败：%v", err)
+		}
+		if !on.Enabled {
+			t.Fatal("enabled 没被打开")
+		}
+		if !on.HasPrompt || on.PromptChars != before.chars {
+			t.Fatalf("打开抽取后 has_prompt=%v prompt_chars=%d，期望 true / %d",
+				on.HasPrompt, on.PromptChars, before.chars)
+		}
+		assertPromptUnchanged(t, pool, st, botA, before, sentinel)
+	})
 }
 
 // promptCols 是提示词三列的原样快照（密文 / 摘要 / 字符数）。

@@ -510,6 +510,29 @@ func (s *Store) UsernameConflict(ctx context.Context, norm string) UsernameConfl
 	}
 }
 
+// fallback_mode 的封闭取值集，与 0018_ai_bot.sql:36 的
+// `CHECK (fallback_mode IN ('silent','message'))` 同源。
+//
+// 为什么写成常量而不是就地字面量：这个集合原本在 normalizeProfile（store）与
+// applyProfilePatch（httpapi）里各硬编码一遍，v0.48.0 又要加第三处（handler 的
+// 显式拒绝），三份手写清单迟早在某一份上分叉，而分叉的症状是「某个值过了校验、
+// 写库 23514、整单回滚、接口 500」—— fake DB 的单测不校验 CHECK，测不出来。
+// 新增取值必须同时改迁移（那是 DDL，不是改这里就完事）。
+const (
+	FallbackModeSilent  = "silent"
+	FallbackModeMessage = "message"
+)
+
+// ValidFallbackMode 判断 fallback_mode 是否落在 DDL CHECK 的封闭集内。
+//
+// 两层用法，不是两层冗余：
+//   - handler 用它做**显式拒绝**（非法值 → 400 invalid_bot，管理员当场知道没生效）；
+//   - store 用它做**纵深防御**（有人绕过 HTTP 层直接调 UpdateBot / CreateBot 时，
+//     非法值不会被写进列）。
+func ValidFallbackMode(mode string) bool {
+	return mode == FallbackModeSilent || mode == FallbackModeMessage
+}
+
 // normalizeProfile 把零值补齐为 §11.2 缺省值，并钳制到 DDL CHECK 范围。
 func normalizeProfile(p BotProfile) BotProfile {
 	if p.PrimarySlot < 1 || p.PrimarySlot > MaxSlots {
@@ -530,7 +553,7 @@ func normalizeProfile(p BotProfile) BotProfile {
 	if p.MaxTriggers < 1 || p.MaxTriggers > 3 {
 		p.MaxTriggers = DefaultMaxTriggers
 	}
-	if p.FallbackMode != "silent" && p.FallbackMode != "message" {
+	if !ValidFallbackMode(p.FallbackMode) {
 		p.FallbackMode = DefaultFallbackMode
 	}
 	return p
@@ -629,7 +652,11 @@ func (s *Store) UpdateBot(ctx context.Context, id int64, patch BotPatch) (BotAcc
 	if patch.MaxTriggers != nil {
 		addProfile("max_triggers", clampInt(*patch.MaxTriggers, 1, 3))
 	}
-	if patch.FallbackMode != nil && (*patch.FallbackMode == "silent" || *patch.FallbackMode == "message") {
+	// 纵深防御，不是遗留物：handler（httpapi/bot.go）已在入口显式校验，非法值
+	// 到不了这里。条件保留的意义是——将来有人绕过 HTTP 层直接调 UpdateBot 时，
+	// 非法值不会被写进列（写进去就是 23514，整单回滚，表现成「保存成功但什么都没
+	// 变」）。删掉这一行只能换来一行的简洁，换掉的是一次免费的拦截。
+	if patch.FallbackMode != nil && ValidFallbackMode(*patch.FallbackMode) {
 		addProfile("fallback_mode", *patch.FallbackMode)
 	}
 	if patch.FallbackText != nil {

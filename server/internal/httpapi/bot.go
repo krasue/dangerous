@@ -109,6 +109,14 @@ type BotCallView struct {
 
 // ── 视图构造 ──
 
+// msgInvalidFallbackMode 是 fallback_mode 非法值的响应文案。
+//
+// 三条要求：说明**合法取值**（管理员照做就能过）、说清两个值的**语义差异**
+// （决定了机器人接不上模型时会不会在群里留一句兜底话）、不暴露内部实现。
+// 创建与更新两条路径共用一句，避免「同一种错误两种说法」。
+const msgInvalidFallbackMode = "兜底策略只能是 silent（接不上模型时不出声）" +
+	"或 message（接不上模型时回一句兜底文案）"
+
 func slotView(sl bot.BotModelSlot, headers []bot.HeaderView) SlotView {
 	if headers == nil {
 		headers = []bot.HeaderView{}
@@ -292,6 +300,13 @@ func (app *App) handleAdminCreateBot(w http.ResponseWriter, r *http.Request, adm
 		writeError(w, http.StatusBadRequest, "invalid_bot", "性别取值非法")
 		return
 	}
+	// 兜底策略必须在这里显式拒绝，**不能**依赖下游兜底：
+	// 非法值原本在 applyProfilePatch 里被静默跳过、在 normalizeProfile 里被静默
+	// 归到默认，两条路都是「201 建出来了，但不是你要的那个策略」，零报错零日志。
+	if req.FallbackMode != nil && !bot.ValidFallbackMode(*req.FallbackMode) {
+		writeError(w, http.StatusBadRequest, "invalid_bot", msgInvalidFallbackMode)
+		return
+	}
 	primary := req.PrimarySlot
 	if primary < 1 || primary > bot.MaxSlots {
 		primary = bot.DefaultPrimarySlot
@@ -401,7 +416,7 @@ func applyProfilePatch(p *bot.BotProfile, req createBotRequest) {
 	if req.MaxTriggers != nil {
 		p.MaxTriggers = clampBotInt(*req.MaxTriggers, 1, 3)
 	}
-	if req.FallbackMode != nil && (*req.FallbackMode == "silent" || *req.FallbackMode == "message") {
+	if req.FallbackMode != nil && bot.ValidFallbackMode(*req.FallbackMode) {
 		p.FallbackMode = *req.FallbackMode
 	}
 	if req.FallbackText != nil {
@@ -566,6 +581,15 @@ func (app *App) handleAdminUpdateBot(w http.ResponseWriter, r *http.Request, adm
 	}
 	if req.Gender != nil && (*req.Gender < 0 || *req.Gender > 2) {
 		writeError(w, http.StatusBadRequest, "invalid_bot", "性别取值非法")
+		return
+	}
+	// 与创建路径同一个理由（见 msgInvalidFallbackMode）。
+	// 🔴 这条比创建路径更严重：store.UpdateBot 只在非 nil **且合法**时才拼
+	// `fallback_mode = $n`，非法值被静默跳过 —— 若本次请求只提交了这一个字段，
+	// 连一条 UPDATE 都不会发，接口却返回 200 + 旧值。管理员看到的是「保存成功」，
+	// 而库里什么都没变，日志里一个字也没有。
+	if req.FallbackMode != nil && !bot.ValidFallbackMode(*req.FallbackMode) {
+		writeError(w, http.StatusBadRequest, "invalid_bot", msgInvalidFallbackMode)
 		return
 	}
 	// BUG-03：更新路径同样校验字符集（与创建共用 bot.ValidateUsernameCharset）。

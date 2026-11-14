@@ -403,7 +403,11 @@ func assertPromptUnchanged(t *testing.T, pool *pgxpool.Pool, st *Store, botID in
 		t.Fatalf("提示词解不出来了：%v", err)
 	}
 	if plain != wantPrompt {
-		t.Fatalf("解出来的提示词 = %q，期望 %q", plain, wantPrompt)
+		// 故意不 %q 打出明文：这条断言在「解出来的是别的东西」时触发，
+		// 那种情况下打出来的恰恰可能是**真提示词**（运营方的产品内容）。
+		// 长度足够定位「解错了 / 解空了」，内容不该进日志。
+		t.Fatalf("解出来的提示词与写入值不一致：得到 %d 字符，期望 %d 字符（明文不入日志）",
+			len(plain), len(wantPrompt))
 	}
 	t.Logf("Prompt() 仍能解出写入值：长度 %d（明文不入日志）", len(plain))
 }

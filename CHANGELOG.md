@@ -45,10 +45,11 @@ v0.51.x 没有任何入口需要读归档条目（List 也不给管理员看归�
 下一个人再漏一次；将来真要做回收站，请新增显式命名的 `GetArchived` / `GetMeta`，
 而不是放宽 `Get`。
 
-**连带行为变化（都是期望的）**：
-- `GET .../learning/{id}` 对归档条目 → 404 `not_found`；
-- `DELETE .../learning/{id}` 对已归档条目 → 404（DELETE 的前置读取走的也是 Get；
-  这个分支原本就注释着「已经归档过也要能回 404」）；
+**连带行为变化（对外只有第一条是真的变化）**：
+- `GET .../learning/{id}` 对归档条目 → **200 变 404**（本轮唯一一个对外可见的变化）；
+- `DELETE .../learning/{id}` 对已归档条目 → **仍是 404，没有变**：它先 `Get` 拿 meta 再 `Archive`，
+  而 `Archive` 本来就在 `state='active'` 上过滤，修复前走到 `if !archived` 也是 404。
+  变的只有 detail 文案（「不存在或已删除」→「不存在」，因为现在卡在 `Get` 那一步）；
 - CLI `bot-show` / `bot-forget` 对已归档 id → 落到既有的 `not_found` / `learning_not_found` 中文文案。
 
 ### 三、测试

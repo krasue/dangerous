@@ -13,6 +13,7 @@ import (
 	"github.com/qclaw/dangerous/internal/crypto"
 	"github.com/qclaw/dangerous/internal/limiter"
 	"github.com/qclaw/dangerous/internal/mention"
+	"github.com/qclaw/dangerous/internal/push"
 	"github.com/qclaw/dangerous/internal/store"
 	"github.com/qclaw/dangerous/internal/view"
 	"github.com/qclaw/dangerous/internal/ws"
@@ -42,6 +43,34 @@ type SyncPusher interface {
 // HubPusher 是 WS 连接池契约（*ws.Hub 满足）；仅在 Sync 不可用时兜底直推。
 type HubPusher interface {
 	PushToAccount(accountID int64, f ws.Frame) int
+}
+
+// PushNotifier 是 Web Push 派发契约（*push.Dispatcher 满足）。
+//
+// 🔴 收件人由调用方算好（push.Job 的设计前提）：派发器不查好友关系、不猜成员表，
+// 只做「免打扰过滤 → 订阅查询 → 跳过在线设备 → 投递」。所以「推给谁」这件事
+// 全部责任在 sendAnswer 里，见 pushAnswer / humanRecipients。
+//
+// 为什么不另立一个最小的 PushJob 结构体、在 main.go 里做适配：
+// 依赖方向只允许 bot → push（push 只 import store / ws，不 import bot，也不该 ——
+// 它要的是「已经算好的收件人」，不是「谁触发的」），所以这里没有循环，
+// 不需要为了解耦去抄一份等价结构。抄一份的代价很具体：push.Job 加字段时适配层
+// 不会报错，只会静默丢掉那个字段（比如 Tag / MentionBody），
+// 而「通知少了一个字段」在锁屏上是看不出来的。窄接口的好处仍在：
+// 单测塞一个只记 job 的假派发器，不必构造 VAPID / 订阅表 / HTTP。
+type PushNotifier interface {
+	Enqueue(job push.Job) bool
+}
+
+// RoomNamer 是「能取群名」的**可选**能力（*store.Store 满足）。
+//
+// 单独一个可选接口、而不是并进 ChatStore：ChatStore 的两个假实现
+// （failover_test / qa_v019_test）只为 sendAnswer 的写库与成员表服务，
+// 为了一行通知标题让它们各加一个方法，是拿「改一堆无关测试」换「标题好看一点」。
+// 取不到群名就退回机器人昵称：通知照样发，只是第一行不是群名 —— 这是个
+// 明确可接受的降级，不需要让私聊 / 群聊的通知路径分叉。
+type RoomNamer interface {
+	GetRoom(ctx context.Context, roomID int64) (store.RoomRow, error)
 }
 
 // ProviderFactory 构造协议族适配器；单测可注入假 Provider 验证 failover 链路。
@@ -74,20 +103,25 @@ type RuntimeStore interface {
 // ServiceDeps 是 NewService 的装配入参。
 // Runtime 可选：为空时用 *Store；单测可注入内存假实现。
 type ServiceDeps struct {
-	Store       *Store
-	Runtime     RuntimeStore
+	Store   *Store
+	Runtime RuntimeStore
 	// Personas 读角色卡（v0.47.0 / P1）。为空时自动取 Store；两者都空 =
 	// 角色卡功能未接线，所有 bot 都走 v0.46 行为。
 	Personas PersonaReader
-	Chat        ChatStore
-	Cipher      *crypto.MessageCipher
-	Sync        SyncPusher
-	Hub         HubPusher
-	Build       MessageViewBuilder
-	Config      config.Config
-	Logger      *slog.Logger
-	Planner     FailoverPlanner
-	NewProvider ProviderFactory // 可选，默认 NewProvider
+	Chat     ChatStore
+	Cipher   *crypto.MessageCipher
+	Sync     SyncPusher
+	Hub      HubPusher
+	Build    MessageViewBuilder
+	Config   config.Config
+	Logger   *slog.Logger
+	Planner  FailoverPlanner
+	// NewProvider 可选，默认 NewProvider。
+	NewProvider ProviderFactory
+	// Push 是 Web Push 派发器（v0.49.0）。nil = 未配置 VAPID / 无推送能力：
+	// sendAnswer 静默跳过推送，其余链路一个字都不变（绝不因为「推不出去」
+	// 让一条已经落库的回答变成失败）。
+	Push PushNotifier
 }
 
 // Service 是机器人异步编排器：触发判定 / 上下文 / 限流 / failover / 发送。
@@ -95,13 +129,14 @@ type ServiceDeps struct {
 // 🔴 N1 硬要求：Enqueue 完全异步 —— 绝不持有 r.Context()，绝不阻塞真人发送响应。
 // 内部一律用 context.Background() 派生的独立 ctx + 独立超时；有界队列 + 按 bot 单 worker。
 type Service struct {
-	raw       *Store       // 具体 SQL 实现，供 admin handler 做 CRUD
-	store     RuntimeStore // 运行时最小契约（指向 raw 或注入的假实现）
+	raw       *Store        // 具体 SQL 实现，供 admin handler 做 CRUD
+	store     RuntimeStore  // 运行时最小契约（指向 raw 或注入的假实现）
 	personas  PersonaReader // 角色卡读取（nil = 未接线，退回 v0.46 行为）
 	chat      ChatStore
 	cipher    *crypto.MessageCipher
 	sync      SyncPusher
 	hub       HubPusher
+	push      PushNotifier
 	build     MessageViewBuilder
 	cfg       config.Config
 	logger    *slog.Logger
@@ -119,6 +154,11 @@ type Service struct {
 	workers map[int64]*botWorker // 按 bot 单 worker
 	rates   *rateBuckets         // 复用 limiter.Limiter.Allow(key)
 	wg      sync.WaitGroup
+
+	// gateWarnAt 记录每道闸门上次告警的时间（纳秒），用于限频。
+	// 见 warnGateClosed：开关关掉时对每条消息都打日志等于没有日志。
+	gateMu     sync.Mutex
+	gateWarnAt map[string]int64
 }
 
 // rateBuckets 按「速率值」懒建 limiter.Limiter，从而同时支持按 bot 配置的不同频率。
@@ -178,6 +218,7 @@ func NewService(d ServiceDeps) *Service {
 		cipher:    d.Cipher,
 		sync:      d.Sync,
 		hub:       d.Hub,
+		push:      d.Push,
 		build:     d.Build,
 		cfg:       d.Config,
 		logger:    logger,
@@ -288,6 +329,49 @@ func (s *Service) dispatchLoop() {
 	}
 }
 
+// 闸门的标识。用「真实的 setting 名」而不是 gate1 / gate2：
+// 日志里出现 bot_settings.direct_chat_enabled 时，运维可以直接去后台或 SQL 里对照，
+// 不需要先回来读代码确认这个常量到底指哪个开关。
+const (
+	gateBotDisabled    = "bot_settings.enabled"
+	gateDirectDisabled = "bot_settings.direct_chat_enabled"
+
+	// gateWarnInterval 是同一道闸门两次告警之间的最小间隔。
+	// 60 秒：够密集到「发现问题时日志里刚有一条」，又够稀疏到不会被消息量放大。
+	gateWarnInterval = time.Minute
+)
+
+// warnGateClosed 记录「一条消息被某道开关吞掉了」，按闸门限频。
+//
+// 为什么要限频（而不是干脆不打）：dispatch 对**每一条**消息都会走到这里，
+// kill switch 关掉的节点上就是「消息量 × 1 行」的日志放大器，很快把真故障淹掉；
+// 而完全不打的代价更贵 —— v0.48.0 线上那次「私聊机器人不回话」，
+// 服务端一条线索都没有，只能靠读代码反推默认值。
+//
+// 为什么按闸门分键：两个开关是两件独立的事（整个子系统停了 / 只是私聊停了），
+// 一个关着的时候不该把另一个的告警额度吃掉。
+func (s *Service) warnGateClosed(key string) {
+	now := time.Now().UnixNano()
+	s.gateMu.Lock()
+	if s.gateWarnAt == nil {
+		s.gateWarnAt = make(map[string]int64, 2)
+	}
+	last := s.gateWarnAt[key]
+	if now-last < int64(gateWarnInterval) {
+		s.gateMu.Unlock()
+		return
+	}
+	s.gateWarnAt[key] = now
+	s.gateMu.Unlock()
+
+	// 只写「哪道闸、什么后果」，不带任何消息正文 / 会话键 ——
+	// 这条日志的目的是让人知道「开关关着」，不是让人在这里读用户聊天记录。
+	s.logger.Warn("机器人开关关闭，消息不会得到回复（同一道闸门 60 秒内只提示一次）",
+		"gate", key,
+		"setting", "false",
+		"hint", "后台「运行策略」里打开该开关后，新消息才会被回复")
+}
+
 // dispatch 做全局开关 / d: 会话 / @ 精确点名 / max_triggers 判定，再投递到 per-bot worker。
 func (s *Service) dispatch(ev TriggerEvent) {
 	ctx := s.ctx
@@ -295,8 +379,15 @@ func (s *Service) dispatch(ev TriggerEvent) {
 		return
 	}
 	settings, err := s.store.GetSettings(ctx)
-	if err != nil || !settings.Enabled {
-		return // 全局 kill switch
+	if err != nil {
+		return
+	}
+	if !settings.Enabled {
+		// 全局 kill switch。v0.49.0 之前这里是**纯 return** —— 线上「机器人一声不吭」
+		// 的排查成本全靠猜（没有任何一处日志说「有条消息被开关吃了」）。
+		// 但也不能每条消息打一行：静音节点上这就是个日志放大器。
+		s.warnGateClosed(gateBotDisabled)
+		return
 	}
 
 	// v0.48.0：私聊 d: 会话由 settings.DirectChatEnabled 控制。
@@ -309,8 +400,13 @@ func (s *Service) dispatch(ev TriggerEvent) {
 	//
 	// 🔴 不发 @ 也能触发：私聊里点名是多余的仪式（整个会话只有一个对象）。
 	//    dispatchDirect 因此放在 parseMentions 之前，不走 max_triggers 那套。
+	//
+	// v0.49.0：默认值已由 0040_bot_direct_default.sql 改成 TRUE，并回填了存量行。
+	// 这里仍然保留判定 —— 管理员明确关掉私聊时必须真的关掉；但关掉时打一条
+	// 限频日志，否则「后台某个勾被取消」和「代码把功能关死了」在运维眼里长得一模一样。
 	if ev.ConversationType == "direct" || strings.HasPrefix(ev.ConversationKey, "d:") {
 		if !settings.DirectChatEnabled {
+			s.warnGateClosed(gateDirectDisabled)
 			return
 		}
 		s.dispatchDirect(ctx, ev)
@@ -372,7 +468,19 @@ func (s *Service) dispatchDirect(ctx context.Context, ev TriggerEvent) {
 	// GetBot 走 botAccountJoin，已限定 account_kind='bot' 且 deleted_at IS NULL，
 	// 所以对端是真人时这里必然失败 —— 不需要额外判断种类。
 	t, err := s.store.GetBot(ctx, ev.PeerID)
-	if err != nil || !t.Profile.Enabled {
+	if err != nil {
+		// v0.49.0：这里原来是静默 return，于是「跨节点私聊机器人、机器人不回话」
+		// 在日志里一点痕迹都没有。留一条 Debug 而不是 Error/Warn：
+		// 对端是真人时也会走这条分支（GetBot 只认机器人），那是最常见的情况。
+		//
+		// 真正要查的是「在另一台机器上私聊机器人不回话」：这条日志会显示
+		// err=bot not found，说明本机没有这台机器人的配置副本 —— 也就是
+		// fedsync 的 /federation/bots 还没把配置拉过来（或拉失败了）。
+		s.logger.Debug("bot 私聊触发未命中本机配置，配置可能尚未从归属节点同步",
+			"bot_id", ev.PeerID, "conversation_key", ev.ConversationKey, "err", err)
+		return
+	}
+	if !t.Profile.Enabled {
 		return
 	}
 	job := ev
@@ -782,7 +890,7 @@ func (s *Service) buildSystemSegment(ctx context.Context, target BotTarget) stri
 //
 // 🔴 两个通道必须写**同一个** finalSystemText。此前的写法只在 slot.SystemPrompt
 // 非空时才填通道一，于是「槽位提示词为空」这条默认路径（DDL 的
-// system_prompt TEXT NOT NULL DEFAULT ''）下，B/C 两族拿不到任何 system：
+// system_prompt TEXT NOT NULL DEFAULT ”）下，B/C 两族拿不到任何 system：
 // 适配器会丢弃所有 role=="system" 的 message（anthropic :94-96 / gemini :105-107），
 // 而它们读的那个字段恰好是空的 —— 结果是 DefaultSystemPromptSuffix
 // （「直接给出结论，不要输出思考过程或推理步骤。」）**整条丢失**，
@@ -847,7 +955,12 @@ func floatIfPresent(present bool, v *float64) *float64 {
 }
 
 // sendAnswer 复用既有发送链路（§6.4 十步）：单次触发恰好写 1 条 messages 记录。
-// 不经过 handleSendMessage（R1 第一道），不调 Web Push（防通知风暴），不写 admin_audit。
+// 不经过 handleSendMessage（R1 第一道），不写 admin_audit。
+//
+// v0.49.0：接 Web Push。此前这里只有「写库 + WS 下行」（推送被显式跳过，注释写的是
+// 「防通知风暴」），结果是同一个会话里「内容像人、通知像鬼」—— 真人的消息会推，
+// 机器人的不会，用户切后台 / 锁屏就永远收不到回答。产品裁决是「和机器人聊天必须
+// 跟真人完全一样」，所以这里必须推。
 func (s *Service) sendAnswer(ctx context.Context, bot BotTarget, ev TriggerEvent, answer string) error {
 	if s.cipher == nil || s.chat == nil {
 		return errors.New("bot service not fully configured")
@@ -913,7 +1026,106 @@ func (s *Service) sendAnswer(ctx context.Context, bot BotTarget, ev TriggerEvent
 			s.hub.PushToAccount(id, frame)
 		}
 	}
+	// Web Push：位置在 CreateMessage **成功之后**、WS 之后。
+	// 放在失败路径之外是刻意的 —— 库里没有这条消息时推「机器人说：……」，
+	// 用户点开是一个空会话。而 push 本身失败（队列满 / 未配 VAPID）绝不能
+	// 让这条已经落库的回答变成「失败」：推送是尽力而为，数据库是权威。
+	s.pushAnswer(ctx, bot, ev, answer, recipients)
 	return nil
+}
+
+// pushAnswer 给**人类收件人**发一条 Web Push（v0.49.0）。
+//
+// 三个必须守住的点：
+//
+//  1. 收件人绝不含机器人自己。WS 名单里私聊是 {peerID, bot.ID}（bot 那一个是给
+//     自己其它设备同步用的），群聊是 ListRoomMemberIDs（机器人也是成员）。
+//     两处都含 bot.ID，两处都必须剔掉 —— 见 humanRecipients。
+//  2. 标题 / 正文与真人消息同一口径（messages.go:202-245、
+//     federation_msg.go:534-546）：私聊「标题 = 发信人，正文 = 原话」，
+//     群聊「标题 = 群名，正文 = 发信人：原话」。同一个会话里换个人说话，
+//     锁屏上的形状不该变 —— 这是产品「机器人和真人没有区别」的可见部分。
+//  3. 正文就是最终的 answer，不再加工、不再截断。它已经过 sanitize
+//     （thinking 剥离 + BotMaxAnswerRunes 截断），在这里再切一刀只会造成
+//     「同一条回答在 WS 里完整、在锁屏上被砍半」这种只在一端可见的差异。
+//     原始 prompt / 上下文 / 槽位配置一概不进来。
+func (s *Service) pushAnswer(ctx context.Context, bot BotTarget, ev TriggerEvent, answer string, recipients []int64) {
+	// 未配 VAPID 时 main 传进来的就是 nil；nil 一律静默跳过。
+	if s.push == nil {
+		return
+	}
+	targets := humanRecipients(recipients, bot.ID)
+	if len(targets) == 0 {
+		return
+	}
+	name := botDisplayName(bot.BotAccount)
+
+	// 私聊：标题是发信人（这台机器人），点击落到「我」和它的会话。
+	title := name
+	body := answer
+	conv := push.ConvRef{Type: "direct", PeerID: ev.PeerID, Title: name}
+	if ev.ConversationType == "room" && ev.RoomID > 0 {
+		roomName := ""
+		// 可选能力：取不到群名（假实现 / 群已删）就退回机器人名，
+		// 降级成「小助手 / 小助手：回答」也比不发通知强。
+		if namer, ok := s.chat.(RoomNamer); ok {
+			if room, rerr := namer.GetRoom(ctx, ev.RoomID); rerr == nil {
+				roomName = strings.TrimSpace(room.Name)
+			}
+		}
+		if roomName == "" {
+			roomName = name
+		}
+		title = roomName
+		body = name + "：" + answer
+		conv = push.ConvRef{Type: "room", RoomID: ev.RoomID, Title: roomName}
+	}
+	s.push.Enqueue(push.Job{
+		ConversationKey: ev.ConversationKey,
+		Conv:            conv,
+		Title:           title,
+		Body:            body,
+		Recipients:      targets,
+	})
+}
+
+// humanRecipients 从 WS 下行名单里剔掉机器人自己，得到推送收件人。
+//
+// 🔴 这是本包唯一一处「推给谁」的判据。漏剔 bot.ID 的症状极其隐蔽：
+// 推送 job 发出去了、Recipients 非空（push.Enqueue 只在空名单时短路）、
+// 派发器照常过滤、照常查订阅 —— 只是「机器人这个账号」永远没有订阅，
+// 于是那一份静默消失，而人类那一份正好还在。看上去「推送没问题」，
+// 实际是「多推了一个不存在的人、少推了没有」。写这条注释是因为
+// 第一版实现真的把 bot.ID 一起塞进去了。
+//
+// 顺带做去重与 >0 过滤：联邦同步的中间态里群成员表出现重复 id 不是不可能，
+// 而同一个人收到两条一模一样的通知，是用户能立刻看见的错误。
+func humanRecipients(recipients []int64, botID int64) []int64 {
+	out := make([]int64, 0, len(recipients))
+	seen := make(map[int64]bool, len(recipients))
+	for _, id := range recipients {
+		if id <= 0 || id == botID || seen[id] {
+			continue
+		}
+		seen[id] = true
+		out = append(out, id)
+	}
+	return out
+}
+
+// botDisplayName 是通知标题用的显示名：昵称优先，空则用户名。
+//
+// 与 httpapi 的 displayOrUsername 同义，但不 import httpapi（那是反向依赖，
+// 会直接把 bot 包焊死在 HTTP 层）。机器人一定有 username（它要被 @ 得到），
+// 所以这里不会出现空标题；最后那层 "机器人" 只是兜住脏数据。
+func botDisplayName(b BotAccount) string {
+	if s := strings.TrimSpace(b.Nickname); s != "" {
+		return s
+	}
+	if s := strings.TrimSpace(b.Username); s != "" {
+		return s
+	}
+	return "机器人"
 }
 
 // recordLog 写调用日志；日志内容零正文 / 零 thinking / 零 Key。失败不影响主链路。

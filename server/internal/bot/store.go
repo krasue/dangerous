@@ -223,7 +223,11 @@ func (s *Store) requireActiveBot(ctx context.Context, q dbOps, id int64) error {
 
 // ── bot_settings（单行）──
 
-// GetSettings 读取全局开关；无 DB 时返回缺省值（enabled=true, direct=false）。
+// GetSettings 读取全局开关；无 DB 时返回缺省值（enabled=true, direct=true）。
+//
+// v0.49.0：direct 的缺省值由 false 改为 true，与 0040_bot_direct_default.sql
+// 的 DEFAULT TRUE 对齐 —— 无 DB 模式与真库模式的字段语义必须一样，
+// 否则「本地能回、线上不回」这类环境差异会被误判成代码 bug。
 func (s *Store) GetSettings(ctx context.Context) (BotSettings, error) {
 	st := BotSettings{Enabled: DefaultGlobalEnabled, DirectChatEnabled: DefaultDirectChatEnabled}
 	if !s.available() {
@@ -1367,8 +1371,9 @@ func (pay personaPayload) persona() Persona {
 // PersonaRecord 是 bot_personas 一行。
 //
 // 🔴 密文字段全部小写（未导出）：这个结构体会被管理端接口整份 json.Marshal，
-//    导出字段里只要有一个 []byte 密文，它就会以 base64 出现在响应体里 ——
-//    既是无意义的鼓包，也是「凭据/正文密文外泄」的入口。响应体里零密文是硬要求。
+//
+//	导出字段里只要有一个 []byte 密文，它就会以 base64 出现在响应体里 ——
+//	既是无意义的鼓包，也是「凭据/正文密文外泄」的入口。响应体里零密文是硬要求。
 type PersonaRecord struct {
 	ID            int64      `json:"id"`
 	BotID         int64      `json:"bot_id"`
@@ -1542,12 +1547,14 @@ func (r *PersonaRecord) decodeScan() {
 // allocatePersonaID 按全局 ID 规则分配主键：id = (node_id << 43) | local_seq。
 //
 // 🔴 为什么不靠 BIGSERIAL 的 DEFAULT：DEFAULT 只给 local_seq，不含节点高位。
-//    n0 的节点号是 0，`0<<43|seq == seq`，所以在本机（n0）上两种写法**完全等价**，
-//    漏了合成看不出来；到 n1 上，它建的第一张卡会和 n0 的第一张卡同 id，
-//    跨节点复制时 PK 冲突、整批回滚。与 rooms.go:124 是同一套规则。
+//
+//	n0 的节点号是 0，`0<<43|seq == seq`，所以在本机（n0）上两种写法**完全等价**，
+//	漏了合成看不出来；到 n1 上，它建的第一张卡会和 n0 的第一张卡同 id，
+//	跨节点复制时 PK 冲突、整批回滚。与 rooms.go:124 是同一套规则。
 //
 // 🔴 为什么必须先分配再 INSERT：三份密文的 AAD 里含 persona_id，没拿到 id 就没法加密。
-//    所以「分配 → 加密 → 写入」是硬顺序，不能写成一条 INSERT ... RETURNING。
+//
+//	所以「分配 → 加密 → 写入」是硬顺序，不能写成一条 INSERT ... RETURNING。
 func (s *Store) allocatePersonaID(ctx context.Context, q dbOps, nodeID int16) (int64, error) {
 	var id int64
 	err := q.QueryRow(ctx,
@@ -1689,8 +1696,9 @@ func nullableBytes(b []byte) []byte {
 // activatePersonaTx 在同一事务内切换生效卡（旧的不生效、新的生效、指针指向新的）。
 //
 // 🔴 顺序不能反：必须先把旧的置 FALSE 再置新的 TRUE，
-//    否则会撞 bot_personas_one_active_uniq（部分唯一索引：每个 bot 只允许一张
-//    is_active 且未软删的卡）→ 23505 → 整个事务回滚。
+//
+//	否则会撞 bot_personas_one_active_uniq（部分唯一索引：每个 bot 只允许一张
+//	is_active 且未软删的卡）→ 23505 → 整个事务回滚。
 func activatePersonaTx(ctx context.Context, q dbOps, botID, personaID int64) error {
 	var ok bool
 	err := q.QueryRow(ctx, `

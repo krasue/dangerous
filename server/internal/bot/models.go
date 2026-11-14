@@ -20,15 +20,26 @@ const (
 	// DefaultContextTurns = 0：v2 裁决「默认不读历史」，0 = 只带本次触发消息，
 	// 不调用 ListHistory / BuildMessageViews（产品隐私最小化选择，与密码学能力无关）。
 	// 管理员可配 1..50 带最近 N 条同会话文本上下文。
-	DefaultContextTurns       = 0
-	DefaultTimeoutMS          = 30000
-	DefaultMaxAnswerRunes     = 5000
-	DefaultMaxTriggers        = 1
-	DefaultRatePerMin         = 10
-	DefaultRoomRatePerMin     = 20
-	DefaultPrimarySlot        = 1
-	DefaultFailoverEnabled    = true
-	DefaultDirectChatEnabled  = false
+	DefaultContextTurns    = 0
+	DefaultTimeoutMS       = 30000
+	DefaultMaxAnswerRunes  = 5000
+	DefaultMaxTriggers     = 1
+	DefaultRatePerMin      = 10
+	DefaultRoomRatePerMin  = 20
+	DefaultPrimarySlot     = 1
+	DefaultFailoverEnabled = true
+	// DefaultDirectChatEnabled = true（v0.49.0）。
+	//
+	// 与 0040_bot_direct_default.sql 的 DDL 默认值必须**逐字一致**：
+	// 它是「无 DB 模式」下 GetSettings 的返回值，与库里的 DEFAULT 是同一件事的
+	// 两个落点。两边分叉的症状是「同一份代码，配了库的节点机器人回私聊、
+	// 没配库的节点不回」—— 而后者恰恰是本地开发与 CI 的常态。
+	// 守卫测试：TestDirectChatDefaultMatchesMigrations。
+	//
+	// 为什么改：D8「P0 不承载 1:1」的前提（机器人加不上好友）在 v0.48.0 已被推翻，
+	// 而「默认关闭」这个语义把功能关死了却看起来一切正常。
+	// 真正的 kill switch 是 DefaultGlobalEnabled 对应的 bot_settings.enabled。
+	DefaultDirectChatEnabled  = true
 	DefaultGlobalEnabled      = true
 	DefaultStream             = true
 	DefaultFallbackMode       = "silent"

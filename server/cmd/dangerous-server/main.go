@@ -263,8 +263,26 @@ func main() {
 	app.Sync = syncer
 	wsServer.SetEventHandler(syncer)
 
+	// v0.14.0：Web Push。VAPID 未配置（或配置不合法）时 dispatcher 保持
+	// Enabled()==false，前端不展示开关、后端不派发，其余功能完全不受影响。
+	//
+	// v0.49.0：这段装配**上移**到机器人之前。原因是机器人的回答现在也要推
+	// （bot/service.go 的 pushAnswer），而这必须经 NewService 注入 ——
+	// 用一个 SetPush 事后补写字段，会让 worker goroutine 与写方并发读写同一个
+	// 接口字段（数据竞争），而「启动瞬间恰好来了一条消息」正是最难复现的那类。
+	// 顺序上没有反向要求：NewDispatcher 只要 db + hub，两者都早已就绪。
+	var webPush *push.Dispatcher
+	if v, verr := push.NewVAPID(cfg.VAPIDPublicKey, cfg.VAPIDPrivateKey, cfg.VAPIDSubject); verr == nil {
+		webPush = push.NewDispatcher(db, hub, push.NewSender(v, slog.Default()), slog.Default())
+	} else {
+		// 只记录「未启用」这一事实，绝不打印任何密钥片段。
+		slog.Info("Web Push 未启用", "reason", verr)
+	}
+	app.Push = webPush
+
 	// ── v0.19.0：服务端内置 AI 机器人 ─────────────────────────
 	// 必须在 app.Sync = syncer 之后装配（BotService 依赖 Sync / Hub / Store / MsgCipher）。
+	// v0.49.0 起还必须在 webPush 之后（要注入 Push）。
 	// 依赖注入避免 bot → httpapi 循环：Build 用 app.BuildMessageViews，Chat/Cipher/Hub
 	// 直接复用既有实例；http.Server 超时参数一律不动（N1 靠完全异步规避）。
 	var botService *bot.Service
@@ -279,28 +297,22 @@ func main() {
 			Cipher: msgCipher,
 			Sync:   syncer,
 			Hub:    hub,
+			// nil（未配 VAPID）= 不推送；回答照常落库并走 WS。
+			// *push.Dispatcher 的 Enqueue 自身也判了 nil 接收者，所以这里
+			// 不需要再包一层 nil 检查，也不需要造一个空实现。
+			Push:   webPush,
 			Build:  app.BuildMessageViews,
 			Config: cfg,
 			Logger: slog.Default(),
 		})
 		app.Bot = botService
-		slog.Info("AI 机器人子系统已启用", "queue_size", cfg.BotQueueSize)
+		slog.Info("AI 机器人子系统已启用", "queue_size", cfg.BotQueueSize,
+			"web_push", webPush != nil && webPush.Enabled())
 	} else {
 		// kill switch / 无 DB / 未配消息 KEK：机器人完全停机，真人链路零影响。
 		slog.Info("AI 机器人子系统未启用",
 			"enabled", cfg.BotEnabled, "database", db != nil, "message_kek", msgCipher != nil)
 	}
-
-	// v0.14.0：Web Push。VAPID 未配置（或配置不合法）时 dispatcher 保持
-	// Enabled()==false，前端不展示开关、后端不派发，其余功能完全不受影响。
-	var webPush *push.Dispatcher
-	if v, verr := push.NewVAPID(cfg.VAPIDPublicKey, cfg.VAPIDPrivateKey, cfg.VAPIDSubject); verr == nil {
-		webPush = push.NewDispatcher(db, hub, push.NewSender(v, slog.Default()), slog.Default())
-	} else {
-		// 只记录「未启用」这一事实，绝不打印任何密钥片段。
-		slog.Info("Web Push 未启用", "reason", verr)
-	}
-	app.Push = webPush
 
 	// ── v0.44.0：发版播报 ──────────────────────────────
 	// 「服务端版本一变就给全体订阅者推一条通知」，点开是站点首页。

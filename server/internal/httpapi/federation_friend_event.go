@@ -183,22 +183,26 @@ func (app *App) handleFriendAcceptEvent(w http.ResponseWriter, r *http.Request, 
 		writeError(w, http.StatusServiceUnavailable, "db_unavailable", "确认好友关系失败")
 		return
 	}
-	// 🔴 v0.49.2：「账号还没同步过来」不是「这件事不需要处理」，必须可重试。
+	// 🔴 v0.49.3/v0.49.4：「账号还没就绪」不是「这件事不需要处理」，必须可重试。
 	//
 	// 真跑现场（n0，机器人 472 × 人类 A）：
-	//   accept 事件走 outbox（秒级）→ 到达 n0 时 A 的账号行还没复制过来（分钟级）
-	//   → ConfirmRemoteFriendAccept 按契约返回 false,nil（账号不 active 属正常业务分支，
+	//   accept 事件走 outbox（秒级）→ 到达 n0 时 A 还没到「可用」状态（分钟级）
+	//   → ConfirmRemoteFriendAccept 按契约返回 false,nil（不可交互属正常业务分支，
 	//     不该报错，这条契约有真库用例守着）
 	//   → 事件被标 done、永不重试
 	//   → 之后 friendships 复制带来的那一行，又因为归属守卫
-	//     （owner.home_node = 对端节点，而 n0 上账号的 home_node 都是 0）
-	//     补不上反方向 → 永久缺一半好友行，机器人侧在 n0 上永远看不到这个好友。
+	//     （owner.home_node = 对端节点，而机器人 home_node=0 ≠ n1）
+	//     补不上反方向 → 永久缺一半好友行。
 	//
-	// 两条通道同时堵死，用户能看到的只是「n1 上正常、n0 上像没加过」。
-	// 所以这里区分两种 changed=false：材料没到（503，让 outbox 稍后重试）
-	// 与真正的幂等命中（200，回 4xx 会让对端记成永久失败）。
-	if !changed && !app.bothAccountsPresent(r.Context(), ev.FromID, ev.ToID) {
-		slog.Info("联邦：好友事件涉及账号尚未同步到本节点，等待重试",
+	// 🔴 v0.49.3 这里写错了一版：只判「账号行在不在」。而实际现场是
+	//   「行在、status 还是 pending」（注册后立刻被 SQL 批准，但 active 版本
+	//   还没复制过来）—— 于是这里返回 true → 回 200 → 事件 done，
+	//   而 ConfirmRemoteFriendAccept 那边按 accountActiveFilter 判成 1 个可用
+	//   → no-op。**同一个问题在两处用了两套判据，结论就不一致了**。
+	//   v0.49.4 改成与 store 层同一语义（active + 未软删），
+	//   判据只有一处定义（accountActiveFilter），这里复用而不手抄。
+	if !changed && !app.bothAccountsUsable(r.Context(), ev.FromID, ev.ToID) {
+		slog.Info("联邦：好友事件涉及账号尚未就绪，等待重试",
 			"action", ev.Action, "from", ev.FromID, "to", ev.ToID)
 		writeError(w, http.StatusServiceUnavailable, "accounts_not_synced",
 			"好友事件涉及账号尚未同步到本节点")
@@ -211,16 +215,21 @@ func (app *App) handleFriendAcceptEvent(w http.ResponseWriter, r *http.Request, 
 	app.finishFriendEvent(w, r, ev, changed, nil)
 }
 
-// bothAccountsPresent 判断两个账号在本地是否都已落库。
+// bothAccountsUsable 判断两个账号在本地是否都已「可用」（active 且未软删）。
 //
-// 只问「行在不在」：账号是否 active 由 ConfirmRemoteFriendAccept 自己判
-// （那是业务判据，不该在这里重复实现一遍 —— 两处判据迟早会漂移）。
-func (app *App) bothAccountsPresent(ctx context.Context, a, b int64) bool {
+// 🔴 必须用与 store 层同一个准入定义（accountActiveFilter 的语义），
+// 不能只查「行在不在」。v0.49.3 就是这么错的：行在、status 还是 pending，
+// 这里判 true（回 200 让事件 done），store 那边判 activeAccounts=1（no-op），
+// 两边结论不一致 → 好友关系永久缺一半，而且事件永远不会再重试。
+//
+// 用 GetActiveAccountByID 而不是自己写 SQL：准入规则只能有一处定义，
+// 否则将来加一种「不可交互」状态时一定会漏掉这一处。
+func (app *App) bothAccountsUsable(ctx context.Context, a, b int64) bool {
 	for _, id := range []int64{a, b} {
 		if id <= 0 {
 			return false
 		}
-		if _, err := app.Store.GetAccountByID(ctx, id); err != nil {
+		if _, err := app.Store.GetActiveAccountByID(ctx, id); err != nil {
 			return false
 		}
 	}

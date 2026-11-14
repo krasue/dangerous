@@ -86,7 +86,7 @@ def psql(host, sql_text):
     return [ln for ln in out.splitlines() if ln.strip()]
 
 
-def api(base, method, path, body=None, token=None, timeout=40, retries=3):
+def api(base, method, path, body=None, token=None, timeout=40, retries=5):
     """调后端接口。**传输层异常必须重试**，这是 cpolar 隧道的既有性质。
 
     v0.49.0 首跑就在第 302 行（登录 n0）挂了：
@@ -97,6 +97,9 @@ def api(base, method, path, body=None, token=None, timeout=40, retries=3):
     这不是线上故障，是量具的缺陷。而「量具坏了」与「被测量对象坏了」的红
     长得一模一样：一次未捕获的握手异常，表现成整个验收脚本中断，
     和「n0 真的登上不去」分不开。所以重试放在 api() 里，一次都不外泄。
+
+    重试 5 次、退避 1/2/3/4 秒（累计约 10 秒）：实测 cpolar 的抖动会连续
+    抽两三下，3 次重试（约 3 秒）不够。
 
     HTTPError 不重试：那是后端给出的真实响应（401/403/409 都是结论，不是抖动）。
     """
@@ -120,7 +123,7 @@ def api(base, method, path, body=None, token=None, timeout=40, retries=3):
         except (urllib.error.URLError, OSError, ssl.SSLError) as e:
             last_err = e
             if attempt < retries:
-                time.sleep(0.7 * attempt)   # 1.4s / 2.1s，够 cpolar 缓过来
+                time.sleep(min(attempt, 4))   # 1/2/3/4 秒，累计约 10 秒
     raise RuntimeError("%s %s 重试 %d 次仍失败（传输层，不是后端应答）：%r"
                        % (method, path, retries, last_err))
 
@@ -236,16 +239,28 @@ def ask_bot(label, base, token, n_host):
     上一次两个分支各写一遍，A2 多了一句「只回一条」的 A3b，
     编号和 A1 的 A3 对不上，读报告时要猜。
     """
-    before = count_bot_replies(base, token)
-    st, body = api(base, "POST", "/messages", {
-        "client_msg_id": "qa49_a%s_%d" % (label, int(time.time() * 1000)),
-        "conversation_type": "direct", "peer_id": BOT_ID,
-        "kind": "text", "text": "这是来自 %s 的验收消息，请回一个短句。" % label,
-    }, token)
+    try:
+        before = count_bot_replies(base, token)
+    except Exception as e:  # noqa: BLE001
+        check("A%sa 读历史基线" % label, False, "读历史异常：%r" % e)
+        return
+    try:
+        st, body = api(base, "POST", "/messages", {
+            "client_msg_id": "qa49_a%s_%d" % (label, int(time.time() * 1000)),
+            "conversation_type": "direct", "peer_id": BOT_ID,
+            "kind": "text", "text": "这是来自 %s 的验收消息，请回一个短句。" % label,
+        }, token)
+    except Exception as e:  # noqa: BLE001
+        check("A%sa 发消息被接受" % label, False, "请求异常：%r" % e)
+        return
     check("A%sa 发消息被接受" % label, st in (200, 201), "%s %s" % (st, body))
 
     ok, last = wait_for(lambda: count_bot_replies(base, token) > before, timeout=90)
-    after = count_bot_replies(base, token)
+    try:
+        after = count_bot_replies(base, token)
+    except Exception as e:  # noqa: BLE001
+        after = before
+        last = (last or "") + "；收尾读历史异常：%r" % e
     detail = "回复数 %s → %s" % (before, after)
     if not ok:
         detail += "；%s 最近一次调用 http_status|error_class|outcome|ms|runes = %s" % (
@@ -315,13 +330,25 @@ def count_bot_replies(base, token):
 
 def group_c(acc_id):
     print("\n=== C 组 · 好友行 ===")
+    sql = ("SELECT owner_id, friend_id, status FROM friendships "
+           "WHERE owner_id IN (%d,%d) AND friend_id IN (%d,%d) "
+           "ORDER BY owner_id;" % (acc_id, BOT_ID, acc_id, BOT_ID))
+
+    def snapshot():
+        rows = psql("n0", sql)
+        return [r for r in rows if r.split("|")[2] == "active"], rows
+
     try:
-        rows0 = psql("n0", "SELECT owner_id, friend_id, status FROM friendships "
-                           "WHERE owner_id IN (%d,%d) AND friend_id IN (%d,%d) "
-                           "ORDER BY owner_id;" % (acc_id, BOT_ID, acc_id, BOT_ID))
-        actives = [r for r in rows0 if r.split("|")[2] == "active"]
-        check("C1 机器人所在节点有双向好友行", len(actives) == 2,
-              "n0 上找到 %d 条 active：%s" % (len(actives), rows0))
+        # 🔴 必须等收敛，不能拍一次快照。v0.49.1/0.49.2 两次都在这条上误判：
+        #    accept 事件走 outbox（秒级）、账号与关系表复制是分钟级。加完好友
+        #    立刻查，看到的必然是「还在路上」的中间态。
+        #    而 v0.49.3 之后事件本身也会因 accounts_not_synced 回 503 重试 ——
+        #    状态机本来就不是瞬时的，判据也必须是「一段时间内收敛」。
+        ok, _ = wait_for(lambda: len(snapshot()[0]) == 2, timeout=150)
+        actives, rows = snapshot()
+        check("C1 机器人所在节点有双向好友行", ok and len(actives) == 2,
+              "n0 上 %d 条 active（期望 2）：%s；全部行：%s"
+              % (len(actives), actives, rows))
     except Exception as e:  # noqa: BLE001
         skip("C1 双向好友行", "查询失败：%s" % e)
 
@@ -347,30 +374,42 @@ def make_account(label, n_host, base_url):
 
     审批用 SQL 直接放行，是因为本项目的注册要管理员批准；
     这只是省一步人工点击，不改变判定（照 qa-federation-2node.py 的既有做法）。
+
+    🔴 任何一步失败都**不能抛出去**：v0.49.3 那轮就是因为 n0 登录撞上隧道
+       连续三次抖动，RuntimeError 直接把整个脚本打断 —— 后面 B 组、C 组
+       一行没跑就被判「验收失败」。单项拿不到就让它 SKIP，其余项照跑，
+       报告才有信息量。这是「量具坏了不该伪装成被测对象坏了」的另一面。
     """
     name = rand_name("qa49_%s_" % label)
     print("\n注册测试账号 %s（%s）…" % (name, n_host))
-    st, body = api(base_url, "POST", "/register", {"username": name, "password": PW})
-    if st not in (200, 201):
-        return None, None, "%s 注册失败：%s %s" % (n_host, st, body)
-    rows = psql(n_host, "SELECT id FROM accounts WHERE username='%s';" % name)
-    if not rows:
-        return None, None, "%s 注册成功但库里查不到 %s" % (n_host, name)
-    acc = int(rows[0])
-    psql(n_host, "UPDATE accounts SET account_status='active', approved_at=now(), "
-                 "must_change_password=false WHERE id=%d;" % acc)
-    st, body = api(base_url, "POST", "/login", {"username": name, "password": PW})
-    tok = body.get("token") if st == 200 else None
-    if not tok:
-        return acc, None, "%s 登录失败：%s %s" % (n_host, st, body)
-    return acc, tok, None
+    try:
+        st, body = api(base_url, "POST", "/register", {"username": name, "password": PW})
+        if st not in (200, 201):
+            return None, None, "%s 注册失败：%s %s" % (n_host, st, body)
+        rows = psql(n_host, "SELECT id FROM accounts WHERE username='%s';" % name)
+        if not rows:
+            return None, None, "%s 注册成功但库里查不到 %s" % (n_host, name)
+        acc = int(rows[0])
+        psql(n_host, "UPDATE accounts SET account_status='active', approved_at=now(), "
+                     "must_change_password=false WHERE id=%d;" % acc)
+        st, body = api(base_url, "POST", "/login", {"username": name, "password": PW})
+        tok = body.get("token") if st == 200 else None
+        if not tok:
+            return acc, None, "%s 登录失败：%s %s" % (n_host, st, body)
+        return acc, tok, None
+    except Exception as e:  # noqa: BLE001
+        return None, None, "%s 建账号时异常（不中断本次验收）：%r" % (n_host, e)
 
 
 def befriend_bot(base_url, token, label):
-    """加机器人为好友（v0.48.0 起机器人当场通过）。"""
-    st, body = api(base_url, "POST", "/friend-requests",
-                   {"to_account_id": BOT_ID, "note": "qa49 自动通过验收"},
-                   token)
+    """加机器人为好友（v0.48.0 起机器人当场通过）。失败只记 FAIL，不抛。"""
+    try:
+        st, body = api(base_url, "POST", "/friend-requests",
+                       {"to_account_id": BOT_ID, "note": "qa49 自动通过验收"},
+                       token)
+    except Exception as e:  # noqa: BLE001
+        check("%s 加机器人当场通过" % label, False, "请求异常：%r" % e)
+        return
     check("%s 加机器人当场通过" % label,
           st in (200, 201) and body.get("status") == "accepted", "%s %s" % (st, body))
 

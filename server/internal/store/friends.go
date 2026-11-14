@@ -518,10 +518,13 @@ func (s *Store) ConfirmRemoteFriendAccept(ctx context.Context, requesterID, targ
 		// 自愈要成立，下面三道防线缺一不可（第四道是「上面的 pending 老路径
 		// 一个字都不改」，返回值语义也不变：真建了关系 → true）。
 		//
-		// ① 只在这对账号之间**完全没有** friendships 行时才建 —— 见
-		//    insertFriendshipPairIfAbsentSQL。已存在（active 或 dissolved）
-		//    一律不碰，直接 return false。原因：事件会重试、关系表还有每轮
-		//    全量拉取，无条件 upsert 会把用户主动删掉的好友又加回来。
+		// ① 只在「缺哪一个方向就补哪一个」的前提下建，且**绝不改动已存在的行**
+		//    —— 见 insertFriendshipPairIfAbsentSQL。v0.49.0 原本是「两方向都
+		//    不存在才建」，v0.49.2 改成逐行判断：复制可能先带来一半，
+		//    那时若坚持「要么都插要么都不插」，缺的那一半就永远补不上。
+		//    已存在（active 或 dissolved）的行一律不碰，直接 return false。
+		//    原因：事件会重试、关系表还有每轮全量拉取，无条件 upsert 会把
+		//    用户主动删掉的好友又加回来。
 		//
 		// ② 两个账号必须都 active 且未软删。friendships 两侧外键都指向
 		//    accounts，对端目录还没同步过来时硬插会撞 23503，把整批好友同步
@@ -529,6 +532,12 @@ func (s *Store) ConfirmRemoteFriendAccept(ctx context.Context, requesterID, targ
 		//    所以这里不报错，只回 false。判据复用 accountActiveFilter 而不是
 		//    手抄条件：准入规则只能有一处定义，否则将来加一种「不可交互」状态
 		//    时，一定会漏掉这一处。
+		//
+		//    🔴 v0.49.4 补的一环：这里返回 false 之后，「事件该不该重试」
+		//    必须由调用方按**同一个判据**判断（httpapi 的 bothAccountsUsable）。
+		//    v0.49.3 那里只判「账号行在不在」，于是 pending 的账号被判成
+		//    「已就绪」→ 回 200 → 事件 done → 自愈永久错过。两处判据不一致
+		//    比没有判据更坏：它让 no-op 看起来像成功。
 		//
 		// ③ 至少一方必须是机器人。**这是安全边界，不是优化。**
 		//

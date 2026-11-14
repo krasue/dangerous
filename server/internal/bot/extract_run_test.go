@@ -15,6 +15,8 @@ package bot
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -34,6 +36,24 @@ import (
 
 // extractTestPrompt 是**占位串**，不是提示词（见文件头）。
 const extractTestPrompt = "prompt-under-test"
+
+// promptFingerprint 是 `extract` 包里同名 helper 的双胞胎：只给字数与前 8 位 sha256。
+//
+// 为什么不共用：`extract.promptFingerprint` 是小写（测试专用，本就不可导出），
+// 为了给另一个包的测试用而把它提到产品代码里，等于让一条**只服务于诊断信息**的
+// 字符串格式混进产品 API —— 不值得。两份实现各 4 行，改一处时另一处会立刻红，
+// 不需要靠共享来保持一致。
+//
+// 为什么失败分支不能打 %q / %s：`go test -v` 的输出会被整段贴进验收报告、
+// 聊天记录、issue，而抽取提示词是**运营方写的产品文案**，不属于程序。
+// 一次失败分支就足以把它带出去，而且恰恰是在「出问题」的时候 ——
+// 那时人最容易把整段输出原样保存下来。
+// 指纹够回答「是同一个东西吗」，又不泄漏一个字；比只报长度多一层：
+// **等长但内容不同**（比如程序用等长的前缀替换了开头）也能分辨。
+func promptFingerprint(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return fmt.Sprintf("%d 字/sha %s", len([]rune(s)), hex.EncodeToString(sum[:4]))
+}
 
 // ── 假实现 ──────────────────────────────────────────────────
 
@@ -657,10 +677,10 @@ func TestExtractSendsStoredPromptVerbatim(t *testing.T) {
 	// 失败分支不打 %q：`got` 就是**运营方写的那段提示词**（外加可能的程序前言），
 	// 而 `go test -v` 的输出会被整段贴进验收报告 / 聊天记录 / issue ——
 	// 恰恰在「出问题」的时候，人最容易把整段输出原样保存下来。
-	// 只报两边的字符数：长度不等就已经说明「程序加了东西」，够定位了。
+	// 指纹能分辨「等长但内容不同」（程序用等长前缀替换了开头），只报长度不行。
 	if got := f.provider.calls[0].SystemPrompt; got != extractTestPrompt {
-		t.Fatalf("抽取 system 与库里的提示词不逐字相等：得到 %d 字符，期望 %d 字符（提示词明文不入日志）",
-			len([]rune(got)), len([]rune(extractTestPrompt)))
+		t.Fatalf("抽取 system 与库里的提示词不逐字相等：得到 %s，期望 %s（提示词明文不入日志）",
+			promptFingerprint(got), promptFingerprint(extractTestPrompt))
 	}
 }
 

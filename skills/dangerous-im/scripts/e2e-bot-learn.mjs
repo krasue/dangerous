@@ -807,7 +807,25 @@ const tests = [
     },
   },
 
-  { group: 'bot-search / bot-stats' },
+  {
+    name: 'bot-forget --yes：DELETE 回 404 时按「已删掉了」报成功（丢响应重发的常见结果）',
+    // 契约是「状态幂等、回执不幂等」：api() 因隧道丢响应会重发 DELETE，
+    // 第一发已删成功、第二发必回 404。若把它当失败，一次真实的删除会以
+    // learning_not_found 结束，调用方会去重试或误判。
+    fn: async () => {
+      resetState();
+      failRule('DELETE', /\/learning\/7$/, 404, 'not_found', '学习条目不存在或已删除');
+      const r = await cliOk(['bot-forget', '1', '7', '--yes']);
+      eq(r.json.ok, true, '应判成功，不是失败');
+      eq(r.json.deleted, true, 'deleted');
+      eq(r.json.already_absent, true, '必须显式标出「删的时候已经不在了」，别让人以为这次删的就是它');
+      includes(r.json.message, '已删除状态', '要说清为什么报成功');
+    },
+  },
+
+  {
+    group: 'bot-search / bot-stats',
+  },
   {
     name: 'bot-search 发送 query/owner_username/limit，并回显命中 id',
     fn: async () => {

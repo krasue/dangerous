@@ -1929,9 +1929,19 @@ async function passLearn(method, p, body, opts = {}) {
   try {
     return await api(method, p, body, { ...opts, throwOnError: true });
   } catch (e) {
+    // absentOK：把 404 当成「它已经不在了」返回，而不是退出。
+    // 只给 bot-forget 用，理由见该命令：**状态幂等但回执不幂等** —— api() 遇到隧道
+    // 丢响应会重发一次 DELETE，第一发其实已经删成功、第二发必回 404。若在这里 die，
+    // 一次真实的成功删除会以 learning_not_found 结束，运维看到的就是「删失败了」。
+    if (opts.absentOK && isAbsent(e)) return { absent: true };
     dieLearn(e, opts.extra || {});
     return undefined; // dieLearn() 已 exit；保留 return 便于静态分析
   }
+}
+
+/** 404 那一类：服务端可能用 not_found 或 learning_not_found（历史包袱），两个都认。 */
+function isAbsent(e) {
+  return Boolean(e) && (e.status === 404 || e.code === 'not_found' || e.code === 'learning_not_found');
 }
 
 /** --yes / --dry-run 这类开关：既接受裸写（true），也接受 true/1/yes。 */
@@ -2532,7 +2542,27 @@ async function cmdBotForget(flags, pos) {
     return;
   }
 
-  await passLearn('DELETE', detailPath, undefined, { extra: { bot: botRef(bot) } });
+  const del = await passLearn('DELETE', detailPath, undefined, {
+    extra: { bot: botRef(bot) },
+    absentOK: true,
+  });
+  if (del && del.absent) {
+    // 前面 GET 明明看到了这条，DELETE 却回 404 —— 只能是「在这次 DELETE 之前它没了」。
+    // 最常见的来源是 api() 因为隧道丢响应重发了一次，第一发已经删成功。
+    // 报成功并说明原因：否则一次真实的成功删除会以「不存在」结束，调用方会去重试或误判。
+    out({
+      ok: true,
+      deleted: true,
+      mode: 'soft-delete',
+      already_absent: true,
+      bot: botRef(bot),
+      item_id: itemId,
+      deleted_item: summary,
+      message: '这条在删除时已经处于已删除状态（多半是上一次请求已经生效、只是响应丢了）。不需要再删。',
+      next_step: `要确认：bot-knowledge ${label} 里不会再出现 ${itemId}。`,
+    });
+    return;
+  }
   out({
     ok: true,
     deleted: true,

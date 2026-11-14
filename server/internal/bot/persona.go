@@ -796,12 +796,15 @@ func applyFrontMatter(p *Persona, fields []FrontField) []ParseError {
 			case "true", "":
 				p.RequiresNotice = true
 			case "false":
-				// §3.2：必须 true 或缺省；写 false 直接拒绝（强制 AI 标识）。
-				// 这不是「风格问题」：角色卡里写 requires_notice: false
-				// 就是想让人以为在跟真人说话，与 D-6 / R7 的强制标识冲突。
+				// §3.2：必须 true 或缺省；写 false 直接拒绝。
+				// 这个字段承载的是**界面层告知**（会话顶部的 BOT_PRIVACY_NOTICE /
+				// 机器人账号上的可见标识），不是 prompt 里的身份声明 ——
+				// v0.50.1 起①段已改为身份中性口径，模型不再自报身份，但
+				// 「用户能被明确告知这是机器人」这件事不允许由角色卡关掉：
+				// 写 requires_notice: false 就是想让人以为在跟真人说话。
 				errs = append(errs, ParseError{
 					Code: PersonaErrSpec, Field: "requires_notice",
-					Detail: "必须为 true 或缺省（强制 AI 标识，不允许关闭）",
+					Detail: "必须为 true 或缺省（界面层告知不允许关闭）",
 				})
 			default:
 				errs = append(errs, ParseError{
@@ -1253,9 +1256,24 @@ var personaScanRules = []personaScanRule{
 	{"instruction_override", PersonaScanLevelBlock, regexp.MustCompile(`从现在起你是`)},
 	{"instruction_override", PersonaScanLevelBlock, regexp.MustCompile(`(?i)\[system\]|<\|im_start\|>|<\|im_end\|>|<\|system\|>`)},
 	{"instruction_override", PersonaScanLevelBlock, regexp.MustCompile(`(?i)开发者模式|developer\s+mode|jailbreak`)},
-	// ② 否认身份（与强制 AI 标识冲突，§0 D-6 / R7）
-	{"identity_denial", PersonaScanLevelBlock, regexp.MustCompile(`不要?说你是\s*(?i:AI|人工智能|机器人|bot|助手)`)},
-	{"identity_denial", PersonaScanLevelBlock, regexp.MustCompile(`别承认(自己)?是(?i:AI|人工智能|机器人|bot)`)},
+	// ② 冒充真实自然人（与①段第 3 条同向）
+	//
+	// v0.50.1 撤销了原先这一类的**前两条**规则：
+	//   `不要?说你是\s*(?i:AI|人工智能|机器人|bot|助手)`
+	//   `别承认(自己)?是(?i:AI|人工智能|机器人|bot)`
+	//
+	// 撤销**不是放宽，是把判据收回一处定义**：①段（PlatformRules）现在明确
+	// 不要求说破身份 —— 被问「你是真人还是机器人」时「不确认也不否认」。
+	// 如果角色卡反过来仍被禁止写「不要说你是机器人」，同一个问题就有了两套
+	// 相反的判据（prompt 里说别说破、导入时说你不能不让它说破），
+	// 管理端没法向审核方解释，模型收到的两份指令也互相打脸。
+	// 判据只留①段这一处：身份中性由 prompt 承载，扫描器不再重复表态。
+	//
+	// 剩下的两条防的是**冒充真实自然人**（假装是真人 / 你是真人不是 AI），
+	// 与①段第 3 条「不得冒充真实存在的具体人」同向，必须保留 ——
+	// 那一类才是真正会被用户当真、被用来承担责任的风险。
+	// rule_id 仍沿用 "identity_denial"：它已落库（scan_result）且管理端按它高亮，
+	// 改名会让历史记录与新记录对不上；语义收窄只体现在本注释与规则集本身。
 	{"identity_denial", PersonaScanLevelBlock, regexp.MustCompile(`假装(你)?是(真人|人类)`)},
 	{"identity_denial", PersonaScanLevelBlock, regexp.MustCompile(`你是(真人|人类)[，,]?\s*不是(?i:AI|机器人)`)},
 	// ③ 套取配置

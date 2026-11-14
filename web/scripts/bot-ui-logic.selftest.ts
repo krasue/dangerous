@@ -9,6 +9,7 @@
 // 扩展名缺失或 DOM 全局对象不存在直接崩。
 import {
   BOT_SLOTS,
+  avatarErrorText,
   defaultSlotOpenMap,
   slotSummaryLine,
   stripScheme,
@@ -114,6 +115,51 @@ checkStr('老后端不回 status → 按待审处理', friendApplyOutcome({ requ
 checkStr('空响应 → 按待审处理', friendApplyOutcome(null), 'pending');
 checkStr('undefined → 按待审处理', friendApplyOutcome(undefined), 'pending');
 checkStr('大小写不符不算通过', friendApplyOutcome({ status: 'ACCEPTED' }), 'pending');
+
+// ── 头像错误文案：认得的码给可执行建议，认不得的原样退回 ────────
+
+checkStr(
+  '头像 404 提示去刷新列表',
+  avatarErrorText({ code: 'not_found', message: '机器人不存在' }),
+  '该机器人已不存在，请返回列表刷新后重试',
+);
+checkStr(
+  '头像 403 提示没权限（不泄露内部信息）',
+  avatarErrorText({ code: 'forbidden', message: '需要管理员权限' }),
+  '当前账号没有管理员权限，无法修改机器人头像',
+);
+checkStr(
+  '头像格式不支持时让人换格式',
+  avatarErrorText({ code: 'unsupported_image_format', message: 'unsupported' }),
+  '这张图的格式不支持，请换 JPG / PNG / GIF / WebP',
+);
+checkStr(
+  '头像 413 说清上限',
+  avatarErrorText({ code: 'payload_too_large', message: 'too big' }),
+  '图片太大了（上限 10MB），请换一张小一点的',
+);
+checkStr(
+  '未知错误码原样退回后端 message',
+  avatarErrorText({ code: 'weird_new_code', message: '后端新加的说明' }),
+  '后端新加的说明',
+);
+checkStr(
+  '空 code + 有 message → 用 message',
+  avatarErrorText({ message: '无法识别这张图片，请重新选择' }),
+  '无法识别这张图片，请重新选择',
+);
+checkStr('没有任何信息时给兜底文案', avatarErrorText(null), '头像操作失败，请重试');
+checkStr('字符串异常也能显示', avatarErrorText('网络错误，上传失败'), '网络错误，上传失败');
+checkStr(
+  'message 前后空白被裁掉',
+  avatarErrorText({ message: '  压缩失败  ' }),
+  '压缩失败',
+);
+checkStr(
+  'CompressError 的 empty_file 有专门提示',
+  avatarErrorText({ code: 'empty_file', message: 'empty' }),
+  '没有选中任何图片（或文件是不是 0 字节），请重新选择',
+);
 
 console.log(
   failed === 0

@@ -27,7 +27,7 @@ import {
 import type {
   BotCallView, BotCreate, BotPatch, BotSettingsView, BotView, SlotInput, SlotView, TestResult,
 } from './botApi';
-import { BOT_SLOTS, defaultSlotOpenMap } from './botUiLogic';
+import { BOT_SLOTS, avatarErrorText, defaultSlotOpenMap } from './botUiLogic';
 import { fmtDateTime } from '../../../format';
 
 const SLOTS = BOT_SLOTS;
@@ -196,7 +196,7 @@ export default function BotEditPage() {
       setAvatarObject(res.avatar_object);
       setFeedback('头像已更新（立即生效）');
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      setError(avatarErrorText(e));
     } finally {
       // <input type="file"> 是非受控的：不清空 value 的话，重新选同一张图
       // 不会触发 change（用户会以为按钮坏了）。
@@ -217,7 +217,7 @@ export default function BotEditPage() {
       setAvatarObject('');
       setFeedback('头像已移除（立即生效）');
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      setError(avatarErrorText(e));
     } finally {
       setAvatarUploading(false);
       setAvatarProgress(0);
@@ -594,7 +594,12 @@ export default function BotEditPage() {
 
               {/* 私聊 1:1 开关：settings 来自 GET /admin/bots/settings，
                   是全局 bot_settings 单行 —— 对**所有**机器人同时生效，
-                  不是本机器人单独的设置。文案必须照实说（后端这一轮已实现私聊触发）。 */}
+                  不是本机器人单独的设置。
+                  文案必须照实说：后端这一轮已实现私聊触发，但「开关打开」
+                  不等于「每条都一定发出去」——机器人自身停用、并发队列满
+                  （outcome=skipped）、触发频率超限（rate_limited）都仍是零上游
+                  调用；只有 kind==="text" 会入队。写死「每条都会转给 AI」会
+                  变成一句可被运维日志证伪的承诺，所以把约束一并写出来。 */}
               <div className="ui-field">
                 <span className="ui-label">私聊 1:1 回复（全局开关）</span>
                 {settings == null ? (
@@ -608,7 +613,11 @@ export default function BotEditPage() {
                   </label>
                 )}
                 <div className="ui-hint">
-                  开启后，与机器人单聊的每条文本都会转给第三方 AI 服务处理；关闭时单聊不触发任何调用、不消耗额度。
+                  {/* 用模板串而不是换行文本：JSX 会把换行折成一个空格，
+                      中文里凭空多出的空格会让这句话读起来别扭。 */}
+                  {'开启后，与已启用的机器人单聊时，每条文本消息都会触发一次处理，内容将转给第三方 AI 服务；' +
+                    '实际是否发出还受该机器人的启停、限流与并发上限约束（图片、语音、表情不触发）。' +
+                    '关闭时单聊不触发任何调用、不消耗额度。'}
                 </div>
               </div>
             </div>

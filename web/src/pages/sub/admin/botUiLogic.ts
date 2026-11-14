@@ -64,3 +64,44 @@ export function slotSummaryLine(value: SlotSummarySource | null | undefined): st
   if (!host) return `${model} · 未填 Base URL`;
   return `${model} · ${host}`;
 }
+
+/**
+ * 后端对头像接口的稳定错误码 → 一句「用户能照做」的中文。
+ *
+ * 为什么要自己映射而不直接显示 message：这几个码的 message 是给开发者看的
+ * 短句（「图片服务未启用」），管理员看不出该干什么（换图？换节点？找运维？）。
+ * 认不出来的码一律原样退回后端 message —— 宁可显示得糙，也不能把信息吞掉。
+ */
+const AVATAR_ERROR_TEXT: Record<string, string> = {
+  not_found: '该机器人已不存在，请返回列表刷新后重试',
+  forbidden: '当前账号没有管理员权限，无法修改机器人头像',
+  unsupported_image_format: '这张图的格式不支持，请换 JPG / PNG / GIF / WebP',
+  invalid_image: '图片已损坏或不是图片，请重新选一张',
+  payload_too_large: '图片太大了（上限 10MB），请换一张小一点的',
+  internal: '服务器内部错误：该节点的图片服务可能没启用，请稍后重试或联系管理员',
+  // upload.ts 的本地归一化失败（CompressError.code），文案已足够清楚，这里只兜空值。
+  empty_file: '没有选中任何图片（或文件是不是 0 字节），请重新选择',
+};
+
+/**
+ * 头像上传 / 移除的错误文案。
+ *
+ * 入参刻意收 `unknown`：调用点同时会收到 ApiError（HTTP 错误码）与
+ * CompressError（本地解码 / 压缩失败），两者都有 code + message，
+ * 但类型不同，统一在这里做一次鸭子类型取值，免得每个 catch 里各写一遍。
+ */
+export function avatarErrorText(err: unknown): string {
+  let code = '';
+  let message = '';
+  if (typeof err === 'string') {
+    message = err;
+  } else if (err != null && typeof err === 'object') {
+    const looked = err as { code?: unknown; message?: unknown };
+    if (typeof looked.code === 'string') code = looked.code;
+    if (typeof looked.message === 'string') message = looked.message;
+  }
+  const known = AVATAR_ERROR_TEXT[code];
+  if (known) return known;
+  if (message.trim() !== '') return message.trim();
+  return '头像操作失败，请重试';
+}

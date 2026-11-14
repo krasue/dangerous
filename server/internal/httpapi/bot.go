@@ -29,6 +29,17 @@ var botAuditActions = []string{
 	"bot_primary_switch", "bot_global_toggle", "bot_direct_toggle",
 }
 
+// botPersonaAuditActions 是 v0.47.0 角色卡实际写入 admin_audit 的 4 个 action
+// （迁移 0039 已放行，54 → 58 值）。
+//
+// 🔴 刻意**不**追加进上面的 botAuditActions：bot_test.go:196 断言
+// `len(botAuditActions) == 11`，加一个就红。那条断言不是洁癖 ——
+// 它钉的是「v0.19.0 的 11 个动作一个都不能悄悄消失」，新功能自己开一片。
+var botPersonaAuditActions = []string{
+	"bot_persona_import", "bot_persona_activate",
+	"bot_persona_delete", "bot_persona_export",
+}
+
 // BotView 是机器人视图（§7 视图契约）。
 type BotView struct {
 	ID              int64      `json:"id"`
@@ -47,7 +58,9 @@ type BotView struct {
 	MaxTriggers     int        `json:"max_triggers"`
 	FallbackMode    string     `json:"fallback_mode"`
 	FallbackText    string     `json:"fallback_text"`
-	Slots           []SlotView `json:"slots"`
+	// PersonaID 是当前绑定的角色卡（v0.47.0）。nil = 没有角色卡 = v0.46 行为。
+	PersonaID *int64     `json:"persona_id"`
+	Slots     []SlotView `json:"slots"`
 	CreatedAt       string     `json:"created_at"`
 	UpdatedAt       string     `json:"updated_at"`
 }
@@ -124,6 +137,7 @@ func botView(b bot.BotAccount, slots []SlotView) BotView {
 		ContextTurns: p.ContextTurns, TimeoutMS: p.TimeoutMS, RatePerMin: p.RatePerMin,
 		RoomRatePerMin: p.RoomRatePerMin, MaxTriggers: p.MaxTriggers,
 		FallbackMode: p.FallbackMode, FallbackText: p.FallbackText,
+		PersonaID: p.PersonaID,
 		Slots:     slots,
 		CreatedAt: store.TimeString(b.CreatedAt), UpdatedAt: store.TimeString(b.UpdatedAt),
 	}

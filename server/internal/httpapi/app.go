@@ -436,6 +436,25 @@ func NewRouter(app *App) http.Handler {
 	mux.HandleFunc("PATCH /api/v1/admin/bots/settings", app.withAdmin(app.handleAdminPatchBotSettings))
 	mux.HandleFunc("GET /api/v1/admin/bots", app.withAdmin(app.handleAdminListBots))
 	mux.HandleFunc("POST /api/v1/admin/bots", app.withAdmin(app.handleAdminCreateBot))
+	// ── v0.47.0 / P1：角色卡 7 条（§5.5，全部 withAdmin、全部留痕）──
+	// 🔴 必须注册在 GET /admin/bots/{id} **之前**，与上面 settings 那两条同理：
+	// 这几条都是 /admin/bots/{id}/personas… 前缀，先注册具体前缀能避免
+	// 「{id} 段吃掉后半截」这类路由歧义在改动接口时突然出现（Go 1.22 的
+	// ServeMux 目前会选更具体的模式，但依赖它的隐含规则不如把顺序写死）。
+	mux.HandleFunc("POST /api/v1/admin/bots/{id}/personas/preview",
+		app.withAdmin(app.handleAdminPersonaPreview))
+	mux.HandleFunc("GET /api/v1/admin/bots/{id}/personas",
+		app.withAdmin(app.handleAdminPersonaList))
+	mux.HandleFunc("POST /api/v1/admin/bots/{id}/personas",
+		app.withAdmin(app.handleAdminPersonaImport))
+	mux.HandleFunc("GET /api/v1/admin/bots/{id}/personas/{persona_id}",
+		app.withAdmin(app.handleAdminPersonaGet))
+	mux.HandleFunc("POST /api/v1/admin/bots/{id}/personas/{persona_id}/activate",
+		app.withAdmin(app.handleAdminPersonaActivate))
+	mux.HandleFunc("DELETE /api/v1/admin/bots/{id}/personas/{persona_id}",
+		app.withAdmin(app.handleAdminPersonaDelete))
+	mux.HandleFunc("GET /api/v1/admin/bots/{id}/personas/{persona_id}/export",
+		app.withAdmin(app.handleAdminPersonaExport))
 	mux.HandleFunc("GET /api/v1/admin/bots/{id}", app.withAdmin(app.handleAdminGetBot))
 	mux.HandleFunc("PATCH /api/v1/admin/bots/{id}", app.withAdmin(app.handleAdminUpdateBot))
 	mux.HandleFunc("DELETE /api/v1/admin/bots/{id}", app.withAdmin(app.handleAdminDeleteBot))

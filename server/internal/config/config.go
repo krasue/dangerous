@@ -115,6 +115,18 @@ type Config struct {
 	// 有界队列容量（异步触发，N1：绝不阻塞真人发送）。
 	BotQueueSize int
 
+	// ── v0.47.0 角色卡（P1）─────────────────────────────────────
+	// BotPersonaMaxBytes 是上传角色卡的体积硬上限（字节）。只能调低：
+	// bot.Parse 里还有一道 64 KiB 的同款检查，两处都过才收，配置不是唯一防线。
+	// 之所以允许调低：小站可以把「一张卡 60 KB」这种明显异常的先挡在 IO 层。
+	BotPersonaMaxBytes int
+	// BotPersonaMaxPromptChars 是「②段进 prompt」的预算（字符）。
+	//
+	// 🔴 它只调低**告警阈值**与展示用的预算数字；真正的硬上限是
+	// bot.PersonaMaxPromptRunes（6000，设计 §2）。不在 runtime 里改渲染器，
+	// 是因为那会让一条环境变量就能突破 §2 的预算约束，而 §2 是产品约束。
+	BotPersonaMaxPromptChars int
+
 	// ── v0.22.0 多节点联邦基座 ──────────────────────────────
 	// 本节点编号（0–1023）。0 = 单节点形态（现有部署），不位移任何序列。
 	// 编号占全局 ID 的高 10 位：newID = NodeID<<43 | local_seq。
@@ -244,6 +256,9 @@ func Load() Config {
 		BotRoomRatePerMin:       envInt("DANGEROUS_BOT_ROOM_RATE_PER_MIN", 20, 1, 600),
 		BotHTTPTimeoutCeilingMS: envInt("DANGEROUS_BOT_HTTP_TIMEOUT_CEILING_MS", 120000, 1000, 600000),
 		BotQueueSize:            envInt("DANGEROUS_BOT_QUEUE_SIZE", 256, 1, 4096),
+		// v0.47.0 角色卡：上限 = 设计 §3.4 的 64 KiB / §2 的 6000 字符，只能往下调。
+		BotPersonaMaxBytes:       envInt("DANGEROUS_BOT_PERSONA_MAX_BYTES", 65536, 1024, 65536),
+		BotPersonaMaxPromptChars: envInt("DANGEROUS_BOT_PERSONA_MAX_PROMPT_CHARS", 6000, 500, 6000),
 
 		// v0.22.0 联邦基座。这里只做「去空白 + 小写」，不做兜底纠正：
 		// realm / realm_mode 是安全边界，配错必须启动失败而不是悄悄改成默认值，

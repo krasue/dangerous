@@ -21,16 +21,12 @@ package httpapi
 
 import "testing"
 
-// botPersonaAuditActions 是 P1 新增的四个动作（设计 §5.5）。
-//
-// ⚠️ 刻意**不**扩 bot.go 的 botAuditActions：bot_test.go:196 断言 len==11，
-// 加一个就红。新动作独立成切片，接线时由 persona handler 使用（T06）。
-var botPersonaAuditActions = []string{
-	"bot_persona_import",
-	"bot_persona_activate",
-	"bot_persona_delete",
-	"bot_persona_export",
-}
+// ⚠️ 这里**不**自己声明一份动作清单：清单的真源是 bot.go 的
+// botPersonaAuditActions（T06 接线后由 handler 真实使用）。从生产代码里读它，
+// 才能同时钉住两件事：
+//   - 迁移 0039 的白名单包含全部应用层动作（少一个就是运行期 23514 → 500）；
+//   - 应用层没有偷偷多写一个未进白名单的动作。
+// 手抄一份清单就两种都钉不住了。
 
 // migration0038AuditBaseline 是 0038 的生效值数。写成一个具名常量是为了让
 // 「基线变了」这件事在报错里直接说出来，而不是让人去数 diff。

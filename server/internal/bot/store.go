@@ -1841,3 +1841,37 @@ func (s *Store) SoftDeletePersona(ctx context.Context, botID, personaID int64) e
 	}
 	return tx.Commit(ctx)
 }
+
+// GetPersona 按 id 取一张卡（含解密后的解析结果），供管理端详情 / 预览复用。
+//
+// 与 GetActivePersona 的分工：
+//   - GetActivePersona 是**运行时**快路径，只认「当前生效的那一张」，查不到就
+//     返回 ok=false（退回 v0.46 行为）；
+//   - GetPersona 是**管理端**路径，按 id 取任意一张（含未激活的历史版本），
+//     查不到返回 ErrPersonaNotFound。
+//
+// 两者都只解 parsed / front，不解 body —— 正文只在导出时解（GetPersonaBody），
+// 少一次解密就少一份内存里的明文。
+func (s *Store) GetPersona(ctx context.Context, botID, personaID int64) (Persona, PersonaRecord, error) {
+	var rec PersonaRecord
+	if !s.available() {
+		return Persona{}, rec, errors.New("database not configured")
+	}
+	err := s.db.QueryRow(ctx, `
+		SELECT `+personaAllColumns+` FROM bot_personas
+		 WHERE id = $1 AND bot_id = $2 AND deleted_at IS NULL`,
+		personaID, botID,
+	).Scan(personaAllTargets(&rec)...)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Persona{}, rec, ErrPersonaNotFound
+	}
+	if err != nil {
+		return Persona{}, rec, err
+	}
+	rec.decodeScan()
+	p, err := OpenPersona(s.cipher, rec.BotID, rec.ID, rec.parsedCipher, rec.frontCipher)
+	if err != nil {
+		return Persona{}, rec, err
+	}
+	return p, rec, nil
+}

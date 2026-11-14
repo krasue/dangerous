@@ -183,11 +183,48 @@ func (app *App) handleFriendAcceptEvent(w http.ResponseWriter, r *http.Request, 
 		writeError(w, http.StatusServiceUnavailable, "db_unavailable", "确认好友关系失败")
 		return
 	}
+	// 🔴 v0.49.2：「账号还没同步过来」不是「这件事不需要处理」，必须可重试。
+	//
+	// 真跑现场（n0，机器人 472 × 人类 A）：
+	//   accept 事件走 outbox（秒级）→ 到达 n0 时 A 的账号行还没复制过来（分钟级）
+	//   → ConfirmRemoteFriendAccept 按契约返回 false,nil（账号不 active 属正常业务分支，
+	//     不该报错，这条契约有真库用例守着）
+	//   → 事件被标 done、永不重试
+	//   → 之后 friendships 复制带来的那一行，又因为归属守卫
+	//     （owner.home_node = 对端节点，而 n0 上账号的 home_node 都是 0）
+	//     补不上反方向 → 永久缺一半好友行，机器人侧在 n0 上永远看不到这个好友。
+	//
+	// 两条通道同时堵死，用户能看到的只是「n1 上正常、n0 上像没加过」。
+	// 所以这里区分两种 changed=false：材料没到（503，让 outbox 稍后重试）
+	// 与真正的幂等命中（200，回 4xx 会让对端记成永久失败）。
+	if !changed && !app.bothAccountsPresent(r.Context(), ev.FromID, ev.ToID) {
+		slog.Info("联邦：好友事件涉及账号尚未同步到本节点，等待重试",
+			"action", ev.Action, "from", ev.FromID, "to", ev.ToID)
+		writeError(w, http.StatusServiceUnavailable, "accounts_not_synced",
+			"好友事件涉及账号尚未同步到本节点")
+		return
+	}
 	if changed {
 		app.pushNotice(ev.FromID, ws.NoticeFriendAccepted,
 			map[string]any{"account_id": ev.ToID})
 	}
 	app.finishFriendEvent(w, r, ev, changed, nil)
+}
+
+// bothAccountsPresent 判断两个账号在本地是否都已落库。
+//
+// 只问「行在不在」：账号是否 active 由 ConfirmRemoteFriendAccept 自己判
+// （那是业务判据，不该在这里重复实现一遍 —— 两处判据迟早会漂移）。
+func (app *App) bothAccountsPresent(ctx context.Context, a, b int64) bool {
+	for _, id := range []int64{a, b} {
+		if id <= 0 {
+			return false
+		}
+		if _, err := app.Store.GetAccountByID(ctx, id); err != nil {
+			return false
+		}
+	}
+	return true
 }
 
 // finishFriendEvent 统一收尾：日志 + ack。

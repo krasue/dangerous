@@ -310,13 +310,34 @@ func directoryPendingErr(err error) bool {
 // 一个多小时还收敛不了，那就不是「暂时」了。
 const maxDirectoryPendingAttempts = 20
 
+// accountsNotSyncedErr 判断这次失败是不是「这条好友事件涉及的账号还没复制到对端」。
+//
+// 与 directoryPendingErr 是同一族问题、不同表现：directory_pending 是「我这边
+// 目录还没有你」，accounts_not_synced 是「你那边目录还没有我提到的人」。
+// 两者都只能等，且都不该无限等。
+//
+// 真跑现场（v0.49.2）：accept 事件走 outbox（秒级），accounts 复制是分钟级。
+// 事件先到 → 对端账号不存在 → 那条好友关系永久缺一半。
+// 判据按状态码 503 + 响应体里的 code 子串，理由同 directoryPendingErr：
+// S2SError 上没有独立的 code 字段，加字段意味着所有构造点都要跟着填。
+func accountsNotSyncedErr(err error) bool {
+	var s2sErr *federation.S2SError
+	if !errors.As(err, &s2sErr) {
+		return false
+	}
+	if s2sErr.Status != http.StatusServiceUnavailable {
+		return false
+	}
+	return strings.Contains(s2sErr.Body, "accounts_not_synced")
+}
+
 // outboxRetriesExhausted 判断「可重试的暂时性失败」是不是已经重试够了。
 //
 // 单独一个函数而不是塞进 outboxOutcome：outboxOutcome 保持「这一次该不该
 // 重试」的纯语义，重试次数上限是另一件事（它是「已经试了太多次」），
 // 混在一起会让那个函数同时回答两个问题，单测也没法只钉其中一条。
 func outboxRetriesExhausted(err error, attempts int) bool {
-	if !directoryPendingErr(err) {
+	if !directoryPendingErr(err) && !accountsNotSyncedErr(err) {
 		return false
 	}
 	// attempts 是**已经失败的次数**（本次尚未计入），所以本次是第 attempts+1 次。

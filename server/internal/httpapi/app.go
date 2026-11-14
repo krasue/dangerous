@@ -455,6 +455,12 @@ func NewRouter(app *App) http.Handler {
 		app.withAdmin(app.handleAdminPersonaDelete))
 	mux.HandleFunc("GET /api/v1/admin/bots/{id}/personas/{persona_id}/export",
 		app.withAdmin(app.handleAdminPersonaExport))
+	// ── v0.48.0：机器人头像 2 条（同样必须在 GET /admin/bots/{id} 之前）──
+	// 两条都是 /admin/bots/{id}/avatar 前缀，顺序理由与上面 persona 那批完全相同。
+	mux.HandleFunc("POST /api/v1/admin/bots/{id}/avatar",
+		app.withAdmin(app.handleAdminBotAvatarUpload))
+	mux.HandleFunc("DELETE /api/v1/admin/bots/{id}/avatar",
+		app.withAdmin(app.handleAdminBotAvatarDelete))
 	mux.HandleFunc("GET /api/v1/admin/bots/{id}", app.withAdmin(app.handleAdminGetBot))
 	mux.HandleFunc("PATCH /api/v1/admin/bots/{id}", app.withAdmin(app.handleAdminUpdateBot))
 	mux.HandleFunc("DELETE /api/v1/admin/bots/{id}", app.withAdmin(app.handleAdminDeleteBot))

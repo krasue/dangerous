@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -54,6 +55,85 @@ func readMultipartImage(w http.ResponseWriter, r *http.Request) ([]byte, map[str
 	return data, fields, true
 }
 
+// errAvatarResize / errAvatarInternal 是 saveAvatarFor 的两类失败的哨兵。
+//
+// 为什么不在内核里直接写响应：同一个内核现在被两个 handler 复用
+// （本人头像 POST /me/avatar、管理端 POST /admin/bots/{id}/avatar），
+// 两者的响应契约不同，把 writeError 塞进内核就得在内核里判断「我是谁」。
+// 更实际的原因是：解码失败要经 writeImageError 分出 415 / 413 / 400 三档，
+// 而落盘 / 落库失败是 500 —— 这两类混在一个 error 上会让「数据库炸了」
+// 显示成「图片格式不支持」，排查方向直接跑偏。
+var (
+	errAvatarResize   = errors.New("avatar resize failed")
+	errAvatarInternal = errors.New("avatar internal error")
+)
+
+// writeAvatarSaveError 把 saveAvatarFor 的失败映射成响应。
+// 解码类错误（格式 / 体积）交给 writeImageError，它的分档更细。
+func (app *App) writeAvatarSaveError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, errAvatarResize):
+		writeError(w, http.StatusBadRequest, "invalid_image", "图片处理失败")
+	case errors.Is(err, errAvatarInternal):
+		writeError(w, http.StatusInternalServerError, "internal", "服务端错误")
+	default:
+		app.writeImageError(w, err)
+	}
+}
+
+// saveAvatarFor 是「设置某账号头像」的共享内核（v0.48.0 抽自 handleUploadAvatar）。
+//
+// 抽出来的唯一理由是机器人头像：它要复用**完全相同**的一条链路
+// （归一化 → 缩放到 256 → 落对象存储 → 写 avatars 行 → 更新 accounts.avatar_object
+// → 删旧对象），而不是另写一份「差不多的」实现。两份实现迟早会在某一环分叉
+// （比如一边忘了删旧对象，磁盘就慢慢涨；或一边忘了 DeleteAvatarRecord，
+// 前端拿到的 object_key 与 avatars 表对不上，头像时有时无）。
+//
+// accountID 由调用方传入，内核不假设「就是当前登录用户」。
+// handleGetAvatar 按 avatars.account_id 反推路径，所以机器人头像天然可读，
+// 读取侧一行都不用改。
+func (app *App) saveAvatarFor(ctx context.Context, accountID int64, data []byte) (string, error) {
+	decoded, err := app.Images.DecodeAutoOrient(data, media.MaxAvatarSourceBytes, media.AvatarMaxSide)
+	if err != nil {
+		return "", err // 解码类错误原样返回，由 writeImageError 分档
+	}
+	// 主图 256：等比缩放到 256×256，统一 JPEG 明文。
+	main, err := app.Images.ResizeBytes(decoded.Bytes, media.AvatarSize)
+	if err != nil {
+		return "", fmt.Errorf("%w: %v", errAvatarResize, err)
+	}
+	// object_key 是单段键（DDL：avatars/<account_id>/<object_key>），
+	// 磁盘路径由 account_id + object_key 派生；URL 的 {object_key} 才能命中单段通配。
+	objectKey, err := crypto.NewObjectKey("av_")
+	if err != nil {
+		return "", fmt.Errorf("%w: %v", errAvatarInternal, err)
+	}
+	rel := avatarObjectPath(accountID, objectKey)
+	if err := app.Objects.Put(rel, main); err != nil {
+		return "", fmt.Errorf("%w: %v", errAvatarInternal, err)
+	}
+	if err := app.Store.InsertAvatar(ctx, store.AvatarRow{
+		ObjectKey: objectKey, AccountID: accountID,
+		Width: media.AvatarSize, Height: media.AvatarSize,
+		ByteSize: len(main), Mime: "image/jpeg", SHA256: media.SHA256(decoded.Original),
+	}); err != nil {
+		return "", fmt.Errorf("%w: %v", errAvatarInternal, err)
+	}
+	// 替换成功删旧对象（失败入 file_delete_queue 重试）。
+	old, _ := app.Store.GetCurrentAvatarObject(ctx, accountID)
+	if err := app.Store.SetAvatarObject(ctx, accountID, &objectKey); err != nil {
+		return "", fmt.Errorf("%w: %v", errAvatarInternal, err)
+	}
+	if old != nil && *old != "" && *old != objectKey {
+		oldPath := avatarObjectPath(accountID, *old)
+		if err := app.Objects.Delete(oldPath); err != nil {
+			_ = app.Store.EnqueueObjectDelete(ctx, oldPath)
+		}
+		_ = app.Store.DeleteAvatarRecord(ctx, *old)
+	}
+	return objectKey, nil
+}
+
 // handleUploadAvatar 设置 / 替换本人头像（仅本人可改，鉴权由 withAccount 保证）。
 // 头像按 B8 定义为「明文 JPEG 存对象存储」，全流程不经过 MessageCipher，
 // 因此不纳入 msg_kek_missing 闸门（否则会破坏明文头像展示路径）。
@@ -68,49 +148,10 @@ func (app *App) handleUploadAvatar(w http.ResponseWriter, r *http.Request, a sto
 	if !ok {
 		return
 	}
-	decoded, err := app.Images.DecodeAutoOrient(data, media.MaxAvatarSourceBytes, media.AvatarMaxSide)
+	objectKey, err := app.saveAvatarFor(r.Context(), a.ID, data)
 	if err != nil {
-		app.writeImageError(w, err)
+		app.writeAvatarSaveError(w, err)
 		return
-	}
-	// 主图 256：等比缩放到 256×256，统一 JPEG 明文。
-	main, err := app.Images.ResizeBytes(decoded.Bytes, media.AvatarSize)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_image", "图片处理失败")
-		return
-	}
-	// object_key 是单段键（DDL：avatars/<account_id>/<object_key>），
-	// 磁盘路径由 account_id + object_key 派生；URL 的 {object_key} 才能命中单段通配。
-	objectKey, err := crypto.NewObjectKey("av_")
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "internal", "服务端错误")
-		return
-	}
-	rel := avatarObjectPath(a.ID, objectKey)
-	if err := app.Objects.Put(rel, main); err != nil {
-		writeError(w, http.StatusInternalServerError, "internal", "服务端错误")
-		return
-	}
-	if err := app.Store.InsertAvatar(r.Context(), store.AvatarRow{
-		ObjectKey: objectKey, AccountID: a.ID,
-		Width: media.AvatarSize, Height: media.AvatarSize,
-		ByteSize: len(main), Mime: "image/jpeg", SHA256: media.SHA256(decoded.Original),
-	}); err != nil {
-		writeError(w, http.StatusInternalServerError, "internal", "服务端错误")
-		return
-	}
-	// 替换成功删旧对象（失败入 file_delete_queue 重试）。
-	old, _ := app.Store.GetCurrentAvatarObject(r.Context(), a.ID)
-	if err := app.Store.SetAvatarObject(r.Context(), a.ID, &objectKey); err != nil {
-		writeError(w, http.StatusInternalServerError, "internal", "服务端错误")
-		return
-	}
-	if old != nil && *old != "" && *old != objectKey {
-		oldPath := avatarObjectPath(a.ID, *old)
-		if err := app.Objects.Delete(oldPath); err != nil {
-			_ = app.Store.EnqueueObjectDelete(r.Context(), oldPath)
-		}
-		_ = app.Store.DeleteAvatarRecord(r.Context(), *old)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"avatar_object": objectKey, "width": media.AvatarSize, "height": media.AvatarSize,

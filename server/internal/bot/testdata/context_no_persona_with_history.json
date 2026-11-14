@@ -1,0 +1,18 @@
+[
+  {
+    "Role": "system",
+    "Content": "直接给出结论，不要输出思考过程或推理步骤。"
+  },
+  {
+    "Role": "user",
+    "Content": "上一轮我问了什么"
+  },
+  {
+    "Role": "assistant",
+    "Content": "上一轮的回答"
+  },
+  {
+    "Role": "user",
+    "Content": "在吗"
+  }
+]

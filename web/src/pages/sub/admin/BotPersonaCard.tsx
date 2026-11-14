@@ -16,8 +16,8 @@ import { useCallback, useEffect, useState } from 'react';
 import { ConfirmDialog } from '../../../components/ConfirmDialog';
 import { newId } from '../../../uuid';
 import {
-  activatePersona, deletePersona, exportPersona, importPersona, listPersonas,
-  personaRatingLabel, personaRuleLabel, previewPersona, PersonaRequestError,
+  activatePersona, canImportPersona, deletePersona, exportPersona, importPersona,
+  listPersonas, personaRatingLabel, personaRuleLabel, previewPersona, PersonaRequestError,
 } from './botApi';
 import type {
   PersonaErrorView, PersonaPreviewView, PersonaRecord, PersonaScanHit,
@@ -194,7 +194,8 @@ export default function BotPersonaCard({ botId }: Props) {
   }
 
   const requiresAck = preview != null && preview.requires_scan_ack;
-  const canImport = preview != null && preview.ok && (!requiresAck || scanAck) && !busy;
+  // 判据在 botApi.canImportPersona 里（纯函数，有自测覆盖），这里只叠加 busy。
+  const canImport = canImportPersona(preview, scanAck) && !busy;
 
   return (
     <>

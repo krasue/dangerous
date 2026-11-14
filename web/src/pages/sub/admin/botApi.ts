@@ -531,19 +531,11 @@ export async function exportPersona(
   window.setTimeout(() => URL.revokeObjectURL(url), 10000);
 }
 
-/** 评级的中文呈现。mature 必须显式打标（§0 D-6）。 */
-export function personaRatingLabel(rating: string): string {
-  if (rating === 'general') return '通用';
-  if (rating === 'teen') return '青少年';
-  if (rating === 'mature') return '成人（已打标）';
-  return rating;
-}
 
-/** 命中规则的中文名。只用于展示，真源在后端规则表（rule_id）。 */
-export function personaRuleLabel(ruleID: string): string {
-  if (ruleID === 'instruction_override') return '指令覆盖（会阻断导入）';
-  if (ruleID === 'identity_denial') return '否认 AI 身份（会阻断导入）';
-  if (ruleID === 'config_probe') return '套取系统配置（会阻断导入）';
-  if (ruleID === 'memory_poison') return '记忆投毒（需人工确认）';
-  return ruleID;
-}
+// 纯判据与展示映射放在 personaLogic.ts（零依赖），这样
+// scripts/persona-logic.selftest.ts 能脱离浏览器跑。这里只做再导出，
+// 调用方的 import 路径保持不变。
+export {
+  canImportPersona, personaRatingLabel, personaRuleLabel,
+} from './personaLogic';
+export type { PersonaImportGate } from './personaLogic';

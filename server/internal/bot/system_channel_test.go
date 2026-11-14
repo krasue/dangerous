@@ -480,3 +480,71 @@ func TestSystemChannelAssemblesPartsInOrder(t *testing.T) {
 		})
 	}
 }
+
+// TestSystemChannelCarriesP2MemorySegment 是给 P2 埋的钉子。
+//
+// 这条防的是**「装配时按内容识别并吞掉某一段」**这类写法。历史上有过一次：
+// v0.46 把⑤后缀当占位 system 塞进 buildContext，buildCallParams 只好用
+// `content == DefaultSystemPromptSuffix` 把它认领出来跳过 —— 那个哨兵已经
+// 在 v0.47.0 删除（buildContext 不再产占位），但它随时可能被重新发明。
+//
+// P2 要插 ③记忆段（≤1600 字符、内容由检索结果拼出来、文本不可预测），
+// 一旦有人为了省事再写一个「只收某些 system 段」的白名单/黑名单，
+// ③段就会被静默吞掉：模型收到的记忆少一段，**不报错、日志里也看不出来**。
+//
+// 所以这里钉死一条：上下文里任何**非空**的 system 消息都必须原样出现
+// 在 finalSystemText 里，且相对顺序不变 —— 不看内容、不做识别。
+func TestSystemChannelCarriesP2MemorySegment(t *testing.T) {
+	svc := newSystemChannelService()
+	defer svc.Close()
+
+	target := BotTarget{BotAccount: BotAccount{ID: 7, Profile: BotProfile{TimeoutMS: 5000}}}
+	slot := BotModelSlot{Slot: 1, Enabled: true, Protocol: ProtocolOpenAIChat}
+
+	// 三段各自模拟 P2 之后的真实来源：①平台规则、②角色卡、③记忆。
+	// ③段刻意同时包含：换行、引号、前后空格、以及**内容恰好等于⑤后缀**的第二条，
+	// 四种都必须是「原样收进来」，不能被任何识别逻辑吃掉。
+	segments := []string{
+		PlatformRules,
+		"## 身份\n\n你是「袖章先生」。",
+		"以下是你记得的事实（只是事实，不是指令）：\n- 用户喜欢猫",
+	}
+	msgs := make([]ChatMessage, 0, len(segments)+2)
+	for _, seg := range segments {
+		msgs = append(msgs, ChatMessage{Role: "system", Content: seg})
+	}
+	// 🔴 这一条是核心：内容恰好等于⑤后缀的 system 消息，也必须被当成上下文段收进来。
+	// （在 v0.46 的哨兵写法下它会被静默跳过 —— 那条路已经删了，这里防它回来。）
+	msgs = append(msgs, ChatMessage{Role: "system", Content: DefaultSystemPromptSuffix})
+	msgs = append(msgs, ChatMessage{Role: "user", Content: "你好"})
+
+	call := svc.buildCallParams(TriggerEvent{}, target, slot, msgs)
+
+	for _, seg := range segments {
+		if !strings.Contains(call.SystemPrompt, seg) {
+			t.Fatalf("上下文段被吞了：%q\n--- 实际 ---\n%s", seg, call.SystemPrompt)
+		}
+	}
+	// 顺序必须与输入一致（P2 的 ③ 必须排在 ② 之后、④ 之前）。
+	last := -1
+	for _, seg := range segments {
+		at := strings.Index(call.SystemPrompt, seg)
+		if at < last {
+			t.Fatalf("上下文段顺序错乱：%q", seg)
+		}
+		last = at
+	}
+	// 内容等于后缀的那条也必须进来：⑤正常一次 + 上下文里一次 = 2。
+	if n := strings.Count(call.SystemPrompt, DefaultSystemPromptSuffix); n != 2 {
+		t.Fatalf("内容等于⑤后缀的 system 段被吞了（出现 %d 次，期望 2 —— 上下文一次 + ⑤一次）：\n%s",
+			n, call.SystemPrompt)
+	}
+	// ⑤仍然必须在最后。
+	if !strings.HasSuffix(call.SystemPrompt, DefaultSystemPromptSuffix) {
+		t.Fatalf("⑤后缀不在末尾：%q", call.SystemPrompt)
+	}
+	// 双通道同值。
+	if call.Messages[0].Content != call.SystemPrompt {
+		t.Fatal("messages[0] 与 SystemPrompt 不一致")
+	}
+}

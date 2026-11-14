@@ -130,6 +130,12 @@ type Syncer struct {
 	kick chan struct{}
 	// onContent 是「本机刚落进了对端内容」的回调（v0.38.0），见 Options 注释。
 	onContent func(kind string, count int)
+	// friendStore 是好友同步的存储口（v0.52.0）。
+	//
+	// 生产路径永远是 nil —— 那时 friendSink() 直接用 s.store。
+	// 只有单测会填它：「同页脏行之后的行仍要同步成功」这条断言必须能
+	// 精准制造一次 23503，而真库做不到既稳定又不留垃圾数据。
+	friendStore friendshipStore
 }
 
 // New 构造同步器。priv 长度不对时返回 nil，调用方按「未启用」处理。
@@ -234,6 +240,9 @@ func (s *Syncer) cycle(ctx context.Context) {
 // 验「一轮做了什么」，不必关心并发。
 func (s *Syncer) runOnce(ctx context.Context) RunStatus {
 	var res RunStatus
+	// 挂起超期判定放在最前：它决定这一轮要不要报「又多了几条死信」，
+	// 而且与对端无关（挂起表是全局的），每轮一次就够。
+	s.sweepFriendSuspensions(ctx)
 	adopted, rev, err := s.AdoptManifest(ctx)
 	res.Adopted, res.Rev = adopted, rev
 	if err != nil {
@@ -252,6 +261,10 @@ func (s *Syncer) runOnce(ctx context.Context) RunStatus {
 		res.Rooms += r.Rooms
 		res.Bots += r.Bots
 	}
+	// 挂起计数放在最后读：这一轮自己就可能挂起、重放、判死若干条，
+	// 读完才是「本轮结束后」的真实读数。放前面会稳定落后一轮，
+	// 而面板上「我刚看到 dead=1，刷新一下又变 0」比没有这个数字更糟。
+	s.fillFriendSuspensionCounts(ctx, &res)
 	// 只有「被取消/超时」才算中断。单个对端失败已经在 PeerResult.Error 里，
 	// 把它算成整轮中断会让「一台挂了别人还在」这条前提失效。
 	if ctx.Err() != nil {
@@ -463,6 +476,9 @@ func (s *Syncer) syncPeer(ctx context.Context, nodeID int16, n federation.NodeEn
 			return res
 		}
 
+		// 记下本页开始前已写入的数量，用来判断「这一页真的写进了账号吗」
+		// （见下面重放挂钩处的注释）。
+		pagePulledBefore := pulled
 		if len(p.Accounts) > 0 {
 			var rows []store.DirectoryAccount
 			if err := json.Unmarshal(mustJSON(p.Accounts), &rows); err != nil {
@@ -500,6 +516,27 @@ func (s *Syncer) syncPeer(ctx context.Context, nodeID int16, n federation.NodeEn
 					}
 				}
 				pulled++
+			}
+		}
+
+		// 账号副本刚落库 → 立刻重放本对端挂起的好友关系（v0.52.0）。
+		//
+		// 为什么在**这里**挂钩，而不是等 syncFriendships 开头那一次：
+		// syncFriendships 是本对端目录拉完之后才跑的，但「账号到达」到
+		// 「好友补上」之间如果再隔一分钟（下一轮），用户看到的就是
+		// 「加了好友，等半天对方才出现在列表里」——体验上等同加好友失败。
+		// 这里紧跟着写账号的循环，同一轮内就补上。
+		//
+		// 只在**本页真的写进了账号**时才做：没有新账号就没有新前提，
+		// 每页都白跑一次查询没有意义（而挂起表通常只有几十行）。
+		if pulled > pagePulledBefore {
+			if replayed, rerr := s.replayFriendSuspensions(ctx, nodeID); rerr != nil {
+				// 重放失败不影响目录同步本身：下一轮还会试。
+				s.log.Warn("联邦：账号到达后重放好友关系失败",
+					"node", n.ID, "err", rerr)
+			} else if replayed > 0 {
+				s.log.Info("联邦：账号副本到达，挂起的好友关系已补上",
+					"node", n.ID, "replayed", replayed)
 			}
 		}
 

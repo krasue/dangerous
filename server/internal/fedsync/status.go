@@ -49,6 +49,24 @@ type RunStatus struct {
 	// v0.26.2 的验收就是这么抓到它的（26 项里红了 1 项）。
 	Peers []PeerResult `json:"peers"`
 
+	// FriendPending / FriendPendingDead 是孤儿好友关系的两个计数（v0.52.0）。
+	//
+	// 为什么必须进这个结构体而不是只写日志：挂起是「一条关系还没落库」，
+	// 它在 friendship 表里**什么都没有**，任何按表的指标都看不见它。
+	// 只留一行 WARN 是不够的 —— 日志会轮转、会被忽略，而一个能随时读到的
+	// 数字才有人盯。
+	//
+	// 两个数分开而不是给一个总数：pending = 还在等（正常），
+	// dead = 等够了、大概率对端已把账号硬删（要人处理）。
+	// 合成一个数会让一条 7 天前就该看的孤儿淹没在正常的等待里。
+	//
+	// 不加 omitempty：单节点 / 刚启动时也要显式给 0，
+	// 理由与 Peers 那条相同 —— 缺字段和 0 在 JSON 上必须可区分。
+	// 读失败时留 0 并把错误写进日志（见 fillFriendSuspensionCounts）：
+	// 这个计数是可选信息，不该让整轮同步或健康检查因它失败。
+	FriendPending     int `json:"friend_pending"`
+	FriendPendingDead int `json:"friend_pending_dead"`
+
 	// AdoptError 是清单采纳的失败原因。它**不阻断**同步（可能只是某个对端
 	// 连不上，其余节点照样能同步），所以不能塞进 Error 让整轮判定为失败。
 	AdoptError string `json:"adopt_error,omitempty"`

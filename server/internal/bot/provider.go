@@ -17,6 +17,7 @@ type ErrorClass string
 
 const (
 	ErrAuth           ErrorClass = "auth"            // 401 / 403
+	ErrQuota          ErrorClass = "quota"           // 402 / 余额不足 / 额度耗尽（v0.49.1）
 	ErrTimeout        ErrorClass = "timeout"         // context.DeadlineExceeded / 网络读超时
 	ErrRateLimit      ErrorClass = "rate_limit"      // 429
 	ErrModelMissing   ErrorClass = "model_not_found" // 404 或 body 含 model_not_found
@@ -24,6 +25,17 @@ const (
 	ErrNetwork        ErrorClass = "network"         // 连接错 / DNS / EOF / 5xx / 读 body 失败
 	ErrUnknown        ErrorClass = "unknown"         // 其它
 )
+
+// 🔴 ErrQuota 为什么必须单独一类（v0.49.1，真事故）：
+//
+//	MiniMax 账户余额不足时返回 402 + {"error":{"type":"insufficient_balance_error",
+//	"message":"insufficient balance (1008)"}}。在此之前它落进 classifyHTTP 的
+//	default 分支 → unknown；而 service.go 记录调用日志时又没填 HTTPStatus →
+//	bot_call_logs 里只剩「unknown / 无状态码 / answer_runes=0 / 218ms」。
+//
+//	于是一个「充值就能好」的账单问题，在日志里长成了「AI 调用神秘失败」，
+//	排查方向会直接跑到网络、密钥、SSE 解析上去（这次就是这样跑了一圈）。
+//	上游给结论，我们就必须把结论原样留住 —— 分类是给人看的，不是给机器看的。
 
 // CallError 携带错误分类与实际 HTTP 状态；message 只描述分类，绝不夹带响应体 / Key。
 type CallError struct {
@@ -46,6 +58,8 @@ func ErrorMessage(c ErrorClass) string {
 	switch c {
 	case ErrAuth:
 		return "鉴权失败（API Key 无效或已过期）"
+	case ErrQuota:
+		return "上游账户余额不足或额度已耗尽（402）"
 	case ErrTimeout:
 		return "请求超时"
 	case ErrRateLimit:
@@ -198,6 +212,16 @@ func mergeHeaders(defaults map[string]string, custom []HeaderKV) http.Header {
 func classifyHTTP(status int, bodySnippet string) ErrorClass {
 	lower := strings.ToLower(bodySnippet)
 	switch {
+	// 余额 / 额度：必须排在 401/403 之前判定。有些上游用 403 或 429 表达
+	// 「额度用尽」，只看状态码会误判成「Key 无效」或「限流」—— 前者让人去换 Key、
+	// 后者让人去加退避，两条路都走不到「去充值」。上游给了关键词就用关键词。
+	case status == 402,
+		strings.Contains(lower, "insufficient_balance"),
+		strings.Contains(lower, "insufficient balance"),
+		strings.Contains(lower, "insufficient_quota"),
+		strings.Contains(lower, "exceeded your current quota"),
+		strings.Contains(lower, "billing_hard_limit"):
+		return ErrQuota
 	case status == 401 || status == 403:
 		return ErrAuth
 	case status == 429:

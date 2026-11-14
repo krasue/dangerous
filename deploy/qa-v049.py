@@ -30,6 +30,7 @@ import argparse
 import base64
 import json
 import random
+import ssl
 import string
 import subprocess
 import sys
@@ -85,30 +86,68 @@ def psql(host, sql_text):
     return [ln for ln in out.splitlines() if ln.strip()]
 
 
-def api(base, method, path, body=None, token=None, timeout=40):
+def api(base, method, path, body=None, token=None, timeout=40, retries=3):
+    """调后端接口。**传输层异常必须重试**，这是 cpolar 隧道的既有性质。
+
+    v0.49.0 首跑就在第 302 行（登录 n0）挂了：
+        ssl.SSLEOFError: EOF occurred in violation of protocol
+    而同一时刻 curl healthz 三次全 200、curl POST /login 正常返 401 ——
+    说明隧道是好的、请求也到得了后端，只是**首次 TLS 握手**偶发被掐。
+
+    这不是线上故障，是量具的缺陷。而「量具坏了」与「被测量对象坏了」的红
+    长得一模一样：一次未捕获的握手异常，表现成整个验收脚本中断，
+    和「n0 真的登上不去」分不开。所以重试放在 api() 里，一次都不外泄。
+
+    HTTPError 不重试：那是后端给出的真实响应（401/403/409 都是结论，不是抖动）。
+    """
     data = json.dumps(body).encode() if body is not None else None
-    req = urllib.request.Request(base + "/api/v1" + path, data=data, method=method)
-    req.add_header("Content-Type", "application/json")
-    if token:
-        req.add_header("Authorization", "Bearer " + token)
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read()
-            return resp.status, (json.loads(raw) if raw else {})
-    except urllib.error.HTTPError as e:
-        raw = e.read()
+    last_err = None
+    for attempt in range(1, retries + 1):
+        req = urllib.request.Request(base + "/api/v1" + path, data=data, method=method)
+        req.add_header("Content-Type", "application/json")
+        if token:
+            req.add_header("Authorization", "Bearer " + token)
         try:
-            return e.code, json.loads(raw or b"{}")
-        except Exception:  # noqa: BLE001
-            return e.code, {"raw": raw.decode("utf-8", "ignore")}
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                raw = resp.read()
+                return resp.status, (json.loads(raw) if raw else {})
+        except urllib.error.HTTPError as e:
+            raw = e.read()
+            try:
+                return e.code, json.loads(raw or b"{}")
+            except Exception:  # noqa: BLE001
+                return e.code, {"raw": raw.decode("utf-8", "ignore")}
+        except (urllib.error.URLError, OSError, ssl.SSLError) as e:
+            last_err = e
+            if attempt < retries:
+                time.sleep(0.7 * attempt)   # 1.4s / 2.1s，够 cpolar 缓过来
+    raise RuntimeError("%s %s 重试 %d 次仍失败（传输层，不是后端应答）：%r"
+                       % (method, path, retries, last_err))
 
 
 def healthz(base):
-    try:
-        with urllib.request.urlopen(base + "/healthz", timeout=12) as resp:
-            return resp.status, json.loads(resp.read() or b"{}")
-    except Exception as e:  # noqa: BLE001
-        return 0, {"error": str(e)}
+    """探活。同样必须重试 —— 首跑的 P0 就红在这里：
+
+        P0 n0 版本 >= v0.49.0 → 0 {'error': '<urlopen error [SSL: UNEXPECTED_EOF…>'}
+
+    healthz 返回 0 时，check 打印出来的是「版本 0」，看着像「n0 还在跑旧版本」
+    或「n0 根本没起」。而实际上 n0 一切正常，只是那一次 TLS 握手被掐了。
+    「零值」和「真值很差」在断言里同形，这是本项目反复踩的一类：
+    先分清「拿不到」和「拿到了坏值」，否则会去修一个不存在的问题。
+    """
+    last = None
+    for attempt in range(1, 4):
+        try:
+            with urllib.request.urlopen(base + "/healthz", timeout=12) as resp:
+                return resp.status, json.loads(resp.read() or b"{}")
+        except (urllib.error.HTTPError,) as e:      # 后端真的给了应答
+            return e.code, {"error": "http %d" % e.code}
+        except (urllib.error.URLError, OSError, ssl.SSLError) as e:
+            last = e
+            if attempt < 3:
+                time.sleep(0.7 * attempt)
+    # 三次都拿不到：明确标成「未取到」，不要伪装成 status=0 的坏值
+    return 0, {"error": "传输层三次失败：%r" % (last,)}
 
 
 def vnum(v):
@@ -170,6 +209,55 @@ def group_p():
 
 # ── A 组 ──────────────────────────────────────────────────────
 
+def bot_last_log(host):
+    """读该节点最近一条 bot_call_logs，用来回答「机器人为什么没回」。
+
+    只说「没回话」的验收是有缺陷的。v0.49.0 首跑就吃了这个亏：
+    A1b 只报「回复数 0 → 0」，而库里那条记录写着 http_status=NULL /
+    error_class=unknown —— 一路把排查引向「跨节点复制没生效」，
+    实际是上游 402 余额不足（补上 quota 分类之后才看得见）。
+
+    验收的价值不在于判红，而在于判红时**已经知道往哪查**。
+    """
+    try:
+        rows = psql(host,
+                    "SELECT coalesce(http_status::text,'NULL'), coalesce(error_class,'-'), "
+                    "outcome, coalesce(elapsed_ms::text,'-'), coalesce(answer_runes::text,'-') "
+                    "FROM bot_call_logs WHERE bot_id=%d ORDER BY id DESC LIMIT 1;" % BOT_ID)
+    except Exception as e:  # noqa: BLE001
+        return "查询失败：%s" % e
+    return rows[0] if rows else "无记录（连调用都没发起，问题在触发链路而非上游）"
+
+
+def ask_bot(label, base, token, n_host):
+    """发一条私聊并数回复。A1 / A2 共用一套断言。
+
+    共用不是为了少写几行，是为了让两处判据不会悄悄漂移 ——
+    上一次两个分支各写一遍，A2 多了一句「只回一条」的 A3b，
+    编号和 A1 的 A3 对不上，读报告时要猜。
+    """
+    before = count_bot_replies(base, token)
+    st, body = api(base, "POST", "/messages", {
+        "client_msg_id": "qa49_a%s_%d" % (label, int(time.time() * 1000)),
+        "conversation_type": "direct", "peer_id": BOT_ID,
+        "kind": "text", "text": "这是来自 %s 的验收消息，请回一个短句。" % label,
+    }, token)
+    check("A%sa 发消息被接受" % label, st in (200, 201), "%s %s" % (st, body))
+
+    ok, last = wait_for(lambda: count_bot_replies(base, token) > before, timeout=90)
+    after = count_bot_replies(base, token)
+    detail = "回复数 %s → %s" % (before, after)
+    if not ok:
+        detail += "；%s 最近一次调用 http_status|error_class|outcome|ms|runes = %s" % (
+            n_host, bot_last_log(n_host))
+        if last:
+            detail += "；轮询里的异常：%s" % last
+    check("A%sb 机器人回话了" % label, ok, detail)
+    check("A%sc 只回一条" % label, after - before == 1,
+          "本条消息产生了 %d 条回复（期望 1）—— 双回比不回更像故障"
+          % (after - before))
+
+
 def bot_cfg(host):
     prof = psql(host, "SELECT account_id, enabled, primary_slot, failover_enabled, "
                       "context_turns, fallback_mode FROM bot_profiles WHERE account_id=%d;" % BOT_ID)
@@ -179,7 +267,7 @@ def bot_cfg(host):
     return prof, slots
 
 
-def group_a(token_n1, token_n0, acc_id):
+def group_a(token_n1, token_n0):
     print("\n=== A 组 · 跨节点机器人 ===")
 
     # A0：配置是否真的复制过去了，且两端逐字段相同
@@ -193,40 +281,22 @@ def group_a(token_n1, token_n0, acc_id):
     except Exception as e:  # noqa: BLE001
         skip("A0 配置一致", "查询失败：%s" % e)
 
-    # A1：从 n1 私聊
-    replies_before = count_bot_replies(N1, token_n1)
-    st, body = api(N1, "POST", "/messages", {
-        "client_msg_id": "qa49_n1_" + str(int(time.time())),
-        "conversation_type": "direct", "peer_id": BOT_ID,
-        "kind": "text", "text": "在吗？这是来自 n1 的验收消息，请回一个短句。",
-    }, token_n1)
-    check("A1a n1 发消息被接受", st in (200, 201), "%s %s" % (st, body))
+    # A1：客户端在**非创建节点**（n1）时与机器人聊天 —— 这是用户的核心判据
+    ask_bot("1", N1, token_n1, "n1")
 
-    ok, last = wait_for(lambda: count_bot_replies(N1, token_n1) > replies_before, timeout=90)
-    n_after = count_bot_replies(N1, token_n1)
-    check("A1b 从 n1 私聊，机器人回话了", ok, "回复数 %s → %s（%s）" % (replies_before, n_after, last))
-    check("A3 只回一条（n1）", n_after - replies_before == 1,
-          "本条消息产生了 %d 条回复（期望 1）" % (n_after - replies_before))
-
-    # A2：从 n0 私聊（同账号；accounts 跨节点同步后才能登录 n0）
+    # A2：归属节点（n0）本身正常 —— 对照组。
     #
-    # 🔴 必须从 **n0 自己的接口**读回复数：单聊消息未必跨节点复制，
+    # 🔴 v0.49.0 首跑这里用的是「同一账号登录 n0」，结果因目录未同步而 SKIP，
+    #    整条判据白拿。同账号异节点登录是**另一项能力**（另有待验项），
+    #    不该成为 A2 的前置：A2 要证的是「机器人在 n0 也能回话」，
+    #    在 n0 注册一个本地账号同样能证，而且不受同步时序影响。
+    #
+    # 🔴 还必须从 **n0 自己的接口**读回复数：单聊消息未必跨节点复制，
     #    拿 n1 的会话历史去数 n0 上发生的回复，会把「没复制过来」误判成「机器人没回」。
     if not token_n0:
-        skip("A2 从 n0 回话", "该账号无法登录 n0（目录未同步）")
+        skip("A2 从 n0 回话", "拿不到 n0 本地账号 token（见上文注册/登录失败原因）")
         return
-    before = count_bot_replies(N0, token_n0)
-    st, body = api(N0, "POST", "/messages", {
-        "client_msg_id": "qa49_n0_" + str(int(time.time())),
-        "conversation_type": "direct", "peer_id": BOT_ID,
-        "kind": "text", "text": "这条来自 n0，同样请回一个短句。",
-    }, token_n0)
-    check("A2a n0 发消息被接受", st in (200, 201), "%s %s" % (st, body))
-    ok, last = wait_for(lambda: count_bot_replies(N0, token_n0) > before, timeout=90)
-    after = count_bot_replies(N0, token_n0)
-    check("A2b 从 n0 私聊，机器人回话了", ok, "回复数 %s → %s（%s）" % (before, after, last))
-    check("A3b 只回一条（n0）", after - before == 1,
-          "本条消息产生了 %d 条回复（期望 1）" % (after - before))
+    ask_bot("2", N0, token_n0, "n0")
 
 
 def count_bot_replies(base, token):
@@ -272,55 +342,75 @@ def group_b():
     skip("B3 kill switch", "会关掉线上机器人，须人工在管理端验证后立刻恢复")
 
 
+def make_account(label, n_host, base_url):
+    """在指定节点注册一个可用账号（注册 → SQL 审批 → 登录）。返回 (id, token, 错误)。
+
+    审批用 SQL 直接放行，是因为本项目的注册要管理员批准；
+    这只是省一步人工点击，不改变判定（照 qa-federation-2node.py 的既有做法）。
+    """
+    name = rand_name("qa49_%s_" % label)
+    print("\n注册测试账号 %s（%s）…" % (name, n_host))
+    st, body = api(base_url, "POST", "/register", {"username": name, "password": PW})
+    if st not in (200, 201):
+        return None, None, "%s 注册失败：%s %s" % (n_host, st, body)
+    rows = psql(n_host, "SELECT id FROM accounts WHERE username='%s';" % name)
+    if not rows:
+        return None, None, "%s 注册成功但库里查不到 %s" % (n_host, name)
+    acc = int(rows[0])
+    psql(n_host, "UPDATE accounts SET account_status='active', approved_at=now(), "
+                 "must_change_password=false WHERE id=%d;" % acc)
+    st, body = api(base_url, "POST", "/login", {"username": name, "password": PW})
+    tok = body.get("token") if st == 200 else None
+    if not tok:
+        return acc, None, "%s 登录失败：%s %s" % (n_host, st, body)
+    return acc, tok, None
+
+
+def befriend_bot(base_url, token, label):
+    """加机器人为好友（v0.48.0 起机器人当场通过）。"""
+    st, body = api(base_url, "POST", "/friend-requests",
+                   {"to_account_id": BOT_ID, "note": "qa49 自动通过验收"},
+                   token)
+    check("%s 加机器人当场通过" % label,
+          st in (200, 201) and body.get("status") == "accepted", "%s %s" % (st, body))
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--keep", action="store_true", help="不清理测试账号")
     args = ap.parse_args()
 
-    ok_p = group_p()
+    group_p()
 
-    name_n1 = rand_name("qa49_n1_")
-    print("\n注册测试账号 %s（n1）…" % name_n1)
-    st, body = api(N1, "POST", "/register", {"username": name_n1, "password": PW})
-    if st not in (200, 201):
-        print("注册失败，无法继续：%s %s" % (st, body))
-        return report()
-    acc_id = int(psql("n1", "SELECT id FROM accounts WHERE username='%s';" % name_n1)[0])
-
-    # 审批 + 免改密：本项目注册要管理员批准，脚本用 SQL 直接放行（照 qa-federation-2node.py）
-    psql("n1", "UPDATE accounts SET account_status='active', approved_at=now(), "
-               "must_change_password=false WHERE id=%d;" % acc_id)
-
-    st, body = api(N1, "POST", "/login", {"username": name_n1, "password": PW})
-    token_n1 = body.get("token") if st == 200 else None
+    acc_n1, token_n1, err_n1 = make_account("n1", "n1", N1)
     if not token_n1:
-        print("n1 登录失败：%s %s" % (st, body))
-        return report()
+        print("n1 账号不可用，A1 无法验：%s" % err_n1)
+    else:
+        befriend_bot(N1, token_n1, "A1 n1")
 
-    # 等目录同步到 n0，再尝试在 n0 登录（A2 需要同账号在另一端可用）
-    wait_for(lambda: psql("n0", "SELECT id FROM accounts WHERE id=%d;" % acc_id), timeout=90)
-    st0, body0 = api(N0, "POST", "/login", {"username": name_n1, "password": PW})
-    token_n0 = body0.get("token") if st0 == 200 else None
+    # A2 用 n0 本地账号，不依赖「同账号异节点登录」（那是另一项能力，见 group_a 注释）
+    acc_n0, token_n0, err_n0 = make_account("n0", "n0", N0)
+    if not token_n0:
+        print("n0 账号不可用，A2 将 SKIP：%s" % err_n0)
+    else:
+        befriend_bot(N0, token_n0, "A2 n0")
 
-    # 加机器人（v0.48.0 行为：当场通过）
-    st, body = api(N1, "POST", "/friend-requests",
-                   {"to_account_id": BOT_ID, "note": "qa49 自动通过验收"}, token_n1)
-    check("A-1 加机器人当场通过", st in (200, 201) and body.get("status") == "accepted",
-          "%s %s" % (st, body))
-
-    group_a(token_n1, token_n0, acc_id)
-    group_c(acc_id)
+    group_a(token_n1, token_n0)
+    if acc_n1:
+        group_c(acc_n1)
     group_b()
 
     if not args.keep:
-        for tag in ("n1", "n0"):
+        for tag, acc in (("n1", acc_n1), ("n0", acc_n0)):
+            if not acc:
+                continue
             try:
-                psql(tag, "DELETE FROM accounts WHERE id=%d;" % acc_id)
+                psql(tag, "DELETE FROM accounts WHERE id=%d;" % acc)
             except Exception as e:  # noqa: BLE001
                 print("清理 %s 失败（不致命）：%s" % (tag, e))
-        print("\n已清理测试账号 id=%d" % acc_id)
+        print("\n已清理测试账号：n1=%s n0=%s" % (acc_n1, acc_n0))
     else:
-        print("\n保留测试账号 id=%d（--keep）" % acc_id)
+        print("\n保留测试账号：n1=%s n0=%s（--keep）" % (acc_n1, acc_n0))
 
     return report()
 

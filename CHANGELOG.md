@@ -2,7 +2,97 @@
 
 > 格式：每个发布版本一节，倒序。版本号真源在 `VERSION`；打 tag 前必须先更新本文件。
 
-## v0.49.0 — 待发
+## v0.49.1 — 待发
+
+> **零 DDL、零行为变化、零新特性：只把「上游说了什么」原样留住。**
+> 起因是 v0.49.0 上线后的第一次真跑 —— 见下。回滚只需换二进制。
+
+### 真跑暴露的事
+
+v0.49.0 双节点上线后跑 `deploy/qa-v049.py`，A1 判「n1 上私聊机器人没有回话」。
+数据库里唯一一条调用记录长这样：
+
+```
+slot=1 attempt=0  http_status=NULL  error_class=unknown
+elapsed_ms=218    answer_runes=0    outcome=failed
+```
+
+凭这一行，第一嫌疑是「跨节点配置复制没生效」或「SSE 解析被吞」。
+写了个一次性探针直接打上游，真相是：
+
+```
+HTTP 402  {"type":"error","error":{"type":"insufficient_balance_error",
+           "message":"insufficient balance (1008)"}}
+```
+
+**MiniMax 账户余额不足。** key 有效、配置正确、网络通畅、代码没坏 —— 就是没钱了。
+而 `bot_call_logs` 把这个明确的账单结论记成了 `unknown` + 无状态码。
+
+### 三个叠加的可观测性缺口
+
+| # | 缺口 | 后果 |
+|---|---|---|
+| 1 | `classifyHTTP` 没有 402 分支，落进 `default → unknown` | 「余额不足」= 「未知错误」 |
+| 2 | `recordLog` 四处构造点**从不填** `HTTPStatus` | 上游状态码永远丢失，列形同虚设 |
+| 3 | 失败分支只落表、**不打日志** | `journalctl` 上零痕迹，故障无声 |
+
+三者叠加，一个「充值即可解决」的问题在日志里长成了「AI 神秘失败」。
+单看任何一处都不致命，合起来把排查方向引偏了整整一圈。
+
+### 改动
+
+**`provider.go`**
+- 新增 `ErrQuota = "quota"`
+- `classifyHTTP` 增加余额/额度分支，且**排在 401/403 之前**：
+  有些上游用 403 / 429 表达「额度用尽」。只看状态码，403 会判成「Key 无效」
+  （让人去换 Key）、429 会判成「限流」（让人去加退避）—— 两条路都走不到「去充值」。
+  识别关键词：`insufficient_balance` / `insufficient balance` / `insufficient_quota` /
+  `exceeded your current quota` / `billing_hard_limit`
+- `ErrorMessage(ErrQuota)` = 「上游账户余额不足或额度已耗尽（402）」
+
+**`service.go`**
+- 新增 `httpStatusOf(err) *int`：从 `CallError` 取状态码，**返回指针**。
+  用 `*int` 是因为 `http_status` 是可空列：「没有状态码」（传输层失败）和
+  「状态码是 0」是两件事，写成 0 会让「连接被拒」和「上游返回 0」在报表里同形。
+- 失败分支的 `recordLog` 填 `HTTPStatus`，并打一条 WARN（只带分类与状态码，
+  不带正文、不带 Key，脱敏约束不变）。**只落表不进日志等于没记**。
+
+**不改的**：`ShouldFailover` 仍不把 quota 算作可降级 —— 与 auth 同类，
+是账户级配置问题，重试无益；换槽位也不该由一个账单错误触发。
+
+### 守卫（`bot/quota_class_test.go`，5 个测试 10 条子用例）
+
+- 402 空体 / 402 标准体 / 403+关键词 / 429+OpenAI 额度文案 / billing_hard_limit → 全判 quota
+- **反向五项**：403 无关键词仍是 auth、429 无关键词仍是限流、401、500、404 全不被吃掉。
+  加关键词分类最怕「顺手把别的吃了」，所以反向用例比正向更重要
+- `TestHTTPStatusOf`：无状态码返回 nil 而非 0；`errors.Join` 包装后仍能取到
+- `TestFailureLogCarriesHTTPStatus` 源码守卫：失败分支的 `recordLog` 必须含
+  `HTTPStatus:` 与 WARN 日志，带自毁断言（构造点找不到即 Fatal）
+- `TestEveryErrorClassHasMessage`：新加分类忘写文案，是这类枚举最常见的漏
+
+变异验证：删掉 402 分支 → 真红；删掉 `HTTPStatus:` → 真红；改回 → 真绿。
+
+### `deploy/qa-v049.py` 的方法修正（四处）
+
+1. **`api()` 与 `healthz()` 加重试**。首跑在「登录 n0」处直接 `ssl.SSLEOFError`
+   崩掉，而同一时刻 curl 三次全 200 —— 是 cpolar 隧道首次 TLS 握手偶发被掐。
+   `healthz` 返回 0 时断言打印的是「版本 0」，与「n0 跑着旧版本」同形：
+   **「拿不到」和「拿到了坏值」必须分开**，否则会去修一个不存在的问题。
+2. **A1b/A2b 失败时带出 `bot_call_logs` 明细**。验收的价值不在判红，
+   在于判红时已经知道往哪查。这次就因为少这一行，白绕一圈。
+3. **A2 改用 n0 自己的测试账号**。原来拿「同一账号登录 n0」当前置，
+   目录同步没赶上就 SKIP，整条判据白拿。同账号异节点登录是**另一项能力**，
+   不该成为 A2 的前置 —— A2 要证的是「机器人在 n0 也能回话」，
+   在 n0 注册本地账号同样能证，且不受同步时序影响。
+4. A1/A2 合并为一个 `ask_bot()`，两处判据不再各写一遍（上次编号都漂了）。
+
+### 遗留
+
+- **机器人回话仍然不通，阻塞项是 MiniMax 账户余额**，不是代码。
+  充值后重跑 `python3 deploy/qa-v049.py`，A1/A2 应转绿；若仍红，
+  A1b 的 detail 会直接带上 `http_status|error_class`，不用再猜。
+
+## v0.49.0 — 已发（2026-11-14 20:03 双节点上线，tag `7abb527`）
 
 > **性质：不是加功能，是把「机器人」从一个只在归属节点成立的玩具，
 > 改成真正的联系人。** 用户的判据是产品级的：「和机器人聊天的感觉要跟人一样，

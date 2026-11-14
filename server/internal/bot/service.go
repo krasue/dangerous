@@ -568,10 +568,27 @@ func (s *Service) run(job triggerJob) {
 		if profile.FallbackMode == "message" && profile.FallbackText != "" {
 			answer = profile.FallbackText
 		} else {
+			// v0.49.1：失败路径必须留下「上游怎么说的」。
+			//
+			// 真事故：MiniMax 402 余额不足被记成 error_class=unknown + http_status=NULL，
+			// 于是在日志里长得跟「AI 神秘失败」一样，排查一路跑到网络 / SSE 解析去。
+			// 两个缺口：classifyHTTP 没有 402 分支，recordLog 从不填 HTTPStatus。
+			// 这里补第二处；同时打一条 WARN —— 只落表不进日志的话，
+			// `journalctl` 上看不到任何迹象，「机器人不说话」就又变成无声故障。
+			// 日志只带分类与状态码，不带正文、不带 Key（脱敏约束不变）。
+			httpStatus := httpStatusOf(callErr)
+			s.logger.Warn("bot 回答失败",
+				"bot_id", target.ID,
+				"conv_key", ev.ConversationKey,
+				"slot", plan.UsedSlot,
+				"error_class", string(classOf(callErr)),
+				"http_status", intOrZero(httpStatus),
+			)
 			s.recordLog(ctx, BotCallLog{
 				BotID: target.ID, ConversationKey: ev.ConversationKey,
 				TriggerMessageID: ev.MessageID, Slot: plan.UsedSlot,
 				FailoverFrom: plan.FailoverFrom, Attempt: plan.Attempt,
+				HTTPStatus: httpStatus,
 				ErrorClass: string(classOf(callErr)), Outcome: "failed",
 				ElapsedMS: int(time.Since(started).Milliseconds()),
 			})
@@ -653,6 +670,32 @@ func classOf(err error) ErrorClass {
 		return ErrUnknown
 	}
 	return ErrUnknown
+}
+
+// httpStatusOf 从调用错误里取出上游 HTTP 状态码；没有就返回 nil。
+//
+// 返回 *int 而不是 int，是因为 bot_call_logs.http_status 是 **可空列**：
+// 「没有状态码」（传输层失败 / 请求都没发出去）和「状态码是 0」是两件事，
+// 写成 0 会让「连接被拒」和「上游返回 0」在报表里同形。
+func httpStatusOf(err error) *int {
+	if err == nil {
+		return nil
+	}
+	var ce *CallError
+	if errors.As(err, &ce) && ce.HTTPStatus > 0 {
+		n := ce.HTTPStatus
+		return &n
+	}
+	return nil
+}
+
+// intOrZero 只用于日志字段：slog 对 nil 会打 null，而人读日志时 0/null 都不重要，
+// 重要的是「有没有」。日志里保留 0 表示「没拿到状态码」，与表里的 NULL 同义。
+func intOrZero(p *int) int {
+	if p == nil {
+		return 0
+	}
+	return *p
 }
 
 // complete 组装上下文、按 failover 候选序列调用 Provider，返回净化后的干净答案。

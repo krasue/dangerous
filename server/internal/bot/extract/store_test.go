@@ -276,6 +276,59 @@ func nullBytes(v any) bool {
 	return false
 }
 
+// TestUpsertEnableOnlyKeepsPromptColumnsInProposedRow 「只是打开」这条路径的形状守卫。
+//
+// 与上面那条同根因、不同脸：patch 里只有 enabled 一个指针（$11=false、$2=true），
+// 其余全部取自存量行。它是管理员最常做的单个动作（「先配好提示词放着，需要时打开」），
+// 也是 23514 覆盖的五条路径里唯一不带任何数值字段的 —— 单独给它一条名字。
+//
+// 真正跑 SQL 的语义断言在 store_pg_test.go（本机无 PG 时 SKIP）；这里能拦的是
+// 「有人把回退从 VALUES 挪回 DO UPDATE」这一半，而那一半正是缺陷的成因。
+func TestUpsertEnableOnlyKeepsPromptColumnsInProposedRow(t *testing.T) {
+	db, st := newFakeExtractDB(t)
+	// 起始：配好提示词但没开（「先配好放着」）。
+	db.hasRow = true
+	db.enabled = false
+	db.cipher = []byte("ct-bytes")
+	db.sha = []byte(strings.Repeat("s", 32))
+	db.promptChars = 17
+
+	enabled := true
+	got, err := st.Upsert(context.Background(), 7, Patch{Enabled: &enabled})
+	if err != nil {
+		t.Fatalf("只打开 enabled 不该失败：%v", err)
+	}
+	if n := len(db.execArgs); n != 11 {
+		t.Fatalf("参数个数 = %d，期望 11", n)
+	}
+	// $2=true（要打开）、$11=false（本次不动提示词）—— 就是这个组合让提议行非法。
+	if en, ok := db.execArgs[1].(bool); !ok || !en {
+		t.Fatalf("$2（enabled）= %v，期望 true", db.execArgs[1])
+	}
+	if replace, ok := db.execArgs[10].(bool); !ok || replace {
+		t.Fatalf("$11 = %v，期望 false（没给 prompt 就不替换）", db.execArgs[10])
+	}
+	// 三列必须各自在 VALUES 里带回存量值，否则提议行 = (true, NULL) → 23514。
+	for _, want := range []string{
+		"ELSE (SELECT prompt_cipher FROM bot_extract_settings WHERE bot_id = $1)",
+		"ELSE (SELECT prompt_sha256 FROM bot_extract_settings WHERE bot_id = $1)",
+		"ELSE COALESCE((SELECT prompt_chars FROM bot_extract_settings WHERE bot_id = $1), 0)",
+	} {
+		if !strings.Contains(db.execSQL, want) {
+			t.Fatalf("提议行缺少存量回退：%s\n--- SQL ---\n%s", want, db.execSQL)
+		}
+	}
+	if !nullBytes(db.execArgs[2]) || !nullBytes(db.execArgs[3]) {
+		t.Fatalf("不替换时 $3/$4 必须是 NULL（真实值由 SQL 的 ELSE 分支从库里取），实际 %v / %v",
+			db.execArgs[2], db.execArgs[3])
+	}
+	// 回读：开着、提示词还在、字数没变。
+	if !got.Enabled || !got.HasPrompt || got.PromptChars != 17 {
+		t.Fatalf("打开后状态不对：enabled=%v has_prompt=%v prompt_chars=%d",
+			got.Enabled, got.HasPrompt, got.PromptChars)
+	}
+}
+
 func TestUpsertRangeValidation(t *testing.T) {
 	_, st := newFakeExtractDB(t)
 	cases := map[string]Patch{

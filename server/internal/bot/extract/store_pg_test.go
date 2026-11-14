@@ -243,24 +243,150 @@ func TestExtractPromptCipherAtRest(t *testing.T) {
 	if _, err := st.Prompt(ctx, botA); !errors.Is(err, ErrNoPrompt) {
 		t.Fatalf("清空后 Prompt 应返回 ErrNoPrompt，实际 %v", err)
 	}
-	// 只改 cooldown 不得抹掉提示词（最典型的「改配置改坏了功能」）。
+	// 重新配置：「开着 + 有提示词」，后面四个字段的部分更新都从这一行出发。
 	_, err = st.Upsert(ctx, botA, Patch{Prompt: ptr(sentinel), Enabled: &enabled})
 	if err != nil {
 		t.Fatalf("重新配置失败：%v", err)
 	}
-	cd := 60
-	after, err := st.Upsert(ctx, botA, Patch{CooldownSec: &cd})
+
+	// ── 部分更新不得抹掉提示词 ──────────────────────────────
+	//
+	// 🔴 这一段是 v0.52.0 真库验收打出来的 BUG 的正面判据：
+	//    目标是 enabled=true 的行、patch 里不带 prompt（$11=false），
+	//    四个字段逐个走一遍 —— 管理端最常用的就是这四个。
+	//
+	//    原来的实现在这里必然 23514：INSERT 的提议行是 (enabled=true, prompt_cipher=NULL)，
+	//    而 bot_extract_prompt_ck 要求「开着就必须有提示词」。PostgreSQL 对
+	//    INSERT ... ON CONFLICT 是**先校验提议行、再做冲突消解**，所以写在
+	//    DO UPDATE 里的回退根本没机会执行。
+	//
+	//    判据有三层，缺一不可：①更新成功；②该字段**真的改了**（否则 no-op 也算过）；
+	//    ③提示词三列**逐字节**不变 + Prompt() 解出来还是原文。
+	before := readPromptCols(t, pool, botA)
+	if len(before.cipher) == 0 || len(before.sha) != 32 {
+		t.Fatalf("基线不对：cipher=%d sha=%d 字节", len(before.cipher), len(before.sha))
+	}
+
+	cd, mt, mc, slot2 := 60, 2, 30, 2
+	partials := []struct {
+		field string
+		patch Patch
+		check func(t *testing.T, got Settings)
+	}{
+		{"cooldown_sec", Patch{CooldownSec: &cd}, func(t *testing.T, got Settings) {
+			if got.CooldownSec != 60 {
+				t.Fatalf("cooldown_sec = %d，期望 60", got.CooldownSec)
+			}
+		}},
+		{"max_per_turn", Patch{MaxPerTurn: &mt}, func(t *testing.T, got Settings) {
+			if got.MaxPerTurn != 2 {
+				t.Fatalf("max_per_turn = %d，期望 2", got.MaxPerTurn)
+			}
+		}},
+		{"min_chars", Patch{MinChars: &mc}, func(t *testing.T, got Settings) {
+			if got.MinChars != 30 {
+				t.Fatalf("min_chars = %d，期望 30", got.MinChars)
+			}
+		}},
+		{"slot", Patch{SlotSet: true, Slot: &slot2}, func(t *testing.T, got Settings) {
+			if got.Slot == nil || *got.Slot != 2 {
+				t.Fatalf("slot = %v，期望 2", got.Slot)
+			}
+		}},
+	}
+	for _, c := range partials {
+		t.Run("部分更新_"+c.field, func(t *testing.T) {
+			got, err := st.Upsert(ctx, botA, c.patch)
+			if err != nil {
+				t.Fatalf("只改 %s 失败（enabled=true 的行做部分更新必须成功）：%v", c.field, err)
+			}
+			c.check(t, got)
+			if !got.HasPrompt || got.PromptChars != before.chars {
+				t.Fatalf("改 %s 后 has_prompt=%v prompt_chars=%d，期望 true / %d",
+					c.field, got.HasPrompt, got.PromptChars, before.chars)
+			}
+			assertPromptUnchanged(t, pool, st, botA, before, sentinel)
+		})
+	}
+
+	// ── 「只是打开」：patch 里只有 enabled 一个指针，其他全取自存量 ──
+	//
+	// 这是管理员最常做的单个动作（「先配好提示词放着，需要的时候打开」），
+	// 也是 23514 覆盖的五条路径里唯一**不带任何数值字段**的：$11=false + $2=true，
+	// 而 cur 全部来自存量行 —— 同一根因的另一张脸，单独给它一条名字。
+	off := false
+	if _, err := st.Upsert(ctx, botA, Patch{Enabled: &off}); err != nil {
+		t.Fatalf("先关掉抽取失败：%v", err)
+	}
+	disabled := readPromptCols(t, pool, botA)
+	if !bytes.Equal(disabled.cipher, before.cipher) {
+		t.Fatal("关掉 enabled 就动了密文：关掉只是关开关，提示词必须留着（否则重新打开要重新贴一遍）")
+	}
+	settingsOff, _, err := st.Get(ctx, botA)
 	if err != nil {
-		t.Fatalf("只改 cooldown 失败：%v", err)
+		t.Fatalf("Get: %v", err)
 	}
-	if !after.HasPrompt || after.PromptChars == 0 {
-		t.Fatalf("只改 cooldown 把提示词抹掉了：%+v", after)
+	if settingsOff.Enabled {
+		t.Fatal("enabled 没被关掉")
 	}
-	if plain2, err := st.Prompt(ctx, botA); err != nil || plain2 != sentinel {
-		t.Fatalf("改 cooldown 后提示词解不出来：%v / %q", err, plain2)
+
+	on, err := st.Upsert(ctx, botA, Patch{Enabled: &enabled})
+	if err != nil {
+		t.Fatalf("`PUT {enabled:true}`（不带 prompt）失败：%v", err)
 	}
-	if after.CooldownSec != 60 {
-		t.Fatalf("cooldown_sec = %d，期望 60", after.CooldownSec)
+	if !on.Enabled {
+		t.Fatal("enabled 没被打开")
+	}
+	if !on.HasPrompt || on.PromptChars != before.chars {
+		t.Fatalf("打开抽取后 has_prompt=%v prompt_chars=%d，期望 true / %d",
+			on.HasPrompt, on.PromptChars, before.chars)
+	}
+	assertPromptUnchanged(t, pool, st, botA, before, sentinel)
+}
+
+// promptCols 是提示词三列的原样快照（密文 / 摘要 / 字符数）。
+type promptCols struct {
+	cipher []byte
+	sha    []byte
+	chars  int
+}
+
+func readPromptCols(t *testing.T, pool *pgxpool.Pool, botID int64) promptCols {
+	t.Helper()
+	var c promptCols
+	if err := pool.QueryRow(context.Background(),
+		`SELECT prompt_cipher, prompt_sha256, prompt_chars
+		   FROM bot_extract_settings WHERE bot_id = $1`, botID,
+	).Scan(&c.cipher, &c.sha, &c.chars); err != nil {
+		t.Fatalf("读提示词列失败：%v", err)
+	}
+	return c
+}
+
+// assertPromptUnchanged 断言提示词三列**逐字节**没变，且 Prompt() 解出来仍是原文。
+//
+// 为什么必须逐字节而不是只看 has_prompt：密文被重新 Seal 一次（同一个明文、
+// 新 nonce）长度与 has_prompt 都不变，但「改个 cooldown 就把密文重写了一遍」
+// 会让审计里的 updated_at 与密文都对不上，也无谓地动了不该动的列。
+func assertPromptUnchanged(t *testing.T, pool *pgxpool.Pool, st *Store, botID int64, before promptCols, wantPrompt string) {
+	t.Helper()
+	after := readPromptCols(t, pool, botID)
+	if !bytes.Equal(after.cipher, before.cipher) {
+		t.Fatalf("prompt_cipher 变了（%d → %d 字节）：部分更新不该重写密文",
+			len(before.cipher), len(after.cipher))
+	}
+	if !bytes.Equal(after.sha, before.sha) {
+		t.Fatalf("prompt_sha256 变了（%d → %d 字节）", len(before.sha), len(after.sha))
+	}
+	if after.chars != before.chars {
+		t.Fatalf("prompt_chars = %d，期望 %d", after.chars, before.chars)
+	}
+	plain, err := st.Prompt(context.Background(), botID)
+	if err != nil {
+		t.Fatalf("提示词解不出来了：%v", err)
+	}
+	if plain != wantPrompt {
+		t.Fatalf("解出来的提示词 = %q，期望 %q", plain, wantPrompt)
 	}
 }
 

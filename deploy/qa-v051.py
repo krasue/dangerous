@@ -234,16 +234,25 @@ def make_account(node, role):
     tag = "a" if role == "admin" else "u"
     name = "qa_v51%s_%s_%s" % (RUN, tag, rnd())
     base = NODES[node]["base"]
-    st, body, raw = api(base, "POST", "/register", {"username": name, "password": PW})
-    if st not in (200, 201):
+    # 注册与登录都给 5 次重试：n0 在 cpolar 隧道后面，3 次（约 3 秒）实测会被连续
+    # 抽掉整轮 —— 那样 N0 组 / X1 / AUD n0 三条断言会一起变 SKIP，报告就看不出
+    # 「n0 到底行不行」。用户名带本轮 run 码、全局唯一，所以响应丢失后重试必然
+    # 撞 username_taken —— 那恰好证明**上一条其实写进去了**，按成功继续，不判失败。
+    st, body, raw = api(base, "POST", "/register",
+                        {"username": name, "password": PW}, retries=5)
+    code = (body.get("error") or {}).get("code") if isinstance(body, dict) else None
+    if st not in (200, 201) and code != "username_taken":
         raise RuntimeError("%s 注册失败 %s %s" % (node, st, raw))
+    if code == "username_taken":
+        print("  %s 注册返回 username_taken（上一次重试其实已写入，按成功继续）" % node)
     rows = psql(node, "SELECT id FROM accounts WHERE username='%s';" % name)
     if not rows:
         raise RuntimeError("%s 注册成功但库里查不到 %s" % (node, name))
     acc = int(rows[0])
     psql(node, "UPDATE accounts SET account_status='active', approved_at=now(), "
                "role='%s', must_change_password=false WHERE id=%d;" % (role, acc))
-    st, body, raw = api(base, "POST", "/login", {"username": name, "password": PW})
+    st, body, raw = api(base, "POST", "/login",
+                        {"username": name, "password": PW}, retries=5)
     tok = body.get("token") if st == 200 else None
     if not tok:
         raise RuntimeError("%s 登录失败 %s %s" % (node, st, raw))
@@ -962,7 +971,7 @@ def main():
     ap.add_argument("--only", choices=["n1"], help="只跑 n1 主流程（跳过 n0 取证与跨节点组）")
     args = ap.parse_args()
 
-    print("v0.51.0 学习条目真接口验收  run=%s  节点 n0/n1" % RUN)
+    print("v0.51.x 学习条目真接口验收（首验 v0.51.0，回归 v0.51.1+）  run=%s  节点 n0/n1" % RUN)
     print("CLI 状态目录：%s（--profile qa51）" % CLI_HOME)
 
     alive = group_p()

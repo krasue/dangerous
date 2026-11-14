@@ -208,26 +208,31 @@ echo v0.49.0 > VERSION
 
 ### 6.1 逐项结果
 
-**执行环境**：v0.49.4 双节点（n0 树莓派 / n1 阿里云），最后一次执行 2026-11-14 20:49。
-脚本 `deploy/qa-v049.py`，PASS 14 / FAIL 4 / SKIP 2。
+> **v0.49.5 结果（2026-11-14 21:42，双节点）：PASS 18 / FAIL 0 / SKIP 2。**
+> A1b / A2b / A1c / A2c 全部转绿 —— 机器人真的回话了（两端 `outcome=ok`、
+> `answer_runes=8`）。阻塞了整晚的根因见 §6.6：出站报文缺 json tag。
+
+**执行环境**：v0.49.4 双节点（n0 树莓派 / n1 阿里云），首次执行 2026-11-14 20:49。
+脚本 `deploy/qa-v049.py`，当次 PASS 14 / FAIL 4 / SKIP 2；**v0.49.5 复跑 18 / 0 / 2**。
 
 | 项 | 结果 | 时刻 | 命令 / 原始输出摘要 |
 |---|---|---|---|
-| P0 线上版本 | ✅ 通过 | 20:49 | 两端 healthz 均 `v0.49.4`、`database=up` |
-| P1 KEK 指纹 | ✅ 通过 | 20:49 | 两端 `sha256(KEK)[:12]` 一致 |
-| P2 KEK_OLD | ✅ 通过 | 20:49 | 两端均为空 |
-| A0 配置一致 | ✅ 通过 | 20:49 | `bot_profiles` / `bot_model_slots` 两端逐字段相同（含 base_url、密钥密文） |
-| A1 n1 回话 | ❌ **未通过（外部依赖）** | 20:49 | `http_status\|error_class\|outcome\|ms\|runes = 402\|quota\|failed\|150\|0`。见 §6.4 |
-| A2 n0 回话 | ❌ **未通过（同一原因）** | 20:49 | `402\|quota\|failed\|537\|0` |
-| A3 只回一次 | ⚠️ 无法判定 | 20:49 | 0 条回复，无从判断「是否双回」。A1/A2 转绿后必须复验 |
+| P0 线上版本 | ✅ 通过 | 21:42 | 两端 healthz 均 `v0.49.5`、`database=up` |
+| P1 KEK 指纹 | ✅ 通过 | 21:42 | 两端 `sha256(KEK)[:12]` 一致 |
+| P2 KEK_OLD | ✅ 通过 | 21:42 | 两端均为空 |
+| A0 配置一致 | ✅ 通过 | 21:42 | `bot_profiles` / `bot_model_slots` 两端逐字段相同（含 base_url、密钥密文） |
+| A1 n1 回话 | ✅ **通过**（v0.49.5） | 21:42 | `outcome=ok`、`answer_runes=8`、879ms。此前报 `402→422→unknown`，见 §6.4 / §6.6 |
+| A2 n0 回话 | ✅ **通过**（v0.49.5） | 21:42 | `outcome=ok`、`answer_runes=8`、1318ms |
+| A3 只回一次 | ✅ **通过**（v0.49.5） | 21:42 | A1c / A2c 均「本条消息恰好产生 1 条回复」 |
 | A4 群聊 @ | ⏸ 未执行 | — | 需先确认群成员表跨节点可见性 |
-| B1 默认开 | ✅ 通过 | 20:49 | 两端 `enabled=t, direct_chat_enabled=t`（迁移 0040 生效） |
+| B1 默认开 | ✅ 通过 | 21:42 | 两端 `enabled=t, direct_chat_enabled=t`（迁移 0040 生效） |
 | B1b 关掉后真不回 | ⏸ 未执行 | — | 需人工在管理端操作后复验 |
 | B2 推送 | ⏸ SKIP | — | 需真机浏览器订阅，脚本无法伪造 |
 | B3 kill switch | ⏸ SKIP | — | 会关停线上机器人，须人工验证后立刻恢复 |
-| C1 双向好友行 | ✅ 通过 | 20:49 | 等收敛后 n0 上 2 条 active。**v0.49.0–v0.49.3 连续四次失败**，见 §6.4 |
+| C1 双向好友行 | ✅ 通过 | 21:42 | 等收敛后 n0 上 2 条 active。**v0.49.0–v0.49.3 连续四次失败**，见 §6.4 |
 | C2 dissolved 不复活 | ✅ 通过（真库） | 20:30 | 真库子用例 `TestConfirmRemoteFriendAcceptHeal` 11 条全 PASS |
 | C3 目录缺失 | ✅ 通过（真库） | 20:30 | 同上，含「账号不存在不撞 23503」「账号不 active 返回 false 不报错」 |
+
 
 ### 6.4 A1/A2 为什么红：不是代码问题
 
@@ -273,3 +278,53 @@ A1b 的 detail 会直接给出 `http_status|error_class`，不需要再猜。
 - **跨节点并发限流**：`rate_per_min` 的计数是**每节点各一份**，两个节点都有人 @ 同一机器人时，
   实际速率上限会接近配置值的两倍。社区规模下可接受，记为已知行为。
 - **机器人只在「消息发生的节点」回话**：这是设计，不是限制——它保证了 A3 的单回复。
+
+### 6.6 真正的根因（v0.49.5）：出站报文缺 json tag
+
+§6.4 记的是 402（账单问题）。402 解决后 A1/A2 仍红，且变成 `422|unknown`。
+用户当轮的原话是「检查一下是不是机器人接模型的程序有问题」——**这句话是对的**。
+
+`ChatMessage` 结构体没有 json tag，`encoding/json` 用 Go 字段原名序列化：
+
+```
+实际发出  {"messages":[{"Role":"user","Content":"ping"}]}
+上游只认  {"messages":[{"role":"user","content":"ping"}]}
+上游回应  HTTP 422  messages[0]: missing field `role` at line 1 column 126
+```
+
+`chatRequest`（OpenAI 兼容）与 `anthropicRequest`（Anthropic）都**直接**序列化
+`ChatMessage`，没有中间转换层 → 两族协议同时全废。Gemini 自己转 `geminiContent`，幸免。
+
+**决定性实验**（同一台机、同一份配置、同一个密钥，只改字段名大小写）：
+
+```
+✗ 大写 Role/Content  → HTTP 422
+✓ 小写 role/content  → HTTP 200
+```
+
+#### 三层为什么都没拦住
+
+1. **单测走 mock provider** —— 断言在 Go 结构体层面，不经过 JSON 往返。
+2. **context golden 存的就是 `{"Role": …}`** —— 它忠实记录了当时的**错误输出**。
+   黄金文件只保证「不变」，不保证「正确」，于是这个 bug 被固化成契约，
+   改对了反而被它拦下来（本次 `TestContextGoldenNoPersona` 就是因改对而红）。
+3. **机器人从未成功说过一句话**（n0 上 `count(*) FROM messages WHERE sender_id=472` = 0），
+   所以不存在「以前能通、现在不能」的对比信号。
+
+#### 判据写进守卫
+
+- 序列化两族真实报文，断言含小写 `role`/`content`、不含 `Role`/`Content`
+- 反射**递归**检查三族出站结构体（`ChatMessage` 嵌套在 `messages` 里，只查顶层正好漏掉）
+- 400/422 归 `ErrInvalidRequest`，管理端不再显示「未知错误」
+- `CallError.Snippet` 把上游原话带进 WARN 日志（脱敏 + 截断）
+
+#### 诊断路径回顾（供下次参考）
+
+| 步骤 | 得到的结论 | 排除了什么 |
+|---|---|---|
+| 读配置 + 直连上游 | `temperature=5` 越界 → 400 | 「key 无效 / 网络不通」 |
+| 改成 0.7 后复测 | 原样配置 200，但生产仍 422 | 「上游不可用」 |
+| 用 `ListSlots`/`ListConfiguredSlots` 读同一份配置发请求 | 200 | 「读配置的路径不同」 |
+| 打印实际序列化的字节 | `{"Role":…}` | 一切参数问题 —— **真凶在这里** |
+
+最后一步是决定性的，也是最便宜的：**别猜，把要发的字节打出来看。**

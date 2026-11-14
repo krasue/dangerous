@@ -38,6 +38,14 @@ func TestBotPatchFieldsAreWired(t *testing.T) {
 	if !ok {
 		t.Fatal("store.go 里找不到 UpdateBot（改名请同步本测试）")
 	}
+	// 先抹掉整行注释再匹配：判据是「源码里有这条分支」，注释里出现同样的字样
+	// 不能算数 —— 一个宽松到能被注释满足的判据会在真出问题时给假绿，
+	// 那比没有守卫更糟（前端侧同类守卫也是这么翻的车：删掉 gender 分支后，
+	// `gender` 在注释里还出现 3 次）。
+	//
+	// 只抹「整行以 // 开头」的注释，不抹行尾注释：行尾剥离会误伤 SQL 字符串里
+	// 的 `//`，那是拿真代码换假精确。
+	body = stripLineComments(body)
 
 	typ := reflect.TypeOf(BotPatch{})
 	// 空集会让下面的循环空转通过 —— 绊线自己失效比没有绊线更糟。
@@ -131,4 +139,22 @@ func TestValidFallbackModeMatchesDDLCheck(t *testing.T) {
 		t.Errorf("DefaultFallbackMode = %q 自身不合法：所有零值兜底都会写出一个非法值",
 			DefaultFallbackMode)
 	}
+}
+
+// stripLineComments 去掉「整行注释」，只为让源码断言不被注释满足。
+//
+// 刻意**不做**行尾注释剥离：那需要正确识别字符串字面量，而 store.go 里有大量
+// 多行 SQL 字符串（含 `--` 注释、URL 片段），写错一次就会把真代码当成注释抹掉，
+// 反而让守卫失去意义。整行剥离 + 判据本身够窄（`patch.<Name> != nil`，
+// 不是「字段名出现过」）已经足够堵住这个漏洞。
+func stripLineComments(src string) string {
+	lines := strings.Split(src, "\n")
+	kept := make([]string, 0, len(lines))
+	for _, ln := range lines {
+		if strings.HasPrefix(strings.TrimSpace(ln), "//") {
+			continue
+		}
+		kept = append(kept, ln)
+	}
+	return strings.Join(kept, "\n")
 }

@@ -201,3 +201,23 @@ func ArticleCommentAAD(commentID string) []byte {
 func BotCredentialAAD(botID int64, slot int, field string) []byte {
 	return []byte(fmt.Sprintf("botcred:%d:%d:%s", botID, slot, field))
 }
+
+// PersonaAAD 生成角色卡某个字段密文的上下文绑定串：
+// persona:<bot_id>:<persona_id>:<field>（v0.47.0 / P1，设计 §4）。
+// field 取 "body"（整份 md 原文）/ "parsed"（解析后分区 JSON）/ "front"（front-matter 规范化 JSON）。
+//
+// 🔴 命名空间为什么必须与 BotCredentialAAD 分开：
+//
+//	`botcred:` 保护的是一条 API Key 与自定义请求头 —— 那是**出站调用要用的凭据**；
+//	`persona:` 保护的是一份人设正文 —— 那是**入站要拼进 prompt 的内容**。
+//	两者共用一套 MessageCipher 与 KEK，若命名空间相同，一条 bot 凭据的密文就可以
+//	被搬进 bot_personas.body_cipher，并在解密时**正常通过 GCM 认证**：
+//	结果是「角色卡正文里出现了一段 API Key」或反过来「出站请求带着人设正文去鉴权」。
+//	这类搬运不破坏保密性（都还是密文），却让错误的内容流到了最不该去的两个地方 ——
+//	一个进 prompt（可被模型复述出来），一个进 Authorization 头（直接泄漏给上游厂商）。
+//
+//	同理，persona_id 也必须在 AAD 里：同一 bot 的多张卡（含历史版本）之间
+//	不能互换密文，否则「切回上一版人设」这件事会变成「读到另一张卡的正文」。
+func PersonaAAD(botID, personaID int64, field string) []byte {
+	return []byte(fmt.Sprintf("persona:%d:%d:%s", botID, personaID, field))
+}

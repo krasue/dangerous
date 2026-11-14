@@ -213,3 +213,58 @@ func TestNewMessageCipherRejectsBadKEK(t *testing.T) {
 		t.Fatalf("合法双 KEK 应通过: %v", err)
 	}
 }
+
+// ── v0.47.0 / P1：角色卡 AAD 命名空间（persona:<bot>:<persona>:<field>）──
+
+// TestPersonaAADFormat 钉住字符串形状：字段名与分隔符是落库契约的一部分，
+// 改名 = 存量密文全部解不开，不是内部重构。
+func TestPersonaAADFormat(t *testing.T) {
+	cases := []struct {
+		botID, personaID int64
+		field, want      string
+	}{
+		{1, 2, "body", "persona:1:2:body"},
+		{0, 0, "parsed", "persona:0:0:parsed"},
+		{9007199254740993, 5, "front", "persona:9007199254740993:5:front"},
+	}
+	for _, tc := range cases {
+		if got := string(PersonaAAD(tc.botID, tc.personaID, tc.field)); got != tc.want {
+			t.Errorf("PersonaAAD(%d, %d, %q) = %q，期望 %q",
+				tc.botID, tc.personaID, tc.field, got, tc.want)
+		}
+	}
+}
+
+// TestPersonaAADBinding 是这一族 AAD 存在的全部理由：三份密文之间、以及
+// 角色卡与 bot 凭据之间，任何一次「搬运」都必须在解密时失败。
+func TestPersonaAADBinding(t *testing.T) {
+	mc := mustCipher(t, testKEKA, "")
+	body := PersonaAAD(1, 2, "body")
+
+	ct, err := mc.Seal([]byte("## 身份\n\n你是「袖章先生」。"), body)
+	if err != nil {
+		t.Fatalf("Seal: %v", err)
+	}
+	// 同参数必须能解开（先证明它本身是好的，否则下面的失败可能来自别的原因）。
+	if _, err := mc.Open(ct, PersonaAAD(1, 2, "body")); err != nil {
+		t.Fatalf("同 AAD 应能解开: %v", err)
+	}
+
+	bad := []struct {
+		name string
+		aad  []byte
+	}{
+		{"字段被换（body → parsed）", PersonaAAD(1, 2, "parsed")},
+		{"字段被换（body → front）", PersonaAAD(1, 2, "front")},
+		{"bot 被换", PersonaAAD(9, 2, "body")},
+		{"persona 被换（历史版本之间）", PersonaAAD(1, 3, "body")},
+		// 🔴 最要紧的一条：角色卡正文不能伪装成 bot 凭据，反之亦然。
+		{"跨命名空间（botcred）", BotCredentialAAD(1, 2, "body")},
+		{"跨命名空间（message）", MessageAAD("d:1:2", "msg_x")},
+	}
+	for _, tc := range bad {
+		if _, err := mc.Open(ct, tc.aad); !errors.Is(err, ErrMessageAuth) {
+			t.Errorf("%s：应认证失败，得到 %v", tc.name, err)
+		}
+	}
+}

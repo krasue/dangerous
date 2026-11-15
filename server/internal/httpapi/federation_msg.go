@@ -361,12 +361,12 @@ func (app *App) handleFederationMessage(w http.ResponseWriter, r *http.Request) 
 			exp = ttlCap
 		}
 		origin := mustParseNodeID(peer.ID)
-		var sha []byte
-		if s := strings.TrimSpace(in.Blob.SHA256); s != "" {
-			if b, herr := hexDecode(strings.ToLower(s)); herr == nil && len(b) == 32 {
-				sha = b
-			}
-		}
+		// 两个摘要语义不同，接收端都存下来（v0.55）：
+		//   · sha     = 上传用户原图摘要 → 本地 sha256 列，幂等重传判据；
+		//   · stored  = 对端落盘那份字节的摘要 → 本地 stored_sha256 列，回源校验判据。
+		// 对端是老版本 / 存量为空时两者都可能是 nil，这不是错误（见 federation.DecodeDigest）。
+		sha := federation.DecodeDigest(in.Blob.SHA256)
+		storedSHA := federation.DecodeDigest(in.Blob.StoredSHA256)
 		if berr := app.Store.InsertRemoteImageBlob(r.Context(), store.ImageBlobRow{
 			BlobID:          in.Blob.ID,
 			OwnerID:         &in.SenderID,
@@ -376,6 +376,7 @@ func (app *App) handleFederationMessage(w http.ResponseWriter, r *http.Request) 
 			Mime:            in.Blob.Mime,
 			ByteSize:        in.Blob.ByteSize,
 			SHA256:          sha,
+			StoredSHA256:    storedSHA,
 			KeyVersion:      app.MsgCipher.KeyVersion(),
 			ExpiresAt:       exp,
 			OriginNode:      &origin,

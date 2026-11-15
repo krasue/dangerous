@@ -382,14 +382,19 @@ func (app *App) handleUploadImage(w http.ResponseWriter, r *http.Request, a stor
 		app.writeImageError(w, err)
 		return
 	}
+	// 两个摘要，**不能混用**（v0.55 的整个修复就建立在这条区分上）：
+	//   · digest   = 用户上传的原图 → image_blobs.sha256，只用于幂等重传；
+	//   · storedSHA = 真正落进密文的那份字节 → image_blobs.stored_sha256，
+	//     跨节点回源校验用它。两者只在「原样透传」分支里相等（见 media/image.go
+	//     的 DecodeAutoOrient 四条分支）。
 	digest := media.SHA256(decoded.Original) // 明文图片 SHA256（幂等重传用）
+	storedSHA := media.SHA256(decoded.Bytes) // 落盘那份明文的 SHA256（回源校验用）
 	if existing, err := app.Store.ProbeImageBlobBySHA256(r.Context(), digest, a.ID, conversationKey); err == nil {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"blob_id": existing, "deduplicated": true,
 		})
 		return
 	}
-
 	blobID, err := crypto.NewBlobID()
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal", "服务端错误")
@@ -415,7 +420,7 @@ func (app *App) handleUploadImage(w http.ResponseWriter, r *http.Request, a stor
 		// mime 必须是「实际存进密文的那份字节」的 MIME：GIF 透传时密文里是
 		// GIF，PNG 透传时是 PNG。下载端（handleGetImage）读这一列写
 		// Content-Type，硬编码 image/jpeg 会让 GIF 在 <img> 上不动。
-		Mime: decoded.Mime, SHA256: digest,
+		Mime: decoded.Mime, SHA256: digest, StoredSHA256: storedSHA,
 		KeyVersion: app.MsgCipher.KeyVersion(), ExpiresAt: expiresAt,
 	}); err != nil {
 		_ = app.Store.EnqueueObjectDelete(r.Context(), rel)

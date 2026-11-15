@@ -21,7 +21,6 @@ package fedsync
 
 import (
 	"context"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"strconv"
@@ -276,12 +275,10 @@ func (s *Syncer) registerMomentBlob(ctx context.Context, authorID int64, b feder
 	if exp.IsZero() || exp.After(cap) {
 		exp = cap
 	}
-	var sha []byte
-	if h := strings.TrimSpace(strings.ToLower(b.SHA256)); h != "" {
-		if d, derr := hex.DecodeString(h); derr == nil && len(d) == 32 {
-			sha = d
-		}
-	}
+	// v0.55：stored_sha256 与 sha256 语义不同，各自解各自的
+	// （见 federation.DecodeDigest：空串 / 格式不对一律当「不知道」，不是错误）。
+	sha := federation.DecodeDigest(b.SHA256)
+	storedSHA := federation.DecodeDigest(b.StoredSHA256)
 	owner := authorID
 	org := origin
 	return s.store.InsertRemoteImageBlob(ctx, store.ImageBlobRow{
@@ -289,7 +286,7 @@ func (s *Syncer) registerMomentBlob(ctx context.Context, authorID int64, b feder
 		OwnerID:         &owner,
 		ConversationKey: store.MomentConversationKey(authorID),
 		Width:           b.Width, Height: b.Height, Mime: b.Mime,
-		ByteSize: b.ByteSize, SHA256: sha,
+		ByteSize: b.ByteSize, SHA256: sha, StoredSHA256: storedSHA,
 		KeyVersion: s.sealer.KeyVersion(),
 		ExpiresAt:  exp,
 		OriginNode: &org,

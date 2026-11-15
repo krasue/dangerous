@@ -77,7 +77,7 @@ func (s *Store) ListBlobsMissingBytes(ctx context.Context, self int16, limit int
 	rows, err := s.pool.Query(ctx, `
 		SELECT blob_id, owner_id, conversation_key, storage_path, byte_size,
 		       width, height, mime, sha256, key_version, expires_at, created_at,
-		       purged_at, origin_node, fetched_at
+		       purged_at, origin_node, fetched_at, stored_sha256
 		  FROM image_blobs
 		 WHERE storage_path = ''
 		   AND origin_node IS NOT NULL
@@ -95,7 +95,8 @@ func (s *Store) ListBlobsMissingBytes(ctx context.Context, self int16, limit int
 		var b ImageBlobRow
 		if err := rows.Scan(&b.BlobID, &b.OwnerID, &b.ConversationKey, &b.StoragePath,
 			&b.ByteSize, &b.Width, &b.Height, &b.Mime, &b.SHA256, &b.KeyVersion,
-			&b.ExpiresAt, &b.CreatedAt, &b.PurgedAt, &b.OriginNode, &b.FetchedAt); err != nil {
+			&b.ExpiresAt, &b.CreatedAt, &b.PurgedAt, &b.OriginNode, &b.FetchedAt,
+			&b.StoredSHA256); err != nil {
 			return nil, fmt.Errorf("scan blob missing bytes: %w", err)
 		}
 		out = append(out, b)

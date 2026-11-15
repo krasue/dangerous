@@ -811,11 +811,37 @@ type BlobPayload struct {
 	Width     int
 	Height    int
 	ExpiresAt time.Time
+	// SHA256 是源节点在响应头里回传的「**本次应答那串明文字节**的摘要」
+	// （十六进制小写，v0.55）。空串 = 对端是老版本，没有这个头。
+	//
+	// 它解决的是一个**退化路径**下必须保留的最低保证：当接收端没有
+	// stored_sha256 可比（老行 / 老对端）时，至少要能确认「我收到的字节
+	// 就是我该收到的那一串」—— 截断、代理改写、对端发错 blob 都会在这里露头。
+	//
+	// ⚠️ 未验证的部分（如实写下）：这个头**不在 S2S 签名范围内**
+	// （SignS2S 签的是 method + path + query + sha256(body)，GET 无 body）。
+	// 也就是说它不是防篡改凭据，只是一个一致性自检 —— 真正的传输完整性由
+	// TLS（或 SSH 反向隧道）提供。若将来要把它变成可验证凭据，它得进签名。
+	SHA256 string
 }
 
 // blobMaxBytes 是单张图片回源的上限，与上传侧的同级限制对齐（留一点余量）。
 // 没有上限的 io.ReadAll 等于把内存交给对端控制。
 const blobMaxBytes = 16 << 20
+
+// 回源响应头。这三类（MIME / 尺寸 / 过期）是 v0.27.0 就有的；HdrBlobSHA256
+// 是 v0.55 追加的，缺失时按空串处理（老对端）。
+//
+// HdrBlobSHA256 导出：源节点那侧（httpapi.handleFederationBlob）要写它，
+// 两边共用同一个常量，免得「写的和读的拼错一个字母」这种事故没人体检。
+const (
+	hdrBlobMime    = "X-Blob-Mime"
+	hdrBlobWidth   = "X-Blob-Width"
+	hdrBlobHeight  = "X-Blob-Height"
+	hdrBlobExpires = "X-Blob-Expires"
+	// HdrBlobSHA256 是应答体内明文字节的 SHA256（小写十六进制）。
+	HdrBlobSHA256 = "X-Blob-Sha256"
+)
 
 // FetchBlob 从源节点拉一张图片的明文（v0.27.0）。
 //
@@ -857,12 +883,18 @@ func (c *Client) FetchBlob(ctx context.Context, apiBase, blobID string) (BlobPay
 	if len(data) > blobMaxBytes {
 		return BlobPayload{}, fmt.Errorf("s2s: 回源响应超过 %d 字节上限", blobMaxBytes)
 	}
-	out := BlobPayload{Bytes: data, Mime: resp.Header.Get("X-Blob-Mime")}
-	out.Width, _ = strconv.Atoi(resp.Header.Get("X-Blob-Width"))
-	out.Height, _ = strconv.Atoi(resp.Header.Get("X-Blob-Height"))
-	if t, terr := time.Parse(time.RFC3339, resp.Header.Get("X-Blob-Expires")); terr == nil {
+	out := BlobPayload{Bytes: data, Mime: resp.Header.Get(hdrBlobMime)}
+	out.Width, _ = strconv.Atoi(resp.Header.Get(hdrBlobWidth))
+	out.Height, _ = strconv.Atoi(resp.Header.Get(hdrBlobHeight))
+	if t, terr := time.Parse(time.RFC3339, resp.Header.Get(hdrBlobExpires)); terr == nil {
 		out.ExpiresAt = t
 	}
+	// v0.55：源节点在头里回传本次应答明文的摘要。老对端没有这个头 → 空串。
+	// 这里**不**校验它（本函数不持有期望值），只负责如实搬运；
+	// 校验在调用点做（httpapi/fetchBlobIntoLocal），那里才知道该比什么。
+	// 顺带归一化：用 TrimSpace + 小写，免得对端写了 "AB..." 或带空格时
+	// 接收端拿去做大小写敏感的比对而误判。
+	out.SHA256 = strings.ToLower(strings.TrimSpace(resp.Header.Get(HdrBlobSHA256)))
 	return out, nil
 }
 

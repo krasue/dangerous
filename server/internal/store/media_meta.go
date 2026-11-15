@@ -31,11 +31,25 @@ type ImageBlobRow struct {
 	Width           int
 	Height          int
 	Mime            string
-	SHA256          []byte
-	KeyVersion      int
-	ExpiresAt       time.Time
-	CreatedAt       time.Time
-	PurgedAt        *time.Time
+	// SHA256 是**上传用户原图**的摘要（32 字节）。
+	//
+	// 它只回答一个问题：「这个人是不是又传了一张他刚传过的图」
+	// （ProbeImageBlobBySHA256 的幂等去重）。它**不是**密文里那份字节的摘要 ——
+	// 上传路径会按 EXIF 旋正 / 缩放 / 转码重编码，重编码之后字节变了、
+	// 摘要也就变了。拿它去校验「拉回来的字节对不对」必然失败，
+	// 这就是 v0.55 修掉的跨节点回源 0 成功率（见 0046 迁移文件头）。
+	SHA256 []byte
+	// StoredSHA256 是**落盘那份明文字节**的摘要（32 字节）—— 即密文解开后的
+	// 那串字节。跨节点回源的校验用它，不能用上面的 SHA256。
+	//
+	// nil 表示未知：v0.55 之前的存量行拿不到这个值（字节已落盘、原图已不在，
+	// 无法反推，见 0046 的 D 段），或者对端是没带这个字段的老版本。
+	// 读路径遇到 nil 必须走**退化路径**（不拒收 + 一次 WARN），不能拒收。
+	StoredSHA256 []byte
+	KeyVersion   int
+	ExpiresAt    time.Time
+	CreatedAt    time.Time
+	PurgedAt     *time.Time
 	// OriginNode 是字节所在节点（v0.27.0 图片跨节点）。
 	// nil 表示字节就在本机；非 nil 表示这是「只同步了元数据」的远端副本，
 	// 第一次有人查看时回源拉取并落盘。**不要用 0 表示本机**：0 是合法节点号。
@@ -161,6 +175,11 @@ func (s *Store) EnqueueObjectDelete(ctx context.Context, path string) error {
 }
 
 // InsertImageBlob 写入图片密文 blob 元数据。
+//
+// v0.55：多写一列 stored_sha256（落盘那份明文字节的摘要）。
+// 调用方必须把 `media.SHA256(decoded.Bytes)` 传进 ImageBlobRow.StoredSHA256，
+// **不是** `media.SHA256(decoded.Original)` —— 后者是 SHA256 列该装的东西。
+// 传 nil 不会报错（列可空），但那会让对端回源走退化路径，等于白丢一次校准机会。
 func (s *Store) InsertImageBlob(ctx context.Context, b ImageBlobRow) error {
 	if s == nil || s.pool == nil {
 		return ErrNotFound
@@ -168,11 +187,12 @@ func (s *Store) InsertImageBlob(ctx context.Context, b ImageBlobRow) error {
 	_, err := s.pool.Exec(ctx, `
 		INSERT INTO image_blobs
 			(blob_id, owner_id, conversation_key, storage_path, byte_size,
-			 width, height, mime, sha256, key_version, expires_at)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+			 width, height, mime, sha256, key_version, expires_at, stored_sha256)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
 		ON CONFLICT (blob_id) DO NOTHING`,
 		b.BlobID, b.OwnerID, b.ConversationKey, b.StoragePath, b.ByteSize,
-		b.Width, b.Height, b.Mime, b.SHA256, b.KeyVersion, b.ExpiresAt)
+		b.Width, b.Height, b.Mime, b.SHA256, b.KeyVersion, b.ExpiresAt,
+		b.StoredSHA256)
 	return err
 }
 
@@ -182,6 +202,10 @@ func (s *Store) InsertImageBlob(ctx context.Context, b ImageBlobRow) error {
 // 幂等靠 blob_id 唯一：同一条消息被重复投递时不会产生第二行；
 // 若本地已经存在这一行（先收到图片、后来才收到消息），保留本地那份，
 // 因为本地那份一定带 storage_path —— 有字节的行永远比没字节的行更有价值。
+//
+// v0.55：stored_sha256 取自**对端元数据**（PushBlob.StoredSHA256）。
+// 对端是没带该字段的老版本时它就是 nil —— 这不是错误，是兼容性的一部分：
+// 回源时按退化路径处理（见 httpapi/federation_blob.go）。
 func (s *Store) InsertRemoteImageBlob(ctx context.Context, b ImageBlobRow) error {
 	if s == nil || s.pool == nil {
 		return ErrNotFound
@@ -193,11 +217,13 @@ func (s *Store) InsertRemoteImageBlob(ctx context.Context, b ImageBlobRow) error
 	_, err := s.pool.Exec(ctx, `
 		INSERT INTO image_blobs
 			(blob_id, owner_id, conversation_key, storage_path, byte_size,
-			 width, height, mime, sha256, key_version, expires_at, origin_node)
-		VALUES ($1,$2,$3,'',$4,$5,$6,$7,$8,$9,$10,$11)
+			 width, height, mime, sha256, key_version, expires_at, origin_node,
+			 stored_sha256)
+		VALUES ($1,$2,$3,'',$4,$5,$6,$7,$8,$9,$10,$11,$12)
 		ON CONFLICT (blob_id) DO NOTHING`,
 		b.BlobID, b.OwnerID, b.ConversationKey, b.ByteSize,
-		b.Width, b.Height, b.Mime, b.SHA256, b.KeyVersion, b.ExpiresAt, b.OriginNode)
+		b.Width, b.Height, b.Mime, b.SHA256, b.KeyVersion, b.ExpiresAt, b.OriginNode,
+		b.StoredSHA256)
 	return err
 }
 
@@ -206,14 +232,21 @@ func (s *Store) InsertRemoteImageBlob(ctx context.Context, b ImageBlobRow) error
 // 这里把 origin_node 置回 NULL 而不是留着当出处：`Remote()` 的判据是
 // 「origin_node 非空且不是本机」，留着会让每一次查看都重新回源一次 ——
 // 一个只在跨节点图片上出现的流量放大器。出处改由 fetched_at 记录。
-func (s *Store) MarkBlobFetched(ctx context.Context, blobID, storagePath string, byteSize int) error {
+//
+// v0.55：同时写 stored_sha256 = **本机刚落盘那份明文字节**的摘要。
+// 为什么写它而不是保持对端的值：这一列的含义是「storage_path 指向的那份
+// 明文字节的摘要」，回源之后本机的字节就是事实，写事实不会错。
+// 而且这一步顺带修好了退化路径留下的 NULL —— 老行回源一次就自愈，
+// 之后就与 v0.55 写入的行同形了。
+func (s *Store) MarkBlobFetched(ctx context.Context, blobID, storagePath string, byteSize int, storedSHA256 []byte) error {
 	if s == nil || s.pool == nil {
 		return ErrNotFound
 	}
 	_, err := s.pool.Exec(ctx, `
 		UPDATE image_blobs
-		   SET storage_path = $2, byte_size = $3, origin_node = NULL, fetched_at = now()
-		 WHERE blob_id = $1`, blobID, storagePath, byteSize)
+		   SET storage_path = $2, byte_size = $3, origin_node = NULL, fetched_at = now(),
+		       stored_sha256 = $4
+		 WHERE blob_id = $1`, blobID, storagePath, byteSize, storedSHA256)
 	return err
 }
 
@@ -226,11 +259,12 @@ func (s *Store) GetImageBlob(ctx context.Context, blobID string) (ImageBlobRow, 
 	err := s.pool.QueryRow(ctx, `
 		SELECT blob_id, owner_id, conversation_key, storage_path, byte_size,
 		       width, height, mime, sha256, key_version, expires_at, created_at, purged_at,
-		       origin_node, fetched_at
+		       origin_node, fetched_at, stored_sha256
 		  FROM image_blobs WHERE blob_id = $1`, blobID,
 	).Scan(&b.BlobID, &b.OwnerID, &b.ConversationKey, &b.StoragePath, &b.ByteSize,
 		&b.Width, &b.Height, &b.Mime, &b.SHA256, &b.KeyVersion,
-		&b.ExpiresAt, &b.CreatedAt, &b.PurgedAt, &b.OriginNode, &b.FetchedAt)
+		&b.ExpiresAt, &b.CreatedAt, &b.PurgedAt, &b.OriginNode, &b.FetchedAt,
+		&b.StoredSHA256)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return b, ErrNotFound
 	}

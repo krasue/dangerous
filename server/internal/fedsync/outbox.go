@@ -488,8 +488,12 @@ func (s *Syncer) pushMessage(ctx context.Context, api string, it store.OutboxIte
 		msg.Blob = &federation.PushBlob{
 			ID: blob.BlobID, Width: blob.Width, Height: blob.Height,
 			Mime: blob.Mime, ByteSize: blob.ByteSize,
-			SHA256:    hex.EncodeToString(blob.SHA256),
-			ExpiresAt: blob.ExpiresAt,
+			SHA256: hex.EncodeToString(blob.SHA256),
+			// v0.55：把**落盘那份字节**的摘要一起发过去，对端回源校验靠它。
+			// 为空（v0.55 之前的存量行）时 EncodeToString(nil) 是 ""，
+			// 配合 omitempty 等于「这个字段不出现」—— 对端按退化路径处理。
+			StoredSHA256: hex.EncodeToString(blob.StoredSHA256),
+			ExpiresAt:    blob.ExpiresAt,
 		}
 		// 图片消息的正文是空串（上传时 Seal("")），对端拿到也不需要它。
 		// 语音**不清空**：那个「[语音] 12″」是给老客户端显示的兜底正文，

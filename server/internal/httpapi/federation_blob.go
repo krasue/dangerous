@@ -20,11 +20,14 @@ package httpapi
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"path"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/qclaw/dangerous/internal/crypto"
@@ -89,6 +92,21 @@ func (app *App) handleFederationBlob(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Blob-Width", strconv.Itoa(b.Width))
 	w.Header().Set("X-Blob-Height", strconv.Itoa(b.Height))
 	w.Header().Set("X-Blob-Expires", b.ExpiresAt.UTC().Format(time.RFC3339))
+	// v0.55：回传「本次应答那串明文字节」的摘要，接收端用它做传输一致性自检。
+	//
+	// 为什么需要它：接收端**不一定**有 stored_sha256 可比（老行 / 老对端），
+	// 那种情况下如果什么都不校验，就没有任何东西能证明「收到的这几百 KB
+	// 就是该收到的那几百 KB」。有了这个头，「传输完整性」这一层保证与
+	// 元数据里记的是不是原图摘要无关 —— 两者被彻底解耦，这正是 v0.55 的要点。
+	//
+	// 为什么算 required 而不是用 b.StoredSHA256：老行的 stored_sha256 是 NULL，
+	// 而 `plain` 是刚解密出来的真实字节 —— 它的摘要永远是对的，也永远是
+	// 接收端该相信的那个值。
+	//
+	// ⚠️ 这个头不在 S2S 签名范围内（签名只覆盖 method + path + query +
+	// sha256(body)，GET 无 body），所以它是**一致性自检**，不是防篡改凭据。
+	// 传输层的真实完整性由 TLS / SSH 反向隧道提供。
+	w.Header().Set(federation.HdrBlobSHA256, hex.EncodeToString(media.SHA256(plain)))
 	writeBinary(w, http.StatusOK, imageMimeOf(b), plain)
 }
 
@@ -132,6 +150,13 @@ func (app *App) fedAPIToNode(ctx context.Context, node int16) (string, error) {
 //   - 源 404（过期 / 清理）→ 直接判图片已过期，不缓存任何东西；
 //   - 超时 / 5xx / 连接断 → 返回可重试错误，**不写库、不写盘**，下次点开再试；
 //   - 摘要不符 → 同样不写盘。宁可这次看不到，也不把一张坏图固化成本地副本。
+//
+// 🔴 v0.55 修的正是最后那一条：原来的「摘要不符」判据本身是错的 ——
+// 它拿回源字节去比 `b.SHA256`，而 `b.SHA256` 是**上传用户原图**的摘要。
+// 上传路径会按 EXIF 旋正 / 缩放 / 转码重编码（httpapi/media.go:385 与 :398
+// 落的是两份不同的字节），所以只要这张图被重编码过，比较必然失败：
+// 生产上是**每 5 分钟一条告警、累计 1307 条、成功率 0**。
+// 现在的判据见 verifyFetchedBlob，比的是 stored_sha256（落盘那份字节的摘要）。
 func (app *App) fetchBlobIntoLocal(ctx context.Context, b store.ImageBlobRow) (store.ImageBlobRow, error) {
 	if b.OriginNode == nil {
 		return b, errors.New("blob 没有源节点")
@@ -151,12 +176,16 @@ func (app *App) fetchBlobIntoLocal(ctx context.Context, b store.ImageBlobRow) (s
 	if err != nil {
 		return b, err
 	}
-	// 摘要校验：清单与消息都是可信来源，但对端可能被改坏。
-	// 这一句是「拉回来的字节确实是我要的那张图」的唯一凭据。
-	// 老行没有 sha256（v0.27.0 之前的 blob），此时跳过而不是拒绝。
-	if len(b.SHA256) == 32 {
-		if got := media.SHA256(payload.Bytes); !bytes.Equal(got, b.SHA256) {
-			return b, fmt.Errorf("回源摘要不符：期望 %x，实际 %x", b.SHA256, got)
+	// 校验「拉回来的字节能不能落盘」。返回 error 就**不写盘、不写库**；
+	// 返回 warn 非空表示「可以落盘，但这次是退化路径，要说一句」。
+	if warn, verr := verifyFetchedBlob(b, payload); verr != nil {
+		return b, verr
+	} else if warn != "" {
+		// 去重：同一个 blob 的退化告警只打一次。replicator 每 30 秒一轮、
+		// 每 5 分钟汇总一次，不去重就会变成这次事故里那种 1307 条一样的日志。
+		if fedBlobDegradedOnce.first(b.BlobID) {
+			slog.Warn("联邦图片回源：退化路径（没有 stored_sha256 可比，只做了传输一致性校验）",
+				"blob", b.BlobID, "origin_node", *b.OriginNode, "detail", warn)
 		}
 	}
 	// 不重新编码：源节点存的已经是统一处理过的字节（JPEG / 透传的 GIF、PNG），
@@ -171,7 +200,10 @@ func (app *App) fetchBlobIntoLocal(ctx context.Context, b store.ImageBlobRow) (s
 	if err := app.Objects.Put(rel, cipherBytes); err != nil {
 		return b, err
 	}
-	if err := app.Store.MarkBlobFetched(ctx, b.BlobID, rel, len(cipherBytes)); err != nil {
+	// 落盘摘要就是刚收到的那串字节的摘要 —— 写进库，让本行自愈成
+	// 「有 stored_sha256」的形态（老行回源一次之后就不再走退化路径）。
+	storedSHA := media.SHA256(payload.Bytes)
+	if err := app.Store.MarkBlobFetched(ctx, b.BlobID, rel, len(cipherBytes), storedSHA); err != nil {
 		// 落库失败：文件已经写了，留着就是孤儿。登记删除，交给清理队列。
 		_ = app.Store.EnqueueObjectDelete(ctx, rel)
 		return b, err
@@ -179,8 +211,148 @@ func (app *App) fetchBlobIntoLocal(ctx context.Context, b store.ImageBlobRow) (s
 	b.StoragePath = rel
 	b.ByteSize = len(cipherBytes)
 	b.OriginNode = nil
+	b.StoredSHA256 = storedSHA
 	if payload.Mime != "" {
 		b.Mime = payload.Mime
 	}
 	return b, nil
 }
+
+// verifyFetchedBlob 判定「拉回来的字节能不能落盘」。
+//
+// 两道校验，顺序不能反 —— 先查**传输**（这串字节有没有在路上坏掉），
+// 再查**身份**（这串字节是不是我们要的那张图）。
+//
+//  1. 传输一致性（依赖源节点的 X-Blob-Sha256 头，v0.55）：
+//     头在就打、且**不匹配就拒收**。这是「我收到的这几百 KB 就是该收到的
+//     那几百 KB」的凭据 —— 截断、代理改写、对端发错 blob 都会在这里露头。
+//     头不在（老对端）→ 这一层没有，落到 warn 里说明。
+//
+//  2. 身份校验（依赖 stored_sha256，v0.55）：
+//     `stored_sha256` 是「落盘那份明文字节」的摘要，回源拿到的正是它，
+//     所以**有它就必须相等**，不等就拒收。
+//     没有它（v0.55 之前的存量行 / 对端是老版本）→ **退化路径**：
+//     **不拒收**，返回一次 warn。为什么不能拒收：拒收等于那张图
+//     **永远**看不到，而 n1 上已经有一条卡了 4 天（跨节点回源成功率 0）。
+//     退化路径下还剩什么保证：第 1 层（传输一致性）仍然成立；
+//     丢掉的只是「和元数据对得上」这一层，而那一层在没有 stored_sha256 时
+//     本来就不存在 —— 元数据里只有原图摘要，拿它比只会像这次一样必然失败。
+//
+// 返回值：err 非 nil = 拒收；warn 非空 = 放行但需要说一句。
+func verifyFetchedBlob(b store.ImageBlobRow, payload federation.BlobPayload) (warn string, err error) {
+	got := media.SHA256(payload.Bytes)
+
+	// ── 1. 传输一致性 ──
+	transportOK := false
+	if payload.SHA256 != "" {
+		want, derr := hex.DecodeString(payload.SHA256)
+		switch {
+		case derr != nil || len(want) != 32:
+			// 对端给了个解不开的值。**不拒收**：一个格式 bug 不该让整条
+			// 回源路径不可用。按「没有这个头」处理，走 warn。
+			warn = fmt.Sprintf("对端的 %s 头无法解析（%q），已忽略该头",
+				federation.HdrBlobSHA256, payload.SHA256)
+		case !bytes.Equal(got, want):
+			// 这是真的坏了：同一串字节在两端算出两个摘要。拒收。
+			return "", fmt.Errorf("回源字节在传输中不一致（%s）：源节点报 %x，本地实算 %x",
+				federation.HdrBlobSHA256, want, got)
+		default:
+			transportOK = true
+		}
+	}
+
+	// ── 2. 身份校验 ──
+	switch {
+	case len(b.StoredSHA256) == 32:
+		// 权威路径：有 stored_sha256 就必须相等。
+		if !bytes.Equal(got, b.StoredSHA256) {
+			return "", fmt.Errorf("回源摘要不符（stored_sha256）：期望 %x，实际 %x",
+				b.StoredSHA256, got)
+		}
+		// warn 里可能还留着「对端头不可解析」那句，不能丢。
+		return warn, nil
+	case len(b.StoredSHA256) != 0:
+		// 长度不对 = 库里那一列被写坏了（0046 没加 CHECK，理论上写得进）。
+		// 不拒收，但要人看：这行永远走不到权威路径。
+		return joinWarn(warn, fmt.Sprintf(
+			"本地 stored_sha256 长度为 %d（应为 32），该行无法走权威校验；实际摘要 %x",
+			len(b.StoredSHA256), got)), nil
+	default:
+		// 退化路径：不知道「落盘摘要应该是多少」。
+		detail := fmt.Sprintf("远端行没有 stored_sha256；实际摘要 %x", got)
+		if len(b.SHA256) == 32 && !bytes.Equal(got, b.SHA256) {
+			// 这一句是给排查的人看的：**这个不等是正常的**，不是故障。
+			detail += fmt.Sprintf("；与元数据里的原图摘要 %x 不同（重编码所致，属预期）", b.SHA256)
+		}
+		if transportOK {
+			detail += "；传输一致性已通过"
+		} else {
+			detail += "；传输一致性**未**校验（对端没有该头或头不可解析）"
+		}
+		return joinWarn(warn, detail), nil
+	}
+}
+
+// joinWarn 把两段告警拼起来，空串跳过（避免出现「； 」开头这种半截话）。
+func joinWarn(a, b string) string {
+	switch {
+	case a == "":
+		return b
+	case b == "":
+		return a
+	default:
+		return a + "；" + b
+	}
+}
+
+// blobWarnOnce 是「同一个 blob 的退化告警只打一次」的进程内去重表。
+//
+// 为什么需要它：这次事故的日志是同一个摘要不符每 5 分钟一条、累计 1307 条，
+// 「同一句话重复 1307 次」和「一次都不说」对排查的价值是一样的。
+// 修掉根因之后这个告警本来就不该再出现；它只在**老行 / 老对端**上打一次。
+//
+// 作用域是**进程内**：重启后同一条会再打一次。这是有意的 —— 宁可每次
+// 部署后再看到一条，也不要把状态落库（那又多一张表要维护）。
+type blobWarnOnce struct {
+	mu   sync.Mutex
+	seen map[string]struct{}
+	max  int
+}
+
+// newBlobWarnOnce 构造去重表。max <= 0 时用 2048。
+func newBlobWarnOnce(max int) *blobWarnOnce {
+	if max <= 0 {
+		max = 2048
+	}
+	return &blobWarnOnce{seen: make(map[string]struct{}, max), max: max}
+}
+
+// first 报告这个键是不是第一次出现。
+//
+// 表满时**整表清空**再记：内存有硬上界（max 个键），代价是极少数情况下
+// 一条告警会重复打一次。反过来做（表满就不再记）会让去重悄悄失效，
+// 那才是这次事故的形状。nil 接收者按「没在去重」处理（返回 true）——
+// 单测里直接构造 App、忘了初始化时不会 panic。
+func (w *blobWarnOnce) first(key string) bool {
+	if w == nil {
+		return true
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if _, ok := w.seen[key]; ok {
+		return false
+	}
+	if len(w.seen) >= w.max {
+		w.seen = make(map[string]struct{}, w.max)
+	}
+	w.seen[key] = struct{}{}
+	return true
+}
+
+// fedBlobDegradedOnce 是全局去重表（一个进程一份）。
+//
+// 用包级变量而不是 App 字段：App 在大量单测里被直接构造，加字段就得在
+// 每个构造点初始化，漏一个就是 nil map panic —— 而这里的语义本来就是
+// 「本进程内这个 blob 说过没有」，与 App 实例无关。（first 对 nil 接收者
+// 也做了兜底，即便将来改成 App 字段也不会炸。）
+var fedBlobDegradedOnce = newBlobWarnOnce(2048)

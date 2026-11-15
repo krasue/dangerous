@@ -15,7 +15,10 @@
 package federation
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"strings"
 	"time"
 )
 
@@ -72,12 +75,51 @@ type PushBlob struct {
 	Height   int    `json:"height"`
 	Mime     string `json:"mime"`
 	ByteSize int    `json:"byte_size"`
-	// SHA256 是明文摘要（十六进制），接收端回源后可以校验：
-	// 拉回来的东西和当初约定的是不是同一张图。
+	// SHA256 是**上传用户原图**的摘要（十六进制）。
+	//
+	// 🔴 别用它校验回源字节（v0.55 修掉的正是这个错误）。上传路径会按 EXIF
+	// 旋正 / 缩放 / 转码重编码，`image_blobs.sha256` 记的是重编码**之前**的原图，
+	// 而回源拿到的是重编码**之后**落盘的那份 —— 两者只在「原样透传」的分支里相等。
+	// 生产代价：n1 上这个校验每 5 分钟红一次、累计 1307 次，跨节点图片
+	// 从 v0.27.0 起一次都没拉成功过。
+	//
+	// 它仍然要传：接收端把它写进本地的 `sha256` 列，本地幂等重传（同一张原图
+	// 再传一次 → 命中同一 blob）靠的就是它。语义与 ImageBlobRow.SHA256 一致。
 	SHA256 string `json:"sha256,omitempty"`
+	// StoredSHA256 是**落盘那份明文字节**的摘要（十六进制，v0.55）。
+	//
+	// 这才是回源校验该比的东西。空串表示对端不知道（v0.55 之前的存量行，
+	// 或者对端本身就是老版本）—— 接收端收到空串**不是错误**，按退化路径处理。
+	//
+	// 兼容性：`omitempty` 让老接收端完全忽略这个字段（encoding/json 默认
+	// 丢弃未知字段），老发送端不发这个字段时接收端解出空串。两个方向都不会炸。
+	StoredSHA256 string `json:"stored_sha256,omitempty"`
 	// ExpiresAt 是**源节点**的过期时刻。接收端的 TTL 取两者较小值，
 	// 免得源已经删了、这边还挂着一条永远 404 的记录。
 	ExpiresAt time.Time `json:"expires_at"`
+}
+
+// DecodeDigest 把线上传来的十六进制摘要（PushBlob 的 sha256 / stored_sha256）
+// 解成 32 字节。
+//
+// 返回 nil 表示「不知道 / 不合法」，**不是错误**。这条语义是整个协议的
+// 兼容性约定的一部分，别改成返回 error：
+//   - 空串：老对端根本没带这个字段（v0.55 之前）；
+//   - 长度不对或非 hex：某个对端有格式 bug。
+//
+// 两种情况接收端都按「没有这个摘要」处理 —— 回源时走退化路径。
+// 把格式问题当错误拒收，等于让那张图**永远**看不到，而这次事故的形状
+// 正是「一个不该拒收的校验把图片卡死了 4 天」。
+func DecodeDigest(s string) []byte {
+	s = strings.ToLower(strings.TrimSpace(s))
+	if s == "" {
+		return nil
+	}
+	b, err := hex.DecodeString(s)
+	if err != nil || len(b) != sha256.Size {
+		return nil
+	}
+	return b
 }
 
 // PushRecall 是 POST /api/v1/federation/recall 的请求体。

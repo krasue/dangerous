@@ -157,5 +157,11 @@ func pushBlobOf(b store.ImageBlobRow) federation.PushBlob {
 	if len(b.SHA256) > 0 {
 		pb.SHA256 = hex.EncodeToString(b.SHA256)
 	}
+	// v0.55：落盘那份字节的摘要（对端回源校验用）。存量为 NULL 时留空串，
+	// 配合 json omitempty 等于不出现该字段 —— 老接收端会忽略它，
+	// 新接收端会走退化路径。两个方向都不炸。
+	if len(b.StoredSHA256) > 0 {
+		pb.StoredSHA256 = hex.EncodeToString(b.StoredSHA256)
+	}
 	return pb
 }

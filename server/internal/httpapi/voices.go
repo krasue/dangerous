@@ -177,7 +177,10 @@ func (app *App) handleUploadVoice(w http.ResponseWriter, r *http.Request, a stor
 		// 宽高留 0：语音没有这些维度，写 0 而不是假装 1x1 —— 将来谁要拿
 		// width/height 做事，看到 0 就会知道「这条不是图片」。
 		Width: 0, Height: 0,
-		Mime: mime, SHA256: digest,
+		// 语音**不重编码**（密文里就是上传的那串字节，见上面 Seal(data)），
+		// 所以两个摘要必然相等。仍然把 stored_sha256 写上：不写就永远走
+		// 退化路径，等于让语音也白丢一次校准机会。
+		Mime: mime, SHA256: digest, StoredSHA256: digest,
 		KeyVersion: app.MsgCipher.KeyVersion(), ExpiresAt: expiresAt,
 	}); err != nil {
 		// 元数据写失败必须回收刚写的对象，否则磁盘上会永远留一份没人引用的密文。

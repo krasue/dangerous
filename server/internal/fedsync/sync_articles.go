@@ -17,7 +17,6 @@ package fedsync
 
 import (
 	"context"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"strings"
@@ -156,12 +155,10 @@ func (s *Syncer) applyRemoteArticle(ctx context.Context, w federation.WireArticl
 		if exp.IsZero() || exp.After(cap) {
 			exp = cap
 		}
-		var sha []byte
-		if hexStr := strings.TrimSpace(strings.ToLower(b.SHA256)); hexStr != "" {
-			if d, derr := hex.DecodeString(hexStr); derr == nil && len(d) == 32 {
-				sha = d
-			}
-		}
+		// v0.55：两个摘要语义不同，各自解各自的
+		// （见 federation.DecodeDigest：空串 / 格式不对一律当「不知道」，不是错误）。
+		sha := federation.DecodeDigest(b.SHA256)
+		storedSHA := federation.DecodeDigest(b.StoredSHA256)
 		return s.store.InsertRemoteImageBlob(ctx, store.ImageBlobRow{
 			BlobID:  b.ID,
 			OwnerID: &w.AuthorID,
@@ -169,7 +166,7 @@ func (s *Syncer) applyRemoteArticle(ctx context.Context, w federation.WireArticl
 			// 不靠这一列；但保持一致能让清理任务按作者批量处理。
 			ConversationKey: store.ArticleConversationKey(w.AuthorID),
 			Width:           b.Width, Height: b.Height, Mime: b.Mime,
-			ByteSize: b.ByteSize, SHA256: sha,
+			ByteSize: b.ByteSize, SHA256: sha, StoredSHA256: storedSHA,
 			KeyVersion: s.sealer.KeyVersion(),
 			ExpiresAt:  exp,
 			OriginNode: &origin,

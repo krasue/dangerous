@@ -340,6 +340,7 @@ func (app *App) handleUploadMomentImage(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 	digest := media.SHA256(decoded.Original)
+	storedSHA := media.SHA256(decoded.Bytes) // v0.55：落盘那份明文的摘要，见 media.go 同名注释
 	if existing, perr := app.Store.ProbeImageBlobBySHA256(r.Context(), digest, a.ID, conversationKey); perr == nil {
 		writeJSON(w, http.StatusOK, map[string]any{"blob_id": existing, "deduplicated": true})
 		return
@@ -367,7 +368,7 @@ func (app *App) handleUploadMomentImage(w http.ResponseWriter, r *http.Request, 
 		Width: decoded.Width, Height: decoded.Height,
 		// 与聊天图片一致：GIF/PNG 透传时落库的 MIME 跟着 decoded.Bytes 走，
 		// 下载端 handleGetImage 用这一列写 Content-Type。
-		Mime: decoded.Mime, SHA256: digest,
+		Mime: decoded.Mime, SHA256: digest, StoredSHA256: storedSHA,
 		KeyVersion: app.MsgCipher.KeyVersion(), ExpiresAt: expiresAt,
 	}); err != nil {
 		_ = app.Store.EnqueueObjectDelete(r.Context(), rel)

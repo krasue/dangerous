@@ -362,6 +362,7 @@ func (app *App) handleUploadArticleImage(w http.ResponseWriter, r *http.Request,
 		return
 	}
 	digest := media.SHA256(decoded.Original)
+	storedSHA := media.SHA256(decoded.Bytes) // v0.55：落盘那份明文的摘要，见 media.go 同名注释
 	if existing, perr := app.Store.ProbeImageBlobBySHA256(r.Context(), digest, a.ID, conversationKey); perr == nil {
 		writeJSON(w, http.StatusOK, map[string]any{"blob_id": existing, "deduplicated": true})
 		return
@@ -387,7 +388,7 @@ func (app *App) handleUploadArticleImage(w http.ResponseWriter, r *http.Request,
 		BlobID: blobID, OwnerID: &a.ID, ConversationKey: conversationKey,
 		StoragePath: rel, ByteSize: len(cipher),
 		Width: decoded.Width, Height: decoded.Height,
-		Mime: decoded.Mime, SHA256: digest,
+		Mime: decoded.Mime, SHA256: digest, StoredSHA256: storedSHA,
 		KeyVersion: app.MsgCipher.KeyVersion(), ExpiresAt: expiresAt,
 	}); err != nil {
 		_ = app.Store.EnqueueObjectDelete(r.Context(), rel)

@@ -68,6 +68,19 @@ type PeerResult struct {
 	// 两个数字混在一起时「本轮 300」到底是三台机器人还是三百条知识就分不清了，
 	// 而这两种情况的处置完全不同（前者该看 bots_error，后者该看 learning_error）。
 	Learning int `json:"learning"`
+	// LearningUndecryptable 是本轮**已落库、但本机解不开正文**的条目数（v0.56.0）。
+	//
+	// 🔴 它是 Learning 的**子集**（Learning 已经把这几条算进去了），
+	// 所以恒有 `LearningUndecryptable <= Learning`。它回答的问题是
+	// 「几千条已同步的知识里，有多少条我念不出来」，而**不是**「几条同步失败」——
+	// 失败的那几条根本不在 Learning 里（见 LearningError / rejected）。
+	//
+	// 为什么必须进这个结构体、而不是只留一行日志：两端 KEK 分叉时**每一条**
+	// 都解不开，而同步本身完全成功 —— 没有 error、游标一路推进、日志摘要全是
+	// 正常数字。除了这个字段，运维没有任何途径知道「这台机器人的知识在这台机器上
+	// 读不出来」。日志会轮转、会被忽略；一个能随时读到的数字才有人盯
+	// （与 FriendPending / FriendPendingDead 同一个理由）。
+	LearningUndecryptable int `json:"learning_undecryptable,omitempty"`
 	// LearningError 同样单独放：知识没同步不该把 OK 打成 false ——
 	// 机器人照样回话，只是"它不知道"（这是本项目最难查的一类故障，
 	// 所以更要把"哪一步坏了"单独标出来）。
@@ -153,6 +166,15 @@ type Syncer struct {
 	// 这条判据必须能在 CI 上跑：它一旦放宽就等于允许对端删我自己的动态，
 	// 「没有反向验证的守卫和没有守卫一样」。
 	momentTombstones func(ctx context.Context, momentID string) (store.MomentTombstoneState, error)
+	// learningUndecrypt 是「学习条目正文解不开」的计数与告警出口（v0.56.0）。
+	//
+	// 装配在 New() 里而不是每个调用点现场造：它的去重表必须**跨轮**存活。
+	// 每轮新建一张表的话，同一条条目每轮都会说一次 —— 那正是 v0.55.0 之前
+	// 1307 条日志的形状（「每轮重试同一条 + 每次都说」）。
+	//
+	// 生产路径永远是 New() 那一份；零值（nil）时 learningUndecryptVisibility()
+	// 会给一个「不去重、照说」的兜底，见那里的注释。
+	learningUndecrypt *learningUndecrypt
 }
 
 // momentTombstoneState 读本机某条动态的墓碑状态。
@@ -193,6 +215,10 @@ func New(o Options) *Syncer {
 		dirNudge:  make(chan struct{}, 1),
 		kick:      make(chan struct{}, 1),
 		onContent: o.OnContentApplied,
+		// 去重表跟着 Syncer 走，所以它跨轮存活；用 log 而不是 slog.Default()
+		// 是为了让告警落在与其它同步日志同一个输出里（否则测试抓不到、
+		// 生产上也可能被写进另一个 handler）。
+		learningUndecrypt: newLearningUndecrypt(log),
 	}
 }
 
@@ -683,11 +709,15 @@ func (s *Syncer) syncPeer(ctx context.Context, nodeID int16, n federation.NodeEn
 	// （那条会被跳过并把游标卡在它前面，下一轮补上，但白跑一轮没有意义）。
 	// 放在房间 / 文章 / 朋友圈之前，是因为"机器人知道什么"与"机器人能不能回话"
 	// 同属核心体验，而它的体量（增量、单页 50 条）比文章小一个数量级。
-	if lc, lerr := s.syncLearning(ctx, nodeID, n.API); lerr != nil {
+	if lst, lerr := s.syncLearning(ctx, nodeID, n.API); lerr != nil {
 		s.log.Warn("联邦：学习条目同步失败", "node", n.ID, "err", lerr)
 		res.LearningError = lerr.Error()
 	} else {
-		res.Learning = lc
+		res.Learning = lst.applied
+		// 与 Learning 同时上报，且它是 Learning 的子集：面板上
+		// `learning=300, learning_undecryptable=300` 就是「这 300 条一条都读不出来」，
+		// 而 `learning=300` 单独出现时是「都读得出来」。两者同看才有意义。
+		res.LearningUndecryptable = lst.undecryptable
 	}
 
 	// 房间目录放在好友之后：两者都依赖账号先落库（room_members.account_id

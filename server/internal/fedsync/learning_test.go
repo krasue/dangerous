@@ -192,20 +192,22 @@ func TestSyncLearningNeverAdvancesCursorBeforeItIsSafe(t *testing.T) {
 		t.Fatal("🔴 保存游标不在翻页循环之后：中止时可能已经把游标推过去了")
 	}
 
-	// 循环体内每一处「返回」都必须带 error：写成 `return applied, nil` 就是
+	// 循环体内每一处「返回」都必须带 error：写成 `return stats, nil` 就是
 	// 把整批知识静默丢掉（游标没推进，但本轮已经算"成功"）。
+	//
+	// v0.56.0 起第一个返回值是 learningSyncStats（不再是 int），判据本身不变。
 	body := src[loopAt:saveAt]
 	for _, marker := range []string{
-		"return applied, err",
-		`return applied, errors.New(`,
-		`return applied, fmt.Errorf(`,
+		"return stats, err",
+		`return stats, errors.New(`,
+		`return stats, fmt.Errorf(`,
 	} {
 		if !strings.Contains(body, marker) {
 			t.Fatalf("循环体里找不到 %q 形态的失败返回：本用例可能已失效", marker)
 		}
 	}
-	if strings.Contains(body, "return applied, nil") {
-		t.Fatal("🔴 循环体里出现 `return applied, nil`：同步失败被吞掉，那批知识永久丢失")
+	if strings.Contains(body, "return stats, nil") {
+		t.Fatal("🔴 循环体里出现 `return stats, nil`：同步失败被吞掉，那批知识永久丢失")
 	}
 	// 父行缺失必须挂住游标（holdback），而不是"跳过并推进"。
 	pendAt := strings.Index(src, "case store.LearningSkippedParentMissing:")

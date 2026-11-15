@@ -17,12 +17,14 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/qclaw/dangerous/internal/crypto"
+	"github.com/qclaw/dangerous/internal/warnonce"
 )
 
 // DB 是本包所需的最小连接池契约（*pgxpool.Pool 满足）。
@@ -97,12 +99,26 @@ type Store struct {
 	// nodeID 是本机节点号，写入 home_node 并参与全局 ID 合成。
 	// 🔴 0 是合法节点号（n0），绝不能当「未初始化」哨兵。
 	nodeID int16
+	// pickWarn 是「这条条目解不开」的告警去重表（v0.56.0）。
+	//
+	// 为什么需要去重：PickCandidates 是**每次回话**都会跑的读路径，一条解不开的
+	// 条目会被反复扫到。不去重就是把「一条坏数据」变成「每小时几千行日志」，
+	// 而真正的新问题会被埋掉（v0.55.0 之前那条 1307 行的形状就是这件事）。
+	//
+	// 为什么在 Store 上：它是进程级的（装配期构造一次），表因此跨请求存活。
+	// nil 时 warnOnce 的 nil 安全语义是「照说」—— 装配漏了要吵，不要静默。
+	pickWarn *warnonce.Table
 }
 
 // NewStore 构造学习条目数据层。db 可为 nil（无 DB 模式，所有方法安全降级）。
 // nodeID 是 0..1023 的节点号；0 就是 n0，合法。
 func NewStore(db DB, cipher *crypto.MessageCipher, nodeID int16) *Store {
-	return &Store{db: db, cipher: cipher, nodeID: nodeID}
+	return &Store{
+		db:       db,
+		cipher:   cipher,
+		nodeID:   nodeID,
+		pickWarn: warnonce.New(warnonce.DefaultCapacity),
+	}
 }
 
 // NodeID 返回构造时注入的节点号（供装配期日志核对，不做业务判断）。
@@ -624,6 +640,12 @@ func (s *Store) PickCandidates(ctx context.Context, botID int64, scope Scope, ow
 		if berr != nil {
 			// 单条解不开（密钥轮换错位 / 密文被搬过）就跳过这一条：
 			// 一次检索里一条坏数据不该让整块知识与记忆消失。
+			//
+			// 🔴 v0.56.0：这里**不再静默**。这个 continue 的后果是「机器人少知道
+			// 一条」，而它在日志、指标、返回体里原本都没有任何痕迹 —— 最坏形态是
+			// 「运营方特意教过的那条被稳定跳过，机器人照常给出相反的回答」。
+			// 告警去重与措辞见 warnUndecryptOnce。
+			s.warnUndecryptOnce(it.BotID, it.ID, berr)
 			continue
 		}
 		it.Body = body
@@ -636,6 +658,31 @@ func (s *Store) PickCandidates(ctx context.Context, botID int64, scope Scope, ow
 		return nil, fmt.Errorf("iterate learning candidates: %w", err)
 	}
 	return out, nil
+}
+
+// warnUndecryptOnce 是「这条正文解不开、召回时已跳过」的唯一告警点（v0.56.0）。
+//
+// ── 为什么必须有它（而不是继续用裸 continue）──
+// PickCandidates 是**每次回话**都会跑的读路径。一条解不开的条目在这里被跳过，
+// 后果是「机器人少知道一条」—— 没有错误、没有日志、返回体里也没有痕迹。
+// 最坏形态：运营方特意教过的那条被稳定跳过，机器人照常给出相反的回答，
+// 而两端日志全绿（A-3 的 phase 4 已把这条链验成实测）。
+//
+// ── 为什么按 (bot, 条目) 去重 ──
+// 不去重就是把「一条坏数据」变成「每小时几千行日志」，真正的新问题会被埋掉
+// （v0.55.0 之前那 1307 行日志的形状）。表在 Store 上，所以跨请求存活。
+//
+// ── 为什么只打 id 与错误，不打正文 / 标题 ──
+// 这条条目的正文是运营方的知识与真人的记忆。一旦进了日志，就等于绕过了
+// 整套加密存储 —— 那比"少一条知识"严重得多。
+//
+// nil Store / nil 表都安全，且语义是**照说**（装配漏了要吵，不要静默）。
+func (s *Store) warnUndecryptOnce(botID, itemID int64, err error) {
+	if s != nil && s.pickWarn != nil && !s.pickWarn.First(warnonce.Key(botID, itemID)) {
+		return
+	}
+	slog.Warn("学习条目正文解不开，召回时已跳过（其余条目照常参与）",
+		"bot", botID, "item", itemID, "err", err)
 }
 
 // itoa 是 strconv.Itoa 的极小替身（本文件只需拼占位符序号）。

@@ -65,6 +65,7 @@ import (
 	"fmt"
 
 	"github.com/qclaw/dangerous/internal/bot/learn"
+	"github.com/qclaw/dangerous/internal/crypto"
 	"github.com/qclaw/dangerous/internal/federation"
 	"github.com/qclaw/dangerous/internal/store"
 )
@@ -78,14 +79,19 @@ const (
 	maxLearningPagesPerPeer = 40
 )
 
-// syncLearning 增量拉一个对端的学习条目，返回本轮**写入**的条数。
+// syncLearning 增量拉一个对端的学习条目，返回本轮的计数（见 learningSyncStats）。
 //
 // 出错时**不推进游标**（除 holdback 那一处刻意回退），直接返回 —— 下一轮重试。
 // 与目录 / 文章同一个理由：少了半份知识比"晚一轮"糟得多。
-func (s *Syncer) syncLearning(ctx context.Context, nodeID int16, apiBase string) (int, error) {
+//
+// v0.56.0：返回值从「写入条数」换成 learningSyncStats。单看一个 int 分不清
+// 「一条都没拉到」与「拉到了、写入成功、但本机解不开」—— 后者的现象是
+// 「机器人换台机器就变笨」，而它在旧版本里的所有可见面都是正常的（见
+// learning_undecrypt.go 文件头）。
+func (s *Syncer) syncLearning(ctx context.Context, nodeID int16, apiBase string) (learningSyncStats, error) {
 	st, err := s.store.GetPeerLearningState(ctx, nodeID)
 	if err != nil && !errors.Is(err, store.ErrNotFound) {
-		return 0, fmt.Errorf("读取学习条目同步进度失败：%w", err)
+		return learningSyncStats{}, fmt.Errorf("读取学习条目同步进度失败：%w", err)
 	}
 	cursor := st.Cursor
 
@@ -97,12 +103,12 @@ func (s *Syncer) syncLearning(ctx context.Context, nodeID int16, apiBase string)
 		hasHoldback bool
 		complete    bool
 	)
-	var (
-		applied    int
-		duplicated int
-		pending    int
-		rejected   int
-	)
+	// stats 是**本轮**的计数（每轮新建，跨轮不保留）。
+	// 与去重表（learningUndecrypt.seen）严格分开：那张表只回答「见过了吗」，
+	// 它的长度永远不代表「有多少条坏数据」。
+	var stats learningSyncStats
+	// undec 是本轮「解不开」的出口（计数 + 分类 + 去重告警）。
+	undec := s.learningUndecryptVisibility()
 	// bots 只用于日志里报「涉及几台机器人」。用 map 而不是计数器：
 	// 一页 50 条多半都挂在同一台机器人身上，计数字不计数会报出"50 台"。
 	bots := make(map[int64]struct{}, 4)
@@ -110,18 +116,18 @@ func (s *Syncer) syncLearning(ctx context.Context, nodeID int16, apiBase string)
 	for page := 0; page < maxLearningPagesPerPeer; page++ {
 		p, err := s.client.FetchLearning(ctx, apiBase, cursor, learningPageLimit)
 		if err != nil {
-			return applied, err
+			return stats, err
 		}
 		if p.Realm != s.cfg.Realm {
 			// 清单说同域、它自己说不是 → 清单过期或它被换过人。两种都不该继续写。
-			return applied, fmt.Errorf("对端 learning 的 realm=%q 与本节点 %q 不一致",
+			return stats, fmt.Errorf("对端 learning 的 realm=%q 与本节点 %q 不一致",
 				p.Realm, s.cfg.Realm)
 		}
 		if len(p.Items) == 0 {
 			if p.More {
 				// 空页却说还有更多：对端游标算错了。绝不能当成"本轮拉完"，
 				// 只能中止并留痕（此时不保存进度，下一轮从同一个游标重试）。
-				return applied, errors.New("对端返回空页但 more=true，已中止（本轮不保存进度）")
+				return stats, errors.New("对端返回空页但 more=true，已中止（本轮不保存进度）")
 			}
 			complete = true
 			break
@@ -133,29 +139,60 @@ func (s *Syncer) syncLearning(ctx context.Context, nodeID int16, apiBase string)
 				// 单条脏数据不中止整轮：中止会让整台机器人的知识陪葬。
 				// 但也不静默 —— 这条在对端看来"已同步"，而这边它不存在。
 				// 🔴 只打 id 与原因，**绝不打正文 / 标题**（内容是运营方 + 真人的数据）。
-				rejected++
+				stats.rejected++
 				s.log.Warn("联邦：学习条目未通过校验，已跳过",
 					"node", federation.NodeIDString(nodeID),
 					"bot", w.BotID, "item", w.ID, "err", verr)
 				continue
 			}
+
+			// v0.56.0（P0-1）：**只试解，不改写入语义**。
+			//
+			// 学习条目搬的是密文、接收端不解密（store/bot_learning_fed.go 文件头），
+			// 所以一份用别的 KEK 封出来的正文会静默落库：upsert 成功、游标推进、
+			// 日志全绿，而召回时 PickCandidates 解不开就跳过 —— 「机器人换台机器
+			// 就变笨」，没有任何东西指向密钥。这里用本机 KEK 解一次正文，
+			// 解不开就留痕，但**这条照样落库**（理由见 learning_undecrypt.go 文件头）。
+			//
+			// 代价是每条多一次 AES-GCM 解密（正文上限 4000 字符，一页 50 条 = 50 次）。
+			// 换来的是这条路径上**唯一的**运行期证据，值得。
+			//
+			// 没有消息密钥时**不试解**：那种情况下"每一条都解不开"是必然的，
+			// 报出来只是噪音，而"没配 KEK"在启动日志里已经说过了。
+			var (
+				undecReason string
+				undecKeyVer int
+			)
+			if s.cipher != nil {
+				if _, oerr := s.cipher.Open(w.BodyCipher, crypto.LearnAAD(w.BotID, w.ID, "body")); oerr != nil {
+					undecReason, undecKeyVer = classifyLearningBody(w.BodyCipher, oerr)
+				}
+			}
+
 			res, uerr := s.store.UpsertRemoteLearningItem(ctx, nodeID, toRemoteLearningItem(w))
 			if uerr != nil {
 				// 真故障（连接断了 / 权限 / 表不存在）：中止且不保存进度。
 				// 吞掉它等于永久丢这批条目，而现象只是"有些知识不在"。
-				return applied, fmt.Errorf("写入学习条目 %d 失败：%w", w.ID, uerr)
+				return stats, fmt.Errorf("写入学习条目 %d 失败：%w", w.ID, uerr)
 			}
 			switch res.Outcome {
 			case store.LearningApplied:
-				applied++
+				stats.applied++
 				bots[w.BotID] = struct{}{}
+				if undecReason != "" {
+					// 只有在**真落库**之后才记账：挂起（下一轮重来）与被拒的条目
+					// 涨这个数字，会让「解不开 N 条」里混着 N 条根本没落库的数据。
+					undec.observe(&stats, nodeID, w.BotID, w.ID, undecReason, undecKeyVer)
+				}
 			case store.LearningSkippedDuplicate:
 				// 本地已有同内容不同 id 的一行。正常（两边各自导入过同一份文档），
 				// 游标照常推进 —— 重发一万轮也不会改变结论。
-				duplicated++
+				// 这一条**不涨 undecryptable**：它不是"本轮新落库的坏数据"，
+				// 本地那行能解开与否是另一件事（由读路径自己报警）。
+				stats.duplicated++
 			case store.LearningSkippedParentMissing:
 				// 机器人或记忆主人的账号还没落库。**必须卡住游标**，否则这条永久丢失。
-				pending++
+				stats.pending++
 				if !hasHoldback {
 					hasHoldback = true
 					holdback = w.FedSeq - 1
@@ -174,7 +211,7 @@ func (s *Syncer) syncLearning(ctx context.Context, nodeID int16, apiBase string)
 				// outcome 的话这六种情况在日志里长得一模一样 —— 出了「B 机器人
 				// 突然知道 A 用户的知识」这种事，分不清是有人越权、对端 bug，
 				// 还是 UPSERT 影响 0 行（同族事故见 v0.49.1 的 error_class=unknown）。
-				rejected++
+				stats.rejected++
 				s.log.Warn("联邦：对端送来的学习条目被拒绝写入",
 					"node", federation.NodeIDString(nodeID),
 					"bot", w.BotID, "item", w.ID,
@@ -186,7 +223,7 @@ func (s *Syncer) syncLearning(ctx context.Context, nodeID int16, apiBase string)
 		if last <= cursor {
 			// 对端送来的条目全都 <= 游标，说明它的筛选或排序坏了 ——
 			// 继续翻就是死循环。停手且不保存进度。
-			return applied, fmt.Errorf("对端学习条目游标未推进（%d），已中止（本轮不保存进度）", cursor)
+			return stats, fmt.Errorf("对端学习条目游标未推进（%d），已中止（本轮不保存进度）", cursor)
 		}
 		cursor = last
 		if !p.More {
@@ -208,22 +245,49 @@ func (s *Syncer) syncLearning(ctx context.Context, nodeID int16, apiBase string)
 		// 一旦账号落库（目录 / 机器人配置通道补上），这条与它后面的都会写进去。
 		next = holdback
 		s.log.Warn("联邦：有学习条目的机器人/主人账号尚未到达，游标已卡在其前一格",
-			"node", federation.NodeIDString(nodeID), "cursor", next, "pending", pending)
+			"node", federation.NodeIDString(nodeID), "cursor", next, "pending", stats.pending)
 	}
 	if err := s.store.SavePeerLearningProgress(ctx, nodeID, next); err != nil {
-		return applied, fmt.Errorf("保存学习条目同步进度失败：%w", err)
+		return stats, fmt.Errorf("保存学习条目同步进度失败：%w", err)
 	}
 
-	if applied > 0 || duplicated > 0 || rejected > 0 {
+	if stats.applied > 0 || stats.duplicated > 0 || stats.rejected > 0 || stats.undecryptable > 0 {
 		// 一行摘要：几台机器人、写了几条、跳过几条（重复）、拒绝几条、游标到哪。
 		// 🔴 绝不打正文 / 标题 —— 那是运营方的知识与人物的记忆，
 		// 一旦进了日志就等于绕过了整个加密存储。
-		s.log.Info("联邦：学习条目已同步",
+		//
+		// v0.56.0：`undecryptable` 与它的三个细分**只在非零时**才加进这一行
+		// （不开新行：日志行数是按"每轮每对端一行"设计的，多一行就多一份
+		// 需要人扫的东西）。三个细分同列出来的理由是处置不同：
+		// auth = 两端 KEK 不一致，key_version = 本机缺新 KEK，cipher_short = 对端 bug。
+		args := []any{
 			"node", federation.NodeIDString(nodeID),
-			"bots", len(bots), "items", applied,
-			"duplicated", duplicated, "rejected", rejected, "cursor", next)
+			"bots", len(bots), "items", stats.applied,
+			"duplicated", stats.duplicated, "rejected", stats.rejected, "cursor", next,
+		}
+		if stats.undecryptable > 0 {
+			args = append(args,
+				"undecryptable", stats.undecryptable,
+				"auth", stats.undecryptableAuth,
+				"key_version", stats.undecryptableKeyVersion)
+			if stats.undecryptableCipherShort > 0 {
+				args = append(args, "cipher_short", stats.undecryptableCipherShort)
+			}
+			if len(stats.missingKeyVersions) > 0 {
+				args = append(args, "key_versions", stats.missingKeyVersions)
+			}
+		}
+		s.log.Info("联邦：学习条目已同步", args...)
 	}
-	return applied, nil
+	if !stats.assertSubset() {
+		// 走到这里说明计数逻辑被改坏了（undecryptable 只能在 LearningApplied
+		// 分支里涨）。不 panic：同步协程 panic 会带走整轮同步与后台循环，
+		// 而这里损失只是"这个数字不可信"，必须说出来而不是憋着。
+		s.log.Error("联邦：学习条目计数不自洽（undecryptable > applied），本轮这个数字不可信",
+			"node", federation.NodeIDString(nodeID),
+			"items", stats.applied, "undecryptable", stats.undecryptable)
+	}
+	return stats, nil
 }
 
 // validateRemoteLearningItem 是「这条远端条目能不能落库」的最后一道闸。

@@ -31,9 +31,26 @@ import (
 	"github.com/qclaw/dangerous/internal/store"
 )
 
+// fedLearningPageLimit 是学习条目单页的硬上限（服务端说了算，客户端只能要更小）。
+//
+// 一条正文最长 4000 字符（learn.MaxBodyChars），密文 base64 之后单条约 16KB；
+// 50 条 ≈ 800KB，隧道上是可以接受的一口。**不放开到 500 条**：那是一页 8MB，
+// 一次拉取就能把对端打挂（而超时是整轮重来，永远同步不完）。
+const fedLearningPageLimit = 50
+
 // handleFederationLearning 按 fed_seq 游标导出本节点自己的学习条目。
 func (app *App) handleFederationLearning(w http.ResponseWriter, r *http.Request) {
-	// 先验签再碰库存不存在：否则陌生人能靠 503/500 的差异探出这台机器有没有连库。
+	// 先验签再碰库存不存在：反过来的话，陌生人能通过 503/500 的差异探出这台
+	// 机器有没有连库。这条对这个端点尤其重要 —— payload 里装着**某个真人的
+	// 记忆**（可能是住址、病史、家庭关系），哪怕只是"能否探测到这台机器有
+	// 学习条目"也已经是泄漏。
+	//
+	// 错误映射走 fedAuthReject（与 /federation/bots 同一个助手）：它覆盖
+	// federation_articles.go:36-48 那五条（realm_mismatch / s2s_expired /
+	// s2s_replay / s2s_unknown_node / 签名失败）之外还多两条
+	// （s2s_no_headers / s2s_bad_sig）。不在这里再抄一份 switch：
+	// 三份逐字相同的映射，改一处漏两处，而漏掉的那条会让对端拿到 500 并
+	// 每分钟重试一次。
 	peer, err := app.authenticateS2S(r, nil)
 	if err != nil {
 		fedAuthReject(w, err)
@@ -55,8 +72,10 @@ func (app *App) handleFederationLearning(w http.ResponseWriter, r *http.Request)
 		// 而不是 400：对端算错游标时，让它重拉一遍全量比让它一直失败安全。
 		since = 0
 	}
-	limit := 0
-	if v, err := strconv.Atoi(q.Get("limit")); err == nil {
+	// 与 federation_articles.go:61-64 同款：缺省就取上限，客户端只能要更小。
+	// 不接受"更大"—— 上限的意义就是不许对端决定我们一次吐多少。
+	limit := fedLearningPageLimit
+	if v, err := strconv.Atoi(q.Get("limit")); err == nil && v > 0 && v < limit {
 		limit = v
 	}
 

@@ -23,8 +23,10 @@ package store
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/qclaw/dangerous/internal/bot/learn"
 	"github.com/qclaw/dangerous/internal/crypto"
@@ -351,5 +353,164 @@ func TestLearningFedAgainstPostgres(t *testing.T) {
 	}
 	if outcome != LearningSkippedParentMissing {
 		t.Fatalf("父行缺失的结果 = %d，期望 LearningSkippedParentMissing", outcome)
+	}
+}
+
+// TestLearningFedApplyKeepsBotOwnershipAgainstPostgres 复制通道是跨 bot 的，
+// 但**落库之后每一条仍必须只属于它原来的那台机器人**。
+//
+// 这是本条通道最危险的表面，而且没有任何 Go 层断言能覆盖它：
+//   - 导出 SQL 天然没有 bot_id（节点间复制本就是跨 bot 的，见 listLearningForNodeSQL）；
+//   - 隔离断言（learn 包的 TestEveryLearningQueryCarriesBotID）只盯 learn.Store
+//     的出口，看不见本包的 Apply 路径。
+//
+// 所以这里用真库走一遍：A 的记忆经「导出 → Apply」之后，
+//
+//	① 那一行的 bot_id 仍是 A；
+//	② B 的 Get / PickCandidates 取不到它。
+//
+// 少了任何一条，"机器人的知识不能相互通用"在复制之后就被打破了 —— 而症状是
+// 「B 突然知道 A 的用户的住址」，管理端看不出异常（条目确实"同步成功"了）。
+func TestLearningFedApplyKeepsBotOwnershipAgainstPostgres(t *testing.T) {
+	st := openRecallTestStore(t)
+	ctx := context.Background()
+	cipher := learningFedCipher(t)
+
+	producer := learn.NewStore(st.pool, cipher, 1) // 生产端 = 节点 1
+	botA := insertPendingFriendTestAccount(t, st, 1, "bot")
+	botB := insertPendingFriendTestAccount(t, st, 1, "bot")
+	owner := insertPendingFriendTestAccount(t, st, 0, "human")
+
+	body := "他住在杭州西湖区，每周三去医院复查。"
+	id, _, err := producer.Create(ctx, learn.Item{
+		BotID: botA, Scope: learn.ScopeUser, OwnerUserID: &owner,
+		Kind: learn.KindFact, Body: body, Source: learn.SourceChat, Confidence: 1,
+	})
+	if err != nil {
+		t.Fatalf("Create（A 的记忆）：%v", err)
+	}
+
+	exported, _, _, err := st.ListLearningForNode(ctx, 1, 0, 50)
+	if err != nil {
+		t.Fatalf("ListLearningForNode：%v", err)
+	}
+	var found bool
+	for _, it := range exported {
+		if it.ID != id {
+			continue
+		}
+		found = true
+		if it.BotID != botA {
+			t.Fatalf("导出时 bot_id = %d，期望 %d", it.BotID, botA)
+		}
+		if outcome, uerr := st.UpsertRemoteLearningItem(ctx, 1, it); uerr != nil ||
+			outcome != LearningApplied {
+			t.Fatalf("Apply：outcome=%d err=%v", outcome, uerr)
+		}
+	}
+	if !found {
+		t.Fatalf("导出结果里没有刚写的那条（id=%d）", id)
+	}
+
+	// ① 落库后仍属于 A。
+	var gotBot int64
+	var gotOwner *int64
+	if err := st.pool.QueryRow(ctx,
+		`SELECT bot_id, owner_user_id FROM bot_learning_items WHERE id = $1`, id,
+	).Scan(&gotBot, &gotOwner); err != nil {
+		t.Fatalf("读回条目失败：%v", err)
+	}
+	if gotBot != botA {
+		t.Fatalf("🔴 Apply 之后 bot_id = %d，期望 %d（复制把条目挪到别的机器人名下了）", gotBot, botA)
+	}
+	if gotOwner == nil || *gotOwner != owner {
+		t.Fatalf("Apply 之后 owner_user_id = %v，期望 %d", gotOwner, owner)
+	}
+
+	// ② B 读不到它 —— 两道读路径都要挡（详情 + 召回）。
+	reader := learn.NewStore(st.pool, cipher, 0)
+	if _, gerr := reader.Get(ctx, botB, id); !errors.Is(gerr, learn.ErrNotFound) {
+		t.Fatalf("🔴 B 的 Get 读到了 A 的记忆：err=%v（按 id 换 bot 必须 404）", gerr)
+	}
+	picked, perr := reader.PickCandidates(ctx, botB, learn.ScopeUser, &owner, learn.MaxCandidates)
+	if perr != nil {
+		t.Fatalf("PickCandidates(B)：%v", perr)
+	}
+	if len(picked) != 0 {
+		t.Fatalf("🔴 B 的召回里出现了 A 的记忆（%d 条）：机器人之间的记忆不通用被打破",
+			len(picked))
+	}
+	// 反向确认：A 自己必须读得到（否则上一条断言会因为"谁都没有"而假绿）。
+	pickedA, perr := reader.PickCandidates(ctx, botA, learn.ScopeUser, &owner, learn.MaxCandidates)
+	if perr != nil {
+		t.Fatalf("PickCandidates(A)：%v", perr)
+	}
+	if len(pickedA) != 1 || pickedA[0].Body != body {
+		t.Fatalf("A 的召回 = %+v，期望恰好那条记忆（且正文解密正确）", pickedA)
+	}
+}
+
+// TestLearningFedUpsertSQLRefusesForeignHomeNodeAgainstPostgres 归属守卫必须在
+// **SQL 里**成立，而不是只靠 Go 层。
+//
+// Go 层的两道检查（号段 / home_node）都在函数入口，任何一个将来被改宽，这条
+// SQL 就是最后一道闸。这里故意**绕过 Go 层**直接打 SQL：一个自称归属节点 2 的
+// 写入，想覆盖一条归属节点 1 的行 —— 必须 0 行受影响、内容一个字都没变。
+func TestLearningFedUpsertSQLRefusesForeignHomeNodeAgainstPostgres(t *testing.T) {
+	st := openRecallTestStore(t)
+	ctx := context.Background()
+	cipher := learningFedCipher(t)
+
+	producer := learn.NewStore(st.pool, cipher, 1)
+	botID := insertPendingFriendTestAccount(t, st, 1, "bot")
+	body := "这条属于节点 1，别的节点不许改。"
+	id, _, err := producer.Create(ctx, learn.Item{
+		BotID: botID, Scope: learn.ScopeBot, Kind: learn.KindKnowledge,
+		Body: body, Source: learn.SourceAdmin, Confidence: 1,
+	})
+	if err != nil {
+		t.Fatalf("Create：%v", err)
+	}
+	var seq int64
+	if err := st.pool.QueryRow(ctx,
+		`SELECT fed_seq FROM bot_learning_items WHERE id = $1`, id).Scan(&seq); err != nil {
+		t.Fatalf("读 fed_seq：%v", err)
+	}
+
+	// 直接执行接收端 SQL：home_node 传 2（与行的归属 1 不符）。
+	tag, err := st.pool.Exec(ctx, upsertRemoteLearningItemSQL,
+		id, botID, "bot", nil, "knowledge", nil, []byte("attacker-cipher"),
+		learn.BodySHA256("被篡改的正文"), len([]rune("被篡改的正文")),
+		"admin", 1.0, "archived", int16(2), seq+1000, time.Now().UTC(), time.Now().UTC(), nil)
+	if err != nil {
+		t.Fatalf("执行 upsert SQL 本身不该报错（守卫的表现是静默让位）：%v", err)
+	}
+	if n := tag.RowsAffected(); n != 0 {
+		t.Fatalf("🔴 归属 2 的写入改到了 %d 行，期望 0 行（`WHERE bot_learning_items.home_node = $13` 这道闸失效了）", n)
+	}
+
+	// 内容必须原样：状态仍是 active、密文仍能解出原文、归属仍是 1。
+	var (
+		state    string
+		homeNode int16
+		gotBody  []byte
+	)
+	if err := st.pool.QueryRow(ctx,
+		`SELECT state, home_node, body_cipher FROM bot_learning_items WHERE id = $1`, id,
+	).Scan(&state, &homeNode, &gotBody); err != nil {
+		t.Fatalf("读回条目：%v", err)
+	}
+	if state != string(learn.StateActive) {
+		t.Fatalf("状态被改成了 %q（归属守卫没挡住 SET 段）", state)
+	}
+	if homeNode != 1 {
+		t.Fatalf("归属被改成了 %d", homeNode)
+	}
+	plain, derr := cipher.Open(gotBody, crypto.LearnAAD(botID, id, "body"))
+	if derr != nil {
+		t.Fatalf("🔴 正文密文被覆盖了（解不开）：%v", derr)
+	}
+	if string(plain) != body {
+		t.Fatalf("正文被改成了 %q，期望 %q", plain, body)
 	}
 }

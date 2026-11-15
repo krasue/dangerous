@@ -196,13 +196,17 @@ const (
 //
 // 看起来它该和 home_node 同级（都别让对端改），但两条判据都指向"保留"：
 //
-//	① **能落到这里的行本来就是对端的**。id **与 bot_id** 都必须落在对端号段内
-//	   —— 两处都校验：fedsync 的 validateRemoteLearningItem，**以及本函数入口**
-//	   （归属判定不该只有一个入口；home_node 就是 validator / 函数入口 / SQL 的
-//	   WHERE 三重）。再加上这里的 WHERE 要求被更新的行归属对端，于是这一行是
-//	   对端自己的数据，对端对它的全部内容字段（含"挂在哪个机器人名下"）都是权威。
-//	   它**无法**把一条记忆挪进本机的机器人名下：那需要 bot_id 落在本机号段，
-//	   两道闸都会拒。
+//	① **能落到这里的行本来就是对端的**。条目 id 有节点号段语义（本函数与
+//	   fedsync 各校验一道），这里的 WHERE 又要求被更新的行归属对端，而碰库前
+//	   还会校验**这个 bot 账号的 home_node 就是这个对端** —— 于是这一行是对端
+//	   自己的数据，对端对它的全部内容字段（含"挂在哪个机器人名下"）都是权威。
+//	   它**无法**把一条记忆挪进本机的机器人名下：那需要一个 home_node 是本机的
+//	   bot 账号，归属闸会拒。
+//
+//	   ⚠️ 判据是**账号归属**，不是「bot_id 落在对端号段」——后者看起来更对称，
+//	   但 bot_id 是 accounts.id（BIGSERIAL 小整数），没有节点号段语义。
+//	   fedsync 的 validateRemoteLearningItem 里那条号段校验就是这个错，会把任何
+//	   peerNode != 0 的对端的全部条目判成越权（已在交接里报出）。
 //	② **删掉它会让"本机的 bot_id 错了"变成不可修复**。错值只可能来自更早版本的
 //	   写入或人工改库；对端每一轮都会带正确值来，保留这一项就是自愈路径。
 //	   删掉等于把错误永久锁在镜像上 —— 而且没人能修：本机不能再写这条
@@ -257,27 +261,46 @@ func (s *Store) UpsertRemoteLearningItem(ctx context.Context, peerNode int16, it
 	if it.ID < base || it.ID >= base+(int64(1)<<43) {
 		return LearningSkippedForeign, nil
 	}
-	// 🔴 bot_id 也必须在**对端号段**里 —— 这是本函数自己的闸，不是"上游一定校验过"
-	// 的假设。缺了它，「每个机器人有自己的知识库，不能相互通用」在复制通道上
-	// 就只剩 fedsync 那一道 Go 层校验，而这个函数是 exported 的：将来任何新调用方
-	// （后台修复工具、另一条通道、一次重构）都不会被提醒"要先校验 bot_id"。
+	// ⚠️ 这里**不能**用「bot_id 落在对端号段内」做校验 —— 那个判据是错的，
+	// 而且错得很贵（本函数与 fedsync 的 validateRemoteLearningItem 里曾各有一条，
+	// 后者仍在，已单独报出修复建议）。
 	//
-	// 为什么必须在碰库**之前**拒：
-	//   · INSERT 没有 WHERE —— `WHERE home_node = $13` 只管「更新谁」，不管
-	//     「插在谁名下」。伪造一条 bot_id 落在本机号段的条目，会被原样插进
-	//     本机某台机器人的知识库；
-	//   · 一旦落库就不可逆：本机不能改它（home_node 在对端），对端也不会
-	//     「删了重发」（id 相同），而症状是「B 机器人突然知道 A 的用户的住址」，
-	//     所有日志都正常 —— 因为这条写入在我们这边是"同步成功"。
+	// bot_id 就是 `accounts.id`，而 accounts 是 `id BIGSERIAL`（0001_init.sql:6）
+	// —— 普通小整数：n0 上的 55 和 n1 上的 55 都是合法的机器人。条目 id 才有
+	// `(node_id<<43)|local_seq` 的节点号段语义（0041 文件头）。**两个 id 空间
+	// 不是一回事**，把条目 id 的规则套到 bot_id 上，会让任何 peerNode != 0 的
+	// 对端的**每一条**条目都被判成越权（n0 上号段基址是 0，判断恒真，所以本机
+	// 单节点 / 只与 n0 互联时永远看不出来）。
 	//
-	// 与 home_node 那道闸同级（那边是「不能改归属」，这边是「不能改主子」）：
-	// home_node 有 validator / 函数入口 / SQL 的 WHERE 三重，bot_id 此前只有
-	// validator 一重，同一个文件里两条"归属类"纪律不该一强一弱。
-	if it.BotID < base || it.BotID >= base+(int64(1)<<43) {
-		return LearningSkippedForeign, nil
-	}
+	// 「对端不能把条目写进本机机器人名下」这条确实要守，但正确判据是
+	// **那个机器人账号的归属**（accounts.home_node），见下面碰库之前的归属闸。
 	if s == nil || s.pool == nil {
 		return LearningApplied, ErrDisabled
+	}
+
+	// 归属闸：bot 必须存在，且**属于这个对端**。
+	//
+	// 三态必须分清，否则会把"账号还没到"变成"永远不写"：
+	//   · 查不到     → ParentMissing：与 FK 的 23503 同义（账号行由目录通道
+	//                  后到），fedsync 会卡住游标，下一轮补上；
+	//   · 归属不是它 → Foreign：对端想写进**本机**机器人名下 —— 这是
+	//                  「每个机器人有自己的知识库，不能相互通用」在复制通道上
+	//                  唯一的入口，也是 `INSERT 没有 WHERE` 那一侧唯一能守的地方；
+	//   · 相等       → 放行。
+	//
+	// 为什么放在 Go 层而不是加在 SQL 的 WHERE 里：`ON CONFLICT ... WHERE` 只管
+	// "更新谁"，管不到"插在谁名下"；而要管住 INSERT 得把语句改成
+	// `INSERT ... SELECT ... WHERE NOT EXISTS(...)`，那在没有真库可验的情况下
+	// 不值得动（本机无 PostgreSQL，改了只能等 QA 才知道对不对）。
+	var botHome int16
+	switch qerr := s.pool.QueryRow(ctx,
+		`SELECT home_node FROM accounts WHERE id = $1`, it.BotID).Scan(&botHome); {
+	case errors.Is(qerr, pgx.ErrNoRows):
+		return LearningSkippedParentMissing, nil
+	case qerr != nil:
+		return LearningApplied, fmt.Errorf("查机器人 %d 的归属失败: %w", it.BotID, qerr)
+	case botHome != peerNode:
+		return LearningSkippedForeign, nil
 	}
 	// 时间列是 NOT NULL：对端送来的零值会让行落在 0001-01-01（能插进去，
 	// 但管理端按时间排序时它会永远排在最后，看起来像"这条坏了"）。

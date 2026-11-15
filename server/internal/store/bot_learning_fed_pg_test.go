@@ -514,3 +514,134 @@ func TestLearningFedUpsertSQLRefusesForeignHomeNodeAgainstPostgres(t *testing.T)
 		t.Fatalf("正文被改成了 %q，期望 %q", plain, body)
 	}
 }
+
+// TestLearningFedApplyRefusesForeignBotAccountAgainstPostgres 跨 bot 的最后一道闸：
+// 对端不许把条目写进**本机机器人**名下。
+//
+// 判据是「那个 bot 账号的 home_node 是不是这个对端」，**不是**「bot_id 落在
+// 对端号段内」—— bot_id 是 accounts.id（BIGSERIAL 小整数），没有节点号段语义。
+// 后者正是本项目真实踩过的坑：`bot_id >= peerNode<<43` 对 peerNode=0 恒真、
+// 对任何非 0 号对端恒假，于是两台以非 0 号节点互联时，对端送来的每一条都被判
+// 越权（症状是"那个节点的知识一条都同步不过来"，日志只有 Warn）。
+//
+// 这里用真库造出那个攻击形态：条目 id 落在对端号段内（Go 层 id 闸会放行）、
+// home_node 自称对端，但 bot_id 指向**本机**机器人 —— 必须被拒且**一行都不写**。
+func TestLearningFedApplyRefusesForeignBotAccountAgainstPostgres(t *testing.T) {
+	st := openRecallTestStore(t)
+	ctx := context.Background()
+
+	// peer = 1。localBot 是本机的机器人（home_node=0），peerBot 是对端的。
+	localBot := insertPendingFriendTestAccount(t, st, 0, "bot")
+	peerBot := insertPendingFriendTestAccount(t, st, 1, "bot")
+
+	const id = (int64(1) << 43) | 998201
+	t.Cleanup(func() {
+		_, _ = st.pool.Exec(context.Background(),
+			`DELETE FROM bot_learning_items WHERE id = $1`, id)
+	})
+	mk := func(botID int64) RemoteLearningItem {
+		return RemoteLearningItem{
+			ID: id, BotID: botID, Scope: "bot", Kind: "knowledge",
+			BodyCipher: []byte("cipher-of-forged-item"),
+			BodySHA256: learn.BodySHA256("伪造条目"), BodyChars: len([]rune("伪造条目")),
+			Source: "admin", Confidence: 1, State: "active", HomeNode: 1, FedSeq: 1,
+		}
+	}
+
+	// ① 越权：bot_id 是本机的机器人 → 拒绝，且库里的行数不变。
+	outcome, err := st.UpsertRemoteLearningItem(ctx, 1, mk(localBot))
+	if err != nil {
+		t.Fatalf("越权条目应被静默拒绝（不是报错），得到 %v", err)
+	}
+	if outcome != LearningSkippedForeign {
+		t.Fatalf("🔴 对端把条目写进本机机器人（bot_id=%d）的结果 = %d，期望 LearningSkippedForeign"+
+			"（放行就意味着 A 的知识能出现在 B 的 prompt 里）", localBot, outcome)
+	}
+	var n int
+	if err := st.pool.QueryRow(ctx,
+		`SELECT count(*) FROM bot_learning_items WHERE id = $1`, id).Scan(&n); err != nil {
+		t.Fatalf("统计越权条目失败：%v", err)
+	}
+	if n != 0 {
+		t.Fatalf("🔴 越权条目被写进库了（%d 行）", n)
+	}
+
+	// ② 正向对照：同一个 id、同一份内容，只把 bot_id 换成**对端自己的**机器人
+	//    → 必须写进去，且挂在 peerBot 名下。没有这一条，① 的"拒绝"可能只是
+	//    "这条路径根本不工作"造成的假绿。
+	outcome, err = st.UpsertRemoteLearningItem(ctx, 1, mk(peerBot))
+	if err != nil || outcome != LearningApplied {
+		t.Fatalf("对端自己机器人的条目 Apply 结果 = (%d, %v)，期望 LearningApplied", outcome, err)
+	}
+	var gotBot int64
+	if err := st.pool.QueryRow(ctx,
+		`SELECT bot_id FROM bot_learning_items WHERE id = $1`, id).Scan(&gotBot); err != nil {
+		t.Fatalf("读回条目：%v", err)
+	}
+	if gotBot != peerBot {
+		t.Fatalf("落库后的 bot_id = %d，期望 %d（对端自己的机器人）", gotBot, peerBot)
+	}
+}
+
+// TestLearningFedNoOpUpsertIsNotReportedAsAppliedAgainstPostgres 「静默让位」
+// 不等于「对调用方说写成功了」。
+//
+// `ON CONFLICT (id) DO UPDATE ... WHERE bot_learning_items.home_node = $13`
+// 在「本地同 id 的那行归属别的节点」时是 **0 行受影响且不报错**。这时若返回
+// LearningApplied，fedsync 会把它计进 applied、把 bot 记进 bots、日志打
+// 「已同步 N 条」—— 而库里一个字都没写，且这个异常之后再查不出来。
+//
+// 造这个状态：手工插一行 id 在 1 号号段、home_node 却是 0 的行（正常写入不可能
+// 产生，只能来自人工改库 —— 这正是 SQL 那道闸存在的理由）。
+func TestLearningFedNoOpUpsertIsNotReportedAsAppliedAgainstPostgres(t *testing.T) {
+	st := openRecallTestStore(t)
+	ctx := context.Background()
+
+	peerBot := insertPendingFriendTestAccount(t, st, 1, "bot")
+	const id = (int64(1) << 43) | 998301
+	const body = "这条在本地被手工改坏过归属。"
+	if _, err := st.pool.Exec(ctx, `
+		INSERT INTO bot_learning_items
+			(id, bot_id, scope, owner_user_id, kind, title_cipher, body_cipher,
+			 body_sha256, body_chars, source, confidence, state, home_node, fed_seq)
+		VALUES ($1,$2,'bot',NULL,'knowledge',NULL,$3,$4,$5,'admin',1,'active',0,1)`,
+		id, peerBot, []byte("original-cipher"), learn.BodySHA256(body), len([]rune(body)),
+	); err != nil {
+		t.Fatalf("造「归属对不上号段」的脏行失败：%v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = st.pool.Exec(context.Background(),
+			`DELETE FROM bot_learning_items WHERE id = $1`, id)
+	})
+
+	outcome, err := st.UpsertRemoteLearningItem(ctx, 1, RemoteLearningItem{
+		ID: id, BotID: peerBot, Scope: "bot", Kind: "knowledge",
+		BodyCipher: []byte("attacker-cipher"), BodySHA256: learn.BodySHA256("篡改"),
+		BodyChars: len([]rune("篡改")), Source: "admin", Confidence: 1,
+		State: "archived", HomeNode: 1, FedSeq: 2,
+	})
+	if err != nil {
+		t.Fatalf("守着归属不符的行不该报错（那不是故障，是让位）：%v", err)
+	}
+	if outcome == LearningApplied {
+		t.Fatal("🔴 0 行受影响却报了 LearningApplied —— 对端会显示「已同步」，" +
+			"而库里一个字都没写（这类静默失败永远查不出来）")
+	}
+	if outcome != LearningSkippedForeign {
+		t.Fatalf("outcome = %d，期望 LearningSkippedForeign（归属冲突）", outcome)
+	}
+
+	var (
+		state    string
+		homeNode int16
+		gotBody  []byte
+	)
+	if err := st.pool.QueryRow(ctx,
+		`SELECT state, home_node, body_cipher FROM bot_learning_items WHERE id = $1`, id,
+	).Scan(&state, &homeNode, &gotBody); err != nil {
+		t.Fatalf("读回脏行：%v", err)
+	}
+	if state != "active" || homeNode != 0 || string(gotBody) != "original-cipher" {
+		t.Fatalf("脏行被改动了：state=%q home_node=%d body_cipher=%q", state, homeNode, gotBody)
+	}
+}

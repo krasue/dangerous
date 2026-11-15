@@ -1798,7 +1798,7 @@ async function cmdWatchStatus() {
 //
 // 后端契约（另一端实现中，字段名以这里为准）：
 //   POST   /admin/bots/{id}/learning          body {scope,owner_username,kind,title,body,source} → {id, deduped}
-//   POST   /admin/bots/{id}/learning/import   body {scope,owner_username,kind,text,dry_run}     → {chunks, added, duplicates, too_long, preview[]}
+//   POST   /admin/bots/{id}/learning/import   body {scope,owner_username,kind,text,dry_run,source}     → {chunks, added, duplicates, too_long, preview[]}
 //   GET    /admin/bots/{id}/learning          ?scope&owner_username&limit&offset                → {items[], total}
 //   GET    /admin/bots/{id}/learning/{item}                                                      → 含 body
 //   DELETE /admin/bots/{id}/learning/{item}                                                      → 204（软删）
@@ -2422,6 +2422,11 @@ async function cmdBotFeed(flags, pos, multi) {
     kind: target.kind,
     text,
     dry_run: dryRun,
+    // source 恒为 cli：本命令是「命令行/Agent 喂数据」的唯一入口。
+    // 不传的话服务端缺省落 admin，管理端就分不出「我在后台导入的」
+    // 与「Agent 通过 skill 喂的」—— 而后者正是这套 CLI 存在的理由
+    // （运营方要看得出哪些是自动化灌进去的，才敢判断要不要清理）。
+    source: 'cli',
   }, { extra: { bot: botRef(bot) } });
 
   const preview = Array.isArray(resp && resp.preview) ? resp.preview.slice(0, 10) : [];
@@ -2438,6 +2443,9 @@ async function cmdBotFeed(flags, pos, multi) {
     owner_username: target.owner,
     kind: target.kind,
     files: parts.map((p) => ({ path: p.path, title: p.title, chars: p.chars })),
+    // 回显与 bot-teach 对称：让调用方知道这批条目在管理端会显示成「命令行」，
+    // 而不是「后台导入」—— 两者在界面上是不同的标签，运营方据此判断来源。
+    source: 'cli',
     text_chars: text.length,
     chunks,
     added,

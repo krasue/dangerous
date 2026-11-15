@@ -51,6 +51,24 @@ n0/n1   check-live 各 9/9，healthz version=v0.54.1、database=up
 `convalidated = t`，越界行 0/0。也就是说 patch 版只换了「文件里的一段话」，
 没有对数据库做任何事 —— 与「只改注释」这个自述相符。
 
+**附：v0.54.0 的快照没有被一次实验污染（哈希互证）**
+
+做这两版之间，QA 的变异实验曾把一行注释写进主树的 0045 —— 那时发布流程已走完。
+事后互证，发布产物是干净的（两条命令，我自己跑的）：
+
+```
+git show 3b109e2:server/internal/store/migrations/0045_home_node_range.sql | shasum -a 256
+  c5161d299f0219938b2e1275564f29e3f18c4db93844e621dc5753c456d125df
+shasum -a 256 releases/v0.54.0_20261115_202244/server/internal/store/.../0045_home_node_range.sql
+  c5161d299f0219938b2e1275564f29e3f18c4db93844e621dc5753c456d125df
+grep -c 变异 <快照里的 0045>   → 0
+```
+
+逐字节一致 + `vcs.modified=false` + 变异标记 0 处，三条互证：n0/n1 执行的是发布提交的原文。
+**但这是运气，不是流程** —— `make-release.sh` 若晚两分钟，那行就会被打进快照、同步到两台生产机。
+规矩已定：**变异实验一律在 `git worktree` 或 `/tmp` 副本里做，动手前先看 `git status`。**
+
+
 ## v0.54.0 — 已发（2026-11-15 20:24，双节点）
 
 > **一句话：这一版不改任何用户看得见的行为。** 它修的是「出事时查不出来」与

@@ -123,6 +123,64 @@ func TestLearningExportColumnsMatchUpsertArity(t *testing.T) {
 	}
 }
 
+// TestUpsertRemoteLearningItemRefusesForeignBotID 跨 bot 的最后一道闸：
+// 对端不许把条目写进**本机机器人**名下。
+//
+// 为什么这条必须在 store 层也成立，而不能只信 fedsync 的 validator：
+//   - `UpsertRemoteLearningItem` 是 exported 的。将来加一个调用方（后台修复
+//     工具 / 另一条通道 / 一次重构）不会有任何东西提醒他「要先校验 bot_id」；
+//   - 同一个文件里两条「归属类」纪律此前强弱不同：home_node 有三重闸
+//     （validator / 函数入口 / SQL 的 `WHERE home_node = $13`），bot_id 只有
+//     validator 一重；
+//   - 一旦落库就不可逆。INSERT 没有 WHERE —— `WHERE home_node = $13` 只管
+//     「更新谁」，不管「插在谁名下」。伪造一条 bot_id 落在本机号段的条目会被
+//     原样插进本机机器人的知识库，之后本机改不了它（home_node 在对端），
+//     对端也不会删了重发（id 相同）。症状是「B 机器人突然知道 A 的用户住址」，
+//     而所有日志都显示"同步成功"。
+//
+// 判据：bot_id 不在对端号段 → LearningSkippedForeign，且**一条 SQL 都不发**。
+// 用 nil store 恰好能证明"没碰库"：闸门若漏了，代码会走到 ErrDisabled。
+func TestUpsertRemoteLearningItemRefusesForeignBotID(t *testing.T) {
+	ctx := context.Background()
+	peer := int16(1)
+	base := int64(peer) << 43
+	var nilStore *Store
+
+	// 每种都是"看起来像合法条目、只有 bot_id 不对"的形态：
+	// id 在对端号段内、home_node 就是 peer —— 唯一被拒的理由只能是 bot_id。
+	cases := []struct {
+		name  string
+		botID int64
+	}{
+		{"本机号段的机器人（伪造 / 库被改过的典型形态）", 7},
+		{"另一个节点（n0）号段的机器人", int64(0)<<43 | 5},
+		{"对端号段的上界（开区间之外）", base + (int64(1) << 43)},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			out, err := nilStore.UpsertRemoteLearningItem(ctx, peer, RemoteLearningItem{
+				ID: base | 11, BotID: c.botID, HomeNode: peer,
+			})
+			if err != nil {
+				t.Fatalf("bot_id=%d 应被静默拒绝（不是报错），得到 err=%v", c.botID, err)
+			}
+			if out != LearningSkippedForeign {
+				t.Fatalf("bot_id=%d 的结果 = %d，期望 LearningSkippedForeign"+
+					"（放行就意味着能写进别的机器人名下）", c.botID, out)
+			}
+		})
+	}
+
+	// 反向对照：bot_id 在对端号段内 → 必须过闸，走到 nil store → ErrDisabled。
+	// 没有这一条，上面三个用例可能只是"什么入参都被拒"造成的假绿。
+	out, err := nilStore.UpsertRemoteLearningItem(ctx, peer, RemoteLearningItem{
+		ID: base | 11, BotID: base | 12, HomeNode: peer,
+	})
+	if !errors.Is(err, ErrDisabled) {
+		t.Fatalf("对端号段内的 bot_id 应通过闸门（nil store → ErrDisabled），得到 (%d, %v)", out, err)
+	}
+}
+
 // TestClassifyLearningUpsertError 逐码钉住「跳过还是中止」。
 //
 // 两个方向的错都致命：

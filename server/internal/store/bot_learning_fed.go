@@ -186,27 +186,34 @@ const (
 // `WHERE bot_learning_items.home_node = $13` 是第三道闸（前两道是 fedsync 的
 // validateRemoteLearningItem 与本函数的入参检查）：万一本地真有一行同 id 但
 // 归属别的节点（比如库被手工改过），这条 upsert 会**什么都不做**而不是覆盖它。
-// 条件不成立时 PG 不报错、RowsAffected=0 —— 正是我们要的"静默让位"。
+// 条件不成立时 PG 不报错、RowsAffected=0 —— 这是我们要的"静默让位"。
+//
+// 但"静默"只是说**不当错误、不中止本轮**，不等于"对调用方说写成功了"：
+// UpsertRemoteLearningItem 看到 RowsAffected=0 会返回 LearningSkippedForeign，
+// 让 fedsync 把它计入 rejected 并留一行可归因的 Warn（见函数内注释）。
 //
 // ── 关于 `bot_id = EXCLUDED.bot_id`：唯一一个"归属类"赋值，与 home_node 相反 ──
 //
 // 看起来它该和 home_node 同级（都别让对端改），但两条判据都指向"保留"：
 //
-//	① **能落到这里的行本来就是对端的**。validateRemoteLearningItem 要求 id 与
-//	   bot_id 都落在对端号段内，这里的 WHERE 又要求被更新的行归属对端 —— 于是
-//	   这一行是对端自己的数据，对端对它的全部内容字段（含"挂在哪个机器人名下"）
-//	   都是权威。它**无法**把一条记忆挪进本机的机器人名下：那需要 bot_id 落在
-//	   本机号段，已被号段校验拒在 Go 层。
+//	① **能落到这里的行本来就是对端的**。id **与 bot_id** 都必须落在对端号段内
+//	   —— 两处都校验：fedsync 的 validateRemoteLearningItem，**以及本函数入口**
+//	   （归属判定不该只有一个入口；home_node 就是 validator / 函数入口 / SQL 的
+//	   WHERE 三重）。再加上这里的 WHERE 要求被更新的行归属对端，于是这一行是
+//	   对端自己的数据，对端对它的全部内容字段（含"挂在哪个机器人名下"）都是权威。
+//	   它**无法**把一条记忆挪进本机的机器人名下：那需要 bot_id 落在本机号段，
+//	   两道闸都会拒。
 //	② **删掉它会让"本机的 bot_id 错了"变成不可修复**。错值只可能来自更早版本的
 //	   写入或人工改库；对端每一轮都会带正确值来，保留这一项就是自愈路径。
 //	   删掉等于把错误永久锁在镜像上 —— 而且没人能修：本机不能再写这条
 //	   （home_node 在别处），对端也不会"删了重发"（id 相同）。
 //
 // 代价如实记下：对端若真把它的条目从 A 机器人挪到 B 机器人名下，镜像会跟着挪。
-// 那是它自己的数据，两台机器人同属一个对端节点，不构成越权；而「bot 之间不
-// 通用」这条需求的边界在**召回时**（读路径的 `WHERE bot_id = $1`），不在复制
-// 通道上 —— 复制通道如果过滤 bot，反而会出现"某台机器人的知识少了几条，
-// 而没人知道少的是哪几条"。
+// 那是它自己的数据（A、B 同属一个对端节点），而"跟着挪"才是**忠实镜像**：
+// 不跟的话，镜像上 A 会继续念一条源端已经挪走的内容，且源端永远修不回来
+// （id 相同、home_node 在别处）。而「bot 之间不通用」这条需求的边界在**召回时**
+// （读路径的 `WHERE bot_id = $1`），不在复制通道上 —— 复制通道如果过滤 bot，
+// 反而会出现"某台机器人的知识少了几条，而没人知道少的是哪几条"。
 const upsertRemoteLearningItemSQL = `
 		INSERT INTO bot_learning_items
 			(id, bot_id, scope, owner_user_id, kind, title_cipher, body_cipher,
@@ -250,6 +257,25 @@ func (s *Store) UpsertRemoteLearningItem(ctx context.Context, peerNode int16, it
 	if it.ID < base || it.ID >= base+(int64(1)<<43) {
 		return LearningSkippedForeign, nil
 	}
+	// 🔴 bot_id 也必须在**对端号段**里 —— 这是本函数自己的闸，不是"上游一定校验过"
+	// 的假设。缺了它，「每个机器人有自己的知识库，不能相互通用」在复制通道上
+	// 就只剩 fedsync 那一道 Go 层校验，而这个函数是 exported 的：将来任何新调用方
+	// （后台修复工具、另一条通道、一次重构）都不会被提醒"要先校验 bot_id"。
+	//
+	// 为什么必须在碰库**之前**拒：
+	//   · INSERT 没有 WHERE —— `WHERE home_node = $13` 只管「更新谁」，不管
+	//     「插在谁名下」。伪造一条 bot_id 落在本机号段的条目，会被原样插进
+	//     本机某台机器人的知识库；
+	//   · 一旦落库就不可逆：本机不能改它（home_node 在对端），对端也不会
+	//     「删了重发」（id 相同），而症状是「B 机器人突然知道 A 的用户的住址」，
+	//     所有日志都正常 —— 因为这条写入在我们这边是"同步成功"。
+	//
+	// 与 home_node 那道闸同级（那边是「不能改归属」，这边是「不能改主子」）：
+	// home_node 有 validator / 函数入口 / SQL 的 WHERE 三重，bot_id 此前只有
+	// validator 一重，同一个文件里两条"归属类"纪律不该一强一弱。
+	if it.BotID < base || it.BotID >= base+(int64(1)<<43) {
+		return LearningSkippedForeign, nil
+	}
 	if s == nil || s.pool == nil {
 		return LearningApplied, ErrDisabled
 	}
@@ -263,12 +289,26 @@ func (s *Store) UpsertRemoteLearningItem(ctx context.Context, peerNode int16, it
 		updated = created
 	}
 
-	_, err := s.pool.Exec(ctx, upsertRemoteLearningItemSQL,
+	tag, err := s.pool.Exec(ctx, upsertRemoteLearningItemSQL,
 		it.ID, it.BotID, it.Scope, it.OwnerUserID, it.Kind,
 		it.TitleCipher, it.BodyCipher, it.BodySHA256, it.BodyChars,
 		it.Source, it.Confidence, it.State, it.HomeNode, it.FedSeq,
 		created, updated, it.LastUsedAt)
 	if err == nil {
+		// 🔴 必须看 RowsAffected：`ON CONFLICT ... DO UPDATE ... WHERE home_node = $13`
+		// 在「本地同 id 但那行归属别的节点」时是 **0 行受影响且不报错**。
+		//
+		// 报 Applied 的后果不是"多报一个数"，是**这个异常再也查不出来**：
+		// fedsync 会把它计进 applied、把 bot 记进 bots、日志打「已同步 N 条」，
+		// 而库里一个字都没写 —— 症状只有"某台机器人的知识少了几条"，日志全绿。
+		// 这正是"静默让位"最容易退化成"静默谎言"的地方。
+		//
+		// 复用 LearningSkippedForeign 而不新增枚举值：语义就是"归属冲突，拒绝
+		// 写入"（这一行的归属不是这个对端）；而新增一个值要同时改 fedsync 的
+		// switch，不改的话新值会落进"没人计数"的空档 —— 比现在更糟。
+		if tag.RowsAffected() == 0 {
+			return LearningSkippedForeign, nil
+		}
 		return LearningApplied, nil
 	}
 	outcome, classified := classifyLearningUpsertError(err)

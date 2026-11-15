@@ -591,3 +591,244 @@ export {
   canImportPersona, personaRatingLabel, personaRuleLabel,
 } from './personaLogic';
 export type { PersonaImportGate } from './personaLogic';
+
+
+// ══════════════════════════════════════════════════════════════════
+// v0.52.0：知识与记忆（学习条目，7 个接口）
+// ══════════════════════════════════════════════════════════════════
+//
+// 后端真源：server/internal/httpapi/bot_learning.go。字段逐字对齐
+// internal/bot/learn 的 json tag，**不做 camelCase 转换**。
+//
+// 两条与其它管理接口不同的约定，照着写才不会踩：
+//
+//  1. **列表响应里零正文**（只有 title / chars）。正文只走详情接口，一次一条。
+//     所以列表界面不可能显示正文，别指望「一次拉完再本地过滤」。
+//  2. **scope=bot 时不能带 owner_username**（服务端回 400 learning_invalid）：
+//     知识对所有人生效，带 owner 是自相矛盾的入参。反之 scope=user 时
+//     owner_username 必填（缺了回 400 owner_required）。
+
+/** 条目的可见范围：bot = 知识（所有人），user = 记忆（只属于 owner）。 */
+export type LearningScope = 'bot' | 'user';
+
+/** 条目的语义类别。检索**不**按 kind 过滤，它只服务展示与审计。 */
+export type LearningKind = 'knowledge' | 'fact' | 'episode' | 'relation';
+
+/**
+ * 条目来源，只有展示与审计意义。
+ *
+ * 🔴 `extract` 是**两条入口共用**的值（后端 learn.SourceExtract 的注释写明了）：
+ *   · 管理端 import 接口按 Markdown 切块批量导入；
+ *   · 对话抽取管线（模型按运营方提示词从对话里沉淀）。
+ * 所以看到 extract 只能说明「不是手喂的单条」，**不能**直接判定为「机器人瞎猜」。
+ * 若界面要区分，只能靠详情里的 confidence，且要照实说明这只是一种倾向。
+ */
+export type LearningSource = 'admin' | 'cli' | 'extract' | 'chat';
+
+/** 列表项：零正文视图（后端刻意不返回 body）。 */
+export interface LearningItemView {
+  id: number;
+  scope: string;
+  /** 用户名；知识条目为空串（界面显示「—」）。 */
+  owner: string;
+  kind: string;
+  title: string;
+  chars: number;
+  source: string;
+  created_at: string;
+  /** null = 从来没被召回。 */
+  last_used_at: string | null;
+}
+
+export interface LearningListResult {
+  items: LearningItemView[];
+  total: number;
+}
+
+/** 详情视图（含解密后的正文）。 */
+export interface LearningDetailView {
+  id: number;
+  scope: string;
+  owner: string;
+  kind: string;
+  title: string;
+  body: string;
+  chars: number;
+  source: string;
+  /** 写入方给的置信度：管理端导入恒为 1；抽取管线按模型自评写入。 */
+  confidence: number;
+  created_at: string;
+  updated_at: string;
+  last_used_at: string | null;
+}
+
+/** 统计（GET /learning/stats 直接把 learn.Stats 原样回）。 */
+export interface LearningStats {
+  /** 知识条数（scope=bot）。 */
+  bot_items: number;
+  /** 记忆条数（scope=user）。 */
+  user_items: number;
+  /** 有记忆的人数。 */
+  users: number;
+  /** 近 24h 新增条数。 */
+  last_24h: number;
+}
+
+/** 试召回的一条命中：id / kind / BM25 分数 / 正文。 */
+export interface LearningHit {
+  id: number;
+  kind: string;
+  score: number;
+  body: string;
+}
+
+/**
+ * 切块预览的一项。
+ *
+ * 🔴 **不含正文**：预览只回答「切成几块、每块标题与字数、摘要前 8 位」，
+ * 刻意不回显切块内容 —— 否则整篇文档会经响应体 / 浏览器缓存 / 前端日志
+ * 多走三处不该走的地方。所以界面只能显示这三样，不要再试图展示切块正文。
+ */
+export interface LearningPreviewItem {
+  title: string;
+  chars: number;
+  sha8: string;
+}
+
+/** 批量导入结果。dry_run=true 时 added / duplicates 恒为 0，只回 preview。 */
+export interface LearningImportResult {
+  chunks: number;
+  added: number;
+  duplicates: number;
+  /** true = 有分块超过单条字数上限，被截断 / 丢弃（界面必须显式提示）。 */
+  too_long: boolean;
+  preview: LearningPreviewItem[];
+}
+
+export interface LearningAddResult {
+  id: number;
+  /** true = 同内容已存在，返回的是既有 id。 */
+  deduped: boolean;
+}
+
+/** 列表查询参数。scope 省略 = 全部；scope=user 时 ownerUsername 必填。 */
+export interface LearningListQuery {
+  scope?: LearningScope;
+  ownerUsername?: string;
+  limit?: number;
+  offset?: number;
+}
+
+/** 单条写入体。scope=bot 时**不能**带 owner_username。 */
+export interface LearningAddInput {
+  scope: LearningScope;
+  owner_username?: string;
+  kind?: LearningKind;
+  title: string;
+  body: string;
+  source?: LearningSource;
+}
+
+/** 批量导入体。 */
+export interface LearningImportInput {
+  scope: LearningScope;
+  owner_username?: string;
+  kind?: LearningKind;
+  /** 整篇文档原文。 */
+  text: string;
+  /** true = 只算不写（一个字节都不落库）。 */
+  dry_run: boolean;
+}
+
+/** 试召回入参。永远检索知识；只有给了 owner_username 才追加该人的记忆。 */
+export interface LearningSearchInput {
+  query: string;
+  owner_username?: string;
+  /** 缺省 20、上限 50（服务端会把越界值拉回 20）。 */
+  limit?: number;
+}
+
+const LEARNING_BASE = 'learning';
+
+/**
+ * 列表（**零正文**）。scope 省略 = 知识与记忆一起返回。
+ *
+ * 🔴 scope=user 而 ownerUsername 为空时服务端回 400 owner_required。
+ * 调用方应在发请求前就拦住（见 BotLearningCard 的 ownerReady），
+ * 不要把一次注定失败的请求发出去再显示错误。
+ */
+export function listLearning(
+  botId: number,
+  q: LearningListQuery = {},
+): Promise<LearningListResult> {
+  const qs = new URLSearchParams();
+  if (q.scope) qs.set('scope', q.scope);
+  if (q.ownerUsername) qs.set('owner_username', q.ownerUsername);
+  qs.set('limit', String(q.limit ?? 50));
+  qs.set('offset', String(q.offset ?? 0));
+  return api<LearningListResult>(`${BASE}/${botId}/${LEARNING_BASE}?${qs.toString()}`);
+}
+
+/** 详情（含解密后的正文）。404 not_found 表示不存在或已归档。 */
+export function getLearningItem(
+  botId: number,
+  itemId: number,
+): Promise<LearningDetailView> {
+  return api<LearningDetailView>(`${BASE}/${botId}/${LEARNING_BASE}/${itemId}`);
+}
+
+/** 单条写入（201）。deduped=true 表示同内容已存在，拿到的是既有 id。 */
+export function addLearningItem(
+  botId: number,
+  body: LearningAddInput,
+): Promise<LearningAddResult> {
+  return api<LearningAddResult>(`${BASE}/${botId}/${LEARNING_BASE}`, {
+    method: 'POST',
+    body: JSON.stringify(body),
+  });
+}
+
+/**
+ * 批量导入（按 `## 小标题` 切块）。
+ *
+ * dry_run=true 是**预览**：后端 SplitWithStats 切块后只算标题 / 字数 / sha8，
+ * 一个字节都不写库（added / duplicates 此时都是 0）。
+ * 切块结果不符合预期时只能一条条删，所以界面必须强制「先预览、再导入」。
+ */
+export function importLearning(
+  botId: number,
+  body: LearningImportInput,
+): Promise<LearningImportResult> {
+  return api<LearningImportResult>(`${BASE}/${botId}/${LEARNING_BASE}/import`, {
+    method: 'POST',
+    body: JSON.stringify(body),
+  });
+}
+
+/**
+ * 试召回：用的是**和运行时完全相同的 BM25 排序**（不是 SQL LIKE），
+ * 所以这里的结果就是线上真实命中 —— 「喂了但召回不到」当场可见。
+ */
+export function searchLearning(
+  botId: number,
+  input: LearningSearchInput,
+): Promise<{ hits: LearningHit[] }> {
+  return api<{ hits: LearningHit[] }>(`${BASE}/${botId}/${LEARNING_BASE}/search`, {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+}
+
+/** 统计。bot_items=知识、user_items=记忆、users=有记忆的人数、last_24h=近 24h 新增。 */
+export function getLearningStats(botId: number): Promise<LearningStats> {
+  return api<LearningStats>(`${BASE}/${botId}/${LEARNING_BASE}/stats`);
+}
+
+/**
+ * 删除（软删进 archived，204 无 body）。
+ *
+ * 删完运行时召回取不到、详情也 404，**不可恢复** —— 调用方必须先二次确认。
+ */
+export function deleteLearningItem(botId: number, itemId: number): Promise<void> {
+  return api<void>(`${BASE}/${botId}/${LEARNING_BASE}/${itemId}`, { method: 'DELETE' });
+}

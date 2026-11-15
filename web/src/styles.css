@@ -4545,3 +4545,109 @@ textarea.ui-input { height: auto; min-height: 84px; padding: 11px 12px; line-hei
 .crop-btn:active { opacity: 0.85; }
 .crop-btn:disabled { opacity: 0.5; }
 .crop-btn--primary { background: var(--green); color: #fff; }
+
+/* ══ 知识与记忆（v0.52.0 / BotLearningCard）══════════════════════════
+   视觉语言全部沿用 .ui-* 与 .bot-persona-*，这里只补三样这里真的没有的东西：
+   统计四格、条目表（5 列）、正文块（详情与召回命中共用）。
+   三端响应式只改容器：统计四格在 480px 落成两行两列，条目表整块横向滚动
+   （与 .bot-calls-list 同款做法），不把每行挤成两行。 */
+
+/* 统计四格。 */
+.bot-learn-stats {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+  margin-top: 8px;
+}
+.bot-learn-stat {
+  min-width: 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--panel-2);
+}
+.bot-learn-stat-num {
+  font-size: 16px;
+  line-height: 1.3;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.bot-learn-stat-label {
+  margin-top: 2px;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--text-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 条目表：标题 / 归属 / 字数 / 来源 / 创建时间。
+   min-width 是关键：5 列在 375px 上必然挤爆，宁可横向滚动也不折行。 */
+.bot-learn-list { overflow-x: auto; border-top: 1px solid var(--ui-card-line); }
+.bot-learn-row {
+  display: grid;
+  grid-template-columns: minmax(0, 2.2fr) minmax(0, 1fr) 0.7fr 1.1fr 1.1fr;
+  gap: 8px;
+  align-items: center;
+  min-width: 420px;
+  padding: 8px 0;
+  font-size: 12px;
+  color: var(--text-2);
+  border-bottom: 1px solid var(--ui-card-line);
+}
+.bot-learn-row > * {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.bot-learn-row--head { font-size: 11px; color: var(--text-3); }
+
+/* 标题是按钮（点开正文）：复位成文本外观，但保留可点区域与键盘焦点。 */
+.bot-learn-title {
+  display: block;
+  width: 100%;
+  padding: 0;
+  background: none;
+  border: 0;
+  color: var(--text);
+  font-size: 12px;
+  line-height: 1.5;
+  text-align: left;
+  cursor: pointer;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.bot-learn-title:disabled { color: var(--text-3); cursor: default; }
+
+/* 正文块：pre-wrap 保留原文档的换行；max-height + 滚动防止一篇长文
+   把整页顶到几十屏（正文是产品内容，不是界面元素）。 */
+.bot-learn-detail { margin-top: 13px; }
+.bot-learn-body {
+  margin-top: 8px;
+  padding: 10px;
+  max-height: 320px;
+  overflow: auto;
+  border-radius: 8px;
+  background: var(--panel-2);
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--text-2);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.bot-learn-body--hit { max-height: 160px; margin-top: 6px; }
+
+/* 一条召回命中：上行标签 + 分数，下行正文片段，纵排。 */
+.bot-learn-hit { flex-direction: column; align-items: stretch; }
+.bot-learn-hit-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+
+/* 切块预览最多 50 行，超出滚动（几百块一次摆出来既看不清也拖慢渲染）。 */
+.bot-learn-preview { max-height: 320px; overflow: auto; }
+
+@media (max-width: 480px) {
+  .bot-learn-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}

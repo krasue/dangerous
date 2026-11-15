@@ -20,6 +20,7 @@ import { ConfirmDialog } from '../../../components/ConfirmDialog';
 import { fileForUpload } from '../../../upload';
 import BotModelSlotCard from './BotModelSlotCard';
 import BotPersonaCard from './BotPersonaCard';
+import BotLearningCard from './BotLearningCard';
 import {
   callOutcomeLabel, clearBotAvatar, createBot, deleteBot, deleteSlot, disableBot,
   emptySlotInput, enableBot, getBot, getBotSettings, listBotCalls, patchBotSettings,
@@ -655,6 +656,19 @@ export default function BotEditPage() {
           <div className="ui-sec"><span className="ui-sec-title">角色卡</span>
             <span className="ui-sec-note">先预览再入库 · 内容加密存储</span></div>
           <BotPersonaCard botId={botId} />
+
+          {/* E2 知识与记忆（v0.52.0）：角色卡之后、测试连接之前。
+              每个机器人一套独立的知识（scope=bot）与记忆（scope=user），
+              互不通用。分区内部同样状态自洽（导入 / 预览 / 列表 / 详情 / 试召回
+              都在组件内），也刻意**不**回调父组件重拉 —— 同上，本页 A/B/C
+              表单有未保存的本地编辑。新建时没有 botId 可挂，整块不渲染。 */}
+          {!isNew && (
+            <>
+              <div className="ui-sec"><span className="ui-sec-title">知识与记忆</span>
+                <span className="ui-sec-note">每个机器人独立 · 内容加密存储 · 导入按 ## 小标题切块</span></div>
+              <BotLearningCard botId={botId} />
+            </>
+          )}
 
           {/* D 测试连接：私聊开关已挪进「运行策略」，这里只留说明。 */}
           <div className="ui-sec"><span className="ui-sec-title">测试连接</span>

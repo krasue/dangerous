@@ -2,7 +2,151 @@
 
 > 格式：每个发布版本一节，倒序。版本号真源在 `VERSION`；打 tag 前必须先更新本文件。
 
-## v0.52.0 — 未发（从对话里自动抽取记忆）
+## v0.53.0 — 未发（每个机器人有自己的知识库）
+
+> **一句话：知识与记忆正式成为「机器人的资产」—— 管理界面能导入、能看、能删、能试召回；
+> 机器人之间不可互见（补上了跨 bot 隔离守卫）；知识库跟着机器人跨节点走（联邦复制）。**
+>
+> 三件事听起来是三个功能，其实是同一个命题的三面：**这份数据属于哪个机器人、在哪台机器上
+> 有效、谁有权写它**。前一版（v0.51/v0.52）把「能存能取」做完了，这一版补的是「归属于谁」。
+
+### 一、隔离：三层本来就成立，但一层守卫都没有
+
+需求原话是「**每个机器人有自己的知识库，自己的记忆，不能相互通用**」。核查结论：
+
+| 环节 | 证据 | 状态 |
+|---|---|---|
+| 读 | `PickCandidates` / `Get` / `List` / `Stats` / `Archive` 五条 SQL 全带 `bot_id` | 成立 |
+| 写 | 去重索引 `(bot_id, body_sha256)`、`(bot_id, owner_user_id, body_sha256)`，不是全局 sha | 成立 |
+| 存 | 表以 `bot_id` 为第一维度，`home_node` / `fed_seq` 记归属 | 成立 |
+
+**但整个 `bot/learn` 包零个跨 bot 断言。**现有真库用例只测自己那个 bot——将来任何人新写一个读方法
+漏了 `bot_id`，测试依然全绿，而 A 的知识会出现在 B 的 prompt 里。这一版把它钉住：
+
+- **假 DB 层** `TestEveryLearningQueryCarriesBotID`：11 条读写路径（`PickCandidates` 两种 scope、
+  `Get`、`List` 三种条件组合、`Stats`、`Archive`、`Create` 两条 + 撞键后的去重查询），
+  **每条在 `botID=7` 与 `botID=9` 上各跑一遍**——只跑一个的话，「把 7 写死」与「把调用方给的
+  botID 传下去」两种实现都能过。
+- **真库层** `TestLearningIsolationAcrossBots`：bot A 有 1 条知识 + 1 条记忆（owner=alice），
+  bot B 空。七步：B 的 `List` / `Stats` / `Get` / `Archive` / `PickCandidates`（两种 scope）
+  全部取不到或删不掉，**每一步都回查库确认 A 那条还在、state 仍 active**（`Archive` 返回 false
+  不能当证据——它的契约是 `(bool, error)`，404 来自它前面那次 `Get`）；第 ⑦ 步是**正向对照**
+  （A 自己取得到），没有它，「B 取不到」可能只是因为整条路径都不工作。
+
+#### 🔴 这条判据的第一版是错的，注入实测才发现
+
+最初写的判据是 `strings.Contains(sql, "bot_id")`。听起来无懈可击，但读路径的 SELECT 列清单
+本来就有 `bot_id`（`metaColumns` 是 `id, bot_id, scope, ...`），所以**「WHERE 漏了 bot_id」的
+语句照样含这个词**。把 `PickCandidates` 的 `bot_id = $1` 删掉做注入，`Contains` 版一声不响，
+只有 `findByDigest`（列清单里没有 bot_id）变红。
+
+改成 `bot_id = $`（**不钉占位符序号**——`List` 的 scope/owner 是可选条件，序号会变，
+钉死了每次改都红一次假警报；这条守的是「有没有这条过滤」），`INSERT` 单独一支只看列清单。
+六处注入各自变红（`PickCandidates` / `List` / `Stats` / `Archive` / `Get` / INSERT 列清单），
+全部逐个注入→跑→还原。
+
+**教训：判据必须和它要防的错误同构。**我想的是「WHERE 有没有 bot_id」，断言测的是
+「SQL 里有没有这个词」——两者不是一件事。
+
+### 二、界面：知识与记忆（`BotLearningCard`）
+
+`web/src` 里此前 `learning` 零命中——七条后端接口早就有了（v0.51.0），运营方只能靠 CLI 喂数据。
+
+| 位置 | 内容 |
+|---|---|
+| `BotLearningCard.tsx`（746 行） | 统计四格 → 知识/记忆双 tab → 导入区 → 列表 → 详情 → 试召回 |
+| `learningLogic.ts`（312 行） | 零依赖纯函数：`canLoadList` / `canPreview` / `canImport` / `sourceLabel` / `pageLabel` / `splitPreviewSummary` |
+| `learning-logic.selftest.ts`（51 项断言） | 已插进 `npm run build` 链（`test:learn`） |
+| `botApi.ts`（+241 行） | 7 个方法 + 全部类型，字段逐字对齐 Go 的 json tag |
+| `styles.css`（+106 行） | 只补真没有的三样；其余复用 `.ui-*` / `.bot-persona-*` |
+
+**知识与记忆在界面上是两个 tab，区别只有一个但很关键**：知识对与该机器人对话的所有人可见；
+记忆必须绑定到某一个人（`owner_username`），换个人对话就召回不到。记忆 tab 未填归属用户时
+导入与列表全部禁用——**不发一次注定 400 的请求**。
+
+「导入前必须预览」是**硬闸**，不是提示：文本/归属/类别/tab 任何一项变动都会作废预览，
+预览里 `chunks=0`（纯空白文档）也拦。
+
+### 三、联邦复制：知识库跟着机器人走（迁移 `0044`）
+
+**这是本版最要紧的一处修正。**`bot_learning_items` 此前**不参与任何复制**（`fedsync` 里零命中），
+后果是：
+
+```
+机器人 472 的家在 n0，对话在 n0 处理
+在 <USER_DOMAIN>（n1）导入一份知识 → 界面显示「导入成功，12 条」
+                                     → n1 的列表里也确实看得到
+                                     → 但 n0 一条都没有 → 永远召回不到，不报错
+```
+
+和 v0.52.0 那个 `bot_extract` 配置是同一类：**「配置成功」与「功能生效」是两件事**。
+需求说的是「每个机器人有自己的知识库」——那这个库就该跟着机器人走，不该跟着「你在哪台机器上
+点的按钮」走。
+
+| 对象 | 说明 |
+|---|---|
+| `bot_learning_fed_seq` | 独立序列。**不是抄 `bot_personas`** ——那列的 `fed_seq` 写死 `0`、`UPDATE` 分支根本没有它、`WHERE fed_seq > 0` 的索引一行都不满足，是个预留列。本仓库真正在用的 fed_seq 机制是 accounts/rooms/articles/moments/article_event 那五张表 |
+| 存量回填 | `UPDATE ... SET fed_seq = nextval(...) WHERE fed_seq = 0 ORDER BY id`。今天线上两端都是 0 行（空操作），但代码必须留着 |
+| `bot_learning_fed_seq_idx` | 建在 `WHERE fed_seq > 0` 上（增量扫描只走这段） |
+| `GET /api/v1/federation/learning?since=&limit=` | 与 articles/moments/rooms 同构的**拉**模式，鉴权用同一个 `authenticateS2S`，**先验签再查库**（否则陌生人能通过 503/500 的差异探出这台机器有没有学习条目） |
+
+接收端三个冲突各有处理：主键 `id` 冲突用 `ON CONFLICT (id) DO UPDATE` 且**只改内容列**；
+`(bot_id, body_sha256)` 撞 23505 → 计为 `skipped` 而不是让整轮失败（v0.52.0 刚为「23503 中止
+整轮」修过一次，同一个坑不踩第二次）；`home_node` 不匹配时靠 `WHERE bot_learning_items.home_node = $13`
+静默让位（PG 不报错、`RowsAffected=0`，比 Go 里先查后写少一个读-改-写窗口）。
+
+🔴 **软删必须同一条语句带 `fed_seq`**：
+
+```sql
+UPDATE bot_learning_items
+   SET state = 'archived', fed_seq = nextval('bot_learning_fed_seq'), updated_at = now()
+ WHERE id = $1 AND bot_id = $2 AND state = 'active'
+```
+
+少了 `fed_seq` 这一项，归档事件永远不会离开本节点——**对端仍把这一行当 active，管理端显示
+「已删除」，而对端的机器人还在把这条念出来**（可能是某人的住址、病史）。这比「没同步」严重。
+
+### 四、来源语义：三条入口分得清
+
+原来批量导入接口硬编码 `Source: learn.SourceExtract`，而 `SourceExtract` 的定义是「机器代为抽取
+的两条入口共用（管理端切块导入 + 对话抽取）」。于是**运营方在界面上分不出「我导进去的知识」
+和「它从对话里自己拣的记忆」**——而后者是模型猜的，正是需要能清理的那部分。
+
+| 入口 | 改前 | 改后 |
+|---|---|---|
+| 后台单条录入 | `admin` | `admin` |
+| 后台批量导入 | **`extract`** | **`admin`** |
+| CLI（`bot-teach` / `bot-feed`） | `cli` / **缺省落 admin** | `cli`（`bot-feed` 补上了） |
+| 对话抽取管线 | `extract` | `extract`（不动） |
+
+`admin` 的语义是「管理后台录入」（含单条与批量，两者都是人发起的）——所以界面上它叫「后台录入」，
+而不是「后台导入」。`SourceExtract` 的注释同步收窄到「只剩抽取管线」，与 `extract_run.go:293`
+那句「管理端据此区分人喂的与自己学的」终于一致。
+
+### 五、这一版踩到的三个坑（都值得记住）
+
+1. **注释写了，SQL 没写。**`Archive` 用七行注释论证「`fed_seq` 必须和归档在同一条语句里」，
+   而 `SET` 子句里没有它。这类错误比「完全没写」更危险：review 的人读到注释会认为已经处理了。
+   自检办法很笨但有效——**注释里提到的每个列名，回去 grep 一遍它是否真在语句里**。
+   它没有编译器兜。
+2. **工作区被整文件写回覆盖。**一位工程师为做注入实证用 `cp` 快照还原产品文件，把另一位五分钟前
+   写的改动抹掉了。他的溯源结论值得单独记：**「diff 里没有我的改动痕迹」不等于「文件内容是我的」**。
+   流程修正：注入实证一律 `git worktree add` 到 `/tmp`，不碰共享工作区；小范围替换用 `Edit` 不用整文件写回。
+3. **用过期证据下判断。**我看了一份上一版提交的 `--stat` 就断定「该做的没做」，冤枉了人。
+   往后核交付只认两种东西：对方给的 hash 上跑的 `git show --stat <hash>`，或者自己
+   `git log -1` 之后立刻跑的 stat。
+
+### 六、测试与证据
+
+| 层 | 内容 | 结果 |
+|---|---|---|
+| 无库（假 DB） | 11 条路径 × 2 个 botID 必带 `bot_id` | 本机全绿 |
+| 前端纯函数 | `learning-logic.selftest.ts` 51 项，已进 `npm run build` | 全绿 |
+| 前端反向验证 | 把 `canImport` 的预览闸短路成 `if (false && …)` → 1/51 失败 → 还原 | 证明断言有效 |
+| 后端全量 | `go test ./...` | 见发布时的验收报告 |
+| 真库 | 跨 bot 七步 + 联邦复制来回 + 迁移 0044 四项（全链 / 序列索引 / 存量回填 / 重复执行幂等） | 见发布时的验收报告 |
+
+## v0.52.0 — 已发（2026-11-15 01:26，双节点）
 
 > **一句话：机器人成功回话之后，异步看一小段最近的对话，按**运营方自己写的**提示词
 > 把值得长期记住的东西落成 v0.51.0 的记忆条目（`scope=user`、`owner=对话用户`、

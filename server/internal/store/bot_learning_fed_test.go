@@ -176,8 +176,9 @@ func TestUpsertRemoteLearningItemRefusesForeignBotID(t *testing.T) {
 				t.Fatalf("bot_id=%d 应被静默拒绝（不是报错），得到 err=%v", c.botID, err)
 			}
 			if res.Outcome != LearningSkippedForeign {
-				t.Fatalf("bot_id=%d 的结果 = %d，期望 LearningSkippedForeign"+
-					"（放行就意味着能写进别的机器人名下）", c.botID, res.Outcome)
+				t.Fatalf("bot_id=%d 的结果 = %d，期望 %d（LearningSkippedForeign）"+
+					"—— 放行就意味着能写进别的机器人名下", c.botID, res.Outcome,
+					int(LearningSkippedForeign))
 			}
 		})
 	}
@@ -236,8 +237,11 @@ func TestClassifyLearningUpsertError(t *testing.T) {
 	// nil 也走同一个函数（"这条写成功了"）。
 	if out, reason, known := classifyLearningUpsertError(nil); !known || out != LearningApplied ||
 		reason != LearningSkipNone {
-		t.Fatalf("nil error 应返回 (LearningApplied, LearningSkipNone, true)，得到 (%d, %q, %v)",
-			out, reason, known)
+		// 期望值由常量拼进来，不写字面量：字面量会在常量改名/改值之后继续用旧名字
+		// 报出「期望 LearningSkipNone」，而断言实际比的是另一个值 —— 诊断信息从此
+		// 开始撒谎，且没有任何测试会因此变红。
+		t.Fatalf("nil error 应返回 (%d, %q, true)，期望 (%d, %q, true)，实得 known=%v",
+			int(out), string(reason), int(LearningApplied), string(LearningSkipNone), known)
 	}
 }
 

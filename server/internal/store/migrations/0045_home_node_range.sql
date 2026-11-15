@@ -72,23 +72,22 @@
 -- （cmd/dangerous-server/main.go 里是 **30 s**）→ 超时 → applyOne 返回 err →
 -- os.Exit(1) → **服务起不来**。本仓 internal/store 下**没有** lock_timeout /
 -- statement_timeout，所以等待上限是那个 30 s ctx，不是数据库给的。
--- 这不是 0045 新引入的：**任何 DDL 迁移都是这个形态**，而且此前每一支都建在
--- **有并发读者的既有表**上 —— 不是「新表没人读」那种无害情形：
+-- 这不是 0045 新引入的：**任何 DDL 迁移都是这个形态**。本仓此前加过 CHECK 的
+-- 0018/0039/0041 同样是 ACCESS EXCLUSIVE + 持到 COMMIT。0044 更重，别拿它当
+-- 「小改动」的例子：
 --   · 0018：`ALTER TABLE accounts ADD CONSTRAINT accounts_account_kind_check`
---     （0018_ai_bot.sql:16-17），与 0045 完全同形：既有表 + ADD CONSTRAINT +
---     ACCESS EXCLUSIVE 持到 COMMIT；
---   · 0039 / 0041：都在既有的 admin_audit 上 `DROP CONSTRAINT` + `ADD CONSTRAINT`
---     重建 admin_audit_action_check，同样是既有表；
---   · 0044：**不是建表**（全文一处 CREATE TABLE 都没有）。它是「在
---     bot_learning_items（0041 建）上加一条**非 CONCURRENTLY** 的索引」+
---     「在 federation_peers（0023 建）上加一列」。不带 CONCURRENTLY 的
---     `CREATE INDEX` 取的是 **SHARE** 锁、**阻塞写**直到索引建完 ——
---     窗口随表大小增长，**比 0045 的毫秒级大得多**。
--- 换句话说 0045 不是特产，也不是最重的那个：上面那两个窗口数字（20 ms / 27 ms）
--- 只在 0045 上测过；0039/0041 与它同形但没测，0044 的索引构建理论上更重。
--- ⚠️ 这段第一版写过「0044 是建表，新表上没有并发读者，所以那个窗口没人会
---    撞上」—— 两条都是错的（0044 没有 CREATE TABLE，两张表都有并发读者），
---    而且方向也反了。留在这里是因为**错论据正是这一整节要防的东西**。
+--     （0018_ai_bot.sql:16-17）—— 既有表 + ADD CONSTRAINT，与 0045 完全同形；
+--   · 0039 / 0041：都在既有的 admin_audit 上重建 admin_audit_action_check；
+--   · 0044：**不是建表**（全文一处 CREATE TABLE 都没有）。它在 0041 建的
+--     bot_learning_items 上跑**非 CONCURRENTLY** 的 CREATE INDEX（SHARE 锁，
+--     不挡读但**挡写**，且要扫全表），又在 0023 建的 federation_peers 上加列
+--     （ACCESS EXCLUSIVE）。两张表当时都有并发读写。
+-- 也就是说「DDL 窗口没人会撞上」这个前提在本仓**从来没有成立过**。
+-- 0045 能做的只有别把它做大：两条 ALTER，毫秒级，比 0044 那次建索引小 ——
+-- 上面那两个窗口数字（20 ms / 27 ms）只在 0045 上测过，0039/0041 同形但没测。
+-- ⚠️ 这段第一版写过「0044 是建表，新表上没有并发读者，所以那个窗口没人会撞上」
+--    —— 三条都不成立（没有 CREATE TABLE / 两张表都有并发读者 / 非并发建索引的
+--    窗口比 0045 大），方向也反了。留在这里是因为**错论据正是这一整节要防的东西**。
 -- 超时之后是**干净回滚**（QA 实测：失败后约束保持上一状态，不留半应用），
 -- 所以「重试一次启动」是安全处置，不需要人工修库。
 --

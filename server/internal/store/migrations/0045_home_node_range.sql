@@ -96,18 +96,26 @@
 --          `SELECT count(*)` 一次都没进过 Lock 等待）；
 --       2) 在 0023 建的 federation_peers 上加列 → **ACCESS EXCLUSIVE**：
 --          **挡住一切（含普通 SELECT）**，但 PG ≥ 11 是 fast default，只改
---          元数据，**亚毫秒且与行数无关**（50k 与 2M 都是 200 µs 级）。
+--          元数据，**200 µs 级且与行数无关**（50k 与 2M 中位都是 200 µs，最坏
+--          一次 1.4 ms）。两个前提必须一起说，否则这句会变成错的：
+--            · 默认值必须**非易失**（`0` 满足；`now()` / `random()` 会重写整表）；
+--            · PG ≥ 11 才有 fast default —— **这是文档事实，本机只测过 17.11**。
 --     所以「论窗口」0044 的建索引更大，「论谁都进不来」是它那条 0.2 ms 的加列。
 --     **窗口大小不等于风险大小，锁模式才是。**
 --
 -- 0045 自己的窗口同样不由「两条 ALTER」决定：ADD CONSTRAINT 只要 0.1–0.6 ms，
--- 真正占时间的是**它罩住的那两次全表扫描**（脏行 count(*) + VALIDATE）。QA 实测
+-- 真正占时间的是**它罩住的扫描**，但不是"两次全表扫描"：VALIDATE 两表都全扫，
+-- 而脏行 count(*) 只有 bot_learning_items 是全扫 —— accounts 上有
+-- accounts_home_node_idx ON (home_node)，`home_node < 0 OR > 1023` 这两段几乎为空，
+-- 规划器必走 Bitmap Index Scan（QA 实测 20 万行 0.03 ms，`EXPLAIN ANALYZE` 无 Seq Scan）。QA 实测
 -- 同构事务：50k 行 3–11 ms、200 万行 90–100 ms（脏行扫描 20–31 ms、
 -- VALIDATE 54–72 ms），期间**同表的 SELECT 与 INSERT 都被挡**。
 -- 0044 那个部分索引帮不上忙 —— 谓词 `fed_seq > 0` 不被 `home_node < 0 OR
 -- home_node > 1023` 蕴含，`EXPLAIN (ANALYZE)` 仍是 Parallel Seq Scan。
--- 本仓现在落在 3–11 ms 那一档（2026-11-15 只读实测：n0 accounts 29 行 /
--- 学习条目 7 行，n1 accounts 34 行 / 学习条目 7 行），所以这个窗口是**行数给的**，
+-- 本仓线上这个规模（2026-11-15 只读实测：n0 accounts 29 行 /
+-- 学习条目 7 行，n1 accounts 34 行 / 学习条目 7 行）落在**亚毫秒–2 ms** 档
+-- （QA 在真实 schema 上进程内实测：min 400–500 µs、median 500–700 µs、max 6.6 ms；
+-- 上面那个 3–11 ms 是 **5 万行**的数，别把两档混用），所以这个窗口是**行数给的**，
 -- 不是结构给的 —— 表一大就跟着涨，别把「现在毫秒级」读成「永远是毫秒级」。
 -- ⚠️ 这段第一版写过「0044 是建表，新表上没有并发读者，所以那个窗口没人会撞上」
 --    —— 三条都不成立（没有 CREATE TABLE / 两张表都有并发读者 / 建索引虽然不挡读

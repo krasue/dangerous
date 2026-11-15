@@ -131,6 +131,22 @@ END $$;
 -- 上面任何一段被误删（或者在冲突处理里被顺手改成 IF NOT EXISTS 的不存在写法）
 -- 都不会有人报错。这里只断言「存在 + 定义文本对」，不要求 convalidated 为真
 -- —— B 段可能因为存量脏行**刻意**跳过了 VALIDATE，那不是错误。
+--
+-- 🔴 判据为什么从 `def NOT LIKE '%0%'` 改成钉住两个边界的**具体值**：
+-- 旧判据匹配的是「定义里有没有字符 0」，于是 `%0%` 能匹配到 "10"、"20"、
+-- "100"、"1020" 里的那个 0 —— 把下界写成 `BETWEEN 10 AND 1023` 时它**照样
+-- 放行**，自检成了摆设。（2026-11-15 在 n0/n1 两端真库上做过反面实验，
+-- 是实测到的放行，不是推演。）这与本仓反复记录的那类「恒真/过松判据」同族：
+-- **一个能匹配到不该匹配的东西的判据，等于没有判据。**
+-- 新判据在同一个真库上验过三个方向：
+--   BETWEEN 0 AND 1023    → 通过
+--   BETWEEN 10 AND 1023   → 拒绝（旧判据在此放行）
+--   BETWEEN 0 AND 1024    → 拒绝
+--
+-- ⚠️ 前提：这两段字面量依赖 `pg_get_constraintdef` 的**格式化输出**
+-- （两端实测都是 `CHECK (((home_node >= 0) AND (home_node <= 1023)))`）。
+-- PG 大版本升级后要回来看一眼 —— 若它改了括号或空格的写法，本段会误报
+-- 「定义不对」，那时改的是这两段字面量，**不是**判据的方向。
 DO $$
 DECLARE
   ck        text;
@@ -143,8 +159,8 @@ BEGIN
     IF def IS NULL THEN
       RAISE EXCEPTION '0045: 缺少约束 %（A 段的 ADD CONSTRAINT 没执行或名字被改了）', ck;
     END IF;
-    IF def NOT LIKE '%home_node%' OR def NOT LIKE '%0%' OR def NOT LIKE '%1023%' THEN
-      RAISE EXCEPTION '0045: 约束 % 的定义不是 home_node 的节点号域（实为 %）', ck, def;
+    IF def NOT LIKE '%home_node >= 0%' OR def NOT LIKE '%home_node <= 1023%' THEN
+      RAISE EXCEPTION '0045: 约束 % 的定义不是 home_node 的节点号域 0..1023（实为 %）', ck, def;
     END IF;
   END LOOP;
 END $$;

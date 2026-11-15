@@ -104,4 +104,21 @@ func TestMigration0045DDLShape(t *testing.T) {
 	if !strings.Contains(body, "RAISE EXCEPTION") {
 		t.Error("0045 缺少自检段（约束缺失/定义不对时应当 RAISE EXCEPTION）")
 	}
+
+	// 9) 🔴 自检的判据必须钉住**两个边界的具体值**，不许退回宽松匹配。
+	//
+	// 反面教材（v0.54.0 第一版就在这里栽了，真库实测）：C 段原来写
+	// `def NOT LIKE '%0%'`，而 `%0%` 能匹配 "10"/"20"/"100"/"1020" 里的那个 0 ——
+	// 把下界改成 `BETWEEN 10 AND 1023` 时自检**照样放行**，等于没有自检。
+	// 一个能匹配到不该匹配的东西的判据，比没有判据更坏：它给的是「验过了」的错觉。
+	if strings.Contains(body, "'%0%'") {
+		t.Error("🔴 0045 的 C 段又出现了 LIKE '%0%' 这种宽松判据：它会匹配 10/20/100/1020 " +
+			"里的 0，下界被改成 10 时自检照样放行（这不是推演，n0/n1 真库上实测过）。" +
+			"判据必须写成 '%home_node >= 0%' 与 '%home_node <= 1023%'")
+	}
+	for _, want := range []string{"'%home_node >= 0%'", "'%home_node <= 1023%'"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("0045 的 C 段缺少边界判据 %s —— 自检必须同时钉住下界与上界的具体值", want)
+		}
+	}
 }

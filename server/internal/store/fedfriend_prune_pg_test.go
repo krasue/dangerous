@@ -93,7 +93,7 @@ func TestPruneAgainstPostgres(t *testing.T) {
 	//
 	// 🔴 原来是 `base := pruneTestPeer(); usePeer := func() int16 { base++; return base }`。
 	//    那个写法在 0045 之后有一个**越界**的隐患：base 可能取到 1023，加一就是 1024
-	//    —— 造账号时撞 CHECK。现在每次调用向共享计数器要一个新值（1000..1023 轮转），
+	//    —— 造账号时撞 CHECK。现在每次调用向共享计数器要一个新值（512..1023 轮转），
 	//    相邻两次必然不同，且永远不越界。
 	usePeer := nextTestPeerNode
 

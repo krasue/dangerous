@@ -146,6 +146,25 @@ type Syncer struct {
 	// 只有单测会填它：「同页脏行之后的行仍要同步成功」这条断言必须能
 	// 精准制造一次 23503，而真库做不到既稳定又不留垃圾数据。
 	friendStore friendshipStore
+	// momentTombstones 是「本机这一行删没删」的查询口（v0.53.1）。
+	//
+	// 生产路径永远是 nil —— 那时直接用 s.store.MomentTombstoneState。
+	// 只有单测会填它：墓碑回弹的三个条件里只有第三条要碰库，而单测没有 PG。
+	// 这条判据必须能在 CI 上跑：它一旦放宽就等于允许对端删我自己的动态，
+	// 「没有反向验证的守卫和没有守卫一样」。
+	momentTombstones func(ctx context.Context, momentID string) (store.MomentTombstoneState, error)
+}
+
+// momentTombstoneState 读本机某条动态的墓碑状态。
+//
+// 保持成一层薄包装而不是直接调 s.store：单测要能在没有 PG 的情况下
+// 把第三条判据的两个方向（已删 / 未删）都跑一遍。
+func (s *Syncer) momentTombstoneState(ctx context.Context, momentID string) (store.MomentTombstoneState, error) {
+	if s.momentTombstones != nil {
+		return s.momentTombstones(ctx, momentID)
+	}
+	// s.store 为 nil 时这个方法自己返回 ErrDisabled（Store 的方法都有 nil 判）。
+	return s.store.MomentTombstoneState(ctx, momentID)
 }
 
 // New 构造同步器。priv 长度不对时返回 nil，调用方按「未启用」处理。

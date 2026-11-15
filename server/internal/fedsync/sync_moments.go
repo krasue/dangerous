@@ -176,7 +176,15 @@ func (s *Syncer) syncMoments(ctx context.Context, nodeID int16, n federation.Nod
 // 就前进了，不会重来；此时缺图片元数据就永远缺。
 func (s *Syncer) applyRemoteMoment(ctx context.Context, w federation.WireMoment, peerNode int16) error {
 	if w.HomeNode != peerNode {
-		return fmt.Errorf("对端 %d 送来了归属为 %d 的动态 %s（越权）", peerNode, w.HomeNode, w.ID)
+		if verr := s.guardForeignMoment(ctx, w, peerNode); verr != nil {
+			return verr
+		}
+		// 走到这里说明这是一条「回弹的自家墓碑」：本机自己的碑，被对端
+		// 原样送回来了。无操作 —— 不重新加密、不登记图片、不覆盖图片引用
+		// （本机这行本来就已删，覆盖图片引用没有意义，还会把墓碑行的
+		// moment_images 清空）。返回 nil 让调用方 pulled++ 后继续：
+		// 报错会让整轮同步中断、游标不推进，这条事件就永久卡在通道上。
+		return nil
 	}
 	origin := peerNode
 	ct, err := s.sealer.Seal([]byte(w.Text), crypto.MomentAAD(w.ID))
@@ -205,6 +213,56 @@ func (s *Syncer) applyRemoteMoment(ctx context.Context, w federation.WireMoment,
 		return err
 	}
 	return s.store.ReplaceMomentImages(ctx, w.ID, blobIDs)
+}
+
+// guardForeignMoment 判定一条「归属不等于签名者」的动态能不能安全跳过。
+//
+// 背景：validateRemoteMoment 用的是 tombstoneClaimsAllowed（**墓碑放行**），
+// 而 applyRemoteMoment 以前是裸比较 `w.HomeNode != peerNode`（**一律不放行**）。
+// 两份判据对同一个输入给出相反结论，这就是线上 n0 卡死的直接原因：
+//
+//	n1 上「n0 那条动态的副本」被删掉 → n1 产出一条 home_node=0 的墓碑发给 n0
+//	→ validateRemoteMoment 放行 → applyRemoteMoment 报「越权」
+//	→ syncMoments 返回 error、不推进游标 → 下一轮还是同一条 → 永久卡死。
+//
+// 这里只开**一个**例外，三条必须同时成立：
+//
+//  1. `w.DeletedAt != nil`      —— 是墓碑，不含任何内容；
+//  2. `w.HomeNode == 本机节点号` —— 它说的是「我自己那一行」；
+//  3. 本机这一行**已经**是墓碑 —— 删除方向一致，跳过等于什么都没做。
+//
+// 🔴 **绝对不要**放宽成「墓碑一律放行」。那等于允许任何节点删我自己的动态：
+// 一台被攻陷或写错的对端只要发一条 home_node=本机 的墓碑，就能清空本机这条
+// 朋友圈，而本机不报错、不重试 —— 静默的数据丢失，比卡死更难查。
+// 第 3 条是这条规则的全部防线，它不是优化项。
+//
+// 查不到这一行时**仍然报错**：那说明对端在替本机立一个本机从没立过的碑
+// （或本机数据被清过），是真的异常，不该被这条例外吞掉。
+func (s *Syncer) guardForeignMoment(ctx context.Context, w federation.WireMoment, peerNode int16) error {
+	self := s.cfg.NodeID
+	overtake := func() error {
+		return fmt.Errorf("对端 %d 送来了归属为 %d 的动态 %s（越权）", peerNode, w.HomeNode, w.ID)
+	}
+	if w.DeletedAt == nil {
+		return overtake()
+	}
+	if w.HomeNode != self {
+		return overtake()
+	}
+	st, err := s.momentTombstoneState(ctx, w.ID)
+	if err != nil {
+		return fmt.Errorf("查询本机动态 %s 的墓碑状态失败：%w", w.ID, err)
+	}
+	if !st.Found {
+		return fmt.Errorf("对端 %d 送来了归属为本机（%d）的墓碑 %s，但本机没有这一行（异常）",
+			peerNode, self, w.ID)
+	}
+	if !st.Deleted {
+		return fmt.Errorf("对端 %d 试图删除归属为本机（%d）的动态 %s，"+
+			"但本机这一行未删 —— 墓碑只能确认已有的删除，不能发起删除",
+			peerNode, self, w.ID)
+	}
+	return nil
 }
 
 // registerMomentBlob 登记一张来自对端的图片（只登记元数据，字节按需回源）。

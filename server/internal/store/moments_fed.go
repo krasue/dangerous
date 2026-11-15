@@ -87,14 +87,85 @@ const fedMomentColumns = `moment_id, author_id, content_cipher, key_version, hit
 const fedMomentCommentColumns = `comment_id, moment_id, author_id, content_cipher,
 	key_version, hit_count, home_node, fed_seq, origin_node, created_at, deleted_at`
 
+// ─────────────── 导出条件（v0.53.1）───────────────
+//
+// 三张表各自的「哪些行由我投递给对端」。**feed 与 digest 共用这两个常量**，
+// 不是巧合：两处各写一遍的话，摘要会数到一批 feed 永不投递的行，于是
+// 「条数变少就全量重拉」这条对账判据会对着对端根本送不出来的行反复触发。
+// v0.53.1 修的就是这一类病（同一语义两处判据，见 fedsync 的 decideRemoteMoment），
+// 所以这里不再留第二份定义的机会。
+//
+// 两个条件缺一不可：
+//
+//  1. `origin_node IS NULL OR <删列> IS NOT NULL` —— 本机权威的行，**或者墓碑**。
+//     墓碑必须能出去，否则「在副本上删除」这件事永远到不了对端（v0.38.5）。
+//     删列各不相同：动态与评论是 deleted_at，点赞是 removed_at，写错一个整段失效。
+//  2. `home_node <> $1` —— **不把一行发回它自己的家节点**（v0.53.1 新增）。
+//
+// 🔴 第 2 条要解决的是线上那条毒丸：n1 上「n0 那条动态的副本」被删掉之后，
+// n1 会产出一条 home_node=0 的墓碑并把它发给 n0。n0 的 validateRemoteMoment
+// 放行（墓碑一律放行），而 applyRemoteMoment 当时是裸比较 `home_node != peerNode`
+// —— 两份判据给出相反结论，于是 n0 报「越权」、syncMoments 不保存游标，
+// 这条事件**永久**把 n0 对 n1 的整条朋友圈通道卡死（实测 n0 每 60 秒两条
+// WARN，自 11-13 起看不到 n1 的任何新动态）。
+//
+// 一条动态的归属节点就是它的权威：**名字叫「墓碑」不代表谁都能替你立碑**。
+// 代价写在明处：在副本上删除 n0 的动态，只能影响其它副本，回不到 n0 ——
+// 这是有意接受的代价，而不是遗漏。
+//
+// ⚠️ 与存量数据的一处交叉：0035 迁移之前写入的行 home_node 一律是 0。
+// 这些行如果被错标成某台机器的家（例如 n1 上的老行标着 0），第 2 条会让它们
+// 不再发给被错标的那台机器 —— 纠错由启动时的 RepairMomentHomeNode 负责
+// （origin_node IS NULL AND home_node = 0 → 改成本机号）。
+const (
+	// contentExportWhere 用于 moments 与 moment_comments（两者的删列都叫 deleted_at）。
+	contentExportWhere = `(origin_node IS NULL OR deleted_at IS NOT NULL) AND home_node <> $1`
+	// likeExportWhere 用于 moment_likes：取消赞留的是 removed_at。
+	likeExportWhere = `(origin_node IS NULL OR removed_at IS NOT NULL) AND home_node <> $1`
+)
+
+// listMomentEventsSQL 是增量游标扫描：三类事件混排后按事件号升序取一段。
+//
+// 占位符：$1 = 对端节点号（见 contentExportWhere / likeExportWhere）、
+//         $2 = since、$3 = limit + 1（多取一条判「还有没有下一页」）。
+//
+// 🔴 `COALESCE(ref_b, 0)` 不能省：动态与评论那两段的 ref_b 是 `NULL::bigint`
+//    （它们没有第二个键），扫进 int64 会直接报 `cannot scan NULL into *int64`
+//    —— 接口 500，现象是「朋友圈一条都同步不过去」，而单测（不连库）永远是绿的。
+//    v0.35.0 首发即踩。
+//
+// 🔴 过滤挂在**每一段子查询的 WHERE 里**，不能提到外层：外层先
+//    `ORDER BY fed_seq LIMIT $3` 截断，再过滤就只是把本该投递的事件丢掉，
+//    被丢掉的那条会挡住它后面所有事件的投递位。
+const listMomentEventsSQL = `
+		SELECT kind, ref_a, COALESCE(ref_b, 0), fed_seq FROM (
+			SELECT 'm'::text AS kind, moment_id AS ref_a, NULL::bigint AS ref_b, fed_seq
+			  FROM moments         WHERE fed_seq > $2 AND ` + contentExportWhere + `
+			UNION ALL
+			SELECT 'c'::text, comment_id, NULL::bigint, fed_seq
+			  FROM moment_comments WHERE fed_seq > $2 AND ` + contentExportWhere + `
+			UNION ALL
+			SELECT 'l'::text, moment_id, account_id, fed_seq
+			  FROM moment_likes    WHERE fed_seq > $2 AND ` + likeExportWhere + `
+		) t ORDER BY fed_seq LIMIT $3`
+
+// momentDirectoryDigestSQL 是同一份导出条件的条数版（口径见 contentExportWhere）。
+const momentDirectoryDigestSQL = `
+		SELECT (SELECT count(*) FROM moments         WHERE ` + contentExportWhere + `),
+		       (SELECT count(*) FROM moment_comments WHERE ` + contentExportWhere + `),
+		       (SELECT count(*) FROM moment_likes    WHERE ` + likeExportWhere + `)`
+
 // ListDirectoryMoments 增量返回本机权威的朋友圈事件（动态 / 评论 / 点赞混排）。
 //
 // since / cursor 是**共享事件号**：三类事件由同一个序列编号，因此
 // 「取 fed_seq > since 的前 N 条」天然就是全局发生顺序的一段。
 //
+// peer 是**请求方**的节点号：本机不会把「本来就是他的」那些行发回去
+// （见 contentExportWhere 的第 2 条）。
+//
 // 返回的三段数据按类型分开：接收端必须先落动态、再落评论与点赞 ——
 // 后两者都有指向 moments 的外键，顺序颠倒会直接 23503。
-func (s *Store) ListDirectoryMoments(ctx context.Context, since int64, limit int) (
+func (s *Store) ListDirectoryMoments(ctx context.Context, peer int16, since int64, limit int) (
 	moments []FedMomentRow, comments []FedMomentCommentRow, likes []FedMomentLikeRow,
 	cursor int64, more bool, err error) {
 	if s == nil || s.pool == nil {
@@ -108,32 +179,7 @@ func (s *Store) ListDirectoryMoments(ctx context.Context, since int64, limit int
 	}
 
 	// 多取一条用来判断「还有没有下一页」，比 COUNT 一次便宜。
-	//
-	// 🔴 `COALESCE(ref_b, 0)` 不能省：动态与评论那两段的 ref_b 是
-	//    `NULL::bigint`（它们没有第二个键），扫进 int64 会直接报
-	//    `cannot scan NULL into *int64` —— 接口 500，现象是「朋友圈一条都
-	//    同步不过去」，而单测（不连库）永远是绿的。v0.35.0 首发即踩。
-	// 🔴 v0.38.5：归属条件从 `origin_node IS NULL` 放宽成「本机权威 **或** 是墓碑」。
-	//
-	// 副本行（origin_node 非空）在本机被「取消赞 / 删评论 / 删动态」时，
-	// 那一行仍然是副本 —— 只认 origin_node IS NULL 的话，这次删除永远出不了
-	// 本机，对端会一直显示那个赞那几条评论，而且两头都不报错。
-	// 删除列各不相同，写错一个就整段失效：动态与评论是 deleted_at，
-	// 点赞是 removed_at。
-	rows, qerr := s.pool.Query(ctx, `
-		SELECT kind, ref_a, COALESCE(ref_b, 0), fed_seq FROM (
-			SELECT 'm'::text AS kind, moment_id AS ref_a, NULL::bigint AS ref_b, fed_seq
-			  FROM moments
-			 WHERE fed_seq > $1 AND (origin_node IS NULL OR deleted_at IS NOT NULL)
-			UNION ALL
-			SELECT 'c'::text, comment_id, NULL::bigint, fed_seq
-			  FROM moment_comments
-			 WHERE fed_seq > $1 AND (origin_node IS NULL OR deleted_at IS NOT NULL)
-			UNION ALL
-			SELECT 'l'::text, moment_id, account_id, fed_seq
-			  FROM moment_likes
-			 WHERE fed_seq > $1 AND (origin_node IS NULL OR removed_at IS NOT NULL)
-		) t ORDER BY fed_seq LIMIT $2`, since, limit+1)
+	rows, qerr := s.pool.Query(ctx, listMomentEventsSQL, peer, since, limit+1)
 	if qerr != nil {
 		return nil, nil, nil, since, false, fmt.Errorf("list directory moments: %w", qerr)
 	}
@@ -281,20 +327,78 @@ func (s *Store) fedMomentLikesByKeys(ctx context.Context, moments []string, acco
 //
 // 与公众号那边（`ArticleDirectoryDigest` 仍是 `条数-最大号`）不一致，
 // 是**有意**的：那边是既有实现，改动要单独走一次回归，先把新的做对。
-func (s *Store) MomentDirectoryDigest(ctx context.Context) (string, error) {
+//
+// 🔴 v0.53.1：查询体走 momentDirectoryDigestSQL，与 ListDirectoryMoments
+// **共用同一组导出条件**（contentExportWhere / likeExportWhere），`$1 = peer`。
+//
+// 这不是整理代码。摘要和 feed 各写一遍 WHERE 就意味着两套判据：
+// 摘要数进去一批 feed 永不投递的行（例如 home_node = 对端的行，或者
+// 一台自己发了 N 条动态的节点来问自己要 N 条的摘要），于是
+// 「摘要里的条数变少 → 有行被硬删 → 全量重拉」这条对账判据会对着
+// **它自己永远拿不到的那些行**反复触发：每轮都全量重拉、游标归 0、下一轮重演。
+// 这一版修的就是「同一语义两处判据」这类病（见 fedsync 的 applyRemoteMoment），
+// 所以在摘要这里也不再留第二份定义的机会。
+//
+// peer 是**请求方**节点号，含义与 ListDirectoryMoments 完全一致：
+// 摘要必须描述「我准备发给你的那份目录」，而不是「我库里有多少行」。
+func (s *Store) MomentDirectoryDigest(ctx context.Context, peer int16) (string, error) {
 	if s == nil || s.pool == nil {
 		return "", ErrDisabled
 	}
 	var nm, nc, nl int64
-	err := s.pool.QueryRow(ctx, `
-		SELECT (SELECT count(*) FROM moments         WHERE origin_node IS NULL),
-		       (SELECT count(*) FROM moment_comments WHERE origin_node IS NULL),
-		       (SELECT count(*) FROM moment_likes    WHERE origin_node IS NULL)`).
-		Scan(&nm, &nc, &nl)
+	err := s.pool.QueryRow(ctx, momentDirectoryDigestSQL, peer).Scan(&nm, &nc, &nl)
 	if err != nil {
 		return "", fmt.Errorf("moment digest: %w", err)
 	}
 	return fmt.Sprintf("%d-%d-%d", nm, nc, nl), nil
+}
+
+// MomentTombstoneState 是本机某条动态的墓碑状态（见 MomentTombstoneState 方法）。
+type MomentTombstoneState struct {
+	// Found 表示本机 moments 表里存在这一行（**不管是活行还是墓碑**）。
+	Found bool
+	// Deleted 表示本机这一行已经是墓碑（deleted_at IS NOT NULL）。
+	// 仅在 Found 为 true 时有意义。
+	Deleted bool
+}
+
+// MomentTombstoneState 回答关于「本机 moments 里这一行」的一个最小问题：
+// **它在不在，删没删**（v0.53.1）。
+//
+// 故意不回整行、不回正文：唯一的用途是给 fedsync 判一条远端事件能不能
+// 当成「本机自己立过的碑被对端送回来了」。为了一个布尔判据去拉整行密文，
+// 既浪费又把判据和行内容耦合在一起。
+//
+// 🔴 `Found == false` 与 `Deleted == false` 是**两件不同的事**，调用方必须分开处理：
+//
+//   - `Found == false`：本机根本没有这一行。调用方要当成异常报错 ——
+//     一条声明「归属是我、而且我已经删了」的墓碑，如果本机连行都没有，
+//     那就是对端在替一台机器立它从没立过的碑（或者本机数据被清过）。
+//   - `Found == true && Deleted == false`：本机这一行还活着，对端要删它 ——
+//     越权。**这里是整条规则的全部防线**：允许这一种情况，等于允许任意节点
+//     删掉任意节点朋友圈里的任意一条动态，一个被攻陷或写错的对端就能清空全网。
+//     所以只有当本机**自己也已经删了**时，这条墓碑才是「回弹」，才允许跳过。
+//
+// 查询只取一列，不加 deleted_at IS NULL 之类的过滤：谓词要连墓碑行本身一起查，
+// 加了过滤就永远查不到「已删」的行，整个例外会静默失效（永远报错）。
+func (s *Store) MomentTombstoneState(ctx context.Context, momentID string) (MomentTombstoneState, error) {
+	var st MomentTombstoneState
+	if s == nil || s.pool == nil {
+		return st, ErrDisabled
+	}
+	err := s.pool.QueryRow(ctx,
+		`SELECT deleted_at IS NOT NULL FROM moments WHERE moment_id = $1`,
+		momentID).Scan(&st.Deleted)
+	if errors.Is(err, pgx.ErrNoRows) {
+		// 不在这里判成错误：这不是库故障，而是「本机没有这一行」，
+		// 由调用方按业务语义决定怎么报。返回一个零值比编一个假错误清楚。
+		return MomentTombstoneState{}, nil
+	}
+	if err != nil {
+		return st, fmt.Errorf("moment tombstone state %s: %w", momentID, err)
+	}
+	st.Found = true
+	return st, nil
 }
 
 // UpsertRemoteMoment 落地一条对端送来的动态。

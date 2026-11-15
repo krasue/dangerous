@@ -29,7 +29,8 @@ const fedMomentPageLimit = 50
 // handleFederationMoments 增量返回本机权威的朋友圈事件。
 func (app *App) handleFederationMoments(w http.ResponseWriter, r *http.Request) {
 	// 先验签再查库：反过来的话，陌生人能靠 503/500 的差异探出这台机器的状态。
-	if _, err := app.authenticateS2S(r, nil); err != nil {
+	peer, err := app.authenticateS2S(r, nil)
+	if err != nil {
 		switch {
 		case errors.Is(err, errRealmMismatch):
 			writeError(w, http.StatusForbidden, "realm_mismatch", "跨信任域不共享内容")
@@ -45,6 +46,16 @@ func (app *App) handleFederationMoments(w http.ResponseWriter, r *http.Request) 
 		}
 		return
 	}
+	// v0.53.1：摘要与 feed 都要按**请求方**收口（见 store 的 contentExportWhere）。
+	// 摘要若按「我库里有多少行」算，就会数到一批 feed 永不投递的行
+	// （典型：请求方自己家的那几条），两端条数于是永远对不上 —— 而
+	// 「条数变少」在对端是用来判定「有行被硬删、需要全量重拉」的信号。
+	//
+	// mustParseNodeID 解析不出来时返回 -1，不是 0（0 是合法的 0 号节点）。
+	// -1 落到 SQL 里 `home_node <> -1` 是恒真，即「一行都不排除」：宁可多算
+	// （对端只是多一次无用的对账），也不要因为清单里的脏数据把目录清成 0-0-0，
+	// 那会让对端把它自己的整份目录当成「全被删了」。
+	peerNode := mustParseNodeID(peer.ID)
 	if app.Store == nil || app.MsgCipher == nil {
 		writeError(w, http.StatusServiceUnavailable, "db_unavailable", "服务端未就绪")
 		return
@@ -60,13 +71,13 @@ func (app *App) handleFederationMoments(w http.ResponseWriter, r *http.Request) 
 		limit = v
 	}
 
-	digest, err := app.Store.MomentDirectoryDigest(ctx)
+	digest, err := app.Store.MomentDirectoryDigest(ctx, peerNode)
 	if err != nil {
 		slog.Error("federation: moment digest failed", "err", err)
 		writeError(w, http.StatusInternalServerError, "internal", "朋友圈目录摘要计算失败")
 		return
 	}
-	rows, comments, likes, cursor, more, err := app.Store.ListDirectoryMoments(ctx, since, limit)
+	rows, comments, likes, cursor, more, err := app.Store.ListDirectoryMoments(ctx, peerNode, since, limit)
 	if err != nil {
 		slog.Error("federation: list moments failed", "err", err)
 		writeError(w, http.StatusInternalServerError, "internal", "朋友圈目录查询失败")

@@ -1,9 +1,13 @@
 package fedsync
 
 import (
+	"context"
+	"errors"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/qclaw/dangerous/internal/config"
 	"github.com/qclaw/dangerous/internal/federation"
 	"github.com/qclaw/dangerous/internal/store"
 )
@@ -167,6 +171,140 @@ func TestMomentCountsDropped(t *testing.T) {
 		if got := momentCountsDropped(c.before, c.now); got != c.want {
 			t.Errorf("%s：momentCountsDropped(%q,%q)=%v，应为 %v",
 				c.name, c.before, c.now, got, c.want)
+		}
+	}
+}
+
+// TestApplyRemoteMomentBouncedOwnTombstone 守 v0.53.1 那条线上故障的修复。
+//
+// 现场：n1 上「n0 那条动态的副本」被删掉后，n1 会产出一条 home_node=0 的墓碑
+// 发给 n0。n0 的 validateRemoteMoment 用 tombstoneClaimsAllowed（墓碑放行），
+// 而 applyRemoteMoment 当时是裸比较 `w.HomeNode != peerNode`（一律不放行）——
+// 两份判据对同一个输入给出相反结论，于是 n0 报「越权」、syncMoments 不保存游标，
+// 这条事件**永久**把 n0 对 n1 的整条朋友圈通道卡死（实测每 60 秒两条 WARN）。
+//
+// 修法是**只开一个**例外，三条同时成立才当作无操作跳过：
+// 墓碑 + 归属是本机 + 本机这一行也已经删了。
+//
+// 🔴 表里必须有 case 期望**报错**，否则分不出「正确跳过」和「根本没走这条路」：
+// 一个把整个分支删掉、或者无条件 return nil 的实现，只有报错的 case 会红。
+func TestApplyRemoteMomentBouncedOwnTombstone(t *testing.T) {
+	const self int16 = 0 // 故意用 0 号节点：0 是最容易被当成「空值/哨兵」的那个号
+	const peer int16 = 1 // 送来这条事件的签名者：n1
+
+	tombstonedAt := time.Date(2025, 11, 13, 4, 5, 6, 0, time.UTC)
+
+	// wireTombstone 造一条「本机（n0）立的、已删的动态」墓碑。
+	wireTombstone := func() federation.WireMoment {
+		d := tombstonedAt
+		return federation.WireMoment{
+			ID: "mom_000000000000abcd1234", AuthorID: 7, HomeNode: self,
+			Visibility: store.MomentVisibilityFriends, FedSeq: 12,
+			Text: "", CreatedAt: tombstonedAt, DeletedAt: &d,
+		}
+	}
+
+	cases := []struct {
+		name string
+		// wire 造输入；peerNode 可被改写（越权那几条要换签名者）。
+		wire func() (federation.WireMoment, int16)
+		// probe 是本机墓碑状态的查询口（模拟库）；nil 表示本用例不该查库。
+		probe func() (store.MomentTombstoneState, error)
+		// wantErr 非空表示**必须报错**，值是错误信息里必须出现的片段。
+		wantErr string
+		// wantProbes 是本用例期望的查库次数：拒绝非墓碑时不该查库
+		// （每条越权事件都查一次库，等于给对端一个免费的打库放大器）。
+		wantProbes int
+	}{
+		{
+			name:       "三条全真：回弹的自家墓碑 → 无操作跳过",
+			wire:       func() (federation.WireMoment, int16) { return wireTombstone(), peer },
+			probe:      func() (store.MomentTombstoneState, error) { return store.MomentTombstoneState{Found: true, Deleted: true}, nil },
+			wantProbes: 1,
+		},
+		{
+			name: "非墓碑（活行传来但归属不是我）→ 必须报错",
+			wire: func() (federation.WireMoment, int16) {
+				w := wireTombstone()
+				w.DeletedAt = nil
+				return w, peer
+			},
+			wantErr: "越权",
+		},
+		{
+			name: "是墓碑但归属是第三方 → 必须报错（谁都不能替别人立碑）",
+			wire: func() (federation.WireMoment, int16) {
+				w := wireTombstone()
+				w.HomeNode = 2 // 既不是本机 0，也不是签名者 1
+				return w, peer
+			},
+			wantErr: "越权",
+		},
+		{
+			name: "墓碑 + 归属本机，但本机这一行没删 → 必须报错（这就是「对端删我的动态」）",
+			wire: func() (federation.WireMoment, int16) { return wireTombstone(), peer },
+			probe: func() (store.MomentTombstoneState, error) {
+				return store.MomentTombstoneState{Found: true, Deleted: false}, nil
+			},
+			wantErr:    "未删",
+			wantProbes: 1,
+		},
+		{
+			name: "墓碑 + 归属本机，但本机根本没有这一行 → 必须报错（真的异常）",
+			wire: func() (federation.WireMoment, int16) { return wireTombstone(), peer },
+			probe: func() (store.MomentTombstoneState, error) {
+				return store.MomentTombstoneState{}, nil // Found=false
+			},
+			wantErr:    "没有这一行",
+			wantProbes: 1,
+		},
+		{
+			name: "查库失败 → 必须报错，不能当成「没删」也不能当成「已删」",
+			wire: func() (federation.WireMoment, int16) { return wireTombstone(), peer },
+			probe: func() (store.MomentTombstoneState, error) {
+				return store.MomentTombstoneState{}, errors.New("connection refused")
+			},
+			wantErr:    "墓碑状态",
+			wantProbes: 1,
+		},
+	}
+
+	for _, c := range cases {
+		probes := 0
+		w, peerNode := c.wire()
+		// 生产路径上 sealer / store 都在，单测里故意都不填：只要上面那个例外
+		// 判对了，applyRemoteMoment 就会在碰 sealer 之前返回（跳过的语义就是
+		// 「什么都不做」）。反过来说，如果它走漏到下面，这里会直接 panic 而不是
+		// 悄悄写入 —— 这种失败比"绿着但没测到"好得多。
+		s := &Syncer{
+			cfg: config.Config{NodeID: self},
+			momentTombstones: func(_ context.Context, _ string) (store.MomentTombstoneState, error) {
+				probes++
+				if c.probe == nil {
+					return store.MomentTombstoneState{}, errors.New("本用例不该查库")
+				}
+				return c.probe()
+			},
+		}
+
+		err := s.applyRemoteMoment(context.Background(), w, peerNode)
+
+		if probes != c.wantProbes {
+			t.Errorf("%s：查库 %d 次，期望 %d 次", c.name, probes, c.wantProbes)
+		}
+		if c.wantErr == "" {
+			if err != nil {
+				t.Errorf("%s：应当当无操作跳过，却报错：%v", c.name, err)
+			}
+			continue
+		}
+		if err == nil {
+			t.Errorf("%s：应当报错，却通过（🔴 这条失败意味着「墓碑一律放行」——"+
+				"任何对端都能删本机归属的动态）", c.name)
+			continue
+		}
+		if !strings.Contains(err.Error(), c.wantErr) {
+			t.Errorf("%s：错误信息里应提到 %q，实际 %q", c.name, c.wantErr, err.Error())
 		}
 	}
 }

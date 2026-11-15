@@ -184,7 +184,9 @@ func (app *App) fetchBlobIntoLocal(ctx context.Context, b store.ImageBlobRow) (s
 		// 去重：同一个 blob 的退化告警只打一次。replicator 每 30 秒一轮、
 		// 每 5 分钟汇总一次，不去重就会变成这次事故里那种 1307 条一样的日志。
 		if fedBlobDegradedOnce.first(b.BlobID) {
-			slog.Warn("联邦图片回源：退化路径（没有 stored_sha256 可比，只做了传输一致性校验）",
+			// 标题只写「退化路径」，**不写「只做了传输一致性校验」**：
+			// 对端是老版本时连那一层也没有。到底验了什么，看 detail。
+			slog.Warn("联邦图片回源：退化路径（没有 stored_sha256 可比）",
 				"blob", b.BlobID, "origin_node", *b.OriginNode, "detail", warn)
 		}
 	}

@@ -173,6 +173,47 @@ journalctl -t dangerous -b --no-pager | tail -20
 
 🔴 查日志要用 `journalctl -t dangerous`（靠 unit 里的 `SyslogIdentifier`），**不要**用 `journalctl --user -u dangerous` —— 用户单元设了 `StandardOutput=journal`，日志实际落在系统 journal 里，前者会报 `No journal files were found`。
 
+  这条坑 2026-11-16 又踩了一次（v0.57.0 部署时据此误判「n0 日志完全不可见」，
+  实际当时已有 29425 行）。看到 `No journal files were found` 时，先分清它说的是
+  「**没有 user-<uid>.journal 这个文件**」还是「**没有日志**」—— 这是两件事。
+
+### 7.4.1 n0 的日志改成落盘（2026-11-16）
+
+树莓派的 journald 是 `Storage=volatile`（Pi OS 的
+`/usr/lib/systemd/journald.conf.d/40-rpi-volatile-storage.conf`），日志只在
+`/run/log/journal`（tmpfs），**一次断电就全没了**。改成 persistent **不可行** ——
+有 root 之后实测过：`Storage=persistent` 能被解析（写成 `bogus-value` 会报
+`Failed to parse`，写 `persistent` 不报错），但 journald 启动时 strace 显示它
+**只 `newfstatat("/run/log/journal")`、从不碰 `/var/log/journal`**，
+`/var/log/journal/<machine-id>/` 始终为空，日志照旧落 /run。
+（`systemd-analyze cat-config` 显示最后应用的是 `Storage=persistent` —— 配置层
+没问题，是这一版 systemd 的行为，成因未定。）
+
+所以 n0 的 user unit 改用落盘，**不经 journald**：
+
+```ini
+StandardOutput=append:/home/<DEPLOY_USER>/.local/share/dangerous/logs/server.log
+StandardError=inherit
+```
+
+- 路径放在 `~/.local/share/dangerous/logs/`，**不要**用 `~/dangerous/logs/` ——
+  后者是软链，切换 release 时会跟着指到新版本目录，日志会被打散进各版本快照。
+- `append:` 以 `O_APPEND` 打开，所以 logrotate 的 `copytruncate` 不会留空洞，
+  也不需要重启服务（重启会断 WebSocket）。规则在 `/etc/logrotate.d/dangerous`
+  （daily / rotate 14 / maxsize 50M / copytruncate / su <DEPLOY_USER>）。
+- **实测**：`logrotate -f` 轮转后 `server.log.1` 归档 1577B、`server.log` 归零，
+  紧接着重启服务，新日志写进 `server.log` 而不是 `.1`，`.1` 稳定在 1577B。
+- 代价：`journalctl` 的 `--since` / `-p` / `-b` / `--vacuum-size` 在这台机器上
+  对 dangerous 不再可用。n1（阿里云）的 journald 正常持久化（4191 行、最早
+  11-10，跨重启保留），**不要**把 append 抄到 n1。
+
+日常查 n0：
+
+```bash
+tail -n 200 ~/.local/share/dangerous/logs/server.log     # 不需要 sudo
+tail -f ~/.local/share/dangerous/logs/server.log
+```
+
 ### 7.5 换服务器时
 
 - 用**系统单元**（`deploy/config/dangerous.service.example`）就**不需要 linger**，且能 `After=postgresql.service` 正确排依赖，比 user 单元更省心；模板里已同步加上 `Restart=always` + `StartLimitIntervalSec=0`。

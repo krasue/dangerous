@@ -98,17 +98,56 @@
 #       所以本脚本在 n0 上只能打印「需要 root，未执行」。
 #     · 回滚 = 删掉那个 drop-in + 重启 journald 一次。
 #     · `journalctl --user` 到底会不会因此**开始**有用户 journal：**未验证**。
+#
+#   🔴 2026-11-16 拿到 root 后实测：**甲在本机不成立，别再试了。**
+#     做的：drop-in + 主文件两条路都写了 `Storage=persistent`（还试过纯 ASCII
+#     最小配置、以及把 Pi 的 `40-rpi-volatile-storage.conf` 整个改名禁用），
+#     `/var/log/journal/<machine-id>` 手工 `install -d` 建成 2755 root:systemd-journal。
+#     判据与结果：
+#       · `systemd-analyze cat-config systemd/journald.conf` → 最后应用的是
+#         `Storage=persistent`，配置层没问题；
+#       · 探针证明配置**被读了**：`Storage=bogus-value` →
+#         `/etc/systemd/journald.conf:21: Failed to parse Storage=bogus-value,
+#          ignoring: Invalid argument`；写 `persistent` 不报错；
+#       · 但 journald 启动时 strace（`-e trace=openat,newfstatat,...`）只有：
+#           newfstatat("/run/log/journal", ...) = 0
+#           openat("/run/log/journal/<mid>/system.journal", O_RDWR|...) = 15
+#         **一次都没 stat / open `/var/log/journal`** —— 它在决定阶段就已经是 volatile；
+#       · `/var/log/journal/<mid>/` 始终为空，`journalctl --header` 始终指向 /run；
+#       · 排除项：`systemd-detect-virt` = none（不是容器误判，那条
+#         `--smart-relinquish-var` 的猜测不成立）、`ProtectSystem=no`、
+#         `test -w /var/log/journal` = 可写、`dd 20M conv=fsync` = 27.5MB/s、
+#         dmesg 无 I/O error、`Linger=yes`。
+#     成因未定：键能解析、值不生效，像是这一版 systemd（257.13-1~deb13u1）
+#     在这台机器上的行为，不是配置写错。**所以直接走乙。**
+#
+#     ⚠️ 过程事故（记下来免得别人重犯）：中途 `sudo systemd-journald --help`
+#     被当成真启动，在 `/var/log/journal/<mid>.--help/` 建了个 journal 目录；
+#     另外 `systemctl stop systemd-journald.socket systemd-journald.service`
+#     之后若只 `start` service 不 start `systemd-journald-dev-log.socket`，
+#     `logger` 发的日志会**全丢**（journalctl 全空、`--header` 无输出）。
+#     恢复 = `systemctl start systemd-journald.socket systemd-journald-dev-log.socket
+#     systemd-journald.service`。历史日志已备份在
+#     `/var/backups/dangerous-journal/`（12M 文本 + 50M 原始文件）。
 #       （问题的成因尚未定论，见第二节末。）甲修的是「重启丢日志」与「内存占用」，
 #       **不要**把它当成「让 `--user` 变好」的承诺。
 #
-# ── 乙：unit 改 `StandardOutput=append:/home/<DEPLOY_USER>/dangerous/logs/server.log` ──
+# ── 乙：unit 改 `StandardOutput=append:~/.local/share/dangerous/logs/server.log` ──
+#   ⚠️ 路径别用 `~/dangerous/logs/`：`~/dangerous` 是指向 `releases/vX/` 的软链，
+#      换版本时日志会跟着跑到新目录，还会被打进下次的 release 快照。
+#      实际落地用的是 `~/.local/share/dangerous/logs/server.log`（与 objects 同处）。
 #   纯用户级，不需要 root。
 #   优点：目录在部署根下，`tail -f` 直接看；与 journald 配置彻底解耦。
 #   代价（这几条是乙的真问题）：
 #     · 轮转由人负责。`append:` 打开一次后一直写同一个 inode，
 #       logrotate 默认的 rename 方式**无效**（systemd 不 reopen），
 #       必须 `copytruncate`，或者每次轮转都重启服务。
-#       ⚠️ 这是按 systemd 文档的行为，**未在 n0 上验证**。
+#       ✅ 2026-11-16 在 n0 上**已验证**（不再是"按文档推测"）：
+#          `logrotate -f` 轮转后 `server.log.1` 归档 1577B、`server.log` 归零；
+#          紧接着 `systemctl --user restart dangerous`，新日志写进 `server.log`
+#          （1946B → 3814B），`.1` 稳定在 1577B 没有被继续写。
+#          说明 `append:` 确实以 O_APPEND 打开、重启时按路径重开，
+#          copytruncate 之后也没有留空洞（新写入从 0 开始）。
 #     · 没有天然上限：写满 SD 卡之前没有东西会拦它 —— 而 SD 卡写满的后果
 #       比「查不到日志」难看一个量级。
 #     · 丢掉 `journalctl` 的 `--since` / `-p` / `-b` / `-o json` / `--vacuum-size`。
@@ -116,8 +155,11 @@
 #     · 已经被 `journalctl` 收得好好的东西，再抄一份到文件里 ——
 #       这份重复没有换来任何新信息。
 #
-# 推荐顺序：**零（今天就用）→ 甲（要跨重启排查时，需 root）→ 乙（仅在
-# 永久拿不到 root 时才考虑，并且要接受自己维护轮转）**。
+# 推荐顺序（2026-11-16 按实测修订）：**零（查本次开机）→ 乙（已落地，跨重启可查）**。
+# 甲已实测不可行（见上），不要再花时间。乙需要自己维护轮转 —— 已在 n0 上配好
+# `/etc/logrotate.d/dangerous`（daily / rotate 14 / maxsize 50M / copytruncate）
+# 并实测轮转不影响服务。
+# 只做零、不做乙时的前提：你只关心「这次开机以来发生了什么」；断电后要复盘就得上乙。。
 #
 # ══════════════════════════════════════════════════════════════════════════
 # 四、本脚本**不做**什么

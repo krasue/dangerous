@@ -162,7 +162,13 @@ func (p *fakeProvider) Complete(ctx context.Context, call CallParams, emit func(
 	return emit(Chunk{Content: answer})
 }
 
-func newFailoverTestService(t *testing.T, rt *fakeRuntime) *Service {
+// failoverTestDeps 是这个文件里所有 service 的唯一装配来源。
+//
+// 抽出来不是为了"好看"：从 v0.54.0 起，「要不要启动 dispatchLoop」成了两类用例的
+// **分界线**（见 newEnqueueOnlyTestService 的注释）。装配本体只留一份，两边才不会
+// 漂移 —— 否则改一个配置项时很容易只改了其中一份，而那种偏差只会表现成
+// "某个用例偶发失败"，最难查。
+func failoverTestDeps(t *testing.T, rt *fakeRuntime) ServiceDeps {
 	t.Helper()
 	cipher, err := crypto.NewMessageCipher(strings.Repeat("a1", 32), "")
 	if err != nil {
@@ -173,7 +179,7 @@ func newFailoverTestService(t *testing.T, rt *fakeRuntime) *Service {
 		BotMaxAnswerRunes: 5000, BotMaxContextTurns: 0,
 		BotHTTPTimeoutCeilingMS: 120000, BotQueueSize: 8,
 	}
-	return NewService(ServiceDeps{
+	return ServiceDeps{
 		Runtime: rt,
 		Cipher:  cipher,
 		Config:  cfg,
@@ -184,7 +190,38 @@ func newFailoverTestService(t *testing.T, rt *fakeRuntime) *Service {
 			// 槽号从 CallParams.Model 里带出来（测试专用编码）。
 			return &fakeProvider{runtime: rt}, nil
 		},
-	})
+	}
+}
+
+// newFailoverTestService 装配一个**启用了 dispatchLoop** 的 service —— 需要真跑
+// 一遍触发链的用例用它（这里是 6 个用例的共同前提，别改成不启用）。
+func newFailoverTestService(t *testing.T, rt *fakeRuntime) *Service {
+	t.Helper()
+	return NewService(failoverTestDeps(t, rt))
+}
+
+// newEnqueueOnlyTestService 只建队列、**不启动 dispatchLoop**。
+//
+// 为什么必须有一个"没有消费者"的版本（v0.54.0 修的一个既有缺陷）：
+//
+//   - service.go 里 `queue` 是**无条件**创建的（make(chan TriggerEvent, queueSize)），
+//     而 `go s.dispatchLoop()` 只在 Config.BotEnabled 为真时启动；
+//   - dispatchLoop 是 s.queue 的**唯一消费者**，它 forever 地 `case ev := <-s.queue`；
+//   - 于是"用带 dispatcher 的 service 断言 len(svc.queue)"= 在一个**有活跃消费者**
+//     的 channel 上断言长度。dispatcher 抢到就是 0，用例抢到就是 1。
+//
+// 这不是"偶发"：本机整包跑 8 次红 4 次，v0.53.1 的 tag 上原样跑 6 次红 3 次，
+// 稳定对半。更坏的是它给出的**失败信息在误导方向** —— 旧文案写「bot 事件被硬过滤」，
+// 而真实原因只可能是「真人事件被 dispatcher 正常消费掉了」，R1 硬过滤一点没坏。
+//
+// R1 硬过滤是 Enqueue 的**入队前**逻辑（`if ev.SenderKind == "bot" { return }`），
+// 它既不读 BotEnabled、也不需要消费者参与。所以这一类断言必须在"没有消费者"的
+// service 上做：此时 len(svc.queue) 才是确定值。
+func newEnqueueOnlyTestService(t *testing.T, rt *fakeRuntime) *Service {
+	t.Helper()
+	deps := failoverTestDeps(t, rt)
+	deps.Config.BotEnabled = false // ← 与 newFailoverTestService 的唯一区别：不启 dispatchLoop
+	return NewService(deps)
 }
 
 // 让 fakeProvider 知道当前槽位：用 Model 字段编码 slot（仅测试用，不影响生产）。
@@ -668,22 +705,37 @@ func TestSingleTriggerWritesExactlyOneMessage(t *testing.T) {
 
 func TestEnqueueHardFiltersBotSender(t *testing.T) {
 	rt := &fakeRuntime{settings: BotSettings{Enabled: true}}
-	svc := newFailoverTestService(t, rt)
+	// 🔴 必须是"没有消费者"的 service（理由见 newEnqueueOnlyTestService 的注释）：
+	// 用带 dispatcher 的 service 断言 len(svc.queue) 是在一个有活跃消费者的
+	// channel 上断言长度，50% 稳定红，且失败信息会把排查引到「硬过滤坏了」。
+	svc := newEnqueueOnlyTestService(t, rt)
 	defer svc.Close()
 	// 机器人发的消息不得入队（防死循环根本）。
 	svc.Enqueue(TriggerEvent{SenderKind: "bot", MessageID: "m1", Text: "@assistant hi"})
 	// 真人消息可以入队。
 	svc.Enqueue(TriggerEvent{SenderKind: "human", MessageID: "m2", ConversationType: "room", ConversationKey: "r:1", Text: "@assistant hi"})
-	if len(svc.queue) != 1 {
-		t.Fatalf("队列长度 = %d，期望 1（bot 事件被硬过滤）", len(svc.queue))
+	// 长度只能验「条数」：少了 = 挡多了，多了 = 一条都没挡住。
+	//
+	// 两个方向分别给话术，不合并成一句 —— 反向对照里试过：把判据写成
+	// `strings.HasPrefix(ev.Text, "@assistant")` 会得到 0，把 `"bot"` 拼错成
+	// `"bots"` 会得到 2。一句「挡多了」对着 2 说，读者会往反方向查。
+	if n := len(svc.queue); n == 0 {
+		t.Fatalf("真人事件入队后队列长度 = 0，期望 1：R1 只该挡 SenderKind=bot，现在连真人消息" +
+			"也没进队 → 硬过滤条件写宽了（例如按内容前缀判而不是按 sender 判），" +
+			"或者 Enqueue 在 R1 之后多了一道没打招呼的 return")
+	} else if n > 1 {
+		t.Fatalf("真人事件入队后队列长度 = %d，期望 1：多出来的那条是 SenderKind=bot 的消息 —— "+
+			"R1 硬过滤没挡住（判据写错/写窄，例如大小写或拼写与 %q 不符）", n, "bot")
 	}
+	// 「挡对了对象」必须把元素读出来验 —— 长度对了但长度里躺着 m1 的情况，
+	// 上面那条断言看不出来。
 	select {
 	case ev := <-svc.queue:
 		if ev.MessageID != "m2" {
-			t.Fatalf("入队事件 = %q", ev.MessageID)
+			t.Fatalf("入队事件 = %q，期望 m2（m1 是 bot 发的，不该出现在队列里）", ev.MessageID)
 		}
 	default:
-		t.Fatal("真人事件未入队")
+		t.Fatal("真人事件未入队：Enqueue 在 R1 之后应当入队（除非队列已满 / service 已关闭）")
 	}
 }
 

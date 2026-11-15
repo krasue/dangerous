@@ -155,6 +155,32 @@ n0：home_node=0 count=18 min=1 max=479               全在段内；home_node=1
 越界行明细：两端都是 0 行
 ```
 
+那个草案查询还有**第二个缺陷**，比「0 号节点恒真」更隐蔽：`min(id) >= …` 只看得见**低于下界**的越界，
+看不见**高于上界**的。一行 `id = base + 2^43`（越进下一个节点号段）不会改变 `min`，照样打绿。
+正确形状是逐行双向判据：
+
+```sql
+count(*) FILTER (WHERE id <  (home_node::bigint << 43)
+                    OR id >= (home_node::bigint << 43) + (1::bigint << 43)) AS out_of_range
+```
+
+**判据本身要有反向对照，和测试一样。**「0 行越界」与「根本没在检查」在输出上长得一模一样 ——
+今天已经是第三次同一族的坑（`strings` 看不见中文、`cut -c1-220` 截断制造假 bug、恒真谓词）。
+所以裁定 SQL 必须连一份**已知答案的样本**一起跑：
+
+```sql
+WITH t(home_node, id) AS (
+  VALUES (0::smallint, 5::bigint),             -- 期望 true：n0 的小 id 合法
+         (1::smallint, 5::bigint),             -- 期望 false：n1 的号段却给了小 id
+         (1::smallint, (1::bigint<<43) + 9),   -- 期望 true：n1 号段内
+         (1::smallint, (2::bigint<<43) + 9)    -- 期望 false：越进 n2 号段
+)
+SELECT home_node, id, id >= (home_node::bigint << 43)
+   AND id < (home_node::bigint << 43) + (1::bigint << 43) AS in_range FROM t;
+```
+
+四行里必须有两行 `false`。**四行全 true 就说明谓词写错了，那么主查询的「0 行越界」也不可信。**
+
 ### 四、来源语义：三条入口分得清
 
 原来批量导入接口硬编码 `Source: learn.SourceExtract`，而 `SourceExtract` 的定义是「机器代为抽取
@@ -244,6 +270,11 @@ n0：home_node=0 count=18 min=1 max=479               全在段内；home_node=1
 （我编的 `AcceptsOnlyInSegment`，真实是 `TestUpsertRemoteLearningItemRefusesForeignBotID`）。
 **机械对策**：引用任何 hash / 函数名 / 用例名 / 行号 / 数字前，先跑一次 `git rev-parse --short`
 或 `grep -n` 或算一遍，把原始输出贴出来；没贴就算没说。
+
+再加一条针对**判据自身**的：**每个「0 命中 / 0 越界 / 全绿」的判据，都要带一份已知答案的样本一起跑。**
+因为「0 行」与「根本没在检查」在输出上无法区分 —— 本版的账号号段裁定就差点栽在这里
+（`min(id) >= home_node<<43` 在 `home_node=0` 上恒真，而 0 号节点正是唯一有机器人的那台）。
+判据不报错，只是永远给出同一个答案，这是它比错误结论更难发现的原因。
 
 ## v0.52.0 — 已发（2026-11-15 01:26，双节点）
 

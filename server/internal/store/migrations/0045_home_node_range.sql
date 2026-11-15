@@ -2,25 +2,32 @@
 -- 给 accounts 与 bot_learning_items 的 home_node 补上节点号域的 CHECK。
 --
 -- ── 一句话 ──
--- 本仓已有 **13 处**联邦节点号列写着 `CHECK (... BETWEEN 0 AND 1023)`
--- （grep 可见：0021:21 node_id、0024:42 node_id、0025:39 target_node、
---   0027:15-16 from_node/to_node、0030:31、0031:25、0033:28、0036:38、0036:63、
---   0039:115、0042:81 home_node、0037:205 recorded_by_node）。
--- 还有 **7 列没有**这个域约束，本迁移只补其中 2 列：
+-- 线上 schema 一共 **28 列**节点号列（`attname ~ 'node'` 且整数类型），其中
+-- **13 列**有 `CHECK (... BETWEEN 0 AND 1023)`，**15 列没有**。本迁移只补 2 列，
+-- 补完还剩 **13 列**没有 —— 这是已知缺口，不是没见过（清单见下）。
 --   · 本文件补：accounts.home_node（0021 ADD COLUMN 时就没带）、
 --     bot_learning_items.home_node（0041 建表时没带）；
---   · **补完之后仍然没有**（已知缺口，不在本迁移范围）：
---     federation_friend_pending.peer_node（0043:55）、
---     articles.origin_node（0033:49）、article_comments.origin_node（0036:42）、
---     article_likes.origin_node（0036:65）、bot_personas.origin_node（0039:94）。
+--   · **补完之后仍然没有**（13 列，两端实测越界均 0 行）：
+--       federation_friend_pending.peer_node   articles.origin_node
+--       article_comments.origin_node          article_likes.origin_node
+--       bot_personas.origin_node              messages.origin_node
+--       image_blobs.origin_node               moments.home_node
+--       moments.origin_node                   moment_comments.home_node
+--       moment_comments.origin_node           moment_likes.home_node
+--       moment_likes.origin_node
 -- 先补这两列的理由见下一节：它们是复制通道的**归属判据**，写错直接改变"这行归
--- 谁"；origin_node 只表示"这份副本从哪来"，peer_node 目前只在同一事务内消费 ——
--- 影响面小一个量级，但**一样该补**，只是要单开一支（这一版不夹带）。
+-- 谁"；其余列多数只表示"这份副本从哪来"，影响面小一个量级 —— 但**一样该补**，
+-- 只是要单开一支（这一版不夹带）。
 --
--- ⚠️ 本文件的第一版在这里写的是「只有 accounts.home_node 与 bot_learning_items.
---    home_node 这两列漏了」—— 错的，另外 5 列也没有（上面列出来了）。错法值得
---    记住：`grep 'BETWEEN 0 AND 1023'` 只能看见**已经写了的**，看不见**没写的**，
---    而"我没找到"被当成了"不存在"。这是本仓库反复记录的那类失败。
+-- ⚠️ 这个数字在本版被更正过**两次**，两次都是同一类错：
+--    第一版「只有 accounts 与 bot_learning_items 这两列漏了」——
+--           `grep 'BETWEEN 0 AND 1023'` 只看得到**已经写了的**，看不见**没写的**；
+--    第二版「另外 5 列也没有」（合计 7 列）—— 改成"先枚举列名再查"了，但枚举的
+--           依据仍是**迁移文件里的 grep**；`moments` / `moment_comments` /
+--           `moment_likes` / `messages` / `image_blobs` 这几张表的列根本没被枚举到；
+--    第三版（本版）直接查**线上 schema**：28 / 13 / 15。
+--    判据：数"缺什么"时，全集必须取自**运行库**（pg_attribute / information_schema），
+--    不能取自源码 grep —— 源码里没写的，恰恰就是要数的那些。
 --
 -- ── 为什么现在补（不是洁癖）──
 -- 1. home_node 是复制通道的**归属判据**，不是装饰：学习条目接收端的两道闸
@@ -61,10 +68,11 @@
 --        卡在 bot_learning_items，此时**另一个会话纯读 accounts**
 --        （`SELECT count(*)`）被挡了 5 秒 —— 直接证明 accounts 的
 --        ACCESS EXCLUSIVE 从第一条 ALTER 一直持有到 COMMIT；
---      · 锁窗口：50k 行 3–4 ms、200 万行 90–100 ms（QA 用 pg_locks 采样**持锁
---        窗口**，不是掐客户端墙钟）。早期这段记过「几十行 20 ms / 5 万行 27 ms」——
---        与上面对不上，差 7 倍不是噪声：那是墙钟，把 psql 启动与客户端往返都算进去了。
---        **引用锁窗口时认前一组数**，两套混着用会得出错的结论。
+--      · 锁窗口：50k 行 **3–11 ms**（首次跑偏冷，10–11 ms；之后 3–4 ms）、
+--        200 万行 **90–100 ms**（QA 用 pg_locks 采样**持锁窗口**，不掐客户端墙钟）。
+--        早期这段记过「几十行 20 ms / 5 万行 27 ms」，与上面对不上、差 7 倍 ——
+--        **那组数没有记录量具**，无法与锁窗口对齐，所以这里只作废、不解释原因。
+--        引用锁窗口时认前一组。
 --    「VALIDATE 只取 SHARE UPDATE EXCLUSIVE、不阻塞读写」这半句单独看是对的，
 --    但在这里**没有意义**：它跑在 A 段那把锁之下，读者根本进不来。
 --    所以它不再是本迁移的理由，删掉。
@@ -94,11 +102,11 @@
 --
 -- 0045 自己的窗口同样不由「两条 ALTER」决定：ADD CONSTRAINT 只要 0.1–0.6 ms，
 -- 真正占时间的是**它罩住的那两次全表扫描**（脏行 count(*) + VALIDATE）。QA 实测
--- 同构事务：50k 行 3–4 ms、200 万行 90–100 ms（脏行扫描 20–31 ms、
+-- 同构事务：50k 行 3–11 ms、200 万行 90–100 ms（脏行扫描 20–31 ms、
 -- VALIDATE 54–72 ms），期间**同表的 SELECT 与 INSERT 都被挡**。
 -- 0044 那个部分索引帮不上忙 —— 谓词 `fed_seq > 0` 不被 `home_node < 0 OR
 -- home_node > 1023` 蕴含，`EXPLAIN (ANALYZE)` 仍是 Parallel Seq Scan。
--- 本仓现在落在 3–4 ms 那一档（2026-11-15 只读实测：n0 accounts 29 行 /
+-- 本仓现在落在 3–11 ms 那一档（2026-11-15 只读实测：n0 accounts 29 行 /
 -- 学习条目 7 行，n1 accounts 34 行 / 学习条目 7 行），所以这个窗口是**行数给的**，
 -- 不是结构给的 —— 表一大就跟着涨，别把「现在毫秒级」读成「永远是毫秒级」。
 -- ⚠️ 这段第一版写过「0044 是建表，新表上没有并发读者，所以那个窗口没人会撞上」

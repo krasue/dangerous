@@ -61,7 +61,10 @@
 --        卡在 bot_learning_items，此时**另一个会话纯读 accounts**
 --        （`SELECT count(*)`）被挡了 5 秒 —— 直接证明 accounts 的
 --        ACCESS EXCLUSIVE 从第一条 ALTER 一直持有到 COMMIT；
---      · 锁窗口实测：几十行规模 20 ms 级、灌到 5 万行 27 ms 级。
+--      · 锁窗口：50k 行 3–4 ms、200 万行 90–100 ms（QA 用 pg_locks 采样**持锁
+--        窗口**，不是掐客户端墙钟）。早期这段记过「几十行 20 ms / 5 万行 27 ms」——
+--        与上面对不上，差 7 倍不是噪声：那是墙钟，把 psql 启动与客户端往返都算进去了。
+--        **引用锁窗口时认前一组数**，两套混着用会得出错的结论。
 --    「VALIDATE 只取 SHARE UPDATE EXCLUSIVE、不阻塞读写」这半句单独看是对的，
 --    但在这里**没有意义**：它跑在 A 段那把锁之下，读者根本进不来。
 --    所以它不再是本迁移的理由，删掉。
@@ -73,21 +76,34 @@
 -- os.Exit(1) → **服务起不来**。本仓 internal/store 下**没有** lock_timeout /
 -- statement_timeout，所以等待上限是那个 30 s ctx，不是数据库给的。
 -- 这不是 0045 新引入的：**任何 DDL 迁移都是这个形态**。本仓此前加过 CHECK 的
--- 0018/0039/0041 同样是 ACCESS EXCLUSIVE + 持到 COMMIT。0044 更重，别拿它当
--- 「小改动」的例子：
+-- 0018/0039/0041 同样是 ACCESS EXCLUSIVE + 持到 COMMIT。0044 别当「小改动」的例子：
 --   · 0018：`ALTER TABLE accounts ADD CONSTRAINT accounts_account_kind_check`
 --     （0018_ai_bot.sql:16-17）—— 既有表 + ADD CONSTRAINT，与 0045 完全同形；
 --   · 0039 / 0041：都在既有的 admin_audit 上重建 admin_audit_action_check；
---   · 0044：**不是建表**（全文一处 CREATE TABLE 都没有）。它在 0041 建的
---     bot_learning_items 上跑**非 CONCURRENTLY** 的 CREATE INDEX（SHARE 锁，
---     不挡读但**挡写**，且要扫全表），又在 0023 建的 federation_peers 上加列
---     （ACCESS EXCLUSIVE）。两张表当时都有并发读写。
--- 也就是说「DDL 窗口没人会撞上」这个前提在本仓**从来没有成立过**。
--- 0045 能做的只有别把它做大：两条 ALTER，毫秒级，比 0044 那次建索引小 ——
--- 上面那两个窗口数字（20 ms / 27 ms）只在 0045 上测过，0039/0041 同形但没测。
+--   · 0044：**不是建表**（全文一处 CREATE TABLE 都没有）。它是两条语句，而且
+--     两条的锁模式**不是一回事**，不能合成一句「0044 也很重」：
+--       1) 在 0041 建的 bot_learning_items 上跑**非 CONCURRENTLY** 的
+--          CREATE INDEX → **SHARE** 锁：**挡写、不挡读**，代价按行数
+--          （QA 实测：200 万行 1.17–1.19 s、5 万行 12–19 ms；同期
+--          `SELECT count(*)` 一次都没进过 Lock 等待）；
+--       2) 在 0023 建的 federation_peers 上加列 → **ACCESS EXCLUSIVE**：
+--          **挡住一切（含普通 SELECT）**，但 PG ≥ 11 是 fast default，只改
+--          元数据，**亚毫秒且与行数无关**（50k 与 2M 都是 200 µs 级）。
+--     所以「论窗口」0044 的建索引更大，「论谁都进不来」是它那条 0.2 ms 的加列。
+--     **窗口大小不等于风险大小，锁模式才是。**
+--
+-- 0045 自己的窗口同样不由「两条 ALTER」决定：ADD CONSTRAINT 只要 0.1–0.6 ms，
+-- 真正占时间的是**它罩住的那两次全表扫描**（脏行 count(*) + VALIDATE）。QA 实测
+-- 同构事务：50k 行 3–4 ms、200 万行 90–100 ms（脏行扫描 20–31 ms、
+-- VALIDATE 54–72 ms），期间**同表的 SELECT 与 INSERT 都被挡**。
+-- 0044 那个部分索引帮不上忙 —— 谓词 `fed_seq > 0` 不被 `home_node < 0 OR
+-- home_node > 1023` 蕴含，`EXPLAIN (ANALYZE)` 仍是 Parallel Seq Scan。
+-- 本仓现在落在 3–4 ms 那一档（2026-11-15 只读实测：n0 accounts 29 行 /
+-- 学习条目 7 行，n1 accounts 34 行 / 学习条目 7 行），所以这个窗口是**行数给的**，
+-- 不是结构给的 —— 表一大就跟着涨，别把「现在毫秒级」读成「永远是毫秒级」。
 -- ⚠️ 这段第一版写过「0044 是建表，新表上没有并发读者，所以那个窗口没人会撞上」
---    —— 三条都不成立（没有 CREATE TABLE / 两张表都有并发读者 / 非并发建索引的
---    窗口比 0045 大），方向也反了。留在这里是因为**错论据正是这一整节要防的东西**。
+--    —— 三条都不成立（没有 CREATE TABLE / 两张表都有并发读者 / 建索引虽然不挡读
+--    但挡写），方向也反了。留在这里是因为**错论据正是这一整节要防的东西**。
 -- 超时之后是**干净回滚**（QA 实测：失败后约束保持上一状态，不留半应用），
 -- 所以「重试一次启动」是安全处置，不需要人工修库。
 --

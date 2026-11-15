@@ -647,6 +647,14 @@ func (h *e2eHarness) phaseRoundTrip(t *testing.T) {
 	// 这条断言对照的是朋友圈那条通道（它搬的是解密后的 Text）。学习条目
 	// 之所以能搬密文，是因为 LearnAAD 只绑 learn:<bot_id>:<item_id>:<field>、
 	// 不含节点号 —— 这条理由必须被验一次，否则"搬密文"就只是一句注释。
+	//
+	// ⚠️ 它比看起来弱：`body_cipher` 是 []byte，encoding/json 会把它编成
+	// base64，所以"正文原文出现在响应体里"只有在**字段类型被改成 string**
+	// （或有人手写了一段 html/template）时才会命中。真正咬住"落库/过线的
+	// 是密文"的是下面 ② 那条按字节比的断言 —— 变异实验证实过：
+	// 把 learn.Store.Create 改成「正文原样当密文落库」，红的是 ②，不是这条。
+	// 留着它是因为"字段变 string"确实是本仓库发生过的一类错（见 wire.go
+	// 里关于 json tag 的注释），而它在这个位置上零成本。
 	raw := h.tamper.lastLearningBody()
 	if len(raw) == 0 {
 		t.Fatal("没抓到 /federation/learning 的响应体，①号断言失效")
@@ -1227,3 +1235,29 @@ func (r *e2eClosingRow) Scan(dest ...any) error {
 	_ = r.conn.Close(context.Background())
 	return err
 }
+
+// ────────────────────────── 变异实验记录 ──────────────────────────
+//
+// 一套全绿的验收测试只有在"改坏了它会红"被证明过之后才算数。下面五条是
+// 2026-11-15 在隔离 worktree（/tmp，`git worktree add --detach`）里逐条做的，
+// 每条都跑一次完整 e2e、然后 `git checkout --` 还原。记在这里而不是只写在
+// 交付说明里，是因为下一次改动这些代码的人打开的就是这个文件。
+//
+//	M1  删掉 store.UpsertRemoteLearningItem 的 `botKind != "bot"` 分支
+//	    → phase3 红：「挂错父行的条目被写进去了（learning=1）—— 类别闸失效」
+//	M2  httpapi.toWireLearningItem 少搬 BodyCipher
+//	    → 四个 phase 全红（线上没有正文密文 → 对端按"缺少正文密文"拒收）
+//	M3  learn.Store.Get 吞掉 openField("body") 的错误（`_ = err`）
+//	    → phase2 红：「被篡改一个字节的密文竟然解开了 —— AEAD 认证没生效？」
+//	M4  fedsync.syncLearning 把 LearningSkippedForeign 改成 holdback
+//	    → phase3 红：「游标 3 卡在被拒条目 … 的 fed_seq 4 之前 —— 通道焊死」
+//	M5  learn.Store.Create 把正文原样当密文落库（`[]byte(it.Body)`）
+//	    → phase1 红：「库里的 body_cipher 里竟然是明文」（②号断言，不是①号）
+//
+// **没被变异覆盖的**（别以为绿就是全覆盖）：
+//   · phase1 ①号（响应体不含明文）只在"字段类型从 []byte 变成 string"这类
+//     错误下才会命中，没有为它构造变异 —— 理由见那段注释。
+//   · phase4 的 ④⑤（List 不报错 / PickCandidates 静默跳过）是**观察性**断言：
+//     它们记录"现在的代码会静默"，而不是"应该静默"。若哪天有人给这两处
+//     加上报错，这两条会红 —— 那时要判断的是"这是修复还是回归"，不是改测试。
+//   · 迁移 0046 的自检段另有独立验证（见该文件的 E 段），不在这个 e2e 里。

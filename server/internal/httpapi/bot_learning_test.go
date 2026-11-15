@@ -186,3 +186,59 @@ func TestLearningAuditActionsDeclared(t *testing.T) {
 		t.Errorf("缺少动作 %q", a)
 	}
 }
+
+// learningHandlerBody 复用 federation_authority_test.go:16 的 handlerBody：
+// 它按 `func (app *App) <name>(` 定界，只在**这一段**源码里找字符串，
+// 避免「同一个字符串在别的 handler 里出现过」让断言假绿（不重复实现一份）。
+
+// TestLearningImportSourceComesFromRequest 批量导入的 source 必须**来自请求**，
+// 不能在代码里写死 extract。
+//
+// 背景：import 接口曾经硬编码 `Source: learn.SourceExtract`。这个值是合法的，
+// 所以没有任何一层会报错，但语义是错的 —— extract 的意思是「机器代为抽取」
+// （extract_run.go:293 的注释原文：管理端据此区分「人喂的」与「自己学的」），
+// 而本接口是**管理员 / CLI 手喂**的入口。结果是管理端与审计里
+// 「哪些是我喂的 / 哪些是它自己学的」这条唯一线索整体失真。
+//
+// 为什么用源码断言而不做行为断言：跑通 handleAdminLearningImport 需要
+// learn.Store + bot 数据层 + 账号表三套假实现，而要钉住的事实只有一件 ——
+// 「那个位置不再写死 extract」。行为层的另一半（缺省 admin / 非法值 400）
+// 已由 TestLearningKindAndSourceDefaults 覆盖；来源真的落进那一列，
+// 由 QA 在真库上按导入 → 列表看 source 验一遍。
+func TestLearningImportSourceComesFromRequest(t *testing.T) {
+	raw, err := os.ReadFile("bot_learning.go")
+	if err != nil {
+		t.Fatalf("读取 bot_learning.go 失败：%v", err)
+	}
+	src := string(raw)
+
+	// ① 请求结构体必须有 source 字段（否则调用方没法表达来源）。
+	reqStart := strings.Index(src, "type learningImportRequest struct {")
+	if reqStart < 0 {
+		t.Fatal("找不到 learningImportRequest 定义，本用例失效")
+	}
+	reqEnd := strings.Index(src[reqStart:], "\n}")
+	if reqEnd < 0 {
+		t.Fatal("learningImportRequest 定义没有闭合，本用例失效")
+	}
+	reqBody := src[reqStart : reqStart+reqEnd]
+	if !strings.Contains(reqBody, `json:"source"`) {
+		t.Fatalf("learningImportRequest 缺少 source 字段：\n%s", reqBody)
+	}
+
+	// ② 导入 handler 必须用与单条创建**同一个**解析器解析 source。
+	importBody := handlerBody(t, src, "handleAdminLearningImport")
+	if !strings.Contains(importBody, "learningSource(w, req.Source)") {
+		t.Error("🔴 导入接口没有用 learningSource 解析 source（缺省 admin / 非法值 400 都失效了）")
+	}
+	// ③ 更直接的一条：那个位置不许再出现写死的 SourceExtract。
+	if strings.Contains(importBody, "learn.SourceExtract") {
+		t.Error("🔴 导入接口又写死了 learn.SourceExtract —— 手喂的内容会被标成「自己学的」")
+	}
+
+	// ④ 两个入口对 source 的口径必须一致。
+	createBody := handlerBody(t, src, "handleAdminLearningCreate")
+	if !strings.Contains(createBody, "learningSource(w, req.Source)") {
+		t.Error("单条创建接口没有用 learningSource 解析 source，两个入口口径不一致")
+	}
+}

@@ -4,7 +4,8 @@ package learn
 //   · AAD 绑定（换 bot / 换 item / 换字段都必须解不开）；
 //   · 加密落库（密文里不含明文正文 —— 「加密写成明文」的硬证据）；
 //   · 去重（撞 23505 → 查回既有 id、deduped=true、不再写第二行）；
-//   · 入参校验（超 4000 字符 / scope 与 owner 不一致）。
+//   · 入参校验（超 4000 字符 / scope 与 owner 不一致）；
+//   · 跨机器人隔离的**语句层**判据（每条碰 bot_learning_items 的 SQL 都带 bot_id）。
 //
 // 真库的那一半在 store_pg_test.go（未设 DANGEROUS_TEST_DATABASE_URL 时 skip）。
 
@@ -12,6 +13,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -406,5 +408,358 @@ func TestGetFiltersOutArchived(t *testing.T) {
 	}
 	if got, _ := db.args[1].(int64); got != 7 {
 		t.Fatalf("Get 第二个参数 = %v，期望 bot_id=7", db.args[1])
+	}
+}
+
+// ── 跨机器人隔离：每条读写语句都必须带 bot_id ─────────────────────────
+//
+// 这一节守的是产品口径里最难用「点一遍界面」验证的那半句：
+// **每个机器人有自己的知识库、自己的记忆，不能相互通用。**
+//
+// 隔离在代码层是成立的（本包每条 SQL 都带 bot_id 过滤），但在这一节之前
+// 整个包里**零个跨 bot 断言** —— 也就是说没有任何东西在盯着它。
+
+// sqlCall 是一次 db 调用（语句原文 + 参数）。假 DB 只记录、不执行：
+// 这里断言的是「语句长什么样」，不是「它返回了什么」。
+type sqlCall struct {
+	op   string // exec / query / queryrow
+	sql  string
+	args []any
+}
+
+// captureDB 记录每一次 db 调用的 SQL 与参数，并按语句特征给出**最小可用**的返回。
+//
+// 为什么不复用 fakeDB / getDB：那两个是「为了走通某一条具体路径」的替身
+// （fakeDB.Query 直接报错，getDB 只认 Get 那一条语句）。本节要同时走通
+// Query（List / PickCandidates）与 QueryRow（count / stats / nextval / get），
+// 所以需要一个只关心「记录」的记录器。
+type captureDB struct {
+	calls []sqlCall
+	// nextID 是 allocateID 分配到的 id；insertErr 模拟撞唯一索引（23505）；
+	// existingID 是「撞键之后查回既有 id」那一步的返回值。
+	nextID     int64
+	insertErr  error
+	existingID int64
+}
+
+func (d *captureDB) record(op, sql string, args []any) {
+	d.calls = append(d.calls, sqlCall{op: op, sql: sql, args: args})
+}
+
+func (d *captureDB) Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
+	d.record("exec", sql, args)
+	if d.insertErr != nil {
+		return pgconn.CommandTag{}, d.insertErr
+	}
+	return pgconn.NewCommandTag("INSERT 0 1"), nil
+}
+
+// Query 一律返回空结果集：本节不关心列表内容（假 DB 测不了内容），
+// 只关心 List / PickCandidates 发出的 SQL 与参数。
+func (d *captureDB) Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error) {
+	d.record("query", sql, args)
+	return emptyRows{}, nil
+}
+
+func (d *captureDB) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
+	d.record("queryrow", sql, args)
+	switch {
+	case strings.Contains(sql, "nextval"):
+		return intRow{val: d.nextID}
+	case strings.Contains(sql, "SELECT id FROM bot_learning_items"):
+		return intRow{val: d.existingID}
+	case strings.Contains(sql, "FILTER"), strings.Contains(sql, "count(*)"):
+		// Stats 的四个计数 / List 的 count(*) → 全 0 就够走通。
+		return zeroRow{}
+	}
+	// 其余（Get 的整行查询）一律「查不到」，即 pgx.ErrNoRows。
+	return fakeRow{}
+}
+
+// intRow 是单列 bigint 结果的桩（nextval / count(*) / 去重查回 id）。
+type intRow struct{ val int64 }
+
+func (r intRow) Scan(dest ...any) error {
+	if len(dest) != 1 {
+		return errors.New("captureDB: 期望恰好一个扫描目标")
+	}
+	p, ok := dest[0].(*int64)
+	if !ok {
+		return errors.New("captureDB: 扫描目标不是 *int64")
+	}
+	*p = r.val
+	return nil
+}
+
+// zeroRow 把每个 *int64 目标写成 0（Stats 的四个计数、List 的 total）。
+type zeroRow struct{}
+
+func (zeroRow) Scan(dest ...any) error {
+	for _, d := range dest {
+		if p, ok := d.(*int64); ok {
+			*p = 0
+		}
+	}
+	return nil
+}
+
+// emptyRows 是空结果集：Next 恒 false。
+type emptyRows struct{ pgx.Rows }
+
+func (emptyRows) Close()     {}
+func (emptyRows) Err() error { return nil }
+func (emptyRows) Next() bool { return false }
+func (emptyRows) Scan(dest ...any) error {
+	return errors.New("emptyRows: 没有可扫描的行")
+}
+
+// botScopeClause 是「只看这个机器人」这条过滤在语句里的最小形态。
+//
+// 🔴 为什么不能只断言 strings.Contains(sql, "bot_id")：**读路径的 SELECT 列清单里
+// 本来就有 bot_id**（metaColumns 的 `id, bot_id, scope, ...`），于是「WHERE 里
+// 漏了 bot_id」的语句照样含这个词 —— 这条断言会静默全绿。
+// 这不是推测：把 PickCandidates 的 `bot_id = $1` 删掉之后，只查 Contains 的版本
+// 一声不响，只有 findByDigest（列清单里没有 bot_id）会红。
+//
+// 也不把占位符序号钉死（不写 `bot_id = $1`）：List 的 scope / owner 是可选条件，
+// 序号会随条件增减而变，钉死会让「加一个过滤条件」变成红灯 —— 那不是隔离问题。
+const botScopeClause = "bot_id = $"
+
+// flattenSQL 把所有连续空白折成一个空格。
+//
+// 断言只看「有没有这条过滤」，不该因为 SQL 换行 / 缩进 / 对齐变化而红。
+func flattenSQL(sql string) string {
+	return strings.Join(strings.Fields(sql), " ")
+}
+
+// assertEveryCallIsBotScoped 断言这批调用里**每一条**读写 bot_learning_items 的
+// 语句都把这个机器人过滤住了，且参数里真的传了 wantBotID。
+func assertEveryCallIsBotScoped(t *testing.T, calls []sqlCall, wantBotID int64) {
+	t.Helper()
+	if len(calls) == 0 {
+		t.Fatal("一条 db 调用都没记录到，断言无法成立（记录器坏了）")
+	}
+	for _, c := range calls {
+		flat := flattenSQL(c.sql)
+		// allocateID 只是向全局序列取一个号，不读任何行，与 bot 无关 ——
+		// 它没有也不该有 bot_id 条件（id 的节点归属在 home_node 里）。
+		if strings.Contains(flat, "nextval('bot_learning_items_id_seq')") {
+			continue
+		}
+		if !strings.Contains(flat, "bot_learning_items") {
+			t.Errorf("%s 语句没碰 bot_learning_items，本用例需要更新：%s", c.op, flat)
+			continue
+		}
+		switch {
+		case strings.HasPrefix(flat, "INSERT INTO"):
+			// INSERT 没有 WHERE：「写在哪个机器人名下」由列清单里的 bot_id 表达。
+			// （SELECT 的列清单里也有 bot_id，所以这一支只对 INSERT 成立，
+			// 不能拿来当读路径的判据。）
+			if !strings.Contains(flat, "bot_id") {
+				t.Errorf("🔴 INSERT 的列清单里没有 bot_id —— 这一行会写到别的机器人名下\nSQL: %s", flat)
+			}
+		default:
+			if !strings.Contains(flat, botScopeClause) {
+				t.Errorf("🔴 %s 语句缺少 `%s` 条件 —— 这个机器人的读写会跨到别的机器人\nSQL: %s",
+					c.op, botScopeClause, flat)
+			}
+		}
+		if !argsContainsInt64(c.args, wantBotID) {
+			t.Errorf("🔴 %s 的参数里没有 bot_id=%d（条件写了，但值没按位置传下去）\nargs: %v\nSQL: %s",
+				c.op, wantBotID, c.args, flat)
+		}
+	}
+}
+
+// argsContainsInt64 判断参数切片里有没有这个 int64（值或指针两种形态）。
+func argsContainsInt64(args []any, want int64) bool {
+	for _, a := range args {
+		switch v := a.(type) {
+		case int64:
+			if v == want {
+				return true
+			}
+		case *int64:
+			if v != nil && *v == want {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// TestEveryLearningQueryCarriesBotID 钉住「每条读写学习条目的语句都带 bot_id」。
+//
+// 🔴 这条断言挡的是一个特定的错误：**有人新写一个读方法时忘了 bot_id 条件。**
+// 它的失败模式是最贵的那种 ——
+//
+//	· 本机永远绿：单测只有一个 bot，而且假 DB 根本不执行 SQL；
+//	· 真库上也绿：除非恰好有第二个 bot 的条目 id / 正文撞上；
+//	· 真出问题时，表现是「A 的知识出现在 B 的 prompt 里」，
+//	  而不是任何一条错误日志。
+//
+// 所以判据只能落在**语句文本**上：读 / 改 / 删的语句必须带 `bot_id = $n` 条件，
+// INSERT 的列清单必须有 bot_id（判据细节见 botScopeClause 的注释 ——
+// 只查 Contains("bot_id") 会被 SELECT 的列清单骗过去）。
+//
+// 真库上的行为层证据（B 真的看不见 / 删不动 / 召不回 A 的条目）在
+// store_pg_test.go 的 TestLearningIsolationAcrossBots。
+func TestEveryLearningQueryCarriesBotID(t *testing.T) {
+	owner := int64(1001)
+	const itemID int64 = 1<<43 | 5
+
+	// 每个用例在**两个不同的 bot id** 上各跑一遍。只跑一个的话，
+	// 「把 7 写死在参数里」与「把调用方给的 botID 传下去」两种实现都能过 ——
+	// 跑两个才分得开。这也正是这个 bug 在真库上难暴露的原因：
+	// 只有一个 bot 时，写死的那个值恰好是对的。
+	for _, botID := range []int64{7, 9} {
+		t.Run(fmt.Sprintf("bot_%d", botID), func(t *testing.T) {
+			cases := []struct {
+				name    string
+				prepare func(d *captureDB)
+				run     func(t *testing.T, st *Store, d *captureDB)
+			}{
+				{
+					name: "PickCandidates(scope=bot)",
+					run: func(t *testing.T, st *Store, _ *captureDB) {
+						if _, err := st.PickCandidates(context.Background(), botID, ScopeBot, nil, MaxCandidates); err != nil {
+							t.Fatalf("PickCandidates(bot)：%v", err)
+						}
+					},
+				},
+				{
+					name: "PickCandidates(scope=user)",
+					run: func(t *testing.T, st *Store, _ *captureDB) {
+						if _, err := st.PickCandidates(context.Background(), botID, ScopeUser, &owner, MaxCandidates); err != nil {
+							t.Fatalf("PickCandidates(user)：%v", err)
+						}
+					},
+				},
+				{
+					name: "Get",
+					run: func(t *testing.T, st *Store, _ *captureDB) {
+						if _, err := st.Get(context.Background(), botID, itemID); !errors.Is(err, ErrNotFound) {
+							t.Errorf("桩返回「查不到」，期望 ErrNotFound，得到 %v", err)
+						}
+					},
+				},
+				{
+					name: "List(不带 scope)",
+					run: func(t *testing.T, st *Store, _ *captureDB) {
+						if _, _, err := st.List(context.Background(), ListQuery{BotID: botID, Limit: 10}); err != nil {
+							t.Fatalf("List：%v", err)
+						}
+					},
+				},
+				{
+					name: "List(scope=bot)",
+					run: func(t *testing.T, st *Store, _ *captureDB) {
+						if _, _, err := st.List(context.Background(), ListQuery{
+							BotID: botID, Scope: ScopeBot, Limit: 10,
+						}); err != nil {
+							t.Fatalf("List(bot)：%v", err)
+						}
+					},
+				},
+				{
+					name: "List(scope=user + owner)",
+					run: func(t *testing.T, st *Store, _ *captureDB) {
+						if _, _, err := st.List(context.Background(), ListQuery{
+							BotID: botID, Scope: ScopeUser, OwnerUserID: &owner, Limit: 10,
+						}); err != nil {
+							t.Fatalf("List(user)：%v", err)
+						}
+					},
+				},
+				{
+					name: "Stats",
+					run: func(t *testing.T, st *Store, _ *captureDB) {
+						if _, err := st.Stats(context.Background(), botID); err != nil {
+							t.Fatalf("Stats：%v", err)
+						}
+					},
+				},
+				{
+					// 「删除」在数据层就是 Archive（软删）：少一个 bot_id，
+					// B 的删除请求会把 A 的条目归档掉 —— 内容从 A 的 prompt 里消失。
+					name: "Archive(软删)",
+					run: func(t *testing.T, st *Store, _ *captureDB) {
+						if _, err := st.Archive(context.Background(), botID, itemID); err != nil {
+							t.Fatalf("Archive：%v", err)
+						}
+					},
+				},
+				{
+					name: "Create(知识)",
+					run: func(t *testing.T, st *Store, d *captureDB) {
+						if _, _, err := st.Create(context.Background(), Item{
+							BotID: botID, Scope: ScopeBot, Kind: KindKnowledge,
+							Body: "退款政策：七天内可申请。", Source: SourceAdmin, Confidence: 1,
+						}); err != nil {
+							t.Fatalf("Create(bot)：%v", err)
+						}
+						// INSERT 没有 WHERE，所以「带 bot_id」在这里的含义是
+						// **列清单里有这一列** —— 写错的表现是别人的 bot_id
+						// 被写进这一行（写路径的跨 bot 污染，比读更不可逆）。
+						seen := false
+						for _, c := range d.calls {
+							if c.op != "exec" {
+								continue
+							}
+							seen = true
+							if !strings.Contains(c.sql, "bot_id") {
+								t.Fatalf("🔴 INSERT 的列清单里没有 bot_id：%s", c.sql)
+							}
+						}
+						if !seen {
+							t.Fatal("没有记录到 INSERT 语句")
+						}
+					},
+				},
+				{
+					name: "Create(记忆)",
+					run: func(t *testing.T, st *Store, _ *captureDB) {
+						if _, _, err := st.Create(context.Background(), Item{
+							BotID: botID, Scope: ScopeUser, OwnerUserID: &owner, Kind: KindFact,
+							Body: "他对花生过敏。", Source: SourceChat, Confidence: 0.6,
+						}); err != nil {
+							t.Fatalf("Create(user)：%v", err)
+						}
+					},
+				},
+				{
+					// 撞唯一键之后的「查回既有 id」也是一条读路径：它少了 bot_id
+					// 会返回**别的 bot** 的条目 id，而调用方会把它当成自己的。
+					name: "Create 撞键后的去重查询",
+					prepare: func(d *captureDB) {
+						d.insertErr = &pgconn.PgError{Code: "23505"}
+					},
+					run: func(t *testing.T, st *Store, _ *captureDB) {
+						_, deduped, err := st.Create(context.Background(), Item{
+							BotID: botID, Scope: ScopeBot, Kind: KindKnowledge,
+							Body: "同一条知识", Source: SourceCLI, Confidence: 1,
+						})
+						if err != nil {
+							t.Fatalf("撞键应按去重语义返回既有 id：%v", err)
+						}
+						if !deduped {
+							t.Fatal("撞键应返回 deduped=true")
+						}
+					},
+				},
+			}
+
+			for _, c := range cases {
+				t.Run(c.name, func(t *testing.T) {
+					db := &captureDB{nextID: 1<<43 | 21, existingID: 1<<43 | 3}
+					if c.prepare != nil {
+						c.prepare(db)
+					}
+					st := NewStore(db, testCipher(t), 0)
+					c.run(t, st, db)
+					assertEveryCallIsBotScoped(t, db.calls, botID)
+				})
+			}
+		})
 	}
 }

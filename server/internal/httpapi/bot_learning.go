@@ -246,11 +246,25 @@ func (app *App) writeLearningError(w http.ResponseWriter, err error, fallback st
 
 // ── 2. POST /admin/bots/{id}/learning/import ────────────────
 
+// learningImportRequest 是批量导入的入参。
+//
+// Source 与单条创建接口（learningCreateRequest.Source）逐字同构，缺省 admin：
+//
+//	管理端界面导入 → 不传（落 admin）
+//	CLI / Agent 导入 → 传 "cli"
+//	抽取管线        → 不经过本接口，直接 learn.Create 写 extract
+//
+// 🔴 这个字段曾经是硬编码 `Source: learn.SourceExtract`，语义是错的：
+// SourceExtract 的意思是「机器代为抽取」/「自己学的」，而本接口是**人喂的**
+// （管理员在界面上贴文档 / CLI 喂文件）。标错的后果不是报错，是管理端
+// 与审计里「哪些是我喂的、哪些是它自己学的」这条唯一线索整体失真 ——
+// 而这条线索正是运维判断「要不要继续喂 / 抽取管线是不是在乱写」的依据。
 type learningImportRequest struct {
 	Scope         string `json:"scope"`
 	OwnerUsername string `json:"owner_username"`
 	Kind          string `json:"kind"`
 	Text          string `json:"text"`
+	Source        string `json:"source"`
 	DryRun        bool   `json:"dry_run"`
 }
 
@@ -285,6 +299,13 @@ func (app *App) handleAdminLearningImport(w http.ResponseWriter, r *http.Request
 	if !ok {
 		return
 	}
+	// source 与单条创建走**同一个**解析器（缺省 admin、非法值 400）：
+	// 两个入口对 source 的口径必须一致，否则「同一条内容走哪条路进库」
+	// 会决定它在管理端显示成「人喂的」还是「自己学的」。
+	source, ok := learningSource(w, req.Source)
+	if !ok {
+		return
+	}
 	chunks, tooLong := learn.SplitWithStats(req.Text)
 	preview := make([]learningPreviewView, 0, len(chunks))
 	for _, c := range chunks {
@@ -299,7 +320,7 @@ func (app *App) handleAdminLearningImport(w http.ResponseWriter, r *http.Request
 		for _, c := range chunks {
 			_, deduped, err := ls.Create(r.Context(), learn.Item{
 				BotID: botID, Scope: scope, OwnerUserID: owner, Kind: kind,
-				Title: c.Title, Body: c.Body, Source: learn.SourceExtract, Confidence: 1,
+				Title: c.Title, Body: c.Body, Source: source, Confidence: 1,
 			})
 			if err != nil {
 				// 中途失败时已写入的条数是**已知事实**，必须在响应里说清楚：
@@ -316,7 +337,7 @@ func (app *App) handleAdminLearningImport(w http.ResponseWriter, r *http.Request
 			}
 		}
 		app.audit(r, admin.ID, &botID, "bot_learning_import", "批量导入学习条目", map[string]any{
-			"scope": string(scope), "kind": string(kind),
+			"scope": string(scope), "kind": string(kind), "source": string(source),
 			"chunks": len(chunks), "added": added, "duplicates": duplicates,
 			"too_long": tooLong,
 		})

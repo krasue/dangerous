@@ -1,0 +1,163 @@
+-- ═══════════════ 0045_home_node_range.sql · v0.54.0 ═══════════════
+-- 给 accounts 与 bot_learning_items 的 home_node 补上节点号域的 CHECK。
+--
+-- ── 一句话 ──
+-- 本仓已有 **13 处**联邦节点号列写着 `CHECK (... BETWEEN 0 AND 1023)`
+-- （node_id / home_node / from_node / to_node / target_node / recorded_by_node），
+-- 只有 accounts.home_node 与 bot_learning_items.home_node 这两列漏了。
+-- 而这两列恰好是「跨节点复制时最容易被人工改坏」的两列。
+--
+-- ── 为什么现在补（不是洁癖）──
+-- 1. home_node 是复制通道的**归属判据**，不是装饰：学习条目接收端的两道闸
+--    （UpsertRemoteLearningItem 的号段闸与语义闸）、PruneRemoteFriendships 的
+--    判据 A（`ra.home_node <> $1`）、目录通道的 validateRemote 全都拿它当权威。
+--    一个越界的 home_node（比如人工把某台账号改成 9000）不会让任何读路径报错，
+--    只会让那台账号"属于一个谁也不认识的节点"：它的知识永远同步不过去，
+--    好友对账把它当成别人的行 —— 而日志里一条异常都没有。
+-- 2. 越界值只有两个来源：人工改库，以及将来某个忘了校验的写入点。前者库层
+--    能挡；后者库层是最后一道防线。本仓已有三次「Go 层漏一个字段、撞 CHECK
+--    才发现」的先例（0018/0039/0041 的 admin_audit_action_check 白名单事故），
+--    方向是一致的：库层兜住**取值域**，Go 层兜住**语义**。
+-- 3. 取值域本身是部署不变量：节点号是高 10 位（store.GlobalIDShift = 43，
+--    见 0021/0024 与 store.globalIDBase 的注释），0..1023 之外的值不可能
+--    对应任何节点。写进去就是脏行，晚一天发现就多一份人工核对。
+--
+-- ── 为什么是 NOT VALID，而不是干脆 ADD CONSTRAINT 一把过 ──
+-- 🔴 迁移在**单个事务**里执行（store.go 的 applyOne），失败即 return err，
+--    而启动流程会因为这个错误**起不来**。而 `ADD CONSTRAINT ... CHECK (...)`
+--    不带 NOT VALID 会**立刻全表校验**：存量只要有一行越界 → 23514 →
+--    整支迁移回滚 → 服务停机。一条脏行不该让整台服务起不来，所以分两步：
+--      a) NOT VALID：对新写入**立刻生效**、不扫存量、不锁表、不会失败；
+--      b) 再扫一遍存量，**干净才** VALIDATE（VALIDATE 只取 SHARE UPDATE
+--         EXCLUSIVE 锁，不阻塞读写）。
+--
+-- ── 跳过 VALIDATE 意味着什么（必须写清，否则等于撒谎）──
+-- 若存量有越界行，本次迁移只 RAISE WARNING 打出计数与样例 id，**跳过 VALIDATE
+-- 但迁移照常成功**。此时约束的 pg_constraint.convalidated 是 false：
+--   · 它**对新写入完全生效** —— 这才是安全边界，脏行不会再增加；
+--   · 它**对存量不生效** —— 已有的越界行既不会被清理，也不会报错。
+--     「约束加上去了」与「存量被验过了」是两件事，混淆它们就是自欺。
+--
+-- 人工补救路径（迁移已记入 schema_migrations，**不会重跑**）：
+--   1. 看还有多少行越界：
+--        SELECT count(*) FROM accounts            WHERE home_node < 0 OR home_node > 1023;
+--        SELECT count(*) FROM bot_learning_items  WHERE home_node < 0 OR home_node > 1023;
+--   2. 逐行修：改回它真正的归属节点，或按 ROLLBACK.md 的口径注销那台账号
+--      （注意改归属会让该行的知识/关系归属判据跟着变，动手前先确认它的来源）；
+--   3. 修到 0 行后**手工** VALIDATE（迁移不会替你重跑这一步）：
+--        ALTER TABLE accounts           VALIDATE CONSTRAINT accounts_home_node_ck;
+--        ALTER TABLE bot_learning_items VALIDATE CONSTRAINT bot_learning_items_home_node_ck;
+--   4. 确认已生效：
+--        SELECT conname, convalidated FROM pg_constraint
+--         WHERE conname IN ('accounts_home_node_ck', 'bot_learning_items_home_node_ck');
+--
+-- ── bot_learning_items 的存量"应该"干净，但仍然要扫 ──
+-- 它的写路径只有两个来源：本机 nodeID（learn.Store.Create）与对端 peerNode
+-- （0044 的复制通道），两者都来自 node_config 或经过清单验证的节点号。
+-- 但「我以为它一定是干净的」不是判据 —— 0045 之前这两列都没有库层约束，
+-- 人工改库与更早版本的写入都绕过了 Go 层校验。扫一次是把它变成事实的唯一做法。
+--
+-- 本文件在事务里执行（store.go 的 applyOne），**不写** BEGIN/COMMIT。
+-- 只新增、不改写 0001–0044；幂等（DROP CONSTRAINT IF EXISTS + ADD）；
+-- 无 UPDATE 回填、无破坏性改列。
+-- **本迁移不碰 admin_audit_action_check**：加约束不是可审计的后台动作。
+
+-- ── A. 两条 CHECK，都是 NOT VALID ──
+-- 约束必须**显式命名**：PG 没有 `ALTER TABLE ... VALIDATE CONSTRAINT <匿名约束>`
+-- 这种写法，名字是 VALIDATE 的唯一入口；自动生成的
+-- accounts_home_node_check 这种名字还会与将来手工加的约束撞名。
+-- DROP + ADD 是幂等写法（ADD CONSTRAINT 没有 IF NOT EXISTS）：重跑时会把
+-- convalidated 重置为 false，B 段随后会重新判定要不要 VALIDATE —— 自愈。
+ALTER TABLE accounts
+  DROP CONSTRAINT IF EXISTS accounts_home_node_ck;
+
+ALTER TABLE accounts
+  ADD CONSTRAINT accounts_home_node_ck
+  CHECK (home_node BETWEEN 0 AND 1023) NOT VALID;
+
+ALTER TABLE bot_learning_items
+  DROP CONSTRAINT IF EXISTS bot_learning_items_home_node_ck;
+
+ALTER TABLE bot_learning_items
+  ADD CONSTRAINT bot_learning_items_home_node_ck
+  CHECK (home_node BETWEEN 0 AND 1023) NOT VALID;
+
+-- ── B. 扫存量：干净才 VALIDATE，不干净只 WARN ──
+-- 🔴 PL/pgSQL 的 DO 块里**不能直接写 DDL**（ALTER TABLE 会报语法错误），
+--    必须走 EXECUTE 动态执行。这一点在写之前实际核过：DO 块的语句会被
+--    PL/pgSQL 解析器自己处理，它只认 SQL 表达式与它自己的控制结构。
+DO $$
+DECLARE
+  bad     bigint;
+  sample  text;
+BEGIN
+  -- B1. accounts
+  SELECT count(*) INTO bad
+    FROM accounts
+   WHERE home_node < 0 OR home_node > 1023;
+
+  IF bad = 0 THEN
+    EXECUTE 'ALTER TABLE accounts VALIDATE CONSTRAINT accounts_home_node_ck';
+  ELSE
+    SELECT string_agg(format('%s(home_node=%s)', id, home_node), ', '
+                      ORDER BY id) INTO sample
+      FROM (SELECT id, home_node FROM accounts
+             WHERE home_node < 0 OR home_node > 1023
+             ORDER BY id LIMIT 5) s;
+    -- 一个格式串写成一行：多行字面量拼接虽有 SQL 标准可依，但这条迁移本机
+    -- 没有 PG 可验，不值得为排版引入「只在本机能跑」的风险。
+    RAISE WARNING '0045: accounts 有 % 行 home_node 越界（样例：%）；已跳过 VALIDATE —— 该约束对新写入生效、对存量不生效。修完脏行后手工执行 ALTER TABLE accounts VALIDATE CONSTRAINT accounts_home_node_ck;', bad, sample;
+  END IF;
+
+  -- B2. bot_learning_items（理由见文件头最后一段：扫，不猜）
+  SELECT count(*) INTO bad
+    FROM bot_learning_items
+   WHERE home_node < 0 OR home_node > 1023;
+
+  IF bad = 0 THEN
+    EXECUTE 'ALTER TABLE bot_learning_items VALIDATE CONSTRAINT bot_learning_items_home_node_ck';
+  ELSE
+    SELECT string_agg(format('%s(home_node=%s)', id, home_node), ', '
+                      ORDER BY id) INTO sample
+      FROM (SELECT id, home_node FROM bot_learning_items
+             WHERE home_node < 0 OR home_node > 1023
+             ORDER BY id LIMIT 5) s;
+    RAISE WARNING '0045: bot_learning_items 有 % 行 home_node 越界（样例：%）；已跳过 VALIDATE —— 该约束对新写入生效、对存量不生效。修完脏行后手工执行 ALTER TABLE bot_learning_items VALIDATE CONSTRAINT bot_learning_items_home_node_ck;', bad, sample;
+  END IF;
+END $$;
+
+-- ── C. 自检：两条约束真的在，且确实是「节点号 0..1023」那一条 ──
+-- 与 0041 的 E 段、0043 的 E 段同一个理由：applyOne 把整份文件塞进一次 Exec，
+-- 上面任何一段被误删（或者在冲突处理里被顺手改成 IF NOT EXISTS 的不存在写法）
+-- 都不会有人报错。这里只断言「存在 + 定义文本对」，不要求 convalidated 为真
+-- —— B 段可能因为存量脏行**刻意**跳过了 VALIDATE，那不是错误。
+DO $$
+DECLARE
+  ck        text;
+  def       text;
+BEGIN
+  FOREACH ck IN ARRAY ARRAY['accounts_home_node_ck', 'bot_learning_items_home_node_ck'] LOOP
+    SELECT pg_get_constraintdef(oid) INTO def
+      FROM pg_constraint
+     WHERE contype = 'c' AND conname = ck;
+    IF def IS NULL THEN
+      RAISE EXCEPTION '0045: 缺少约束 %（A 段的 ADD CONSTRAINT 没执行或名字被改了）', ck;
+    END IF;
+    IF def NOT LIKE '%home_node%' OR def NOT LIKE '%0%' OR def NOT LIKE '%1023%' THEN
+      RAISE EXCEPTION '0045: 约束 % 的定义不是 home_node 的节点号域（实为 %）', ck, def;
+    END IF;
+  END LOOP;
+END $$;
+
+-- ══════════════════════════════════════════════════════════════════
+-- D. 彻底回退用的 DROP 清单
+--
+-- 🔴 迁移不回滚，只回滚代码：v0.54.0 之前的代码根本不依赖这两条约束
+--    （它读不了 home_node 越界值也写不出来），留着约束是零影响的收紧。
+--    唯一的代价是「人工改库想写越界值时会被拦」—— 那正是它存在的目的。
+--
+-- 只有「必须把 0045 从库里彻底抹掉」时才执行：
+--
+--   ALTER TABLE accounts           DROP CONSTRAINT IF EXISTS accounts_home_node_ck;
+--   ALTER TABLE bot_learning_items DROP CONSTRAINT IF EXISTS bot_learning_items_home_node_ck;
+-- ══════════════════════════════════════════════════════════════════

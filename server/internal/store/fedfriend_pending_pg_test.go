@@ -25,9 +25,102 @@ package store
 import (
 	"context"
 	"errors"
+	"sync/atomic"
 	"testing"
 	"time"
 )
+
+// testPeerCounter 是 nextTestPeerNode 的取号器（进程内单调 +1）。
+var testPeerCounter int64
+
+// nextTestPeerNode 取一个「每轮不同、且落在合法节点号域内」的对端节点号。
+//
+// ── 为什么必须**每轮不同**（原来那句理由，保留）──
+// 挂起表按 (peer, owner, friend) 存储，prune 又按 `ra.home_node <> $1` 划作用域：
+// 用固定 peer 会让「重放候选必须为空」「pruned 应当等于几」这类断言被上一轮
+// 残留的行污染 —— 那种失败读起来像代码坏了，实际是夹具打架。
+//
+// ── 为什么取值范围从「1000..30999 任意」收成「1000..1023 窄带轮转」──
+// v0.54.0 的迁移 0045 给 accounts.home_node 与 bot_learning_items.home_node
+// 补了 `CHECK (home_node BETWEEN 0 AND 1023)`（本仓其余 13 处节点号列早就有了）。
+// 原来的 `1000 + time.Now().UnixNano()%30000` 落在 1000..30999，**整个区间都
+// 在合法域之外**，夹具会集体撞 23514 —— 约束一加，10 处用 peer 造账号的用例
+// 全红。所以区间必须收进 0..1023。
+//
+// ── 为什么是计数器，不是 time.Now()%N ──
+// 区间收缩到 1023 之后，时间取模的碰撞概率反而比原来的 30000 大得多：
+// 相邻两轮相差几微秒，取模后完全可能撞在同一个值上，而「撞」的症状是
+// 上一轮的残留污染下一轮的断言 —— 偶发、且只在慢机器上出现。
+// 计数器在单进程内**必然轮转**，相邻两次调用一定不同。
+//
+// ── 为什么是 1000..1023 这个窄带，而不是整个 2..1023 ──
+// 0 与 1 都是真节点号：0 = 本节点，1 = 常见的 n1。前者会让「对端账号」变成
+// 本地账号、prune 的作用域直接反了；后者更危险 —— QA 那台 n1 的库里 node_id
+// 就是 1，测试里的「对端 1」与本机同号，prune 会把**真正 n1 的行**当成可删除的
+// 远端副本，pending 的 t.Cleanup 还会 `DELETE FROM federation_friend_pending
+// WHERE peer_node = 1`（删掉别人的挂起行）。两个文件的文件头都写着「不许动
+// QA 的夹具」，所以 0 与 1 都必须排除。
+//
+// 剩下的 2..1023 里，**低段是真节点号的高危区**：`PruneRemoteFriendships` 的
+// 作用域判据是 `a.home_node = $1` + keep 为空（测试就传 nil），也就是「把该节点
+// 在本地的全部关系副本删干净」。一旦将来出现 n2，peer=2 的那一轮就会删掉**真
+// n2 的行** —— 那是一次真实的删库，比用例变红严重得多。原实现的 1000..30999
+// 之所以看着安全，正是因为它把节点号选在了不可能有真节点的区段；0045 只允许
+// 0..1023，所以保留「高段」这个意图 = 取 1000..1023。
+// 代价如实记下：只有 24 个值，`-count` 跑很多轮会绕回来（一轮总共只用 7 个，
+// 绕回时上一轮的残留已由各用例自己的 t.Cleanup 按 id / peer 删掉）。
+func nextTestPeerNode() int16 {
+	return int16(1000 + atomic.AddInt64(&testPeerCounter, 1)%24)
+}
+
+// TestNextTestPeerNodeStaysLegal 钉住 nextTestPeerNode 的两条不可让步的性质。
+//
+// 🔴 这条用例**不需要数据库**，所以它在本机就能跑 —— 而它保护的恰恰是那些
+// 只能在真库上跑的东西：10 处 `insertPendingFriendTestAccount(..., peer, ...)`
+// 会把这个节点号直接写进 accounts.home_node。0045 之前，这个值取什么都无所谓；
+// 0045 之后，越界就是 23514，表现是"加了条约束，10 条真库用例集体红"。
+// 换句话说：这条本地用例是那批真库用例的第一道闸，而它比它们先能跑。
+//
+// 两条性质分别防两件事：
+//  1. **落在 1000..1023**：越界撞 0045 的 CHECK；取到 0/1 则会让 prune 的作用域
+//     与本机同号（QA 那台 n1 的 node_id 就是 1），后果是删别人的行 ——
+//     比红更糟。
+//  2. **相邻两次必不同、且 1022 次内取遍全域**：这是"每轮换一个"这个语义的
+//     全部内容（用固定 peer 会让断言被上一轮残留污染）。只断言"不同"不够：
+//     一个只会返回两个值的实现也能通过，而那等于退化成固定 peer。
+func TestNextTestPeerNodeStaysLegal(t *testing.T) {
+	// 取值域是 1000..1023（见 nextTestPeerNode 的注释）：
+	// 上界 1023 是 0045 的 CHECK，下界 1000 是「别撞真节点号」。
+	const (
+		lo    = 1000
+		hi    = 1023
+		total = hi - lo + 1 // 24
+	)
+	seen := make(map[int16]struct{}, total)
+	prev := int16(-1)
+	// 🔴 必须**跨过一整圈**（先跑 24 次取遍全带，再跑一次回到起点）。
+	// 只跑一圈的话，任何「只会在第 N 次之后越界」的实现都能通过，而现实里
+	// 单次测试只调 7 次左右 —— 那种只在 `-count=20` 才复现的问题最难查。
+	for i := 0; i < total*2; i++ {
+		peer := nextTestPeerNode()
+		if peer < lo || peer > hi {
+			t.Fatalf("第 %d 次取到 peer=%d，越出 %d..%d（0045 的 CHECK 是 0..1023；"+
+				"低段 0/1/2 是真节点号：0 = 本节点、1 = QA 的 n1、2 = 将来的 n2，"+
+				"拿它们当「对端」会让 prune 删掉真正的行）", i, peer, lo, hi)
+		}
+		if peer == prev {
+			t.Fatalf("第 %d 次与上一次取到同一个 peer=%d：相邻两轮会共用 (peer,owner,friend)，"+
+				"「重放候选必须为空」这类断言会被上一轮残留污染", i, peer)
+		}
+		seen[peer] = struct{}{}
+		prev = peer
+	}
+	if len(seen) != total {
+		t.Fatalf("连续 %d 次只覆盖了 %d 个不同值（期望 %d）：轮转退化了 —— "+
+			"一个只会返回少数几个值的实现等于固定 peer，而固定 peer 正是本夹具"+
+			"刻意避开的写法", total*2, len(seen), total)
+	}
+}
 
 // insertPendingFriendTestAccount 造一个指定 home_node 的 active 账号，返回 id。
 //
@@ -80,8 +173,11 @@ func TestFriendSuspensionAgainstPostgres(t *testing.T) {
 
 	// 每轮换一个 peer_node：挂起表按 (peer, owner, friend) 存储，
 	// 用固定 peer 会让「重放候选必须为空」这种断言被上一轮的残留污染。
-	// 取值范围避开真实节点号（0 = 本节点，1 = 常见的 n1）。
-	peer := int16(1000 + time.Now().UnixNano()%30000)
+	// 取值仍要避开真实节点号（0 = 本节点，1 = 常见的 n1）——
+	// 0045 的 CHECK (home_node BETWEEN 0 AND 1023) 把合法区间收窄之后，
+	// 「每轮不同」改由 nextTestPeerNode 的计数器在 1000..1023 内轮转保证
+	// （取模时间戳在区间收窄后反而更容易撞，见那个函数的注释）。
+	peer := nextTestPeerNode()
 	t.Cleanup(func() {
 		_, _ = st.pool.Exec(context.Background(),
 			`DELETE FROM federation_friend_pending WHERE peer_node = $1`, peer)

@@ -34,13 +34,14 @@ package store
 import (
 	"context"
 	"testing"
-	"time"
 )
 
-// pruneTestPeer 取一个避开真实节点号的 peer（0 = 本节点，1 = n1）。
-func pruneTestPeer() int16 {
-	return int16(1000 + time.Now().UnixNano()%30000)
-}
+// 对端节点号统一由 nextTestPeerNode（fedfriend_pending_pg_test.go）取：
+// 每轮不同、落在 0..1023 的合法域内、并避开真节点号 0 与 1。
+// 原来这里有个 pruneTestPeer()（`1000 + time.Now().UnixNano()%30000`）——
+// 0045 的 CHECK (home_node BETWEEN 0 AND 1023) 之后那个区间整个落在合法域外，
+// 用它造账号会集体撞 23514。两条理由（每轮不同 / 避开 0 与 1）都搬进了
+// nextTestPeerNode 的注释，一处实现，两个文件共用。
 
 // countPairRows 数一对账号之间还剩几行 friendships（双向都算）。
 func countPairRows(t *testing.T, st *Store, x, y int64) int {
@@ -89,8 +90,12 @@ func TestPruneAgainstPostgres(t *testing.T) {
 	// 每个用例用**自己的 peer_node**。
 	// 共用一个 peer 会让「pruned 应当等于几」依赖于别的用例留下的行是否受保护 ——
 	// 那种用例改一次就互相打架，而失败信息读起来像代码坏了。
-	base := pruneTestPeer()
-	usePeer := func() int16 { base++; return base }
+	//
+	// 🔴 原来是 `base := pruneTestPeer(); usePeer := func() int16 { base++; return base }`。
+	//    那个写法在 0045 之后有一个**越界**的隐患：base 可能取到 1023，加一就是 1024
+	//    —— 造账号时撞 CHECK。现在每次调用向共享计数器要一个新值（1000..1023 轮转），
+	//    相邻两次必然不同，且永远不越界。
+	usePeer := nextTestPeerNode
 
 	insertPair := func(x, y int64) {
 		t.Helper()

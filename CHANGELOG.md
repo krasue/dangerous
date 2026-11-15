@@ -76,8 +76,46 @@ KEK，而真因是对端 bug —— 那正是 v0.49.1 那次事故的形状。�
 留两个可以各自走偏的实现」。而 httpapi 里**早就有**一份 `blobWarnOnce`（v0.55.0 加的，
 语义逐条等价：按 key 去重 / 满即清空 / nil 返回 true / 互斥锁）。于是三处各一份。
 
-漏的原因不是没搜，是**量具坏了**：`grep -rn "a\|b"` 是 BSD grep 的 BRE 交替，它在那儿
-不匹配任何东西，输出干净得像"不存在"。**0 命中有两种原因：真的没有 / 量具看不见。**
+漏的原因**我第一次给出的解释是错的**，而错的方式比漏本身更值得记。我当时写的是
+「BSD grep 的 BRE 不支持 `\|`」。**本机的 `/usr/bin/grep` 完全支持它**：
+
+```
+$ /usr/bin/grep --version
+grep (BSD grep, GNU compatible) 2.6.0-FreeBSD
+$ printf 'abc\ndef\n' | /usr/bin/grep 'abc\|def'
+abc
+def                     exit=0
+```
+
+真正的原因是：**我用的根本不是一个 grep。** 这个 shell 里 `grep` 走 PATH，落在一个
+toybox 上（不是 BSD grep，也不是 GNU grep）：
+
+```
+$ command -v grep
+/Applications/WorkBuddy.app/…/cli/vendor/shim/brokered-bin/grep
+$ grep --version | head -1
+toybox 0.8.13 (is not GNU grep 9.0)
+
+$ printf 'abc\ndef\n' | grep 'abc\|def'      # PATH 上的那个
+                                        exit=1   ← 零输出。这就是那两次"干净得像不存在"
+$ printf 'abc\ndef\n' | grep -E 'abc|def'
+abc
+def                     exit=0
+```
+
+同一条 `grep -rn "blobWarnOnce\|fedBlobDegradedOnce\|newBlobWarnOnce" --include=*.go .`
+换成 `/usr/bin/grep` 一次命中 16 处。**所以坏的不是工具，是"我调用的是哪个工具"这件事，
+而它从来没有被说出来过。**
+
+教训两条，比原来那句更硬：
+
+1. **「0 命中」有两种原因：真的没有 / 量具看不见** —— 所以「没搜到」永远不能单独当作
+   「不存在」的证据。要说「仓库里没有 X」，就把命令和输出一起贴出来（包括**哪一条** grep）。
+2. **诊断量具本身也需要一次对照实验**：怀疑 grep 不认某个语法，一行
+   `printf 'abc\ndef\n' | grep '…'` 就够了，两三秒。我第一次没有做，于是把"我没看见"
+   编成了一个**具体的、听起来很专业的机制**（"BSD grep 不支持 `\|`"）—— 而这条编出来的
+   理由写进了提交信息与 CHANGELOG，会变成下一个人相信的"知识"。**编出来的机制比沉默危险**：
+   沉默只损失一条线索，假机制会污染所有后续判断，而且它不会让任何测试变红。
 
 现在 `fedBlobDegradedOnce = warnonce.New(warnonce.DefaultCapacity)`，逐字节等价替换
 （容量 2048、满表清空、nil 返回 true 都不变）。并补回**接线覆盖**：原来那两条

@@ -4,6 +4,9 @@
 # 用法：
 #   deploy/verify-learning-roundtrip.sh              # 起临时 PG 容器 → 跑完 → 删容器
 #   deploy/verify-learning-roundtrip.sh --keep       # 跑完不删（排查用）
+#   deploy/verify-learning-roundtrip.sh --run '^TestE2EFedBlob'
+#                                                   # 换一个用例（默认只跑 A-3 那条）
+#   deploy/verify-e2e.sh                            # 同一个容器里把两组 e2e 都跑一遍
 #   DANGEROUS_E2E_PG_URL=postgres://... deploy/verify-learning-roundtrip.sh
 #                                                   # 用你已有的库服务器，不起容器
 #
@@ -34,15 +37,25 @@ set -euo pipefail
 
 # ── 参数 ──
 KEEP=0
-for arg in "$@"; do
-  case "${arg}" in
-    --keep) KEEP=1 ;;
+# RUN_PATTERN 的默认值是 A-3 那一条。这个脚本的名字与默认值都保持 A-3 的含义不变：
+# 它是最早的入口，已被别人引用过（测试文件头、交付说明），改名会让那些引用失效。
+# 想跑别的用例就 --run（图片回源那组是 '^TestE2EFedBlob'）。
+RUN_PATTERN="${E2E_RUN:-^TestE2ELearningRoundTrip$}"
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --keep) KEEP=1; shift ;;
+    --run)
+      if [ "$#" -lt 2 ]; then
+        echo "--run 需要一个正则（例如 --run '^TestE2EFedBlob'）" >&2
+        exit 2
+      fi
+      RUN_PATTERN="$2"; shift 2 ;;
     -h|--help)
-      /usr/bin/sed -n '2,20p' "$0" | /usr/bin/sed 's/^# \{0,1\}//'
+      /usr/bin/sed -n '2,32p' "$0" | /usr/bin/sed 's/^# \{0,1\}//'
       exit 0
       ;;
     *)
-      echo "未知参数：${arg}（只支持 --keep / --help）" >&2
+      echo "未知参数：${1}（只支持 --keep / --run <pattern> / --help）" >&2
       exit 2
       ;;
   esac
@@ -152,10 +165,10 @@ else
 fi
 
 # ── 2. 跑验收 ──
-echo "② 跑 go test -tags e2e（会建两个临时库、各跑一遍全部迁移，然后删掉）"
+echo "② 跑 go test -tags e2e -run '${RUN_PATTERN}'（会建两个临时库、各跑一遍全部迁移，然后删掉）"
 cd "${SERVER_DIR}"
 set +e
-go test -tags e2e -count=1 -run '^TestE2ELearningRoundTrip$' -v ./internal/httpapi/
+go test -tags e2e -count=1 -run "${RUN_PATTERN}" -v ./internal/httpapi/
 code=$?
 set -e
 

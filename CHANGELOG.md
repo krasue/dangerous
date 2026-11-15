@@ -2,7 +2,7 @@
 
 > 格式：每个发布版本一节，倒序。版本号真源在 `VERSION`；打 tag 前必须先更新本文件。
 
-## v0.53.0 — 未发（每个机器人有自己的知识库）
+## v0.53.0 — 已发（2026-11-15 09:01，双节点）
 
 > **一句话：知识与记忆正式成为「机器人的资产」—— 管理界面能导入、能看、能删、能试召回；
 > 机器人之间不可互见（补上了跨 bot 隔离守卫）；知识库跟着机器人跨节点走（联邦复制）。**
@@ -135,7 +135,7 @@ fedsync 校验器里那份**第三份**号段闸（`learning.go:248`）最终删
 
 ```
 n0：全局仅 1 台 bot（id=472，home_node=0，legacy 小 id）；home_node=0 的 human 17 行、home_node=1 的 human 11 行
-n1：无任何 bot；home_node=0 的 bot 1 行（同理 legacy）、human 28 行；home_node=1 的 human 5 行，legacy_small_id=0
+n1：没有归属自己的 bot（home_node=1 的 bot 0 行）；home_node=0 的 bot 1 行是 472 的副本、human 28 行；home_node=1 的 human 5 行，legacy_small_id=0
 n1：accounts_id_seq.last_value = 8796093022381 = (1<<43) + 173   ← 序列确实被抬过
 ```
 
@@ -198,7 +198,7 @@ SELECT home_node, id, id >= (home_node::bigint << 43)
 而不是「后台导入」。`SourceExtract` 的注释同步收窄到「只剩抽取管线」，与 `extract_run.go:293`
 那句「管理端据此区分人喂的与自己学的」终于一致。
 
-### 五、这一版踩到的四个坑（都值得记住）
+### 五、这一版踩到的六个坑（都值得记住）
 
 1. **注释写了，SQL 没写。**`Archive` 用七行注释论证「`fed_seq` 必须和归档在同一条语句里」，
    而 `SET` 子句里没有它。这类错误比「完全没写」更危险：review 的人读到注释会认为已经处理了。
@@ -223,6 +223,25 @@ SELECT home_node, id, id >= (home_node::bigint << 43)
    对端夹具一律显式给 `(node<<43)|seq`（`bot_fed_test.go:252` 的 `uniqueAccountID` 是全仓
    唯一从一开始就合不变量的写法）。
 
+5. **我自己的验收清单写错了端点，差点让一条判据失效。** 清单里写「打 `/healthz` 看 `build_version`」，
+   但 `/healthz`（`app.go:159` → `handleHealth`）与 `/api/v1/version`（`app.go:196` → `handleVersion`）
+   是**两个 handler**，前者响应体里**根本没有 `build_version` 这个 key**（不是空串，是压根没有）。
+   照清单跑的人只有两条路：以为字段丢了去误报，或者只看到 `version` 就收工 —— 而**只看 `version`
+   正是这个项目踩过的坑**（`version.go:40-49`：env 与二进制错配时 `version` 照旧显示新版本，
+   只有 `build_version` 暴露错配，v0.44.0 起它还会让客户端横幅永远消不掉）。
+   所以清单必须**两个端点都打**：`/healthz` 看 `version`+`database`，`/api/v1/version` 看
+   `build_version`+`build_time`。同类形态同一轮还出现了两次：QA 按 8080 打 n1 拿到空串
+   （n1 是 8081，端口用错，误以为服务没起）；我自己把 `releases/CURRENT` 的目录名记短了一截。
+   **「量具用错」和「被测对象坏了」在输出上都是"什么都没有"。**
+
+6. **`check-live.sh` 在 n0 上有两条恒红，原因是断言与部署结构不匹配。**
+   `首页 80/443`、`/dl 对外端口` 两条瞄的是 nginx 上的 root，而 n0 的对外路径是
+   cpolar → `127.0.0.1:8080` **直连后端**，nginx 自 2026-11-06 23:46 启动至今从未监听 80/443。
+   实测：8080 直连首页 200、公网入口 200、`/dl/latest.json` 也是 200 / 367B 且与直连**逐字节相同**。
+   **恒红的断言与恒真的判据是一枚硬币的两面** —— 都让「红/绿」不再承载信息，
+   区别只是前者让人习惯忽略告警、后者让人以为检查过了。**记作环境结构，不是发布缺陷**，
+   但下次改 `check-live.sh` 时要把 n0 的入口形态参数化，不要留在"大家都知道那两条是红的"。
+
 ### 六、测试与证据
 
 | 层 | 内容 | 结果 |
@@ -234,7 +253,8 @@ SELECT home_node, id, id >= (home_node::bigint << 43)
 | 真库 · 学习条目联邦 | `go test ./internal/store/ -run TestLearningFed` | **5/5 PASS，0 SKIP**（来回 + 归属不被顶掉 + 越权 home_node + 越权 bot + `RowsAffected=0` 不算写入） |
 | 真库 · 学习条目本体 | `go test ./internal/bot/learn/ -run 'TestLearning(Migration0041Applied\|StoreAgainstPostgres\|IsolationAcrossBots)'` | **3/3 PASS，0 SKIP**（跨 bot 七步含第 ⑦ 正向对照） |
 | 真库 · 迁移 0044 | 空库迁到 head，四项 | 全链 44 条 `numbering_gaps=0`；`bot_learning_fed_seq` + 部分索引 `WHERE (fed_seq > 0)` + `federation_peers.learning_cursor` 都在；存量回填 `fed_seq` 由 0 → 17 且进增量窗口；再跑一次 `ROW_COUNT=0`、值不变 |
-| 线上两端（只读） | 迁移水位 / 表行数 / 序列 | 均为 `max=0043`、`bot_learning_items=0`、`bot_learning_fed_seq` 尚不存在、`learning_cursor` 列尚无 |
+| 线上两端（**部署前**，只读） | 迁移水位 / 表行数 / 序列 | 均为 `max=0043`、`bot_learning_items=0`、`bot_learning_fed_seq` 尚不存在、`learning_cursor` 列尚无 |
+| 线上两端（**部署后**，只读） | 迁移水位 / 表 / 索引 / 游标 | 两端 `migrations=44 max=0044_bot_learning_fed.sql`；`bot_learning_items=0`；`bot_learning_fed_seq` 存在且 `last_value=NULL`（**一次 `nextval` 都没取过 —— 比"0 行"更硬，它排除了"有过行又删了"**）；索引原文含 `WHERE (fed_seq > 0)`（确认是部分索引，不是全表）；`peer_cursors` 两端 `0:0`（从未搬过任何条目）；`/healthz` → `version=v0.53.0 database=up`；`/api/v1/version` 两端 `version=build_version=v0.53.0`、`build_time` **逐字符相同** `2026-11-15T00:58:16Z`（两端跑的是同一份构建产物，不是各编一次 —— 这比"版本号相同"更强） |
 
 > 两条门禁纪律写在这里，因为它们是这一轮唯一挡在「SKIP 也绿」前面的东西：
 > **(a)** `-run` 用**前缀** `TestLearningFed` 而不是单个函数名 —— 这一族现在 5 条，只钉一条会让后四条悄悄 SKIP，而包级仍然打印 `ok`；
@@ -252,7 +272,10 @@ SELECT home_node, id, id >= (home_node::bigint << 43)
 | 7 | **拒绝理由不可归因**：store 侧 6 处拒绝返回点（`bot_learning_fed.go` 的 `:265/:269/:317/:358/:360/:390`）**全部塌缩成 `LearningSkippedForeign`**，`fedsync/learning.go:171` 的 Warn 只带 `outcome` 整数，**没有任何理由字符串**。真出事时（「B 机器人突然知道 A 的知识」）日志无法区分是号段闸、归属闸、类别闸还是静默让位拦下的，也就无法区分「被闸拦下」与「23505 跳过」 | 新枚举值若落进 fedsync 那个 `switch` 的空档就没人计数（v0.52.0 的教训）；要改就得「枚举 + switch + `String()`」同一笔做完，不适合在冻树期动 | **下一版硬需求**（不是可选优化）。形状：保留计数用的大类，另加归因维度 —— `LearningUpsertOutcome`（值域不变，计数逻辑一行不改）+ `LearningSkipReason`（`bot_segment` / `bot_home` / `bot_kind` / `item_segment` / `item_home` / `no_op_upsert` / `check_violation` / `no_store`），Warn 直接打 `reason`。**「日志无法归因，就是对运维者撒谎的一种」** —— 与 v0.49.1 那个 `error_class=unknown` 把上游 402 伪装成代码 bug 同族 |
 | 8 | **同一个错数字有两个副本**：`node_config.go:105` 的注释与 `node_config_test.go:22` 用例表里的注释都写着 `1023<<43 = 8998093269532672`，真值 `8998403161718784`，**差 `309892186112`**（到 `MAX_SAFE_INTEGER` 的真余量是 `2^43-1 = 8796093022207`）。真正的硬理由也比注释里那句强：`1023<<43 + 2^43 - 1 = 9007199254740991` **恰好等于** `MAX_SAFE_INTEGER`，`1024<<43` 是第一个溢出值 —— **10 位节点号是紧的，一个 bit 都不能多给**。测试里那一份更值得记：同一张表上 `{1, 1<<43}`、`{2, 2<<43}` 两行的注释**是对的**，读者看到一行对一行错，没有依据判断该信哪个；而**注释里的字面量没有任何断言能抓住**（`TestGlobalIDBaseFitsJSNumber` 比的是 `globalIDBase(1023)+(2^43-1) <= 2^53-1`，两边同步变，注释永远是自由文本） | 运行时不参与（`globalIDBase` 只用 `nodeID<<43`）；`node_config.go` 有既有 gofmt 漂移，单独立一笔、不与夹具提交混 | 下一版**单独一笔、两个文件**。**修法不要换成另一个手算常数**（换成 `8998403161718784` 仍然依赖手算，下次改 `GlobalIDShift` 还会错），写成不依赖手算的等价式：`(1023<<43)+(2^43-1)` 恰好等于 `Number.MAX_SAFE_INTEGER`、`1024<<43` 是第一个溢出值 —— 与测试用同一个式子，将来改位移位数时注释和测试会一起显得可疑。**发现来源：工程师二（`node_config.go`）、工程师一（补出测试里那一份）** |
 | 9 | **迁移 0044 的 `E4` 段「兜底再补一次号」在真库里恒为 0 行**（B 段已补完），只在滚动重启的并发窗口里才有意义 | 一次性临时库里造不出并发写入，QA 如实记为「设计上接受、**未验证**」——不为了让它绿去构造场景 | 不处理；记录在此，避免日后有人把它当「已验证」 |
-| 10 | 迁移 0044 的 `E4` 之外，本版**没有**其它未验证假设 | — | — |
+| 10 | 迁移 0044 的 `E4` 之外，本版**代码层面**的假设都已被真库门禁覆盖（**但生产端到端未实证，见第 11 项**） | — | — |
+| 11 | **生产环境跨节点复制的一次真实往返：未实证（裁决 C）** | 唯一能实证它的办法是往**活着的** `<BOT_ACCOUNT>`（id=472，7 天内还有 11 条消息）里写一条学习条目。三个选项摆过：**A** 写一句我发明的内容并保留 —— 等于把我刚删掉的「机器人台词」从后门放回来（用户红线：机器人说什么归他）；**B** 写标记串再 SQL 硬删 —— 残留 `admin_audit` + WAL + 备份，且软删走 `state='archived'` 还会涨 `fed_seq`，`items_total` 0→2 回不到 0，等于把本版刚验收的「两端 0 行」自己作废；**C** 不写 | **选 C**。替代覆盖三层：① `WireLearningItem` 逐字段 golden（精确 json 键名 + `[]byte` 走 base64 而非数组）；② `toWireLearningItem` → marshal → unmarshal → `validateRemoteLearningItem` → `toRemoteLearningItem` 往返等价（证明这两个映射函数互逆 —— **此前没有任何东西保证这一点**，17 条既有用例全是手工构造结构体、一个字节都不过）；③ 真 KEK 做 `Seal` → marshal → unmarshal → `Open`，断言明文逐字相同。**传输层另有活证**：n0 每 60 秒收到 n1 的报文且**解码成功**（失败发生在解码**之后**的归属判据），说明 HTTP / S2S 验签 / 信封解包 / JSON 解码四层在两端之间是活的。**仍未覆盖的只剩「学习条目那几个键名在真实进程间的那一次往返」——这一条不许被任何人写成"已验证"** |
+| 12 | 🔴 **朋友圈跨节点同步在 n0 上已中断（现网，非本版引入）**：n1 把 n0 **自己的墓碑**抖回给 n0 —— `validateRemoteMoment:282` 的 `tombstoneClaimsAllowed` 放行墓碑，`applyRemoteMoment:178` 的裸比较又拒绝，两个判据对同一行给出**相反**结论；随后 `sync_moments.go:111` 回退全量重拉、游标归 0、下一轮同一颗。自 11-13 00:00:54 起每 60 秒重演，6900 条 WARN，**n0 一条 n1 的动态都没收到** | 与本版功能无关：它是 v0.38.5「把 feed 归属条件放宽到墓碑」时留下的两套判据；本版发布后复核时由 QA 发现 | **v0.53.1 处理中**：源端 `ListDirectoryMoments` 增加 peer 入参、过滤 `home_node <> peer`（`MomentDirectoryDigest` **必须同口径**，否则拔掉楔子换来「条数减少 → 全量重拉」的同一个症状）；接收端仅在「墓碑 + 归属本机 + 本机该行已删」三条**同时**成立时跳过。**不得放宽成"墓碑一律放行"** —— 那等于允许对端删我自己的动态，名字叫墓碑不代表谁都能替你立碑 |
+| 13 | 客户端下载清单 `/dl/latest.json` 仍是 `0.46.0`，服务端已是 `v0.53.0` | 本版不动客户端产物 | 下次发客户端时一并更新；在此之前别让 `check-live.sh` 或任何人把它当成「版本没发上去」 |
 
 ### 八、这一轮的方法论（比代码更该留下的东西）
 

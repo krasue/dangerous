@@ -700,8 +700,15 @@ export interface LearningImportResult {
   chunks: number;
   added: number;
   duplicates: number;
-  /** true = 有分块超过单条字数上限，被截断 / 丢弃（界面必须显式提示）。 */
-  too_long: boolean;
+  /**
+   * 🔴 **int，不是 bool** —— 语义是「有几块长到必须硬切」，
+   * 来自后端的 `learn.SplitWithStats(text) ([]Chunk, int)`（第二个返回值），
+   * 响应里就是 `"too_long": 0` / `"too_long": 2`。
+   *
+   * 写成 boolean 的话 tsc 不会报错（JSON 是运行时解析的），但界面就只剩
+   * 「有没有」、拿不到「几块」—— 而管理员正需要知道回头要改几处。
+   */
+  too_long: number;
   preview: LearningPreviewItem[];
 }
 
@@ -789,11 +796,13 @@ export function addLearningItem(
 }
 
 /**
- * 批量导入（按 `## 小标题` 切块）。
+ * 批量导入（切块规则见 learningLogic.ts 的 SPLIT_RULE_HINT：三级 ——
+ * 小标题 → 空行分段 → 单块超 4000 字硬切）。
  *
  * dry_run=true 是**预览**：后端 SplitWithStats 切块后只算标题 / 字数 / sha8，
  * 一个字节都不写库（added / duplicates 此时都是 0）。
- * 切块结果不符合预期时只能一条条删，所以界面必须强制「先预览、再导入」。
+ * 切块结果不符合预期时只能一条条删，所以界面必须强制「先预览、再导入」
+ * （判据是 learningLogic.canImport，有 selftest 覆盖）。
  */
 export function importLearning(
   botId: number,

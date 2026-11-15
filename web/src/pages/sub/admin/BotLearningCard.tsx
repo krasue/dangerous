@@ -9,10 +9,16 @@
 //     生效；记忆（scope=user）**必须绑定到某一个人**，别人对话时不会被召回。
 //     所以「记忆」tab 多一个「归属用户」输入框，没填就不发请求
 //     （服务端会回 400 owner_required，发出去只是白白失败一次）。
-//  2. **导入强制两步**：预览（dry_run，一个字节都不写）→ 确认。切块按
-//     `## 小标题` 切，切错了只能一条条删，先看清楚比事后收拾便宜。
+//  2. **导入强制两步**：预览（dry_run，一个字节都不写）→ 确认。切块按三级规则
+//     （小标题 → 空行分段 → 超 4000 字硬切），切错了只能一条条删，
+//     先看清楚比事后收拾便宜。
 //  3. **列表里没有正文**（后端刻意如此），看正文要点标题走详情接口。
 //     正文是运营方的产品内容，本组件不把它送进任何 console。
+//
+// 🔴 本文件只负责渲染与状态。所有判断（能不能导入 / 为什么不能 / 显示什么字 /
+// 算第几条 / 来源怎么标）都在 learningLogic.ts 里，有
+// scripts/learning-logic.selftest.ts 逐条断言 —— 「没预览不许导入」这条纪律
+// 由此进 `npm run build`，而不是靠人点页面记住。
 //
 // 样式 / 错误处理 / 按钮禁用逻辑全部沿用 BotPersonaCard（.ui-* /
 // .bot-persona-* / ConfirmDialog）：同一页里两块相似的功能不该长成两副样子。
@@ -26,6 +32,11 @@ import { ApiError } from '../../../api';
 import { ConfirmDialog } from '../../../components/ConfirmDialog';
 import { newId } from '../../../uuid';
 import { fmtDateTime } from '../../../format';
+import {
+  MEMORY_KIND_OPTIONS, SPLIT_RULE_HINT, canImport, canLoadList, canPreview, clipText,
+  deltaValue, hardSplitWarning, importOutcomeSummary, kindLabel, learningErrorText,
+  pageLabel, sourceLabel, sourceTagClass, splitPreviewSummary, statValue,
+} from './learningLogic';
 import {
   deleteLearningItem, getLearningItem, getLearningStats, importLearning,
   listLearning, searchLearning,
@@ -54,63 +65,16 @@ interface Msg {
   bad: boolean;
 }
 
-/** kind 的中文名（本版四个取值，后端 learn.Kind）。 */
-function kindLabel(kind: string): string {
-  if (kind === 'knowledge') return '知识';
-  if (kind === 'fact') return '事实';
-  if (kind === 'episode') return '经历';
-  if (kind === 'relation') return '关系';
-  return kind;
-}
-
 /**
- * 来源的中文名 + 是否需要视觉区分。
+ * 组件里唯一保留的分支：把 unknown 解包成 (code, message)。
  *
- * 🔴 `extract` 刻意给 warn 色（明显不同），但文案必须照实说「批量导入 / 抽取」：
- * 后端 **管理端 import 接口写的就是 SourceExtract**（bot_learning.go 的
- * import 分支），所以把 extract 一概写成「机器人自己猜的」会把运营方自己
- * 刚导入的条目污名化。真正的判断依据只有详情里的 confidence，而它也只是
- * 一个倾向（导入恒为 1，抽取按模型自评），不能当铁证。
+ * 真正的错误码 → 中文映射在 learningLogic.learningErrorText，那个文件不能
+ * import ApiError（它在 '../../../api' 里，会拖进 fetch / localStorage，
+ * 在 Node 下跑不起来，自测就没了）。所以这里只做类型解包，不做判断。
  */
-function sourceMeta(source: string): { label: string; cls: string } {
-  if (source === 'admin') return { label: '后台录入', cls: '' };
-  if (source === 'cli') return { label: '命令行', cls: '' };
-  if (source === 'extract') return { label: '切块导入/抽取', cls: 'bot-persona-tag--warn' };
-  if (source === 'chat') return { label: '对话沉淀', cls: '' };
-  return { label: source || '未知', cls: '' };
-}
-
-/**
- * 错误码 → 可直接展示的中文。
- *
- * 码的取值逐字对齐 server/internal/httpapi/bot_learning.go 的常量：
- * learning_invalid / owner_required / owner_not_found / not_found /
- * internal / db_unavailable（另加 api.ts 的 forbidden / node_unreachable）。
- * 分类是为了让管理员知道**下一步该改什么**，而不是只看到一句「失败」。
- */
-function learningErrorText(e: unknown): string {
-  if (e instanceof ApiError) {
-    if (e.code === 'owner_required') return '记忆必须绑定归属用户：请先填「归属用户」用户名';
-    if (e.code === 'owner_not_found') return '归属用户不存在或不可用（已注销 / 停用的账号不能写记忆）';
-    if (e.code === 'learning_invalid') return `提交内容不符合要求：${e.message}`;
-    if (e.code === 'not_found') return '条目或机器人不存在（条目可能已被删除）';
-    if (e.code === 'db_unavailable') return '学习条目未启用或数据库不可用（服务端未装配学习存储）';
-    if (e.code === 'forbidden') return '当前账号没有权限操作该机器人';
-    if (e.code === 'node_unreachable') return '无法连接服务器';
-    if (e.code === 'internal') return '服务端错误（已记录服务端日志）';
-    return e.message || `请求失败（${e.code}）`;
-  }
+function errText(e: unknown): string {
+  if (e instanceof ApiError) return learningErrorText(e.code, e.message);
   return e instanceof Error ? e.message : String(e);
-}
-
-/** 截断长正文用于列表/命中展示（不改变返回数据本身）。 */
-function clip(text: string, max: number): string {
-  return text.length > max ? `${text.slice(0, max)}…` : text;
-}
-
-/** 统计项取值；未加载 / 加载失败一律「—」，绝不挡住下面的功能。 */
-function statText(stats: LearningStats | null, key: keyof LearningStats): string {
-  return stats == null ? '—' : String(stats[key]);
 }
 
 /** 一行反馈（info / error）。 */
@@ -120,13 +84,6 @@ function MsgLine({ msg }: { msg: Msg | null }) {
     <div className={`ui-hint bot-persona-msg${msg.bad ? ' bot-hint-error' : ''}`}>{msg.text}</div>
   );
 }
-
-/** 记忆 tab 的类别选项（知识 tab 恒为 knowledge，不摆选项）。 */
-const MEMORY_KINDS: { value: LearningKind; label: string }[] = [
-  { value: 'fact', label: '事实' },
-  { value: 'episode', label: '经历' },
-  { value: 'relation', label: '关系' },
-];
 
 export default function BotLearningCard({ botId }: Props) {
   // input 的 id 必须唯一（同一页面可能有多个实例），走 uuid.ts 而不是硬编码。
@@ -138,7 +95,7 @@ export default function BotLearningCard({ botId }: Props) {
    * 归属用户名（只受记忆 tab 用）。
    *
    * 🔴 刻意不用「输入即请求」：每敲一个字符都发一次 list 会打出一串注定
-   * 400 owner_not_found 的请求，而管理员只是在打字。列表只在切换 tab /
+   * owner_not_found 的请求，而管理员只是在打字。列表只在切换 tab /
    * 点「加载记忆」时拉；预览 / 导入 / 试召回则直接用当前输入值。
    */
   const [ownerInput, setOwnerInput] = useState('');
@@ -176,8 +133,6 @@ export default function BotLearningCard({ botId }: Props) {
 
   const ownerName = ownerInput.trim();
   const needOwner = tab === 'user';
-  /** 记忆 tab 未填归属用户 = 一切需要 owner 的动作都禁用。 */
-  const ownerReady = !needOwner || ownerName !== '';
   /** 知识 tab 恒 knowledge；记忆 tab 用用户选的类别。 */
   const effectiveKind: LearningKind = tab === 'bot' ? 'knowledge' : kind;
 
@@ -190,7 +145,7 @@ export default function BotLearningCard({ botId }: Props) {
     } catch (e) {
       // 统计是「锦上添花」：失败只把数字变成「—」，不弹错、不挡导入。
       setStats(null);
-      setStatsErr(learningErrorText(e));
+      setStatsErr(errText(e));
     }
   }, [botId]);
 
@@ -227,7 +182,7 @@ export default function BotLearningCard({ botId }: Props) {
     } catch (e) {
       setItems([]);
       setTotal(0);
-      setListMsg({ text: `列表加载失败：${learningErrorText(e)}`, bad: true });
+      setListMsg({ text: `列表加载失败：${errText(e)}`, bad: true });
     } finally {
       setListLoading(false);
     }
@@ -291,12 +246,8 @@ export default function BotLearningCard({ botId }: Props) {
   /** 第一步：dry-run 预览。一个字节都不写库。 */
   async function doPreview(): Promise<void> {
     if (botId == null || importing) return;
-    if (tab === 'user' && ownerName === '') {
-      setImpMsg({ text: '记忆必须绑定归属用户：请先填「归属用户」用户名', bad: true });
-      return;
-    }
-    if (text.trim() === '') {
-      setImpMsg({ text: '先把要导入的文档贴进文本框（或选一个 .md / .txt 文件）', bad: true });
+    if (!previewGate.ok) {
+      setImpMsg({ text: previewGate.reason ?? '不能预览', bad: true });
       return;
     }
     setImporting(true);
@@ -306,30 +257,35 @@ export default function BotLearningCard({ botId }: Props) {
       const res = await importLearning(botId, buildImportBody(true));
       setPreview(res);
     } catch (e) {
-      setImpMsg({ text: `预览失败：${learningErrorText(e)}`, bad: true });
+      setImpMsg({ text: `预览失败：${errText(e)}`, bad: true });
     } finally {
       setImporting(false);
     }
   }
 
-  /** 第二步：确认导入（必须已有一次成功的预览）。 */
+  /** 第二步：确认导入（必须已有一次成功的预览，判据在 learningLogic.canImport）。 */
   async function doImport(): Promise<void> {
-    if (botId == null || preview == null || importing) return;
+    if (botId == null || importing) return;
+    if (!importGate.ok) {
+      setImpMsg({ text: importGate.reason ?? '不能导入', bad: true });
+      return;
+    }
     setImporting(true);
     setImpMsg(null);
     try {
       const res = await importLearning(botId, buildImportBody(false));
-      const parts = [`导入完成：新增 ${res.added} 条，重复跳过 ${res.duplicates} 条`];
-      if (res.too_long) {
-        parts.push('其中有分块超过单条字数上限（被截断 / 丢弃），建议自己拆细后再导入一次');
-      }
-      setImpMsg({ text: parts.join('；'), bad: res.too_long });
+      const outcome = importOutcomeSummary({
+        added: res.added,
+        duplicates: res.duplicates,
+        tooLong: res.too_long,
+      });
+      setImpMsg({ text: outcome.text, bad: outcome.warn });
       // 预览作废：同一份文本再导一次必须重新看切块结果。
       setPreview(null);
       await loadStats();
       await loadList(offset);
     } catch (e) {
-      setImpMsg({ text: `导入失败：${learningErrorText(e)}`, bad: true });
+      setImpMsg({ text: `导入失败：${errText(e)}`, bad: true });
     } finally {
       setImporting(false);
     }
@@ -350,7 +306,7 @@ export default function BotLearningCard({ botId }: Props) {
       setDetail(res);
     } catch (e) {
       setDetail(null);
-      setDetailErr(learningErrorText(e));
+      setDetailErr(errText(e));
     } finally {
       setDetailLoadingId(null);
     }
@@ -375,7 +331,7 @@ export default function BotLearningCard({ botId }: Props) {
       await loadStats();
       await loadList(nextOffset);
     } catch (e) {
-      setListMsg({ text: `删除失败：${learningErrorText(e)}`, bad: true });
+      setListMsg({ text: `删除失败：${errText(e)}`, bad: true });
     } finally {
       setBusy(false);
     }
@@ -400,7 +356,7 @@ export default function BotLearningCard({ botId }: Props) {
       setHits(res.hits);
     } catch (e) {
       setHits(null);
-      setSearchErr(learningErrorText(e));
+      setSearchErr(errText(e));
     } finally {
       setSearching(false);
     }
@@ -416,15 +372,24 @@ export default function BotLearningCard({ botId }: Props) {
     );
   }
 
-  const canPreview = !importing && ownerReady && text.trim() !== '';
-  const canImport = !importing && ownerReady && preview != null && preview.chunks > 0;
+  // 三个闸门都在 learningLogic（纯函数、有断言），这里只叠加「正在请求中」。
+  const previewGate = canPreview({ scope: tab, ownerUsername: ownerInput, text });
+  const importGate = canImport({
+    scope: tab, ownerUsername: ownerInput, text, previewed: preview != null,
+  });
+  const canDoPreview = !importing && previewGate.ok;
+  const canDoImport = !importing && importGate.ok;
+  const ownerReady = canLoadList({ scope: tab, ownerUsername: ownerInput }).ok;
+
   const previewShown = preview == null ? [] : preview.preview.slice(0, PREVIEW_LIMIT);
+  const previewSummary = preview == null
+    ? ''
+    : splitPreviewSummary({ chunks: preview.chunks, tooLong: preview.too_long });
+  const previewWarn = preview == null ? '' : hardSplitWarning({ tooLong: preview.too_long });
   const listHint = tab === 'bot'
     ? '还没有知识条目，先用下面的导入区喂一份文档'
     : `「${ownerName}」还没有记忆条目，先用下面的导入区喂一份文档`;
-  const rangeText = total === 0
-    ? '共 0 条'
-    : `第 ${offset + 1}–${offset + items.length} 条 / 共 ${total} 条`;
+  const rangeText = pageLabel(total, offset, PAGE_SIZE);
   const searchScopeHint = tab === 'user' && ownerName !== ''
     ? `检索范围：这个机器人的知识 + 「${ownerName}」的记忆（与线上完全相同的 BM25 排序）。`
     : '检索范围：只有这个机器人的知识（记忆仅在填入归属用户时才会被召回）。';
@@ -442,21 +407,19 @@ export default function BotLearningCard({ botId }: Props) {
           </div>
           <div className="bot-learn-stats">
             <div className="bot-learn-stat">
-              <div className="bot-learn-stat-num">{statText(stats, 'bot_items')}</div>
+              <div className="bot-learn-stat-num">{statValue(stats, 'bot_items')}</div>
               <div className="bot-learn-stat-label">知识条目</div>
             </div>
             <div className="bot-learn-stat">
-              <div className="bot-learn-stat-num">{statText(stats, 'user_items')}</div>
+              <div className="bot-learn-stat-num">{statValue(stats, 'user_items')}</div>
               <div className="bot-learn-stat-label">记忆条目</div>
             </div>
             <div className="bot-learn-stat">
-              <div className="bot-learn-stat-num">{statText(stats, 'users')}</div>
+              <div className="bot-learn-stat-num">{statValue(stats, 'users')}</div>
               <div className="bot-learn-stat-label">有记忆的人数</div>
             </div>
             <div className="bot-learn-stat">
-              <div className="bot-learn-stat-num">
-                {stats == null ? '—' : `+${stats.last_24h}`}
-              </div>
+              <div className="bot-learn-stat-num">{deltaValue(stats)}</div>
               <div className="bot-learn-stat-label">近 24h 新增</div>
             </div>
           </div>
@@ -510,7 +473,7 @@ export default function BotLearningCard({ botId }: Props) {
         <div className="ui-form">
           <div className="bot-persona-head">
             <span className="ui-label">导入{tab === 'bot' ? '知识' : '记忆'}</span>
-            <span className="ui-hint">按 ## 小标题切块 · 先预览再确认</span>
+            <span className="ui-hint">先预览再确认 · dry-run 不写库</span>
           </div>
 
           <div className="ui-field">
@@ -520,8 +483,7 @@ export default function BotLearningCard({ botId }: Props) {
               placeholder={'把整篇文档贴在这里，用 “## 小标题” 分段：\n\n## 营业时间\n工作日 10:00–22:00，节假日 11:00–21:00。'}
               onChange={(e) => { setText(e.target.value); invalidatePreview(); }} />
             <div className="ui-hint">
-              共 {text.length} 字符。切块只认 “## ” 开头的行：每个小标题下的一段变成一条独立条目，
-              标题取自该小标题。没有小标题的文档会变成一条。
+              共 {text.length} 字符。{SPLIT_RULE_HINT}
             </div>
           </div>
 
@@ -540,10 +502,10 @@ export default function BotLearningCard({ botId }: Props) {
             <div className="ui-field">
               <span className="ui-label">记忆类别</span>
               <div className="ui-seg">
-                {MEMORY_KINDS.map((k) => (
+                {MEMORY_KIND_OPTIONS.map((k) => (
                   <button key={k.value} type="button"
                     className={`ui-seg-item ${effectiveKind === k.value ? 'is-on' : ''}`}
-                    onClick={() => { setKind(k.value); invalidatePreview(); }}>
+                    onClick={() => { setKind(k.value as LearningKind); invalidatePreview(); }}>
                     {k.label}
                   </button>
                 ))}
@@ -556,39 +518,32 @@ export default function BotLearningCard({ botId }: Props) {
           )}
 
           <div className="bot-slot-actions">
-            <button type="button" className="ui-btn" disabled={!canPreview}
+            <button type="button" className="ui-btn" disabled={!canDoPreview}
               onClick={() => void doPreview()}>
               {importing ? '处理中…' : '预览切块'}
             </button>
-            <button type="button" className="ui-btn ui-btn--primary" disabled={!canImport}
+            <button type="button" className="ui-btn ui-btn--primary" disabled={!canDoImport}
               onClick={() => void doImport()}>
               确认导入
             </button>
           </div>
           {preview == null && (
             <div className="ui-hint">
-              先点「预览切块」：它是 dry-run，一个字节都不写库，只告诉你这份文档会被切成几块、
-              每块多少字。切块不符合预期时只能一条条删，所以不允许跳过预览直接导入。
+              {previewGate.ok
+                ? '先点「预览切块」：它是 dry-run，一个字节都不写库，只告诉你这份文档会被切成几块、每块多少字。切块不符合预期时只能一条条删，所以不允许跳过预览直接导入。'
+                : `先满足条件再预览：${previewGate.reason ?? ''}`}
             </div>
           )}
           <MsgLine msg={impMsg} />
 
           {preview != null && (
             <div className="ui-field">
-              <span className="ui-label">切块预览：{preview.chunks} 块</span>
-              {preview.chunks === 0 && (
-                <div className="ui-hint bot-hint-error">
-                  切不出任何分块：文档是空的，或者只有空白字符。
-                </div>
-              )}
-              {preview.too_long && (
+              <span className="ui-label">切块预览：{previewSummary}</span>
+              {previewWarn !== '' && (
                 <div className="bot-persona-report bot-persona-report--bad">
                   <div className="bot-persona-line">
                     <span className="bot-persona-code">too_long</span>
-                    <span>
-                      有分块超过单条字数上限，导入时会被截断或丢弃 —— 先自行把这一段拆细，
-                      否则线上召回拿到的内容是残缺的。
-                    </span>
+                    <span>{previewWarn}</span>
                   </div>
                 </div>
               )}
@@ -596,7 +551,7 @@ export default function BotLearningCard({ botId }: Props) {
                 <div className="bot-persona-sections bot-learn-preview">
                   {previewShown.map((p, i) => (
                     <div className="bot-persona-row" key={`pv-${i}-${p.sha8}`}>
-                      <span className="bot-persona-row-title">{p.title || '（无标题）'}</span>
+                      <span className="bot-persona-row-title">{p.title || '（无标题 · 按空行分段）'}</span>
                       <span className="ui-hint">{p.chars} 字</span>
                       <span className="bot-persona-code">{p.sha8}</span>
                     </div>
@@ -622,9 +577,7 @@ export default function BotLearningCard({ botId }: Props) {
         <div className="ui-form">
           <div className="bot-persona-head">
             <span className="ui-label">{tab === 'bot' ? '知识条目' : '记忆条目'}</span>
-            <span className="ui-hint">
-              {listLoading ? '加载中…' : `${rangeText}`}
-            </span>
+            <span className="ui-hint">{listLoading ? '加载中…' : rangeText}</span>
             <span className="bot-persona-row-actions">
               <button type="button" className="ui-btn ui-btn--ghost"
                 disabled={listLoading || !ownerReady}
@@ -647,7 +600,9 @@ export default function BotLearningCard({ botId }: Props) {
                 <span className="bot-persona-tag">
                   {detail.scope === 'user' ? `记忆 · ${detail.owner || '—'}` : '知识 · 所有人可见'}
                 </span>
-                <span className="bot-persona-tag">{sourceMeta(detail.source).label}</span>
+                <span className={`bot-persona-tag ${sourceTagClass(detail.source)}`}>
+                  {sourceLabel(detail.source)}
+                </span>
                 <span className="ui-hint">
                   {detail.chars} 字 · 置信度 {detail.confidence.toFixed(2)}
                 </span>
@@ -680,27 +635,24 @@ export default function BotLearningCard({ botId }: Props) {
                   <span>标题</span><span>归属</span><span>字数</span>
                   <span>来源</span><span>创建时间</span>
                 </div>
-                {items.map((it) => {
-                  const src = sourceMeta(it.source);
-                  return (
-                    <div className="bot-learn-row" key={it.id}>
-                      <button type="button" className="bot-learn-title"
-                        title="点开看正文"
-                        disabled={detailLoadingId === it.id || busy}
-                        onClick={() => void toggleDetail(it)}>
-                        {detailLoadingId === it.id
-                          ? '读取中…'
-                          : (it.title || '（无标题）')}
-                      </button>
-                      <span>{it.owner ? it.owner : '—'}</span>
-                      <span>{it.chars} 字</span>
-                      <span>
-                        <span className={`bot-persona-tag ${src.cls}`}>{src.label}</span>
+                {items.map((it) => (
+                  <div className="bot-learn-row" key={it.id}>
+                    <button type="button" className="bot-learn-title"
+                      title="点开看正文"
+                      disabled={detailLoadingId === it.id || busy}
+                      onClick={() => void toggleDetail(it)}>
+                      {detailLoadingId === it.id ? '读取中…' : (it.title || '（无标题）')}
+                    </button>
+                    <span>{it.owner ? it.owner : '—'}</span>
+                    <span>{it.chars} 字</span>
+                    <span>
+                      <span className={`bot-persona-tag ${sourceTagClass(it.source)}`}>
+                        {sourceLabel(it.source)}
                       </span>
-                      <span>{fmtDateTime(it.created_at)}</span>
-                    </div>
-                  );
-                })}
+                    </span>
+                    <span>{fmtDateTime(it.created_at)}</span>
+                  </div>
+                ))}
               </div>
               <div className="ui-hint">
                 来源说明：后台录入 = 在管理端单条提交；命令行 = 由 CLI 手喂；
@@ -766,7 +718,7 @@ export default function BotLearningCard({ botId }: Props) {
                       <span className="bot-persona-tag">{kindLabel(h.kind)}</span>
                       <span className="ui-hint">#{h.id} · 分数 {h.score.toFixed(3)}</span>
                     </div>
-                    <div className="bot-learn-body bot-learn-body--hit">{clip(h.body, HIT_CLIP)}</div>
+                    <div className="bot-learn-body bot-learn-body--hit">{clipText(h.body, HIT_CLIP)}</div>
                   </div>
                 ))}
               </div>

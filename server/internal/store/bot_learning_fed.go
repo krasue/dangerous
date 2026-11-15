@@ -268,8 +268,8 @@ type LearningUpsertResult struct {
 //	   `accounts.id`，accounts 同样在这套全局 ID 里 —— `store.EnsureGlobalIDBase`
 //	   的白名单第一行就是 `accounts/accounts_id_seq`（store.EnsureGlobalIDBase 的
 //	   targets 列表，判据是"这个 id 会不会出现在发给别的节点的数据里"），main.go 在
-//	   **任何业务插入之前**把它抬到 `node_id<<43`（cmd/dangerous-server/main.go:582
-//	   是调用点，顺序纪律写在同一文件 :133-135）。所以 n1 上新建的
+//	   **任何业务插入之前**把它抬到 `node_id<<43`（main.go 里「2) 全局 ID 基座」
+//	   那一步是调用点，顺序纪律写在同文件顶部的启动步骤注释里）。所以 n1 上新建的
 //	   机器人，id 一定 ≥ 1<<43；而 id 落在 n1 却归属别处的账号，连目录通道都
 //	   进不来（fedsync/sync.go 的 validateRemote 对 accounts.id 用同一条号段规则，
 //	   机器人通道 fedsync/bots.go 的 validateRemoteBot 对 AccountID 也是）。
@@ -344,16 +344,21 @@ func (s *Store) UpsertRemoteLearningItem(ctx context.Context, peerNode int16, it
 	// 🔴 bot_id 与条目 id **同属一套全局 ID**，所以也必须在**对端号段**里。
 	//
 	// 为什么这条容易写错（我自己在这里绕过一次弯，把结论记下来）：
-	// `accounts.id` 的列类型是 `BIGSERIAL`（0001_init.sql:6），看起来就是普通
-	// 自增小整数；但序列的**起点**被启动流程抬到了 `node_id<<43`
-	// （store.EnsureGlobalIDBase 的白名单第一行就是 accounts/accounts_id_seq；
-	// cmd/dangerous-server/main.go:133-135 要求它"必须在任何业务插入之前"）。
+	// `accounts.id` 的列类型是 `BIGSERIAL`（0001_init.sql 的 CREATE TABLE accounts
+	// 第一列），看起来就是普通自增小整数；但序列的**起点**被启动流程抬到了
+	// `node_id<<43`（store.EnsureGlobalIDBase 的目标列表第一行就是
+	// accounts/accounts_id_seq；main.go 的启动步骤注释「2) EnsureGlobalIDBase
+	// 再抬序列」写着它「必须在**任何业务插入之前**」）。
 	// 也就是说 BIGSERIAL 只说明号是谁发的，不说明号从哪开始。
 	// 旁证三条：账号目录通道 validateRemote 对 accounts.id 用同一条号段规则
 	// （fedsync/sync.go）、机器人配置通道对 AccountID 也是（fedsync/bots.go 的
 	// validateRemoteBot）、
-	// CHANGELOG 的全局 ID 方案明说"只抬 accounts / messages / rooms 三张表 ——
-	// 只有它们的 id 会被别的节点引用"。
+	// CHANGELOG 的全局 ID 方案明说「只抬 accounts / messages / rooms 三张表 ——
+	// 只有它们的 id 会被别的节点引用」。
+	//
+	// ⚠️ 这里原来写的是具体行号（`0001_init.sql:6`、`main.go:133-135`）。改成按
+	// 符号指的是因为 CHANGELOG 已经记过这条教训：**改别人的注释也会让行号漂移**，
+	// 而这种引用失效时不会有任何测试变红。
 	//
 	// 为什么必须有这一道，而不是只信下面那道 `SELECT home_node FROM accounts`：
 	//   · `UpsertRemoteLearningItem` 是 exported 的。将来任何新调用方（后台修复

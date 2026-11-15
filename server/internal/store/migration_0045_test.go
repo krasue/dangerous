@@ -132,15 +132,42 @@ func TestMigration0045DDLShape(t *testing.T) {
 	// NOT VALID 真正省掉的是**校验扫描**（于是存量脏行不会 23514 → 迁移不会
 	// 因此失败），与锁无关。
 	//
-	// 为什么这条要用**未剥注释**的 sql 断言：要钉的恰恰是注释里的论据。
-	// 错论据比缺注释贵 —— 下一个人照「不锁表」评估上线风险，结论会是错的。
-	if strings.Contains(sql, "不扫存量、不锁表") {
+	// ⚠️ 这条断言的**真实能力只有一个**：钉住那句**已经出现过一次的原话**。
+	// 它会在 `git revert`、从旧快照复制粘贴、合并老分支把它带回来时逐字命中。
+	// **换一种说法的错论据它抓不到** —— QA 实测三种绕过，全部绿：
+	//   · 「不锁表」→「不加表锁」
+	//   · 整句换成「只改元数据，不影响任何并发读写」
+	//   · 「不扫存量、不锁表」→「**不扫存量**、不锁表」（只加了个粗体标记）
+	// 所以**别把它当语义检查**：锁这件事没有被测试守住，只被「有人把它写清楚」
+	// 守住。这条断言的价值是让**已知错误论据的回归**不沉默，不是让新写的错论据
+	// 闭嘴 —— 把它的能力写大，等于在这个位置上重新制造一次「以为验过了」。
+	//
+	// 判据只看**文件头**（第一个 ALTER TABLE 语句之前）：断言的意图是「文件头
+	// 必须写明」，判据就必须与之一致 —— 否则把那句话挪到 D 段回退清单里，
+	// 断言照样绿，而失败信息还在说「文件头」。
+	header := sqlHeader(sql)
+	if strings.Contains(header, "不扫存量、不锁表") {
 		t.Error("🔴 0045 的文件头又出现了「不扫存量、不锁表」这个错论据：" +
 			"NOT VALID 省的是校验扫描，不是锁。ADD CONSTRAINT 取 ACCESS EXCLUSIVE " +
 			"且持到 COMMIT（QA 在 PG 17.11 实测，含「纯读 accounts 被挡 5 秒」）")
 	}
-	if !strings.Contains(sql, "ACCESS EXCLUSIVE") {
-		t.Error("0045 的文件头必须写明真实的锁级别 ACCESS EXCLUSIVE 与「持到 COMMIT」，" +
-			"否则后人读到的只有「不锁表」这个错误印象")
+	if !strings.Contains(header, "ACCESS EXCLUSIVE") {
+		t.Error("0045 的文件头（第一个 ALTER TABLE 之前）必须写明真实的锁级别 " +
+			"ACCESS EXCLUSIVE 与「持到 COMMIT」，否则后人读到的只有「不锁表」这个错误印象")
 	}
+}
+
+// firstAlterTableRe 抓的是**语句行**（行首 `ALTER TABLE`），注释里的 `--   ALTER TABLE`
+// 与 DO 块里的 `EXECUTE 'ALTER TABLE ...'` 都不匹配。
+var firstAlterTableRe = regexp.MustCompile(`(?m)^ALTER TABLE `)
+
+// sqlHeader 返回迁移文件**第一个 ALTER TABLE 语句之前**的全部文本（含注释）。
+//
+// 没有 `ALTER TABLE` 时返回全文 —— 那种情况下「文件头」就是全文，断言不至于
+// 因为找不到锚点而静默通过。
+func sqlHeader(sql string) string {
+	if loc := firstAlterTableRe.FindStringIndex(sql); loc != nil {
+		return sql[:loc[0]]
+	}
+	return sql
 }

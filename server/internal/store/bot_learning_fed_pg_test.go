@@ -352,9 +352,13 @@ func TestLearningFedAgainstPostgres(t *testing.T) {
 		if err != nil || res.Outcome != LearningApplied {
 			t.Fatalf("重复投递条目 %d：%+v err=%v", it.ID, res, err)
 		}
-		if res.Reason != LearningSkipNone {
-			t.Fatalf("重复投递条目 %d 的 reason = %q，期望 LearningSkipNone（\"\"）"+
-				"—— 幂等重放是「真的写进去了」，不是「跳过」", it.ID, res.Reason)
+		// 期望值是**一个常量**，比对与失败信息共用它 —— 否则把这里改成别的常量
+		// 之后，失败信息仍然在说「期望 LearningSkipNone」，诊断信息就在撒谎
+		// （QA 变异时亲眼看到过）。这是本版的主题：让诊断信息说真话。
+		const wantReason = LearningSkipNone
+		if res.Reason != wantReason {
+			t.Fatalf("重复投递条目 %d 的 reason = %q，期望 %q —— 幂等重放是"+
+				"「真的写进去了」，不是「跳过」", it.ID, res.Reason, wantReason)
 		}
 	}
 	if err := st.pool.QueryRow(ctx,
@@ -492,12 +496,15 @@ func TestLearningFedApplyKeepsBotOwnershipAgainstPostgres(t *testing.T) {
 		if res, uerr := st.UpsertRemoteLearningItem(ctx, 1, it); uerr != nil ||
 			res.Outcome != LearningApplied {
 			t.Fatalf("Apply：%+v err=%v", res, uerr)
-		} else if res.Reason != LearningSkipNone {
+		} else if wantReason := LearningSkipNone; res.Reason != wantReason {
 			// 这条用例的主体是"归属没被改"，但签名里多了一维就得两维都断：
 			// 只断 outcome 的话，"Applied + 某个 reason"这种自相矛盾的返回值
 			// 会原样通过 —— 而那正是「既说写成了、又解释为什么没写」的形态。
-			t.Fatalf("Apply 的 reason = %q，期望 LearningSkipNone（\"\"）："+
-				"能写进去就不该带跳过原因", res.Reason)
+			//
+			// 期望值走变量而不是写死在文案里：把它改成别的常量后，失败信息必须
+			// 跟着变，否则文案在撒谎（QA 变异时遇到过）。
+			t.Fatalf("Apply 的 reason = %q，期望 %q —— 能写进去就不该带跳过原因",
+				res.Reason, wantReason)
 		}
 	}
 	if !found {

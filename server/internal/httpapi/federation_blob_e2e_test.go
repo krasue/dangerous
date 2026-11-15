@@ -59,6 +59,7 @@ import (
 	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"image"
 	"image/color"
 	"image/jpeg"
@@ -641,8 +642,45 @@ func TestE2EFedBlobTamperedByteRejectedEvenForLegacyRow(t *testing.T) {
 	t.Logf("✅ 老行篡改被拒收（第 1 层独立生效）：%v", err)
 }
 
-// TestE2EFedBlobExpiredNotFetched 源节点已过期 → 404，接收端不写盘。
-// 顺手证明「真实 handler 的过期分支没被这次改动带坏」。
+// fedBlobE2ESetExpiry 把源节点某条 blob 的过期时刻推到过去 / 未来。
+//
+// 单独抽出来是因为这条用例的判据就是「同一份输入，只差 expires_at，
+// 结果必须不同」—— 两个方向必须用同一个改法，否则「不同」可能来自夹具差异。
+func fedBlobE2ESetExpiry(t *testing.T, env *fedBlobE2EEnv, blobID string, expired bool) {
+	t.Helper()
+	pool := env.src.store.DB()
+	if pool == nil {
+		t.Fatal("源节点没有连接池")
+	}
+	sql := `UPDATE image_blobs SET expires_at = now() + interval '2 hours' WHERE blob_id = $1`
+	if expired {
+		sql = `UPDATE image_blobs SET expires_at = now() - interval '1 hour' WHERE blob_id = $1`
+	}
+	tag, err := pool.Exec(context.Background(), sql, blobID)
+	if err != nil {
+		t.Fatalf("改源行过期时刻失败：%v", err)
+	}
+	if tag.RowsAffected() != 1 {
+		t.Fatalf("改过期时刻影响了 %d 行，期望 1 行（blob_id=%s）", tag.RowsAffected(), blobID)
+	}
+}
+
+// TestE2EFedBlobExpiredNotFetched 源节点已过期 → 404（`code=blob_expired`），
+// 接收端不写盘；**把同一行改回未过期 → 同一条 blob 必须拉成功**。
+//
+// 🔴 这条用例的判据是「两次输入只差 expires_at，结果必须不同」。
+// 只断言 `err != nil` 是在替别的 bug 鼓掌 —— 连不上、签名错、库错、夹具字段
+// 缺失，全都满足 `err != nil`，而它们与「过期」的处置完全不同。v0.55.0 验收时
+// 这条正是这么假绿的：QA 把夹具守卫拆掉，它照样绿。
+//
+// 为什么断言**原因码**而不只是状态码：4xx 里 403（签名 / 号段）与 404（过期 /
+// 不存在）运维含义不同；404 里 `blob_expired`（源上曾经有、现在过期了）与
+// `not_found`（源上本来就没有 / 已被清理）也不同 —— 前者说明 TTL 在正常工作，
+// 后者说明元数据和字节对不上。只匹配 `404` 会把四种情况混成一格。
+//
+// 另外顺手钉住 `S2SError.Retryable()` 的判据：404 必须**不可重试**。这条是
+// P0-2 的前提 —— 一旦 404 被判成可重试，就又会长出「每轮重试同一条、
+// 4 天 1307 条」那个形状（见 federation_blob.go 文件头）。
 func TestE2EFedBlobExpiredNotFetched(t *testing.T) {
 	env := fedBlobE2ESetup(t)
 	proc := media.NewImageProc()
@@ -652,27 +690,65 @@ func TestE2EFedBlobExpiredNotFetched(t *testing.T) {
 	}
 	blobID := fedBlobE2EBlobID(t, "expired")
 	srcRow := fedBlobE2ESeedSource(t, env, blobID, decoded, true)
-	// 把源节点的过期时刻推到过去。
-	pool := env.src.store.DB()
-	if pool == nil {
-		t.Fatal("源节点没有连接池")
-	}
-	if _, err := pool.Exec(context.Background(),
-		`UPDATE image_blobs SET expires_at = now() - interval '1 hour' WHERE blob_id = $1`, blobID); err != nil {
-		t.Fatalf("改源行过期时刻失败：%v", err)
-	}
 	fedBlobE2ESeedReceiver(t, env, blobID, srcRow, media.SHA256(decoded.Bytes))
+
+	// ── A. 源行已过期 → 必须失败，且失败原因必须是「过期」──
+	fedBlobE2ESetExpiry(t, env, blobID, true)
 
 	row, err := env.rcv.store.GetImageBlob(context.Background(), blobID)
 	if err != nil {
 		t.Fatalf("读接收行失败：%v", err)
 	}
-	if _, err := env.rcv.app.fetchBlobIntoLocal(context.Background(), row); err == nil {
-		t.Fatalf("🔴 源节点已过期（404）却拉成功了")
-	} else {
-		t.Logf("✅ 过期 blob 未拉取：%v", err)
+	_, ferr := env.rcv.app.fetchBlobIntoLocal(context.Background(), row)
+	if ferr == nil {
+		t.Fatalf("🔴 源节点已过期却拉成功了")
+	}
+	var s2e *federation.S2SError
+	if !errors.As(ferr, &s2e) {
+		t.Fatalf("🔴 失败原因不是「对端返回了非 200」（期望 *federation.S2SError）：%v\n"+
+			"这一格最容易假绿的一类：连不上 / 签名失败 / 库报错 / 夹具字段缺失，"+
+			"它们的 err 也非 nil，但都不是这条用例想验的事", ferr)
+	}
+	if s2e.Status != http.StatusNotFound {
+		t.Fatalf("🔴 源节点返回 %d，期望 404。403（签名 / 号段）与 404 的运维含义不同："+
+			"前者说明「这台节点不认我」，后者说明「这张图没了」", s2e.Status)
+	}
+	// Body 是 handleFederationBlob 的 JSON 错误体（见 federation_blob.go 的
+	// 过期分支）。断言**码**而不是人话：人话随时可能被人改文案。
+	if !strings.Contains(s2e.Body, "blob_expired") {
+		t.Fatalf("🔴 错误码不是 blob_expired（拿到的是 %q）。404 有两种以上含义："+
+			"过期（TTL 正常）与不存在（元数据与字节对不上），处置不同", s2e.Body)
+	}
+	if s2e.Retryable() {
+		t.Fatalf("🔴 404 被判成可重试 —— 这正是「每轮重试同一条、4 天 1307 条」的形状。"+
+			"过期是终态：再问一万次源节点也不会有字节")
 	}
 	fedBlobE2EAssertRejectedCleanly(t, env, blobID, media.SHA256(decoded.Bytes))
+	t.Logf("✅ 过期未被拉取：status=%d body=%s", s2e.Status, e2eClip([]byte(s2e.Body)))
+
+	// ── B. 同一行改回未过期 → 同一条 blob 必须拉成功 ──
+	//
+	// 这一步不是为了多测一条成功路径，是为了否掉两种假绿：
+	//   · 守卫没接上（那 A 段会因为别的原因红，B 段照样成功）；
+	//   · 接上了但没影响结果（B 段会露出"拉不下来"）。
+	// 只有「两次输入只差一个字段、结果必须不同」才能同时否掉它们。
+	fedBlobE2ESetExpiry(t, env, blobID, false)
+
+	row2, err := env.rcv.store.GetImageBlob(context.Background(), blobID)
+	if err != nil {
+		t.Fatalf("读接收行失败：%v", err)
+	}
+	got, err := env.rcv.app.fetchBlobIntoLocal(context.Background(), row2)
+	if err != nil {
+		t.Fatalf("🔴 同一行改回未过期后仍然拉不下来（%v）—— 说明 A 段的失败不是由 "+
+			"expires_at 决定的，这条用例证明不了任何事", err)
+	}
+	if got.StoragePath == "" {
+		t.Fatalf("拉取成功却返回空 storage_path")
+	}
+	fedBlobE2EAssertLanded(t, env, blobID, decoded.Bytes)
+	t.Logf("✅ 同一行改回未过期后拉取成功（%d 字节落盘，stored_sha256 已写回）",
+		len(decoded.Bytes))
 }
 
 // ── 库准备：一条管理库 DSN → 两个已迁移的临时库 ──────────────────
@@ -788,4 +864,23 @@ func e2eProvisionTwoDatabases(t *testing.T, adminDSN string) (srcDSN, rcvDSN str
 // 这三条都不覆盖：产品代码本身的拒收逻辑（那由 federation_blob_digest_test.go
 // 的纯函数用例 + 本文件的功能断言管），也不覆盖"两个进程 / TLS / nginx"
 // （边界见文件头）。
+
+// ────────────────── 过期用例（发布阻断那条假绿）的变异 ──────────────────
+//
+// `TestE2EFedBlobExpiredNotFetched` 原来只断言 `err != nil`，而连不上、签名错、
+// 库错、夹具字段缺失都满足它 —— QA 把夹具守卫拆掉它照样绿。改成
+// 「*federation.S2SError → Status=404 → Body 含 blob_expired → 不可重试」，
+// 并补了同形状反例（同一行改回未过期必须拉成功）。两条变异都做了：
+//
+//	M-D  把源行的 expires_at 改回未来（源不过期）
+//	    → 红在「🔴 源节点已过期却拉成功了」
+//	M-E  在 fetch 前把源行删掉（源返回 404 但 code=not_found）
+//	    → 红在「🔴 错误码不是 blob_expired（拿到的是 not_found）」，
+//	      而**不是**红在状态码那一条 —— 证明断言真的分得清 404 的两种含义。
+//	      如果当初只匹配 "404"，这一格会静默通过。
+//
+// 没做的那条变异：403（签名 / 号段）。构造它要换掉接收端的节点私钥或签名串，
+// 会污染整个夹具的鉴权前提；而 M-E 已经证明「码」这一层在起作用，
+// 403 走的是同一个 s2e.Status + 同一个 Body 码断言，覆盖是等价的。
+
 

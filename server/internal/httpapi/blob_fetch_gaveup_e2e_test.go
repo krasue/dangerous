@@ -28,11 +28,13 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
 	"github.com/qclaw/dangerous/internal/federation"
 	"github.com/qclaw/dangerous/internal/media"
+	"github.com/qclaw/dangerous/internal/store"
 )
 
 func TestE2EFedBlobGaveUpStopsRetryingAndRevives(t *testing.T) {
@@ -57,19 +59,38 @@ func TestE2EFedBlobGaveUpStopsRetryingAndRevives(t *testing.T) {
 	if err != nil {
 		t.Fatalf("读接收行失败：%v", err)
 	}
+	// 0-a：失败必须是 404 + blob_expired，且**不可重试**。
+	// 这一步只验「输入的形状」，与被测逻辑无关 —— 少了它，后面「当场判死」
+	// 的断言可能在验一件完全不相干的事（连不上 / 签名错 / 库报错都非 nil）。
 	_, ferr := env.rcv.app.fetchBlobIntoLocal(ctx, row)
 	var s2e *federation.S2SError
 	if !errors.As(ferr, &s2e) {
 		t.Fatalf("🔴 失败原因不是「对端返回非 200」（期望 *federation.S2SError）：%v", ferr)
 	}
 	if s2e.Status != http.StatusNotFound || !strings.Contains(s2e.Body, "blob_expired") {
-		t.Fatalf("🔴 期望 404 + blob_expired，实际 %d %s —— 后面「当场判死」的断言就"+
-			"不是在验终态，而是在验别的东西", s2e.Status, e2eClip([]byte(s2e.Body)))
+		t.Fatalf("🔴 期望 404 + blob_expired，实际 %d %s", s2e.Status, e2eClip([]byte(s2e.Body)))
 	}
 	if s2e.Retryable() {
 		t.Fatalf("🔴 404 被判成可重试 —— 判死的第一条路（原因终态）就永远不会触发")
 	}
+
+	// 🔴 走**handler 入口**（handleGetImage），不是直接调 fetchBlobIntoLocal。
+	//
+	// 第一版这里调的是 fetchBlobIntoLocal，于是「懒拉路径不许写记账」这条断言
+	// 是**空转的**：它只能证明 fetchBlobIntoLocal 自己不写，证明不了 handler
+	// 不写。变异实验直接暴露了这一点 —— 在 media.go 的失败分支里加一句
+	// `app.recordBlobFetchFailure(...)`，用例照样全绿。
+	// 这与 v0.55「探针通、生产不通」同一形状：差异在装配，而我只测了零件。
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/images/"+blobID, nil)
+	req.SetPathValue("blob_id", blobID)
+	env.rcv.app.handleGetImage(rec, req, store.Account{ID: fedBlobE2EOwnerID})
+	if rec.Code != http.StatusGone {
+		t.Fatalf("🔴 用户面拿到 %d，期望 410（源节点 404 → image_expired）。"+
+			"回源失败在用户面是「过期」，在节点间是「没有」—— 两个语义不许混", rec.Code)
+	}
 	// 懒拉这条路径**不许**写记账（0047 的 D 段：读的人不该改变被读对象的寿命）。
+	// 上面那次是用户点开一张图的完整路径：鉴权 → 回源 → 失败 → 410。
 	afterLazy, err := env.rcv.store.GetImageBlob(ctx, blobID)
 	if err != nil {
 		t.Fatalf("读接收行失败：%v", err)

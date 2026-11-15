@@ -183,6 +183,17 @@ func TestBlobFetchAccountingOnlyInReplicator(t *testing.T) {
 		if name == "replicator.go" && strings.Contains(body, "recordBlobFetchFailure(") {
 			recordCaller = name
 		}
+		// 🔴 也要拦**包装函数**的调用点，不能只拦 store 那四个。
+		// 变异实验抓到的第一个洞就是这个：在 media.go 的懒拉失败分支里加一句
+		// `app.recordBlobFetchFailure(...)`，「只能从 replicator 写」那条断言
+		// 照样全绿 —— 因为我只检查了 store 函数的直接调用。绕一层包装就能过，
+		// 等于守卫可以被一行代码绕过而不报错。
+		if strings.Contains(body, "recordBlobFetchFailure(") &&
+			name != "blob_fetch_accounting.go" && name != "replicator.go" {
+			t.Fatalf("🔴 %s 调用了 recordBlobFetchFailure —— 懒拉路径（用户点开一张图）"+
+				"不许写记账：一个人点几次就能把一张图判死，而「读」改变被读对象的寿命"+
+				"是 0047 D 段明令禁止的", name)
+		}
 		// 按**调用写法**判（`.ReviveBlobFetches(`），不是按名字出现：
 		// 注释里提到「复活入口是 store.ReviveBlobFetches」是说明，不是接线。
 		if strings.Contains(body, ".ReviveBlobFetches(") {

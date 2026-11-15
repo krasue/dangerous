@@ -3,9 +3,24 @@
 --
 -- ── 一句话 ──
 -- 本仓已有 **13 处**联邦节点号列写着 `CHECK (... BETWEEN 0 AND 1023)`
--- （node_id / home_node / from_node / to_node / target_node / recorded_by_node），
--- 只有 accounts.home_node 与 bot_learning_items.home_node 这两列漏了。
--- 而这两列恰好是「跨节点复制时最容易被人工改坏」的两列。
+-- （grep 可见：0021:21 node_id、0024:42 node_id、0025:39 target_node、
+--   0027:15-16 from_node/to_node、0030:31、0031:25、0033:28、0036:38、0036:63、
+--   0039:115、0042:81 home_node、0037:205 recorded_by_node）。
+-- 还有 **7 列没有**这个域约束，本迁移只补其中 2 列：
+--   · 本文件补：accounts.home_node（0021 ADD COLUMN 时就没带）、
+--     bot_learning_items.home_node（0041 建表时没带）；
+--   · **补完之后仍然没有**（已知缺口，不在本迁移范围）：
+--     federation_friend_pending.peer_node（0043:55）、
+--     articles.origin_node（0033:49）、article_comments.origin_node（0036:42）、
+--     article_likes.origin_node（0036:65）、bot_personas.origin_node（0039:94）。
+-- 先补这两列的理由见下一节：它们是复制通道的**归属判据**，写错直接改变"这行归
+-- 谁"；origin_node 只表示"这份副本从哪来"，peer_node 目前只在同一事务内消费 ——
+-- 影响面小一个量级，但**一样该补**，只是要单开一支（这一版不夹带）。
+--
+-- ⚠️ 本文件的第一版在这里写的是「只有 accounts.home_node 与 bot_learning_items.
+--    home_node 这两列漏了」—— 错的，另外 5 列也没有（上面列出来了）。错法值得
+--    记住：`grep 'BETWEEN 0 AND 1023'` 只能看见**已经写了的**，看不见**没写的**，
+--    而"我没找到"被当成了"不存在"。这是本仓库反复记录的那类失败。
 --
 -- ── 为什么现在补（不是洁癖）──
 -- 1. home_node 是复制通道的**归属判据**，不是装饰：学习条目接收端的两道闸
@@ -14,13 +29,15 @@
 --    一个越界的 home_node（比如人工把某台账号改成 9000）不会让任何读路径报错，
 --    只会让那台账号"属于一个谁也不认识的节点"：它的知识永远同步不过去，
 --    好友对账把它当成别人的行 —— 而日志里一条异常都没有。
--- 2. 越界值只有两个来源：人工改库，以及将来某个忘了校验的写入点。前者库层
---    能挡；后者库层是最后一道防线。本仓已有三次「Go 层漏一个字段、撞 CHECK
---    才发现」的先例（0018/0039/0041 的 admin_audit_action_check 白名单事故），
+-- 2. 越界值可能来自人工改库，也可能来自某个忘了校验的写入点。前者库层能挡；
+--    后者库层是最后一道防线。本仓对这类事故有明确记录：`admin_audit_action_check`
+--    是一个**逐版整体重建**的白名单，0018 / 0039 / 0041 都在自己文件里重建过它，
+--    并写明失败模式「新增 action 忘了同步 CHECK 枚举 → 23514 → 接口 500」
+--    （0041 文件头转述的原始出处是 0016:1-10 / 0018:7-9 / 0039:42-51）。
 --    方向是一致的：库层兜住**取值域**，Go 层兜住**语义**。
 -- 3. 取值域本身是部署不变量：节点号是高 10 位（store.GlobalIDShift = 43，
---    见 0021/0024 与 store.globalIDBase 的注释），0..1023 之外的值不可能
---    对应任何节点。写进去就是脏行，晚一天发现就多一份人工核对。
+--    node_config.go；0021/0024 的 node_id CHECK 是同一口径），0..1023 之外
+--    的值不可能对应任何节点。写进去就是脏行，晚一天发现就多一份人工核对。
 --
 -- ── 为什么是 NOT VALID，而不是干脆 ADD CONSTRAINT 一把过 ──
 -- 🔴 迁移在**单个事务**里执行（store.go 的 applyOne），失败即 return err，
@@ -64,7 +81,7 @@
 --     重建 admin_audit_action_check，同样是既有表；
 --   · 0044：**不是建表**（全文一处 CREATE TABLE 都没有）。它是「在
 --     bot_learning_items（0041 建）上加一条**非 CONCURRENTLY** 的索引」+
---     「在 federation_peers（0021 建）上加一列」。不带 CONCURRENTLY 的
+--     「在 federation_peers（0023 建）上加一列」。不带 CONCURRENTLY 的
 --     `CREATE INDEX` 取的是 **SHARE** 锁、**阻塞写**直到索引建完 ——
 --     窗口随表大小增长，**比 0045 的毫秒级大得多**。
 -- 换句话说 0045 不是特产，也不是最重的那个：上面那两个窗口数字（20 ms / 27 ms）

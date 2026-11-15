@@ -15,6 +15,8 @@ package store
 import (
 	"context"
 	"errors"
+	"os"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -167,34 +169,34 @@ func TestUpsertRemoteLearningItemRefusesForeignBotID(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			out, err := nilStore.UpsertRemoteLearningItem(ctx, peer, RemoteLearningItem{
+			res, err := nilStore.UpsertRemoteLearningItem(ctx, peer, RemoteLearningItem{
 				ID: base | 11, BotID: c.botID, HomeNode: peer,
 			})
 			if err != nil {
 				t.Fatalf("bot_id=%d 应被静默拒绝（不是报错），得到 err=%v", c.botID, err)
 			}
-			if out != LearningSkippedForeign {
+			if res.Outcome != LearningSkippedForeign {
 				t.Fatalf("bot_id=%d 的结果 = %d，期望 LearningSkippedForeign"+
-					"（放行就意味着能写进别的机器人名下）", c.botID, out)
+					"（放行就意味着能写进别的机器人名下）", c.botID, res.Outcome)
 			}
 		})
 	}
 
 	// 反向对照：bot_id 在对端号段内 → 必须过闸，走到 nil store → ErrDisabled。
 	// 没有这一条，上面三个用例可能只是"什么入参都被拒"造成的假绿。
-	out, err := nilStore.UpsertRemoteLearningItem(ctx, peer, RemoteLearningItem{
+	res, err := nilStore.UpsertRemoteLearningItem(ctx, peer, RemoteLearningItem{
 		ID: base | 11, BotID: base | 12, HomeNode: peer,
 	})
 	if !errors.Is(err, ErrDisabled) {
-		t.Fatalf("对端号段内的 bot_id 应通过闸门（nil store → ErrDisabled），得到 (%d, %v)", out, err)
+		t.Fatalf("对端号段内的 bot_id 应通过闸门（nil store → ErrDisabled），得到 (%+v, %v)", res, err)
 	}
 
 	// 条目 id 越界也必须拒：那是另一条判据，不要因为修 bot_id 顺手丢掉。
-	out, err = nilStore.UpsertRemoteLearningItem(ctx, peer, RemoteLearningItem{
+	res, err = nilStore.UpsertRemoteLearningItem(ctx, peer, RemoteLearningItem{
 		ID: 11, BotID: base | 12, HomeNode: peer,
 	})
-	if err != nil || out != LearningSkippedForeign {
-		t.Fatalf("号段外的条目 id 应返回 (LearningSkippedForeign, nil)，得到 (%d, %v)", out, err)
+	if err != nil || res.Outcome != LearningSkippedForeign {
+		t.Fatalf("号段外的条目 id 应返回 (LearningSkippedForeign, nil)，得到 (%+v, %v)", res, err)
 	}
 }
 
@@ -210,24 +212,32 @@ func TestClassifyLearningUpsertError(t *testing.T) {
 		err        error
 		wantOut    LearningUpsertOutcome
 		wantKnown  bool
-		wantReason string
+		wantReason LearningSkipReason
+		note       string
 	}{
-		{"unique_violation", &pgconn.PgError{Code: "23505"}, LearningSkippedDuplicate, true, "同内容不同 id"},
-		{"foreign_key_violation", &pgconn.PgError{Code: "23503"}, LearningSkippedParentMissing, true, "账号还没落库"},
-		{"check_violation", &pgconn.PgError{Code: "23514"}, LearningSkippedInvalid, true, "脏数据"},
-		{"undefined_table", &pgconn.PgError{Code: "42P01"}, LearningApplied, false, "真故障必须上抛"},
-		{"连接断开", errors.New("conn closed"), LearningApplied, false, "真故障必须上抛"},
+		{"unique_violation", &pgconn.PgError{Code: "23505"}, LearningSkippedDuplicate, true, LearningSkipDuplicate, "同内容不同 id"},
+		{"foreign_key_violation", &pgconn.PgError{Code: "23503"}, LearningSkippedParentMissing, true, LearningSkipParentMissing, "账号还没落库"},
+		{"check_violation", &pgconn.PgError{Code: "23514"}, LearningSkippedInvalid, true, LearningSkipCheckViolation, "脏数据"},
+		{"undefined_table", &pgconn.PgError{Code: "42P01"}, LearningApplied, false, LearningSkipNone, "真故障必须上抛"},
+		{"连接断开", errors.New("conn closed"), LearningApplied, false, LearningSkipNone, "真故障必须上抛"},
 	}
 	for _, c := range cases {
-		out, known := classifyLearningUpsertError(c.err)
+		out, reason, known := classifyLearningUpsertError(c.err)
 		if known != c.wantKnown || (known && out != c.wantOut) {
 			t.Fatalf("%s：得到 (outcome=%d, known=%v)，期望 (outcome=%d, known=%v) —— %s",
-				c.name, out, known, c.wantOut, c.wantKnown, c.wantReason)
+				c.name, out, known, c.wantOut, c.wantKnown, c.note)
+		}
+		// 归因口径与计数口径必须同时正确：只对 outcome 的断言看不出
+		// 「23505 与 23503 被记成同一个 reason」这类错误。
+		if reason != c.wantReason {
+			t.Fatalf("%s：得到 reason=%q，期望 %q —— %s", c.name, reason, c.wantReason, c.note)
 		}
 	}
 	// nil 也走同一个函数（"这条写成功了"）。
-	if out, known := classifyLearningUpsertError(nil); !known || out != LearningApplied {
-		t.Fatalf("nil error 应返回 (LearningApplied, true)，得到 (%d, %v)", out, known)
+	if out, reason, known := classifyLearningUpsertError(nil); !known || out != LearningApplied ||
+		reason != LearningSkipNone {
+		t.Fatalf("nil error 应返回 (LearningApplied, LearningSkipNone, true)，得到 (%d, %q, %v)",
+			out, reason, known)
 	}
 }
 
@@ -243,27 +253,27 @@ func TestUpsertRemoteLearningItemGuardsWithoutDB(t *testing.T) {
 	var nilStore *Store
 
 	// 归属不是这个对端 → 拒绝，且不碰库。
-	out, err := nilStore.UpsertRemoteLearningItem(ctx, peer, RemoteLearningItem{
+	res, err := nilStore.UpsertRemoteLearningItem(ctx, peer, RemoteLearningItem{
 		ID: base | 7, BotID: base | 8, HomeNode: 0,
 	})
-	if err != nil || out != LearningSkippedForeign {
-		t.Fatalf("越权归属应返回 (LearningSkippedForeign, nil)，得到 (%d, %v)", out, err)
+	if err != nil || res.Outcome != LearningSkippedForeign {
+		t.Fatalf("越权归属应返回 (LearningSkippedForeign, nil)，得到 (%+v, %v)", res, err)
 	}
 
 	// id 不在对端号段 → 拒绝（否则 n1 能写 n0 号段的 id，主键会撞）。
-	out, err = nilStore.UpsertRemoteLearningItem(ctx, peer, RemoteLearningItem{
+	res, err = nilStore.UpsertRemoteLearningItem(ctx, peer, RemoteLearningItem{
 		ID: 7, BotID: base | 8, HomeNode: peer,
 	})
-	if err != nil || out != LearningSkippedForeign {
-		t.Fatalf("号段外 id 应返回 (LearningSkippedForeign, nil)，得到 (%d, %v)", out, err)
+	if err != nil || res.Outcome != LearningSkippedForeign {
+		t.Fatalf("号段外 id 应返回 (LearningSkippedForeign, nil)，得到 (%+v, %v)", res, err)
 	}
 
 	// 合法的条目 + nil store → ErrDisabled（不是 panic，也不是静默成功）。
-	out, err = nilStore.UpsertRemoteLearningItem(ctx, peer, RemoteLearningItem{
+	res, err = nilStore.UpsertRemoteLearningItem(ctx, peer, RemoteLearningItem{
 		ID: base | 7, BotID: base | 8, HomeNode: peer,
 	})
 	if !errors.Is(err, ErrDisabled) {
-		t.Fatalf("nil store 应返回 ErrDisabled，得到 (%d, %v)", out, err)
+		t.Fatalf("nil store 应返回 ErrDisabled，得到 (%+v, %v)", res, err)
 	}
 
 	// 游标读写同样要安全降级。
@@ -275,5 +285,279 @@ func TestUpsertRemoteLearningItemGuardsWithoutDB(t *testing.T) {
 	}
 	if _, _, _, err := nilStore.ListLearningForNode(ctx, 0, 0, 10); !errors.Is(err, ErrDisabled) {
 		t.Fatalf("nil store 的 ListLearningForNode 应返回 ErrDisabled，得到 %v", err)
+	}
+}
+
+// ── 归因口径（LearningSkipReason）──
+//
+// 这一组钉住「日志能不能说清是哪道闸拦的」。它不会让任何功能变红 —— 正因如此，
+// 退化了也没人发现：症状就是出事时日志里只有 `outcome=4`，而那正是本组要防的。
+//
+// 背景（为什么这件事值得一整个测试组）：Outcome 里塌进 LearningSkippedForeign 的
+// 有**五**道闸加一处「静默让位」，六种情况的 outcome 一模一样。于是
+// 「有人越权往本机机器人名下写知识」与「本地已有同内容、正常跳过」在日志里
+// 无法区分 —— 而前者正是本项目最严重的隐私事故形态（症状：B 机器人突然知道
+// A 用户的知识）。同族既有事故：v0.49.1 把上游 402「余额不足」记成
+// error_class=unknown + http_status=NULL，排查被引到网络/密钥上绕了一整圈。
+
+// learningSkipForms 是 reason → outcome 的**唯一断言表**，同时也是值域的唯一清单。
+//
+// 为什么用切片而不是 `map[LearningSkipReason]LearningUpsertOutcome{...}` 字面量：
+// 两个常量一旦被写成同一个字符串，map 字面量会在**编译期**报 duplicate key，
+// 而编译失败在现场通常被当成"别人改坏了"，看不出是"值域撞车"。切片的重复项
+// 能被下面那条断言明确指出来（含"哪一个撞了哪一个"）。
+// 校验时再把它转成 map —— 需要查表的地方照样是 map。
+var learningSkipForms = []struct {
+	reason  LearningSkipReason
+	outcome LearningUpsertOutcome
+	trigger string
+}{
+	// 成功。零值，所以 `LearningUpsertResult{Outcome: LearningApplied}` 就是"写进去了"。
+	{LearningSkipNone, LearningApplied, "真写进去了（新行或覆盖更新）"},
+	// ── Foreign 一族：五道闸 + 一处让位，只有 reason 能区分 ──
+	{LearningSkipItemHome, LearningSkippedForeign, "条目自称的归属不是这个对端"},
+	{LearningSkipItemSegment, LearningSkippedForeign, "条目 id 不在对端号段"},
+	{LearningSkipBotSegment, LearningSkippedForeign, "bot_id 不在对端号段（零 RTT）"},
+	{LearningSkipBotHome, LearningSkippedForeign, "查库得到 botHome != peerNode"},
+	{LearningSkipBotKind, LearningSkippedForeign, "查库得到 botKind != \"bot\""},
+	{LearningSkipNoOpUpsert, LearningSkippedForeign, "UPSERT 执行了但影响 0 行（静默让位）"},
+	// ── Invalid 一族 ──
+	{LearningSkipMalformed, LearningSkippedInvalid, "入参不成立（id / bot_id 非正数）"},
+	{LearningSkipCheckViolation, LearningSkippedInvalid, "撞库里的 CHECK（23514）"},
+	// ── 两种"正常时序"，处置完全不同：一个终态、一个重试 ──
+	{LearningSkipDuplicate, LearningSkippedDuplicate, "本地已有同内容不同 id 的行（23505）"},
+	{LearningSkipParentMissing, LearningSkippedParentMissing, "父行还没落库（23503 / ErrNoRows）"},
+	// ── 历史包袱：outcome 是 Applied 却没写库 ──
+	{LearningSkipNoStore, LearningApplied, "没有可用的库连接（ErrDisabled）"},
+}
+
+// skipReasonConstRe 抓 bot_learning_fed.go 里的 reason 常量声明。
+//
+// 直接扫源码，而不是维护第二份手抄清单：手抄清单的作用是"发现有人加了常量没加
+// 用例"，而手抄清单本身也会忘（这正是这个仓库反复记录的那类失败模式）。
+var skipReasonConstRe = regexp.MustCompile(
+	`(?m)^\t(LearningSkip\w+)\s+LearningSkipReason\s+=\s+"([^"]*)"`)
+
+// declaredLearningSkipReasons 返回源码里**实际声明**的全部 reason 常量（名字 → 值）。
+func declaredLearningSkipReasons(t *testing.T) map[string]LearningSkipReason {
+	t.Helper()
+	raw, err := os.ReadFile("bot_learning_fed.go")
+	if err != nil {
+		t.Fatalf("读取 bot_learning_fed.go 失败：%v", err)
+	}
+	out := make(map[string]LearningSkipReason, 16)
+	for _, m := range skipReasonConstRe.FindAllStringSubmatch(string(raw), -1) {
+		out[m[1]] = LearningSkipReason(m[2])
+	}
+	if len(out) == 0 {
+		t.Fatal("没有从 bot_learning_fed.go 里扫到任何 LearningSkipReason 常量：本用例已失效" +
+			"（常量声明的写法变了，正则要跟着改）")
+	}
+	return out
+}
+
+// TestLearningSkipReasonIsUniqueAcrossAllForms 值域必须是一一映射。
+//
+// 两条断言各挡一种退化：
+//  1. **一个 reason 只映射到一个 outcome**（撞值时日志再也分不清是哪道闸）；
+//  2. **断言表覆盖全部已声明常量**（加了常量却没进表 = 新 reason 永远没人验，
+//     而且它的 outcome 归属可能没人想过）。
+//
+// 为什么"唯一"值得单独一条：reason 的**全部**价值就是可区分。两个常量撞成同一个
+// 字符串之后，代码照样编译、调用点照样传值、日志照样打印 —— 唯一的症状是
+// 「日志看起来有序，实际上把两件事说成了一件」。
+func TestLearningSkipReasonIsUniqueAcrossAllForms(t *testing.T) {
+	// ① 一个 reason 只能对应一个 outcome。
+	byReason := make(map[LearningSkipReason]LearningUpsertOutcome, len(learningSkipForms))
+	for _, f := range learningSkipForms {
+		if prev, dup := byReason[f.reason]; dup {
+			t.Fatalf("🔴 reason 值 %q 被两个常量共用（前一处映射到 outcome=%d，这一处映射到 %d）："+
+				"撞值之后「%s」与「%s」在日志里长得一模一样 —— reason 的全部价值就是可区分",
+				string(f.reason), prev, f.outcome,
+				triggerOf(f.reason, prev), f.trigger)
+		}
+		byReason[f.reason] = f.outcome
+	}
+
+	// ② 表必须覆盖源码里的全部 reason 常量：多一个少一个都红。
+	declared := declaredLearningSkipReasons(t)
+	for name, val := range declared {
+		if _, ok := byReason[val]; !ok {
+			t.Fatalf("🔴 源码里声明了 %s = %q，但断言表里没有它：新 reason 没有任何用例"+
+				"钉住它的 outcome，等于新增了一个没人验的口径", name, string(val))
+		}
+	}
+	if len(declared) != len(learningSkipForms) {
+		t.Fatalf("源码里声明了 %d 个 reason 常量，断言表里有 %d 条 —— 数量不一致说明"+
+			"有常量没进表（或有两条表项对应同一个常量）", len(declared), len(learningSkipForms))
+	}
+
+	// ③ outcome 的值域一个字都不能改：fedsync 的 switch 靠它计数
+	// （applied / duplicated / pending / rejected），多一个值就落进"没人计数"的空档。
+	for _, f := range learningSkipForms {
+		switch f.outcome {
+		case LearningApplied, LearningSkippedDuplicate, LearningSkippedParentMissing,
+			LearningSkippedInvalid, LearningSkippedForeign:
+		default:
+			t.Fatalf("🔴 reason %q 映射到未定义的 outcome %d —— LearningUpsertOutcome 的值域"+
+				"不能改（v0.52.0 踩过：新值落进没人计数的空档）", string(f.reason), f.outcome)
+		}
+	}
+}
+
+// triggerOf 只是给失败信息用的：找出某个 reason 值在表里的第一条说明。
+func triggerOf(reason LearningSkipReason, outcome LearningUpsertOutcome) string {
+	for _, f := range learningSkipForms {
+		if f.reason == reason && f.outcome == outcome {
+			return f.trigger
+		}
+	}
+	return "（同值的另一条）"
+}
+
+// TestLearningSkipReasonNotEmptyOnEverySkip 跳过就必须说得出原因。
+//
+// 「跳过但 reason 为空」正是这次的原始缺陷：六个返回点全塌成同一个 outcome，
+// 日志里只有一句话、没有一个能指方向的信息。所以这条断言的方向是
+// **凡 Outcome != LearningApplied，reason 必须非空**。
+//
+// 反向也要钉住：Applied 只允许两种 reason —— 零值（真写了）与 no_store
+// （历史包袱，见下）。若哪天出现第三种"Applied + 某 reason"，说明有个返回点
+// 既说"写成了"又想解释"为什么没写"，那种自相矛盾必须在这里炸掉。
+func TestLearningSkipReasonNotEmptyOnEverySkip(t *testing.T) {
+	for _, f := range learningSkipForms {
+		if f.outcome == LearningApplied {
+			continue
+		}
+		if f.reason == LearningSkipNone {
+			t.Fatalf("outcome=%d（跳过）却没有 reason：运维只能看到「没写进去」，"+
+				"看不到是哪道闸拦的 —— %s", f.outcome, f.trigger)
+		}
+	}
+	for _, f := range learningSkipForms {
+		if f.outcome != LearningApplied {
+			continue
+		}
+		switch f.reason {
+		case LearningSkipNone:
+			// 真写进去了。
+		case LearningSkipNoStore:
+			// 历史包袱：outcome 返回 Applied 却一个字都没写，因为
+			// LearningUpsertOutcome 的值域不能改；调用方靠 err != nil（ErrDisabled）
+			// 中止本轮。reason 存在的意义是"将来有人改了 ErrDisabled 的处置时，
+			// 日志还能说清为什么没写" —— 否则它会静默变成"已同步"。
+		default:
+			t.Fatalf("reason %q 配 LearningApplied：既说写成了又解释为什么没写，"+
+				"这是自相矛盾的返回值（合法的只有零值与 no_store）", string(f.reason))
+		}
+	}
+
+	// 运行期对照：无库路径上的四处跳过必须各自给出非空 reason。
+	// （有库的那几处由 bot_learning_fed_pg_test.go 逐条断言，那里能造出真状态。）
+	ctx := context.Background()
+	peer := int16(1)
+	base := int64(peer) << 43
+	var nilStore *Store
+	for _, c := range []struct {
+		name string
+		item RemoteLearningItem
+	}{
+		{"malformed（id 非正数）", RemoteLearningItem{ID: 0, BotID: base | 12, HomeNode: peer}},
+		{"item_home", RemoteLearningItem{ID: base | 11, BotID: base | 12, HomeNode: 0}},
+		{"item_segment", RemoteLearningItem{ID: 11, BotID: base | 12, HomeNode: peer}},
+		{"bot_segment", RemoteLearningItem{ID: base | 11, BotID: 7, HomeNode: peer}},
+	} {
+		res, err := nilStore.UpsertRemoteLearningItem(ctx, peer, c.item)
+		if err != nil {
+			t.Fatalf("%s：应被静默跳过（不是报错），得到 err=%v", c.name, err)
+		}
+		if res.Outcome == LearningApplied {
+			t.Fatalf("%s：outcome 不能是 Applied（库里一个字都没动）", c.name)
+		}
+		if res.Reason == LearningSkipNone {
+			t.Fatalf("%s：跳过却没有 reason", c.name)
+		}
+	}
+}
+
+// TestLearningSkipReasonDistinguishesThreeGates 🔴 反向对照：reason 必须真的能区分。
+//
+// 前两条用例只能证明"值域干净"，证明不了"它有用"。这一条拿三条**互相只差一处**
+// 的输入走同一个函数，要求拿到**三个不同**的 reason：
+//
+//	① bot_id 落在本机号段   → bot_segment（号段闸）
+//	② HomeNode 不是本对端   → item_home（归属闸）
+//	③ 全部闸通过、没有库    → no_store（走到最后一步才停下）
+//
+// 这三条覆盖了返回值的前、中、后三段。若哪天有人把某个返回点的 reason 写成
+// 别的常量（比如顺手把 bot_segment 写成 bot_home），三条里必然有两条相等，
+// 这条用例立刻炸 —— 而其它所有用例仍然是绿的。
+//
+// ⚠️ 返回点顺序（照 bot_learning_fed.go 的**实际**代码，不是猜）：
+//
+//	Malformed → HomeNode → 条目号段 → bot 号段 → no_store → 查库 → 机器人归属
+//	→ 机器人种类 → Exec → RowsAffected → classify → 真故障上抛
+//
+// 所以要命中某一道闸，输入必须让它**前面**的闸全部通过 —— ①的 bot_id 之所以取
+// 小整数，是因为条目 id 已经落在对端号段、home_node 也等于对端；②之所以能命中
+// HomeNode，是因为 id / bot_id 都是正数（过了 Malformed）。
+func TestLearningSkipReasonDistinguishesThreeGates(t *testing.T) {
+	ctx := context.Background()
+	peer := int16(1)
+	base := int64(peer) << 43
+	var nilStore *Store
+
+	cases := []struct {
+		name   string
+		item   RemoteLearningItem
+		want   LearningSkipReason
+		detail string
+	}{
+		{
+			name: "① bot_id 落在本机号段",
+			item: RemoteLearningItem{ID: base | 11, BotID: 7, HomeNode: peer},
+			want: LearningSkipBotSegment,
+			detail: "条目 id 与 home_node 都对，只有 bot_id 是本机号段 —— 唯一被拒的理由" +
+				"只能是号段闸",
+		},
+		{
+			name:   "② home_node 不是本对端",
+			item:   RemoteLearningItem{ID: base | 11, BotID: base | 12, HomeNode: 0},
+			want:   LearningSkipItemHome,
+			detail: "id 与 bot_id 都过了 Malformed 与号段闸，只有归属判据能拦",
+		},
+		{
+			name:   "③ 三道闸全过、没有库",
+			item:   RemoteLearningItem{ID: base | 11, BotID: base | 12, HomeNode: peer},
+			want:   LearningSkipNoStore,
+			detail: "走到最后一步（s == nil）才停下 —— 它证明前两道闸确实放行了",
+		},
+	}
+
+	got := make([]LearningSkipReason, 0, len(cases))
+	for _, c := range cases {
+		res, err := nilStore.UpsertRemoteLearningItem(ctx, peer, c.item)
+		// ③ 会带 ErrDisabled（历史包袱），①② 必须不带 error。
+		if c.want == LearningSkipNoStore {
+			if !errors.Is(err, ErrDisabled) {
+				t.Fatalf("%s：期望 ErrDisabled，得到 %v", c.name, err)
+			}
+		} else if err != nil {
+			t.Fatalf("%s：应被静默跳过（不是报错），得到 %v", c.name, err)
+		}
+		if res.Reason != c.want {
+			t.Fatalf("%s：reason = %q，期望 %q —— %s",
+				c.name, string(res.Reason), string(c.want), c.detail)
+		}
+		got = append(got, res.Reason)
+	}
+
+	// 🔴 三条必须三个不同值。这一句是整条用例的重点：上面逐条比对只能保证
+	// "各自等于期望值"，而期望值是我写的 —— 如果我把两个期望写成同一个，
+	// 逐条比对会自作多情地一起变绿。这里用输入的真实差异去要求输出必须不同。
+	if got[0] == got[1] || got[0] == got[2] || got[1] == got[2] {
+		t.Fatalf("🔴 三条不同输入拿到了重复的 reason（%q / %q / %q）："+
+			"reason 没起区分作用，日志里仍然是「三道闸长得一样」",
+			string(got[0]), string(got[1]), string(got[2]))
 	}
 }

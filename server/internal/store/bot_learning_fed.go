@@ -168,6 +168,72 @@ const (
 	LearningSkippedForeign
 )
 
+// LearningSkipReason 是「为什么没写进去」的归因口径 —— **只进日志，不参与计数**。
+//
+// 为什么必须单独有一维：Outcome 里塌进 LearningSkippedForeign 的有**五条**判据
+// （条目归属 / 条目号段 / 机器人号段 / 机器人归属 / 机器人种类），再加一处
+// 「静默让位」（UPSERT 影响 0 行）。日志只打 outcome 时这六种情况长得一模一样，
+// 于是「被安全闸拦下（可能有人越权）」与「23505 正常跳过」在日志里无法区分。
+// 真出事时的症状是「B 机器人突然知道 A 用户的知识」，而排查者面对的是
+// 一行行 outcome=4 —— 日志无法归因，就是对运维者撒谎的一种。
+// （同族事故：v0.49.1 把上游 402「余额不足」记成 error_class=unknown +
+// http_status=NULL，把排查整整引到网络与密钥上绕了一圈。）
+//
+// 用 **string 型**而不是再定义一套 int 枚举（对齐本包 search.go 的
+// `type SearchChannel string` 先例）：
+//   - 日志直接打，不需要 String() 方法 —— 少一个「加了枚举忘写 String()」的坑，
+//     那种坑的表现是日志里出现 `reason=4`，等于没写；
+//   - 值域与 LearningUpsertOutcome **完全分开**，新增一个 reason 不会碰到
+//     fedsync 的计数 switch（v0.52.0 踩过：新增 outcome 值落进"没人计数"的空档）。
+type LearningSkipReason string
+
+const (
+	// LearningSkipNone 表示真写进去了。取零值，所以
+	// `LearningUpsertResult{Outcome: LearningApplied}` 读起来就是对的。
+	LearningSkipNone LearningSkipReason = ""
+	// LearningSkipItemHome 表示条目自称的归属（it.HomeNode）不是这个对端。
+	LearningSkipItemHome LearningSkipReason = "item_home"
+	// LearningSkipItemSegment 表示条目 id 不在对端的号段里。
+	LearningSkipItemSegment LearningSkipReason = "item_segment"
+	// LearningSkipBotSegment 表示 bot_id 不在对端号段里（一次比较就判掉，不发 SQL）。
+	LearningSkipBotSegment LearningSkipReason = "bot_segment"
+	// LearningSkipBotHome 表示库里那行账号的 home_node 不是这个对端 ——
+	// 号段对得上、归属被人工改过，只有查库才知道。
+	LearningSkipBotHome LearningSkipReason = "bot_home"
+	// LearningSkipBotKind 表示 bot_id 指向的账号不是机器人（account_kind != 'bot'）。
+	// 这条**不会**自愈，所以是终态拒绝而不是挂起（见函数内注释）。
+	LearningSkipBotKind LearningSkipReason = "bot_kind"
+	// LearningSkipNoOpUpsert 表示 UPSERT 一行都没写（RowsAffected = 0），
+	// 即「静默让位」：本地同 id 的那行归属别的节点。
+	LearningSkipNoOpUpsert LearningSkipReason = "no_op_upsert"
+	// LearningSkipMalformed 表示入参本身不成立（id 或 bot_id 非正数）。
+	LearningSkipMalformed LearningSkipReason = "malformed"
+	// LearningSkipCheckViolation 表示撞了库里的 CHECK（PG 23514）。
+	LearningSkipCheckViolation LearningSkipReason = "check_violation"
+	// LearningSkipDuplicate 表示本地已有同内容不同 id 的行（PG 23505，正常时序）。
+	LearningSkipDuplicate LearningSkipReason = "duplicate"
+	// LearningSkipParentMissing 表示 bot / owner 账号还没落库
+	// （PG 23503，或 accounts 里查不到这位 bot）—— 下一轮会好，游标要挂住。
+	LearningSkipParentMissing LearningSkipReason = "parent_missing"
+	// LearningSkipNoStore 表示没有可用的库连接（无 DB 运行模式）。
+	// 见调用点：这是唯一一个 «Outcome 是 Applied 却没写库» 的 reason（历史包袱）。
+	LearningSkipNoStore LearningSkipReason = "no_store"
+)
+
+// LearningUpsertResult 是「写没写成」+「没写成的原因」两维。
+//
+// 分两维而不是塞进一个枚举：
+//   - Outcome 是**计数口径** —— fedsync 的 switch 靠它累加
+//     applied / duplicated / pending / rejected，值域不能动；
+//   - Reason 是**归因口径** —— 只进日志，加值不需要任何调用方跟着改。
+//
+// 用结构体而不是三返回值：零值可读（`{Outcome: LearningApplied}` 就是"成功了"），
+// 且将来要加第三维时不用再动一次签名与全部调用点。
+type LearningUpsertResult struct {
+	Outcome LearningUpsertOutcome
+	Reason  LearningSkipReason
+}
+
 // upsertRemoteLearningItemSQL 是 bot_learning_items 的唯一写语句（接收侧）。
 //
 // 冲突目标是**主键 id**，不是两条去重索引：复制要保持 id 与源节点一致
@@ -189,8 +255,9 @@ const (
 // 条件不成立时 PG 不报错、RowsAffected=0 —— 这是我们要的"静默让位"。
 //
 // 但"静默"只是说**不当错误、不中止本轮**，不等于"对调用方说写成功了"：
-// UpsertRemoteLearningItem 看到 RowsAffected=0 会返回 LearningSkippedForeign，
-// 让 fedsync 把它计入 rejected 并留一行可归因的 Warn（见函数内注释）。
+// UpsertRemoteLearningItem 看到 RowsAffected=0 会返回 LearningSkippedForeign
+// （reason = no_op_upsert），让 fedsync 把它计入 rejected 并留一行可归因的 Warn
+// （见函数内注释）。
 //
 // ── 关于 `bot_id = EXCLUDED.bot_id`：唯一一个"归属类"赋值，与 home_node 相反 ──
 //
@@ -252,21 +319,26 @@ const upsertRemoteLearningItemSQL = `
 // 返回 LearningApplied 之外的值时**库里一个字都没动**：调用方只应计数并继续，
 // 不该把整轮同步判失败 —— 一条脏数据不值得让整台机器人的知识陪葬。
 //
+// 第二维 Reason 说明"具体是哪道闸拦的"，只进日志：Outcome 是计数口径（fedsync 的
+// switch 依赖它的值域），Reason 是归因口径。两者不可互相替代 —— 六个返回点共用
+// LearningSkippedForeign 与 LearningSkippedInvalid，只看 Outcome 分不出是越权、
+// 是对端 bug、还是"静默让位"。
+//
 // 为什么不做事务、一条一条 Exec：整页放进一个事务的话，任何一条的 23505 /
 // 23503 都会把整页一起回滚，于是「本地已有一条同内容」就会变成「这一页的知识
 // 全都没同步」。单条语句天然隔离，代价只是多几个网络往返（一页 50 条）。
-func (s *Store) UpsertRemoteLearningItem(ctx context.Context, peerNode int16, it RemoteLearningItem) (LearningUpsertOutcome, error) {
+func (s *Store) UpsertRemoteLearningItem(ctx context.Context, peerNode int16, it RemoteLearningItem) (LearningUpsertResult, error) {
 	if it.ID <= 0 || it.BotID <= 0 {
-		return LearningSkippedInvalid, nil
+		return LearningUpsertResult{Outcome: LearningSkippedInvalid, Reason: LearningSkipMalformed}, nil
 	}
 	if it.HomeNode != peerNode {
 		// 越权：这一条自称归属别的节点。调用方（fedsync）已经拦过一道，
 		// 这里是第二道 —— 归属判定不该只有一个入口。
-		return LearningSkippedForeign, nil
+		return LearningUpsertResult{Outcome: LearningSkippedForeign, Reason: LearningSkipItemHome}, nil
 	}
 	base := int64(peerNode) << 43
 	if it.ID < base || it.ID >= base+(int64(1)<<43) {
-		return LearningSkippedForeign, nil
+		return LearningUpsertResult{Outcome: LearningSkippedForeign, Reason: LearningSkipItemSegment}, nil
 	}
 	// 🔴 bot_id 与条目 id **同属一套全局 ID**，所以也必须在**对端号段**里。
 	//
@@ -314,10 +386,17 @@ func (s *Store) UpsertRemoteLearningItem(ctx context.Context, peerNode int16, it
 	// 号段闸只认"这个 id 是哪个节点发的"，认不出"这行账号的归属被人工改过"、
 	// 也认不出"这行根本不是机器人"—— 那两种交给下面那道语义闸。
 	if it.BotID < base || it.BotID >= base+(int64(1)<<43) {
-		return LearningSkippedForeign, nil
+		return LearningUpsertResult{Outcome: LearningSkippedForeign, Reason: LearningSkipBotSegment}, nil
 	}
+	// ⚠️ 历史包袱，别照抄：outcome 返回的是 LearningApplied 却一个字都没写。
+	//
+	// 为什么不干脆返回一个"没写成"的 outcome：LearningUpsertOutcome 的**值域不能改**
+	// （fedsync 的 switch 靠它计数，加值会让新值落进"没人计数"的空档 —— v0.52.0
+	// 踩过）。这一处靠 `err != nil`（ErrDisabled）让调用方中止本轮，reason 存在的
+	// 意义是：将来若有人改了 ErrDisabled 的处置（比如改成"没库就当成功继续跑"），
+	// 日志里还能说清「为什么这条知识没进库」—— 否则它会静默变成"已同步"。
 	if s == nil || s.pool == nil {
-		return LearningApplied, ErrDisabled
+		return LearningUpsertResult{Outcome: LearningApplied, Reason: LearningSkipNoStore}, ErrDisabled
 	}
 
 	// 归属闸：bot 必须存在、**属于这个对端**、而且**真的是机器人**。
@@ -351,13 +430,15 @@ func (s *Store) UpsertRemoteLearningItem(ctx context.Context, peerNode int16, it
 		`SELECT home_node, account_kind FROM accounts WHERE id = $1`,
 		it.BotID).Scan(&botHome, &botKind); {
 	case errors.Is(qerr, pgx.ErrNoRows):
-		return LearningSkippedParentMissing, nil
+		return LearningUpsertResult{Outcome: LearningSkippedParentMissing, Reason: LearningSkipParentMissing}, nil
 	case qerr != nil:
-		return LearningApplied, fmt.Errorf("查机器人 %d 的归属失败: %w", it.BotID, qerr)
+		// 真故障（连接断了 / 权限）：reason 留空，归因由 err 承担。
+		return LearningUpsertResult{Outcome: LearningApplied, Reason: LearningSkipNone},
+			fmt.Errorf("查机器人 %d 的归属失败: %w", it.BotID, qerr)
 	case botHome != peerNode:
-		return LearningSkippedForeign, nil
+		return LearningUpsertResult{Outcome: LearningSkippedForeign, Reason: LearningSkipBotHome}, nil
 	case botKind != "bot":
-		return LearningSkippedForeign, nil
+		return LearningUpsertResult{Outcome: LearningSkippedForeign, Reason: LearningSkipBotKind}, nil
 	}
 	// 时间列是 NOT NULL：对端送来的零值会让行落在 0001-01-01（能插进去，
 	// 但管理端按时间排序时它会永远排在最后，看起来像"这条坏了"）。
@@ -386,18 +467,21 @@ func (s *Store) UpsertRemoteLearningItem(ctx context.Context, peerNode int16, it
 		// 复用 LearningSkippedForeign 而不新增枚举值：语义就是"归属冲突，拒绝
 		// 写入"（这一行的归属不是这个对端）；而新增一个值要同时改 fedsync 的
 		// switch，不改的话新值会落进"没人计数"的空档 —— 比现在更糟。
+		// 归因由 reason 承担：`no_op_upsert` 与上面两道归属闸的 outcome 相同，
+		// 但一条 SQL 确实发出去了、只是 0 行受影响 —— 这两件事在排查时完全不同。
 		if tag.RowsAffected() == 0 {
-			return LearningSkippedForeign, nil
+			return LearningUpsertResult{Outcome: LearningSkippedForeign, Reason: LearningSkipNoOpUpsert}, nil
 		}
-		return LearningApplied, nil
+		return LearningUpsertResult{Outcome: LearningApplied, Reason: LearningSkipNone}, nil
 	}
-	outcome, classified := classifyLearningUpsertError(err)
+	outcome, reason, classified := classifyLearningUpsertError(err)
 	if classified {
-		return outcome, nil
+		return LearningUpsertResult{Outcome: outcome, Reason: reason}, nil
 	}
 	// 剩下的都是真故障（连接断了 / 权限 / 表不存在）：必须上抛，
 	// 由调用方中止本轮并且**不推进游标** —— 吞掉它等于永久丢这批条目。
-	return LearningApplied, fmt.Errorf("upsert remote learning item %d: %w", it.ID, err)
+	return LearningUpsertResult{Outcome: LearningApplied, Reason: LearningSkipNone},
+		fmt.Errorf("upsert remote learning item %d: %w", it.ID, err)
 }
 
 // classifyLearningUpsertError 把 PG 的 SQLSTATE 映射成「跳过还是中止」。
@@ -408,30 +492,33 @@ func (s *Store) UpsertRemoteLearningItem(ctx context.Context, peerNode int16, it
 // 返回的第二个值表示「这个错误已经被归类，调用方按 outcome 处理即可」。
 // 它单独返回而不是用哨兵错误，是因为零值 LearningApplied 与"没事"的零值
 // 语义不能混 —— 一个 nil error 也会落到 0 号常量上。
-func classifyLearningUpsertError(err error) (LearningUpsertOutcome, bool) {
+//
+// 第三个返回值是**归因**（进日志用的 reason）。与 outcome 一起返回而不是让
+// 调用方从 SQLSTATE 再推一遍：判据只有一份，推两遍必然分叉。
+func classifyLearningUpsertError(err error) (LearningUpsertOutcome, LearningSkipReason, bool) {
 	if err == nil {
-		return LearningApplied, true
+		return LearningApplied, LearningSkipNone, true
 	}
 	var pgErr *pgconn.PgError
 	if !errors.As(err, &pgErr) {
-		return LearningApplied, false
+		return LearningApplied, LearningSkipNone, false
 	}
 	switch pgErr.Code {
 	case "23505":
 		// unique_violation：bot_learning_bot_uniq / bot_learning_user_uniq。
 		// 本地已有同内容不同 id 的一行 —— 复制从不合并两行（合并会丢掉一条
 		// 机器的 id，而 id 是密文 AAD 的一部分），所以这里跳过。
-		return LearningSkippedDuplicate, true
+		return LearningSkippedDuplicate, LearningSkipDuplicate, true
 	case "23503":
 		// foreign_key_violation：bot_id 或 owner_user_id 指向的账号还没落库。
 		// 正常时序，下一轮（账号到了之后）就会成功。
-		return LearningSkippedParentMissing, true
+		return LearningSkippedParentMissing, LearningSkipParentMissing, true
 	case "23514":
 		// check_violation：scope/owner 一致性、body_chars 越界、state 枚举…
 		// 一条不合规的数据不该冻住整台机器人的知识库。
-		return LearningSkippedInvalid, true
+		return LearningSkippedInvalid, LearningSkipCheckViolation, true
 	}
-	return LearningApplied, false
+	return LearningApplied, LearningSkipNone, false
 }
 
 // ── 每个对端的增量游标 ──

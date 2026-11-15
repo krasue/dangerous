@@ -225,12 +225,18 @@ func TestLearningFedAgainstPostgres(t *testing.T) {
 	}
 
 	for _, it := range exported {
-		outcome, err := st.UpsertRemoteLearningItem(ctx, 1, it)
+		res, err := st.UpsertRemoteLearningItem(ctx, 1, it)
 		if err != nil {
 			t.Fatalf("接收端写入条目 %d：%v", it.ID, err)
 		}
-		if outcome != LearningApplied {
-			t.Fatalf("接收端写入条目 %d 的结果 = %d，期望 LearningApplied", it.ID, outcome)
+		if res.Outcome != LearningApplied {
+			t.Fatalf("接收端写入条目 %d 的结果 = %d，期望 LearningApplied", it.ID, res.Outcome)
+		}
+		// 成功写入时 reason 必须是零值（LearningSkipNone）：不是零值就说明
+		// 有一条「写着写着被判成跳过」的路径 —— 那会让日志把成功条目报成拒绝。
+		if res.Reason != LearningSkipNone {
+			t.Fatalf("成功写入条目 %d 的 reason = %q，期望 LearningSkipNone（\"\"）",
+				it.ID, res.Reason)
 		}
 	}
 
@@ -337,9 +343,9 @@ func TestLearningFedAgainstPostgres(t *testing.T) {
 
 	// ⑧ 幂等：同一批再来一遍，条数不变（重复投递不该新增行、也不该报错）。
 	for _, it := range exported {
-		if outcome, err := st.UpsertRemoteLearningItem(ctx, 1, it); err != nil ||
-			outcome != LearningApplied {
-			t.Fatalf("重复投递条目 %d：outcome=%d err=%v", it.ID, outcome, err)
+		if res, err := st.UpsertRemoteLearningItem(ctx, 1, it); err != nil ||
+			res.Outcome != LearningApplied {
+			t.Fatalf("重复投递条目 %d：%+v err=%v", it.ID, res, err)
 		}
 	}
 	if err := st.pool.QueryRow(ctx,
@@ -369,12 +375,17 @@ func TestLearningFedAgainstPostgres(t *testing.T) {
 		Source: string(learn.SourceAdmin), Confidence: 1,
 		State: string(learn.StateActive), HomeNode: 1, FedSeq: 999001,
 	}
-	outcome, err := st.UpsertRemoteLearningItem(ctx, 1, dup)
+	res, err := st.UpsertRemoteLearningItem(ctx, 1, dup)
 	if err != nil {
 		t.Fatalf("🔴 同内容不同 id 必须跳过而不是报错（否则整轮同步失败）：%v", err)
 	}
-	if outcome != LearningSkippedDuplicate {
-		t.Fatalf("同内容不同 id 的结果 = %d，期望 LearningSkippedDuplicate", outcome)
+	if res.Outcome != LearningSkippedDuplicate {
+		t.Fatalf("同内容不同 id 的结果 = %d，期望 LearningSkippedDuplicate", res.Outcome)
+	}
+	// 归因：23505 必须是 duplicate，不能与 23503（parent_missing）混成一个 reason ——
+	// 前者"下一轮也不会变"，后者"下一轮会好"，运维处置完全不同。
+	if res.Reason != LearningSkipDuplicate {
+		t.Fatalf("同内容不同 id 的 reason = %q，期望 LearningSkipDuplicate", res.Reason)
 	}
 	var shaCount int
 	var keptID int64
@@ -407,12 +418,18 @@ func TestLearningFedAgainstPostgres(t *testing.T) {
 		Source: string(learn.SourceAdmin), Confidence: 1,
 		State: string(learn.StateActive), HomeNode: 1, FedSeq: 999003,
 	}
-	outcome, err = st.UpsertRemoteLearningItem(ctx, 1, orphan)
+	res, err = st.UpsertRemoteLearningItem(ctx, 1, orphan)
 	if err != nil {
 		t.Fatalf("🔴 父行缺失必须跳过而不是报错（v0.52.0 刚因为 23503 中止整轮修过一次）：%v", err)
 	}
-	if outcome != LearningSkippedParentMissing {
-		t.Fatalf("父行缺失的结果 = %d，期望 LearningSkippedParentMissing", outcome)
+	if res.Outcome != LearningSkippedParentMissing {
+		t.Fatalf("父行缺失的结果 = %d，期望 LearningSkippedParentMissing", res.Outcome)
+	}
+	// 这一条的 reason 必须是 parent_missing：父行缺失在 fedsync 那里是
+	// **卡住游标重试**（holdback），如果日志里显示成别的 reason，排查者会去查
+	// 归属/号段，而真因是"目录通道还没把账号送过来"。
+	if res.Reason != LearningSkipParentMissing {
+		t.Fatalf("父行缺失的 reason = %q，期望 LearningSkipParentMissing", res.Reason)
 	}
 }
 
@@ -463,9 +480,9 @@ func TestLearningFedApplyKeepsBotOwnershipAgainstPostgres(t *testing.T) {
 		if it.BotID != botA {
 			t.Fatalf("导出时 bot_id = %d，期望 %d", it.BotID, botA)
 		}
-		if outcome, uerr := st.UpsertRemoteLearningItem(ctx, 1, it); uerr != nil ||
-			outcome != LearningApplied {
-			t.Fatalf("Apply：outcome=%d err=%v", outcome, uerr)
+		if res, uerr := st.UpsertRemoteLearningItem(ctx, 1, it); uerr != nil ||
+			res.Outcome != LearningApplied {
+			t.Fatalf("Apply：%+v err=%v", res, uerr)
 		}
 	}
 	if !found {
@@ -625,13 +642,18 @@ func TestLearningFedApplyRefusesForeignBotAccountAgainstPostgres(t *testing.T) {
 	}
 
 	// ① 号段闸：bot_id 是本机的机器人（id 落在本机号段）→ 拒绝，且一行都不写。
-	outcome, err := st.UpsertRemoteLearningItem(ctx, 1, mk(localBot))
+	res, err := st.UpsertRemoteLearningItem(ctx, 1, mk(localBot))
 	if err != nil {
 		t.Fatalf("越权条目应被静默拒绝（不是报错），得到 %v", err)
 	}
-	if outcome != LearningSkippedForeign {
+	if res.Outcome != LearningSkippedForeign {
 		t.Fatalf("🔴 对端把条目写进本机机器人（bot_id=%d）的结果 = %d，期望 LearningSkippedForeign"+
-			"（放行就意味着 A 的知识能出现在 B 的 prompt 里）", localBot, outcome)
+			"（放行就意味着 A 的知识能出现在 B 的 prompt 里）", localBot, res.Outcome)
+	}
+	// 🔴 三道闸的 outcome 全是同一个 LearningSkippedForeign —— 只有 reason 能区分。
+	// 少了这条断言，"号段闸被删掉"会表现为"语义闸拦下了它"，测试照样绿。
+	if res.Reason != LearningSkipBotSegment {
+		t.Fatalf("bot_id=%d 的 reason = %q，期望 LearningSkipBotSegment", localBot, res.Reason)
 	}
 	var n int
 	if err := st.pool.QueryRow(ctx,
@@ -646,13 +668,18 @@ func TestLearningFedApplyRefusesForeignBotAccountAgainstPostgres(t *testing.T) {
 	//     本机 —— 只有查库才知道。少了这道，人工改过归属的账号就是"对端能把知识
 	//     写进本机机器人"的入口。
 	tamperedBot := insertFedBotAccountAt(t, st, (int64(1)<<43)|990302, 0)
-	outcome, err = st.UpsertRemoteLearningItem(ctx, 1, mk(tamperedBot))
+	res, err = st.UpsertRemoteLearningItem(ctx, 1, mk(tamperedBot))
 	if err != nil {
 		t.Fatalf("归属被改过的机器人应被静默拒绝（不是报错），得到 %v", err)
 	}
-	if outcome != LearningSkippedForeign {
+	if res.Outcome != LearningSkippedForeign {
 		t.Fatalf("🔴 条目挂到「id 在对端号段、归属却是本机」的账号（bot_id=%d）结果 = %d，"+
-			"期望 LearningSkippedForeign —— 号段闸放行了，语义闸没有生效", tamperedBot, outcome)
+			"期望 LearningSkippedForeign —— 号段闸放行了，语义闸没有生效", tamperedBot, res.Outcome)
+	}
+	if res.Reason != LearningSkipBotHome {
+		t.Fatalf("bot_id=%d 的 reason = %q，期望 LearningSkipBotHome —— 号段闸那一档抓不到"+
+			"这种形态（id 确实在对端号段），日志里必须能与 bot_segment 分开",
+			tamperedBot, res.Reason)
 	}
 	if err := st.pool.QueryRow(ctx,
 		`SELECT count(*) FROM bot_learning_items WHERE id = $1`, id).Scan(&n); err != nil {
@@ -668,13 +695,18 @@ func TestLearningFedApplyRefusesForeignBotAccountAgainstPostgres(t *testing.T) {
 	//     调度，所以没有任何一条路径会读到它，也没有任何东西会报错。
 	//     映射必须是 Foreign（终态、推进游标），不能是 ParentMissing（holdback 重试）。
 	peerHuman := insertFedAccountAt(t, st, (int64(1)<<43)|990303, 1, "human")
-	outcome, err = st.UpsertRemoteLearningItem(ctx, 1, mk(peerHuman))
+	res, err = st.UpsertRemoteLearningItem(ctx, 1, mk(peerHuman))
 	if err != nil {
 		t.Fatalf("bot_id 指向普通用户账号时应被静默拒绝（不是报错），得到 %v", err)
 	}
-	if outcome != LearningSkippedForeign {
+	if res.Outcome != LearningSkippedForeign {
 		t.Fatalf("🔴 条目挂到对端的普通用户账号（bot_id=%d）结果 = %d，期望 LearningSkippedForeign"+
-			"（ParentMissing 会把游标卡死：这种行永远不会变成机器人）", peerHuman, outcome)
+			"（ParentMissing 会把游标卡死：这种行永远不会变成机器人）", peerHuman, res.Outcome)
+	}
+	if res.Reason != LearningSkipBotKind {
+		t.Fatalf("bot_id=%d 的 reason = %q，期望 LearningSkipBotKind —— 号段与归属两道判据"+
+			"都会放行这种形态，只有 account_kind 能拦，日志必须说清是这一道",
+			peerHuman, res.Reason)
 	}
 	if err := st.pool.QueryRow(ctx,
 		`SELECT count(*) FROM bot_learning_items WHERE id = $1`, id).Scan(&n); err != nil {
@@ -687,9 +719,14 @@ func TestLearningFedApplyRefusesForeignBotAccountAgainstPostgres(t *testing.T) {
 	// ② 正向对照：同一个 id、同一份内容，只把 bot_id 换成**对端自己的**机器人
 	//    → 必须写进去，且挂在 peerBot 名下。没有这一条，① 的"拒绝"可能只是
 	//    "这条路径根本不工作"造成的假绿。
-	outcome, err = st.UpsertRemoteLearningItem(ctx, 1, mk(peerBot))
-	if err != nil || outcome != LearningApplied {
-		t.Fatalf("对端自己机器人的条目 Apply 结果 = (%d, %v)，期望 LearningApplied", outcome, err)
+	res, err = st.UpsertRemoteLearningItem(ctx, 1, mk(peerBot))
+	if err != nil || res.Outcome != LearningApplied {
+		t.Fatalf("对端自己机器人的条目 Apply 结果 = (%+v, %v)，期望 LearningApplied", res, err)
+	}
+	// 正向对照的 reason 也必须是零值：三条拒绝用例的 reason 若都是"随手写的
+	// 某个常量"，这里会把"写成功却也报了 reason"暴露出来。
+	if res.Reason != LearningSkipNone {
+		t.Fatalf("成功写入的 reason = %q，期望 LearningSkipNone", res.Reason)
 	}
 	var gotBot int64
 	if err := st.pool.QueryRow(ctx,
@@ -732,7 +769,7 @@ func TestLearningFedNoOpUpsertIsNotReportedAsAppliedAgainstPostgres(t *testing.T
 			`DELETE FROM bot_learning_items WHERE id = $1`, id)
 	})
 
-	outcome, err := st.UpsertRemoteLearningItem(ctx, 1, RemoteLearningItem{
+	res, err := st.UpsertRemoteLearningItem(ctx, 1, RemoteLearningItem{
 		ID: id, BotID: peerBot, Scope: "bot", Kind: "knowledge",
 		BodyCipher: []byte("attacker-cipher"), BodySHA256: learn.BodySHA256("篡改"),
 		BodyChars: len([]rune("篡改")), Source: "admin", Confidence: 1,
@@ -741,12 +778,20 @@ func TestLearningFedNoOpUpsertIsNotReportedAsAppliedAgainstPostgres(t *testing.T
 	if err != nil {
 		t.Fatalf("守着归属不符的行不该报错（那不是故障，是让位）：%v", err)
 	}
-	if outcome == LearningApplied {
+	if res.Outcome == LearningApplied {
 		t.Fatal("🔴 0 行受影响却报了 LearningApplied —— 对端会显示「已同步」，" +
 			"而库里一个字都没写（这类静默失败永远查不出来）")
 	}
-	if outcome != LearningSkippedForeign {
-		t.Fatalf("outcome = %d，期望 LearningSkippedForeign（归属冲突）", outcome)
+	if res.Outcome != LearningSkippedForeign {
+		t.Fatalf("outcome = %d，期望 LearningSkippedForeign（归属冲突）", res.Outcome)
+	}
+	// 🔴 这一条是本用例存在的全部理由：no_op_upsert 与 bot_segment / bot_home /
+	// bot_kind / item_home / item_segment 的 outcome 完全相同，只有 reason 能把
+	// 「SQL 发出去了、0 行受影响」与「SQL 根本没发」分开 —— 前者说明对端数据与
+	// 本机归属对不上（人工改库），后者说明对端在越权，处置方向完全不同。
+	if res.Reason != LearningSkipNoOpUpsert {
+		t.Fatalf("reason = %q，期望 LearningSkipNoOpUpsert —— 日志里与越权类拒绝"+
+			"混成一团，就再也看不出「SQL 发了但 0 行」这条线索", res.Reason)
 	}
 
 	var (

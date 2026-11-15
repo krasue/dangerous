@@ -139,13 +139,13 @@ func (s *Syncer) syncLearning(ctx context.Context, nodeID int16, apiBase string)
 					"bot", w.BotID, "item", w.ID, "err", verr)
 				continue
 			}
-			outcome, uerr := s.store.UpsertRemoteLearningItem(ctx, nodeID, toRemoteLearningItem(w))
+			res, uerr := s.store.UpsertRemoteLearningItem(ctx, nodeID, toRemoteLearningItem(w))
 			if uerr != nil {
 				// 真故障（连接断了 / 权限 / 表不存在）：中止且不保存进度。
 				// 吞掉它等于永久丢这批条目，而现象只是"有些知识不在"。
 				return applied, fmt.Errorf("写入学习条目 %d 失败：%w", w.ID, uerr)
 			}
-			switch outcome {
+			switch res.Outcome {
 			case store.LearningApplied:
 				applied++
 				bots[w.BotID] = struct{}{}
@@ -167,10 +167,18 @@ func (s *Syncer) syncLearning(ctx context.Context, nodeID int16, apiBase string)
 				// 越权归属 / 撞 CHECK。这类是安全事件或对端 bug，重试一万轮也不会好，
 				// 所以游标照常推进（卡住它等于让一条脏数据冻住整个知识库），
 				// 但必须留一行可归因的 Warn。
+				//
+				// 🔴 `reason` 是这一行日志的全部价值所在：LearningSkippedForeign
+				// 底下压着五道闸（item_home / item_segment / bot_segment /
+				// bot_home / bot_kind）外加「静默让位」（no_op_upsert），只打
+				// outcome 的话这六种情况在日志里长得一模一样 —— 出了「B 机器人
+				// 突然知道 A 用户的知识」这种事，分不清是有人越权、对端 bug，
+				// 还是 UPSERT 影响 0 行（同族事故见 v0.49.1 的 error_class=unknown）。
 				rejected++
 				s.log.Warn("联邦：对端送来的学习条目被拒绝写入",
 					"node", federation.NodeIDString(nodeID),
-					"bot", w.BotID, "item", w.ID, "outcome", int(outcome))
+					"bot", w.BotID, "item", w.ID,
+					"outcome", int(res.Outcome), "reason", res.Reason)
 			}
 		}
 

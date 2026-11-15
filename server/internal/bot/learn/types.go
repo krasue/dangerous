@@ -61,18 +61,30 @@ func (k Kind) Valid() bool {
 }
 
 // Source 是条目的来源，只有管理端展示与审计意义。
+//
+// 🔴 它唯一的实质用途是让运营方分清「**我写的**」与「**它自己学的**」：
+// 前者是他贴进来的、可信的；后者是模型从对话里猜的，可能要清理。
+// 所以分类的判据是**内容由谁产生**（人 / 机器），不是「从哪个接口进来」。
 type Source string
 
 const (
 	// SourceCLI 是管理员 / Agent 通过命令行手喂。
 	SourceCLI Source = "cli"
-	// SourceAdmin 是管理后台录入。
+	// SourceAdmin 是**人**发起的录入，两条入口共用：
+	//   · 管理后台单条录入（v0.51.0，POST /admin/bots/{id}/learning）；
+	//   · 管理端 / CLI 按 Markdown 切块批量导入（v0.51.0，
+	//     POST /admin/bots/{id}/learning/import —— 本版起该值由请求体的
+	//     source 决定，缺省就是 admin，因为贴文档的是人）。
+	// 判据见 Source 的注释：内容是人写的。
 	SourceAdmin Source = "admin"
-	// SourceExtract 是「机器代为抽取」的两条入口共用：
-	//   · 管理端 import 接口按 Markdown 切块批量导入（v0.51.0）；
-	//   · 对话抽取管线（v0.52.0，server/internal/bot/extract_run.go）——
-	//     回话成功后按运营方的提示词从对话里沉淀。
-	// 两者都是 extract：管理端看到这个值就知道「不是我手喂的」。
+	// SourceExtract **只有**对话抽取管线会用（v0.52.0，
+	// server/internal/bot/extract_run.go）：回话成功后按运营方的提示词
+	// 从对话里沉淀。它是唯一的「机器自己拣出来的」来源。
+	//
+	// 🔴 批量导入**不是** extract，此前确实是（v0.51.0 的 import 接口硬编码
+	// 了这个值），但那让上面那条区分整体失效：两个来源同值，界面只能写
+	// 「切块导入 / 抽取」这种含混措辞，运营方再也看不出哪些条目是机器人
+	// 自己乱学的 —— 而这恰恰是唯一需要他清理的那一批。
 	SourceExtract Source = "extract"
 	// SourceChat 是对话过程中沉淀出来的（预留给「不经模型、由规则直接落」的场景，
 	// 本版不写；v0.52.0 的抽取走 SourceExtract）。

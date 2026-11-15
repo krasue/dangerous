@@ -3,8 +3,10 @@ package httpapi
 import (
 	"bytes"
 	"encoding/hex"
+	"log/slog"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/qclaw/dangerous/internal/federation"
@@ -197,40 +199,76 @@ func TestVerifyFetchedBlobBadStoredLengthWarns(t *testing.T) {
 	}
 }
 
-// TestBlobWarnOnceDedupesAndBounds 退化告警的去重表。
+// TestDegradedWarnIsOncePerBlob 退化告警的**接线**（不只是那张表）。
 //
-// 这次事故的日志是**同一句话重复 1307 条**。「同一句话重复 1307 次」与
-// 「一次都不说」对排查的价值是一样的 —— 所以同一个 blob 只许说一次。
-func TestBlobWarnOnceDedupesAndBounds(t *testing.T) {
-	w := newBlobWarnOnce(4)
-	if !w.first("blob_a") {
-		t.Fatalf("第一次出现应返回 true")
-	}
-	if w.first("blob_a") {
-		t.Fatalf("同一个键第二次出现必须返回 false（否则就是 1307 条一样的日志）")
-	}
-	if !w.first("blob_b") {
-		t.Fatalf("不同键应返回 true")
+// 为什么这条必须存在：v0.56.0 把 httpapi 自己那份 blobWarnOnce 合并进了
+// internal/warnonce，同时删掉了原来那两条 TestBlobWarnOnce*（它们测的是
+// **表本身**：去重 / 满表清空 / nil 安全 —— 那些语义现在由
+// warnonce_test.go 覆盖，而且更全：并发 + Key 不撞）。
+//
+// 🔴 但删掉它们会留下一个洞：**没有任何用例证明「去重真的接在告警上」**。
+// 把 warnFetchedBlobDegraded 里的 `if !First(...) { return }` 删掉、或者
+// 让调用点绕开它直接 slog.Warn，原来那两条用例一条都不会红 —— 而线上的
+// 现象就是 v0.55.0 那个形状：同一句话每 5 分钟一条，累计 1307 条。
+// 所以这里测的是**连续两次调用只出一行日志**，也就是接线本身。
+func TestDegradedWarnIsOncePerBlob(t *testing.T) {
+	resetFedBlobWarnForTest()
+	sink := captureDefaultSlog(t)
+
+	const blobID = "blob_degraded_wire"
+	warnFetchedBlobDegraded(blobID, 0, "detail-one")
+	warnFetchedBlobDegraded(blobID, 0, "detail-one")
+	if got := strings.Count(sink.text(), "退化路径"); got != 1 {
+		t.Fatalf("同一条 blob 连续两次退化，打了 %d 行告警，期望 1 行 —— "+
+			"去重没接在告警上（这就是 1307 条那个形状）:\n%s", got, sink.text())
 	}
 
-	// 表满后整表清空：内存有上界（max 个键），代价是极少数情况下重复说一次。
-	for _, k := range []string{"blob_c", "blob_d", "blob_e"} {
-		w.first(k)
+	// 另一条 blob 也必须说：去重不能退化成「全局只说一次」。
+	// （与 warnonce 的"不同 key 仍返回 true"是同一条判据，但这里是在
+	//  真实调用点上验的，能抓到"key 传错了变量"这种接线错误。）
+	warnFetchedBlobDegraded("blob_degraded_wire_2", 0, "detail-two")
+	if got := strings.Count(sink.text(), "退化路径"); got != 2 {
+		t.Fatalf("第二条 blob 没有被告警（共 %d 行）: \n%s", got, sink.text())
 	}
-	if !w.first("blob_a") {
-		t.Fatalf("容量 max=%d 塞满 %d 个键后应重置，blob_a 应能再次告警", 4, 4)
-	}
-	if n := len(w.seen); n > 4 {
-		t.Fatalf("去重表超过上界：%d > 4", n)
+
+	// 诊断信息必须带上：只有一行「退化路径」而没有 blob / detail 的话，
+	// 运维知道"有人退化了"，但不知道是哪一张、验到了什么。
+	for _, want := range []string{"blob=" + blobID, "detail-one"} {
+		if !strings.Contains(sink.text(), want) {
+			t.Fatalf("告警行缺少 %q：\n%s", want, sink.text())
+		}
 	}
 }
 
-// TestBlobWarnOnceNilSafe nil 接收者返回 true（不 panic）。
-// 单测里直接构造 App 而忘了初始化去重表时，不该把整个回源流程炸掉。
-func TestBlobWarnOnceNilSafe(t *testing.T) {
-	var w *blobWarnOnce
-	if !w.first("blob_any") {
-		t.Fatalf("nil 去重表应按「没在去重」处理（返回 true）")
+// TestDegradedWarnCallSiteIsTheHelper 是那条接线的**源码位置**证据。
+//
+// TestDegradedWarnIsOncePerBlob 证明 helper 自己会去重，但证明不了
+// fetchBlobIntoLocal 走的是它 —— 调用点绕开 helper 直接 slog.Warn 的话，
+// 上面那条用例依然全绿。所以这里钉两件事：
+//  1. 退化路径那条分支调用 warnFetchedBlobDegraded；
+//  2. 那个固定的告警文案在文件里只出现**一次**（在 helper 里）——
+//     出现第二次就说明有人在别处又写了一遍 slog.Warn。
+func TestDegradedWarnCallSiteIsTheHelper(t *testing.T) {
+	src, err := os.ReadFile("federation_blob.go")
+	if err != nil {
+		t.Fatalf("读 federation_blob.go 失败：%v", err)
+	}
+	text := string(src)
+
+	const msg = "联邦图片回源：退化路径"
+	if got := strings.Count(text, msg); got != 1 {
+		t.Fatalf("告警文案出现了 %d 次，期望 1 次（只在 warnFetchedBlobDegraded 里）"+
+			"—— 多一处就是绕过去重的第二条路", got)
+	}
+	callAt := strings.Index(text, "warnFetchedBlobDegraded(b.BlobID")
+	if callAt < 0 {
+		t.Fatal("🔴 fetchBlobIntoLocal 的退化分支没有走 warnFetchedBlobDegraded：" +
+			"要么告警没了，要么绕开去重直接 slog.Warn")
+	}
+	// 调用点必须落在「warn != \"\"」那一支里（不是别的地方凑巧出现）。
+	branchAt := strings.Index(text, "} else if warn != \"\" {")
+	if branchAt < 0 || branchAt > callAt {
+		t.Fatal("🔴 调用 warnFetchedBlobDegraded 的位置不在 warn != \"\" 分支里")
 	}
 }
 
@@ -355,8 +393,40 @@ func TestVerifyFetchedBlobIdentityOutranksTransport(t *testing.T) {
 // resetFedBlobWarnForTest 清空进程内去重表。
 //
 // 放在 _test.go 里而不是 federation_blob.go：生产二进制里不需要一个
-// "把告警去重表清空"的入口，而测试需要它来互不污染（将来想加
-// "跨用例验证告警内容"的断言时，不去重才会让第二条断言看到空字符串）。
+// "把告警去重表清空"的入口，而测试需要它来互不污染（同一个 blob id
+// 在多个用例里出现时，第二条断言会看到空字符串）。
 func resetFedBlobWarnForTest() {
-	fedBlobDegradedOnce = newBlobWarnOnce(2048)
+	fedBlobDegradedOnce.Reset()
+}
+
+// captureDefaultSlog 把 slog.Default 换成接到 sink 的 TextHandler，用例结束恢复。
+//
+// fetchBlobIntoLocal 与 warnFetchedBlobDegraded 都用包级 slog.Warn（没有
+// 注入 logger 的口子），所以只能换默认 handler —— 这也顺带证明告警真的
+// 落在了生产用的那条路上（而不是某个只在测试里存在的通道）。
+func captureDefaultSlog(t *testing.T) *blobWarnSink {
+	t.Helper()
+	sink := &blobWarnSink{}
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(sink, &slog.HandlerOptions{Level: slog.LevelWarn})))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	return sink
+}
+
+// blobWarnSink 是并发安全的日志收集器（回源可能发生在多个请求协程里）。
+type blobWarnSink struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (s *blobWarnSink) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.buf.Write(p)
+}
+
+func (s *blobWarnSink) text() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.buf.String()
 }

@@ -43,13 +43,13 @@ import (
 	"net/http"
 	"path"
 	"strconv"
-	"sync"
 	"time"
 
 	"github.com/qclaw/dangerous/internal/crypto"
 	"github.com/qclaw/dangerous/internal/federation"
 	"github.com/qclaw/dangerous/internal/media"
 	"github.com/qclaw/dangerous/internal/store"
+	"github.com/qclaw/dangerous/internal/warnonce"
 )
 
 // blobFetchTimeout 是回源的上限。一次回源要等用户看，不能无限挂：
@@ -199,12 +199,8 @@ func (app *App) fetchBlobIntoLocal(ctx context.Context, b store.ImageBlobRow) (s
 	} else if warn != "" {
 		// 去重：同一个 blob 的退化告警只打一次。replicator 每 30 秒一轮、
 		// 每 5 分钟汇总一次，不去重就会变成这次事故里那种 1307 条一样的日志。
-		if fedBlobDegradedOnce.first(b.BlobID) {
-			// 标题只写「退化路径」，**不写「只做了传输一致性校验」**：
-			// 对端是老版本时连那一层也没有。到底验了什么，看 detail。
-			slog.Warn("联邦图片回源：退化路径（没有 stored_sha256 可比）",
-				"blob", b.BlobID, "origin_node", *b.OriginNode, "detail", warn)
-		}
+		// 出口在 warnFetchedBlobDegraded（去重表 + 措辞都在那里）。
+		warnFetchedBlobDegraded(b.BlobID, *b.OriginNode, warn)
 	}
 	// 不重新编码：源节点存的已经是统一处理过的字节（JPEG / 透传的 GIF、PNG），
 	// 再编码一次会掉画质，还会把 GIF 变成静态图。
@@ -384,54 +380,37 @@ func joinWarn(a, b string) string {
 	}
 }
 
-// blobWarnOnce 是「同一个 blob 的退化告警只打一次」的进程内去重表。
+// fedBlobDegradedOnce 是「同一个 blob 的退化告警只打一次」的进程内去重表。
 //
-// 为什么需要它：这次事故的日志是同一个摘要不符每 5 分钟一条、累计 1307 条，
-// 「同一句话重复 1307 次」和「一次都不说」对排查的价值是一样的。
+// 为什么需要它：v0.55.0 那次事故的日志是同一个摘要不符每 5 分钟一条、累计
+// 1307 条 ——「同一句话重复 1307 次」和「一次都不说」对排查的价值是一样的。
 // 修掉根因之后这个告警本来就不该再出现；它只在**老行 / 老对端**上打一次。
 //
-// 作用域是**进程内**：重启后同一条会再打一次。这是有意的 —— 宁可每次
-// 部署后再看到一条，也不要把状态落库（那又多一张表要维护）。
-type blobWarnOnce struct {
-	mu   sync.Mutex
-	seen map[string]struct{}
-	max  int
-}
-
-// newBlobWarnOnce 构造去重表。max <= 0 时用 2048。
-func newBlobWarnOnce(max int) *blobWarnOnce {
-	if max <= 0 {
-		max = 2048
-	}
-	return &blobWarnOnce{seen: make(map[string]struct{}, max), max: max}
-}
-
-// first 报告这个键是不是第一次出现。
+// 作用域是**进程内**：重启后同一条会再打一次。这是有意的 —— 宁可每次部署后
+// 再看一条，也不要把状态落库（那又多一张表要维护）。
 //
-// 表满时**整表清空**再记：内存有硬上界（max 个键），代价是极少数情况下
-// 一条告警会重复打一次。反过来做（表满就不再记）会让去重悄悄失效，
-// 那才是这次事故的形状。nil 接收者按「没在去重」处理（返回 true）——
-// 单测里直接构造 App、忘了初始化时不会 panic。
-func (w *blobWarnOnce) first(key string) bool {
-	if w == nil {
-		return true
-	}
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	if _, ok := w.seen[key]; ok {
-		return false
-	}
-	if len(w.seen) >= w.max {
-		w.seen = make(map[string]struct{}, w.max)
-	}
-	w.seen[key] = struct{}{}
-	return true
-}
+// 🔴 v0.56.0 起改用 internal/warnonce.Table：这里原本有一份自己的
+// blobWarnOnce（按 key 去重 / 满即清空 / nil 返回 true / 互斥锁），与
+// learn 与 fedsync 那两处**语义完全等价**。同一套并发敏感语义留三份实现，
+// 就是给「去重」这件事留三个可以各自走偏的地方 —— 所以合并成一个包。
+// 语义一个字都没变：容量仍是 2048（warnonce.DefaultCapacity），满表仍清空，
+// nil 仍按「没在去重」处理。
+var fedBlobDegradedOnce = warnonce.New(warnonce.DefaultCapacity)
 
-// fedBlobDegradedOnce 是全局去重表（一个进程一份）。
+// warnFetchedBlobDegraded 是退化路径唯一的留痕出口：同一条 blob 只说一次。
 //
-// 用包级变量而不是 App 字段：App 在大量单测里被直接构造，加字段就得在
-// 每个构造点初始化，漏一个就是 nil map panic —— 而这里的语义本来就是
-// 「本进程内这个 blob 说过没有」，与 App 实例无关。（first 对 nil 接收者
-// 也做了兜底，即便将来改成 App 字段也不会炸。）
-var fedBlobDegradedOnce = newBlobWarnOnce(2048)
+// 为什么抽成一个函数而不是在调用点内联 `if ...First(...) { slog.Warn(...) }`：
+// 调用点（fetchBlobIntoLocal）要 DB + 存储 + 对端 HTTP 才能跑一次，而这里要
+// 证明的恰恰是「连续两次只出一行」—— 那件事需要**能连续调两次**的入口。
+// 抽出来之后 TestDegradedWarnIsOncePerBlob 能在不需要任何依赖的情况下把
+// 「去重真的接在告警上」钉住（原来的 TestBlobWarnOnce* 只测了表本身，
+// 接线断了没人管）。
+func warnFetchedBlobDegraded(blobID string, originNode int16, detail string) {
+	if !fedBlobDegradedOnce.First(blobID) {
+		return
+	}
+	// 标题只写「退化路径」，**不写「只做了传输一致性校验」**：
+	// 对端是老版本时连那一层也没有。到底验了什么，看 detail。
+	slog.Warn("联邦图片回源：退化路径（没有 stored_sha256 可比）",
+		"blob", blobID, "origin_node", originNode, "detail", detail)
+}

@@ -54,6 +54,58 @@ func mustFedSeq(t *testing.T, st *Store, id int64) int64 {
 	return seq
 }
 
+// insertFedBotAccount 造一台「归属 homeNode 的机器人」账号，**id 显式落在该节点
+// 的全局号段内**（`id = homeNode<<43 | seq`）。
+//
+// 🔴 为什么不能直接用 insertPendingFriendTestAccount：它让 BIGSERIAL 自己发号，
+// 而测试库是从空库迁到 0044 的，`accounts_id_seq` 还停在个位数 —— 于是
+// 「归属 n1 的机器人」会拿到 id=3 这种**本机号段**的号码。线上不可能出现这种
+// 行：启动流程 `store.EnsureGlobalIDBase` 会把 accounts_id_seq 抬到
+// `node_id<<43`，而 main.go 要求它跑在**任何业务插入之前**（"否则新账号会拿到
+// 本地段 id，与别的节点撞车"）；账号目录通道的 validateRemote 又把这条当落库
+// 门槛。可在测试库里造出来的话，「bot_id 必须在对端号段内」这条闸会**假红**，
+// 而假红会把人引向"删掉这条闸"——那才是真正的洞。
+//
+// seq 从 99 万起是为了远离序列水位：显式写 id 不推进 BIGSERIAL，取号太低会和
+// 后续自动发号撞主键，而撞主键的现场是别的用例莫名失败。
+func insertFedBotAccount(t *testing.T, st *Store, homeNode int16, seq int64) int64 {
+	t.Helper()
+	id := (int64(homeNode) << 43) | seq
+	username := fmt.Sprintf("qa_fed_bot_%d_%d", homeNode, time.Now().UnixNano())
+	if _, err := st.pool.Exec(context.Background(), `
+		INSERT INTO accounts (id, username, username_norm, password_hash,
+		                      account_status, account_kind, home_node)
+		VALUES ($1, $2, $2, 'x', 'active', 'bot', $3)`,
+		id, username, homeNode); err != nil {
+		t.Fatalf("造归属节点 %d 的机器人账号（id=%d）失败：%v", homeNode, id, err)
+	}
+	t.Cleanup(func() {
+		_, _ = st.pool.Exec(context.Background(), `DELETE FROM accounts WHERE id = $1`, id)
+	})
+	return id
+}
+
+// insertFedBotAccountAt 是"人工改库"的模拟器：id 与 home_node 各给各的。
+//
+// 它唯一的用途是造出**正常写入不可能产生**的行 —— 「id 号段属于节点 1、归属却是
+// 本机」。这正是号段闸抓不到、只有碰库前那道 `SELECT home_node FROM accounts`
+// 能抓到的形态；没有它，语义闸就是一段没有用例钉住的代码。
+func insertFedBotAccountAt(t *testing.T, st *Store, id int64, homeNode int16) int64 {
+	t.Helper()
+	username := fmt.Sprintf("qa_fed_botat_%d_%d", homeNode, time.Now().UnixNano())
+	if _, err := st.pool.Exec(context.Background(), `
+		INSERT INTO accounts (id, username, username_norm, password_hash,
+		                      account_status, account_kind, home_node)
+		VALUES ($1, $2, $2, 'x', 'active', 'bot', $3)`,
+		id, username, homeNode); err != nil {
+		t.Fatalf("造「id=%d 但归属 %d」的机器人账号失败：%v", id, homeNode, err)
+	}
+	t.Cleanup(func() {
+		_, _ = st.pool.Exec(context.Background(), `DELETE FROM accounts WHERE id = $1`, id)
+	})
+	return id
+}
+
 // TestLearningFedAgainstPostgres 走完「导出 → 接收端 upsert」一个来回，
 // 并逐条验证密文能被本机 KEK 解开。
 func TestLearningFedAgainstPostgres(t *testing.T) {
@@ -65,7 +117,7 @@ func TestLearningFedAgainstPostgres(t *testing.T) {
 	// 🔴 用 1 而不是 0：n0 的 `0<<43|seq == seq`，号段判断在 n0 上**恒真**，
 	// 整个「id 必须在号段内」的闸门在本机永远看不出来（0041 文件头写过这件事）。
 	producer := learn.NewStore(st.pool, cipher, 1)
-	botID := insertPendingFriendTestAccount(t, st, 1, "bot")
+	botID := insertFedBotAccount(t, st, 1, 990001)
 	// 记忆的主人是**和机器人聊天的人**，他可以住在别的节点上 —— owner 不要求在
 	// 对端号段内（他的账号行由目录通道复制过来，本地存在即可）。
 	ownerID := insertPendingFriendTestAccount(t, st, 0, "human")
@@ -377,8 +429,8 @@ func TestLearningFedApplyKeepsBotOwnershipAgainstPostgres(t *testing.T) {
 	cipher := learningFedCipher(t)
 
 	producer := learn.NewStore(st.pool, cipher, 1) // 生产端 = 节点 1
-	botA := insertPendingFriendTestAccount(t, st, 1, "bot")
-	botB := insertPendingFriendTestAccount(t, st, 1, "bot")
+	botA := insertFedBotAccount(t, st, 1, 990101)
+	botB := insertFedBotAccount(t, st, 1, 990102)
 	owner := insertPendingFriendTestAccount(t, st, 0, "human")
 
 	body := "他住在杭州西湖区，每周三去医院复查。"
@@ -462,7 +514,7 @@ func TestLearningFedUpsertSQLRefusesForeignHomeNodeAgainstPostgres(t *testing.T)
 	cipher := learningFedCipher(t)
 
 	producer := learn.NewStore(st.pool, cipher, 1)
-	botID := insertPendingFriendTestAccount(t, st, 1, "bot")
+	botID := insertFedBotAccount(t, st, 1, 990201)
 	body := "这条属于节点 1，别的节点不许改。"
 	id, _, err := producer.Create(ctx, learn.Item{
 		BotID: botID, Scope: learn.ScopeBot, Kind: learn.KindKnowledge,
@@ -515,24 +567,31 @@ func TestLearningFedUpsertSQLRefusesForeignHomeNodeAgainstPostgres(t *testing.T)
 	}
 }
 
-// TestLearningFedApplyRefusesForeignBotAccountAgainstPostgres 跨 bot 的最后一道闸：
+// TestLearningFedApplyRefusesForeignBotAccountAgainstPostgres 跨 bot 的两道闸：
 // 对端不许把条目写进**本机机器人**名下。
 //
-// 判据是「那个 bot 账号的 home_node 是不是这个对端」，**不是**「bot_id 落在
-// 对端号段内」—— bot_id 是 accounts.id（BIGSERIAL 小整数），没有节点号段语义。
-// 后者正是本项目真实踩过的坑：`bot_id >= peerNode<<43` 对 peerNode=0 恒真、
-// 对任何非 0 号对端恒假，于是两台以非 0 号节点互联时，对端送来的每一条都被判
-// 越权（症状是"那个节点的知识一条都同步不过来"，日志只有 Warn）。
+// 两道闸判据不同，所以必须各造一个形态，否则总有一道没人钉：
 //
-// 这里用真库造出那个攻击形态：条目 id 落在对端号段内（Go 层 id 闸会放行）、
-// home_node 自称对端，但 bot_id 指向**本机**机器人 —— 必须被拒且**一行都不写**。
+//	① 号段闸（零 RTT）：bot_id 不在对端号段 → 拒。形态是"bot_id 指向本机机器人"
+//	   （本机机器人的 id 在本机号段）。它挡在最前面，一条 SQL 都不发。
+//	② 语义闸（碰库前 SELECT home_node）：id **在**对端号段、但那行账号的 home_node
+//	   是本机 —— 号段闸看不出区别，只有查库才知道。这种行正常写入产生不了，
+//	   只能来自人工改库，正是语义闸存在的理由。
+//
+// ⚠️ 这两道闸都不是"防御性冗余"：① 的判据是「这个 id 是哪个节点发的」，② 的
+// 判据是「这行账号现在归谁」。判据不同，覆盖的形态就不同。
+//
+// 注意 bot_id 的号段语义与条目 id 是**同一条**规则（accounts.id 也走
+// node_id<<43 那套，见 store.EnsureGlobalIDBase 的白名单与 main.go 的启动顺序），
+// 所以造数必须用 insertFedBotAccount 显式给出号段内的 id —— 用 BIGSERIAL
+// 自发的号码造「归属 n1 的机器人」会造出线上不可能存在的行，然后把人骗去删闸。
 func TestLearningFedApplyRefusesForeignBotAccountAgainstPostgres(t *testing.T) {
 	st := openRecallTestStore(t)
 	ctx := context.Background()
 
 	// peer = 1。localBot 是本机的机器人（home_node=0），peerBot 是对端的。
 	localBot := insertPendingFriendTestAccount(t, st, 0, "bot")
-	peerBot := insertPendingFriendTestAccount(t, st, 1, "bot")
+	peerBot := insertFedBotAccount(t, st, 1, 990301)
 
 	const id = (int64(1) << 43) | 998201
 	t.Cleanup(func() {
@@ -548,7 +607,7 @@ func TestLearningFedApplyRefusesForeignBotAccountAgainstPostgres(t *testing.T) {
 		}
 	}
 
-	// ① 越权：bot_id 是本机的机器人 → 拒绝，且库里的行数不变。
+	// ① 号段闸：bot_id 是本机的机器人（id 落在本机号段）→ 拒绝，且一行都不写。
 	outcome, err := st.UpsertRemoteLearningItem(ctx, 1, mk(localBot))
 	if err != nil {
 		t.Fatalf("越权条目应被静默拒绝（不是报错），得到 %v", err)
@@ -564,6 +623,26 @@ func TestLearningFedApplyRefusesForeignBotAccountAgainstPostgres(t *testing.T) {
 	}
 	if n != 0 {
 		t.Fatalf("🔴 越权条目被写进库了（%d 行）", n)
+	}
+
+	// ①b 语义闸：id 在**对端**号段里（号段闸会放行），但那行账号的 home_node 是
+	//     本机 —— 只有查库才知道。少了这道，人工改过归属的账号就是"对端能把知识
+	//     写进本机机器人"的入口。
+	tamperedBot := insertFedBotAccountAt(t, st, (int64(1)<<43)|990302, 0)
+	outcome, err = st.UpsertRemoteLearningItem(ctx, 1, mk(tamperedBot))
+	if err != nil {
+		t.Fatalf("归属被改过的机器人应被静默拒绝（不是报错），得到 %v", err)
+	}
+	if outcome != LearningSkippedForeign {
+		t.Fatalf("🔴 条目挂到「id 在对端号段、归属却是本机」的账号（bot_id=%d）结果 = %d，"+
+			"期望 LearningSkippedForeign —— 号段闸放行了，语义闸没有生效", tamperedBot, outcome)
+	}
+	if err := st.pool.QueryRow(ctx,
+		`SELECT count(*) FROM bot_learning_items WHERE id = $1`, id).Scan(&n); err != nil {
+		t.Fatalf("统计越权条目失败：%v", err)
+	}
+	if n != 0 {
+		t.Fatalf("🔴 挂到归属被改过的账号上的条目被写进库了（%d 行）", n)
 	}
 
 	// ② 正向对照：同一个 id、同一份内容，只把 bot_id 换成**对端自己的**机器人
@@ -597,7 +676,7 @@ func TestLearningFedNoOpUpsertIsNotReportedAsAppliedAgainstPostgres(t *testing.T
 	st := openRecallTestStore(t)
 	ctx := context.Background()
 
-	peerBot := insertPendingFriendTestAccount(t, st, 1, "bot")
+	peerBot := insertFedBotAccount(t, st, 1, 990401)
 	const id = (int64(1) << 43) | 998301
 	const body = "这条在本地被手工改坏过归属。"
 	if _, err := st.pool.Exec(ctx, `

@@ -196,17 +196,24 @@ const (
 //
 // 看起来它该和 home_node 同级（都别让对端改），但两条判据都指向"保留"：
 //
-//	① **能落到这里的行本来就是对端的**。条目 id 有节点号段语义（本函数与
-//	   fedsync 各校验一道），这里的 WHERE 又要求被更新的行归属对端，而碰库前
-//	   还会校验**这个 bot 账号的 home_node 就是这个对端** —— 于是这一行是对端
-//	   自己的数据，对端对它的全部内容字段（含"挂在哪个机器人名下"）都是权威。
+//	① **能落到这里的行本来就是对端的**。条目 id 与 bot_id **都**有节点号段语义：
+//	   条目 id 是 `(node_id<<43)|seq`（0041 文件头），而 bot_id 就是
+//	   `accounts.id`，accounts 同样在这套全局 ID 里 —— `store.EnsureGlobalIDBase`
+//	   的白名单第一行就是 `accounts/accounts_id_seq`（node_config.go:141，
+//	   判据是"这个 id 会不会出现在发给别的节点的数据里"），main.go 在**任何业务
+//	   插入之前**把它抬到 `node_id<<43`（main.go:133-136）。所以 n1 上新建的
+//	   机器人，id 一定 ≥ 1<<43；而 id 落在 n1 却归属别处的账号，连目录通道都
+//	   进不来（fedsync/sync.go 的 validateRemote 对 accounts.id 用同一条号段规则，
+//	   机器人通道 bots.go:151 对 AccountID 也是）。
+//	   于是本函数有两道归属闸，判据不同、覆盖面也不同：
+//	   **号段闸**（下面的 `it.BotID < base`）—— 免费、零 RTT，与上面三处既有
+//	   校验同一条规则；**语义闸**（碰库前的 `SELECT home_node FROM accounts`）——
+//	   能抓到号段闸抓不到的形态：本地那行账号的归属被人工改过（号段仍在对端、
+//	   home_node 却已是本机）。再加上 SQL 的 `WHERE home_node = $13` 要求被更新的
+//	   行归属对端，这一行就是对端自己的数据，对端对它的全部内容字段（含"挂在
+//	   哪个机器人名下"）都是权威。
 //	   它**无法**把一条记忆挪进本机的机器人名下：那需要一个 home_node 是本机的
-//	   bot 账号，归属闸会拒。
-//
-//	   ⚠️ 判据是**账号归属**，不是「bot_id 落在对端号段」——后者看起来更对称，
-//	   但 bot_id 是 accounts.id（BIGSERIAL 小整数），没有节点号段语义。
-//	   fedsync 的 validateRemoteLearningItem 里那条号段校验就是这个错，会把任何
-//	   peerNode != 0 的对端的全部条目判成越权（已在交接里报出）。
+//	   bot 账号，而本机机器人的 id 在本机号段，号段闸与归属闸都会拒。
 //	② **删掉它会让"本机的 bot_id 错了"变成不可修复**。错值只可能来自更早版本的
 //	   写入或人工改库；对端每一轮都会带正确值来，保留这一项就是自愈路径。
 //	   删掉等于把错误永久锁在镜像上 —— 而且没人能修：本机不能再写这条
@@ -261,19 +268,34 @@ func (s *Store) UpsertRemoteLearningItem(ctx context.Context, peerNode int16, it
 	if it.ID < base || it.ID >= base+(int64(1)<<43) {
 		return LearningSkippedForeign, nil
 	}
-	// ⚠️ 这里**不能**用「bot_id 落在对端号段内」做校验 —— 那个判据是错的，
-	// 而且错得很贵（本函数与 fedsync 的 validateRemoteLearningItem 里曾各有一条，
-	// 后者仍在，已单独报出修复建议）。
+	// 🔴 bot_id 与条目 id **同属一套全局 ID**，所以也必须在**对端号段**里。
 	//
-	// bot_id 就是 `accounts.id`，而 accounts 是 `id BIGSERIAL`（0001_init.sql:6）
-	// —— 普通小整数：n0 上的 55 和 n1 上的 55 都是合法的机器人。条目 id 才有
-	// `(node_id<<43)|local_seq` 的节点号段语义（0041 文件头）。**两个 id 空间
-	// 不是一回事**，把条目 id 的规则套到 bot_id 上，会让任何 peerNode != 0 的
-	// 对端的**每一条**条目都被判成越权（n0 上号段基址是 0，判断恒真，所以本机
-	// 单节点 / 只与 n0 互联时永远看不出来）。
+	// 为什么这条容易写错（我自己在这里绕过一次弯，把结论记下来）：
+	// `accounts.id` 的列类型是 `BIGSERIAL`（0001_init.sql:6），看起来就是普通
+	// 自增小整数；但序列的**起点**被启动流程抬到了 `node_id<<43`
+	// （store.EnsureGlobalIDBase，node_config.go:141 的白名单第一行就是
+	// accounts/accounts_id_seq；main.go:133-136 要求它"必须在任何业务插入之前"）。
+	// 也就是说 BIGSERIAL 只说明号是谁发的，不说明号从哪开始。
+	// 旁证三条：账号目录通道 validateRemote 对 accounts.id 用同一条号段规则
+	// （fedsync/sync.go）、机器人配置通道对 AccountID 也是（fedsync/bots.go:151）、
+	// CHANGELOG 的全局 ID 方案明说"只抬 accounts / messages / rooms 三张表 ——
+	// 只有它们的 id 会被别的节点引用"。
 	//
-	// 「对端不能把条目写进本机机器人名下」这条确实要守，但正确判据是
-	// **那个机器人账号的归属**（accounts.home_node），见下面碰库之前的归属闸。
+	// 为什么必须有这一道，而不是只信下面那道 `SELECT home_node FROM accounts`：
+	//   · `UpsertRemoteLearningItem` 是 exported 的。将来任何新调用方（后台修复
+	//     工具 / 另一条通道 / 一次重构）都不会被提醒"要先校验 bot_id"；
+	//   · **INSERT 没有 WHERE** —— `WHERE home_node = $13` 只管"更新谁"，不管
+	//     "插在谁名下"。伪造一条 bot_id 落在本机号段的条目，会被原样插进本机
+	//     某台机器人的知识库；一旦落库就不可逆（本机不能改它，home_node 在对端；
+	//     对端也不会"删了重发"，id 相同），症状是"B 机器人突然知道 A 的用户的
+	//     住址"，而所有日志都显示"同步成功"。
+	//   · 它是零成本的：一次比较，不发 SQL，挡在最前面。
+	//
+	// 号段闸只认"这个 id 是哪个节点发的"，认不出"这行账号的归属被人工改过"——
+	// 那种形态交给下面那道语义闸（它要一次 SELECT，所以排在号段闸之后）。
+	if it.BotID < base || it.BotID >= base+(int64(1)<<43) {
+		return LearningSkippedForeign, nil
+	}
 	if s == nil || s.pool == nil {
 		return LearningApplied, ErrDisabled
 	}
@@ -283,9 +305,10 @@ func (s *Store) UpsertRemoteLearningItem(ctx context.Context, peerNode int16, it
 	// 三态必须分清，否则会把"账号还没到"变成"永远不写"：
 	//   · 查不到     → ParentMissing：与 FK 的 23503 同义（账号行由目录通道
 	//                  后到），fedsync 会卡住游标，下一轮补上；
-	//   · 归属不是它 → Foreign：对端想写进**本机**机器人名下 —— 这是
-	//                  「每个机器人有自己的知识库，不能相互通用」在复制通道上
-	//                  唯一的入口，也是 `INSERT 没有 WHERE` 那一侧唯一能守的地方；
+	//   · 归属不是它 → Foreign：对端想写进**本机**机器人名下。与上面的号段闸
+	//                  互补：号段闸认"这个 id 是哪个节点发的"，认不出"本地这行
+	//                  账号的归属被人工改过"（号段仍落在这个对端里、home_node 却
+	//                  已是本机）；这一道查的正是库里的**当下事实**。
 	//   · 相等       → 放行。
 	//
 	// 为什么放在 Go 层而不是加在 SQL 的 WHERE 里：`ON CONFLICT ... WHERE` 只管

@@ -123,42 +123,74 @@ func TestLearningExportColumnsMatchUpsertArity(t *testing.T) {
 	}
 }
 
-// TestUpsertRemoteLearningItemAcceptsSmallBotIDs bot_id **不是** node<<43|seq，
-// 不许拿条目 id 的号段规则去套它。
+// TestUpsertRemoteLearningItemRefusesForeignBotID 跨 bot 的号段闸：
+// 对端不许把条目写进**本机机器人**名下。
 //
-// 判据来自库本身：`accounts` 是 `id BIGSERIAL`（0001_init.sql:6），所以 bot_id
-// 是普通小整数（55、1234…）——n0 上的 55 与 n1 上的 55 都是合法机器人。
-// 而条目 id 才是 `(node_id<<43)|local_seq`（0041 文件头）。**两个 id 空间不是
-// 一回事**，把它们"顺手对齐"是本项目已经发生过一次的真实缺陷：
+// 判据是 bot_id **也**要落在对端号段里。这条判据看起来可疑（`accounts.id` 的
+// 列类型是 `BIGSERIAL`），但它成立，因为序列的起点被启动流程抬到了
+// `node_id<<43`：`store.EnsureGlobalIDBase` 的白名单第一行就是
+// `accounts/accounts_id_seq`（node_config.go），`main.go` 要求它在**任何业务
+// 插入之前**跑。旁证：账号目录通道（fedsync/sync.go 的 validateRemote）对
+// accounts.id 用同一条规则，机器人配置通道（fedsync/bots.go）对 AccountID 也是。
 //
-//	UpsertRemoteLearningItem 与 fedsync 的 validateRemoteLearningItem 都曾用
-//	`bot_id >= peerNode<<43` 校验归属。这个条件对 peerNode == 0 恒真、对任何
-//	peerNode != 0 恒假 —— 于是「单节点 / 只与 n0 互联」的部署一切正常，
-//	而两台以非 0 号节点互联的机器上，对端送来的**每一条**学习条目都被判越权，
-//	现象是「那个节点上的知识一条都同步不过来」，日志里只有一行行 Warn。
+// 为什么这条必须在 store 层也成立，而不能只信 fedsync 的 validator：
+//   - `UpsertRemoteLearningItem` 是 exported 的。将来加一个调用方（后台修复
+//     工具 / 另一条通道 / 一次重构）不会有任何东西提醒他「要先校验 bot_id」；
+//   - **INSERT 没有 WHERE** —— `WHERE home_node = $13` 只管「更新谁」，不管
+//     「插在谁名下」。伪造一条 bot_id 落在本机号段的条目会被原样插进本机某台
+//     机器人的知识库，之后本机改不了它（home_node 在对端），对端也不会删了
+//     重发（id 相同）。症状是「B 机器人突然知道 A 的用户住址」，而所有日志都
+//     显示"同步成功"。
 //
-// 所以这条用例钉住本包的口径：id 在对端号段内 + bot_id 是小整数 → 必须过闸
-// （走到 nil store → ErrDisabled）。真正的归属判据是**那个 bot 账号的
-// home_node 是不是这个对端**（需要真库，见 bot_learning_fed_pg_test.go 的
-// TestLearningFedApplyRefusesForeignBotAccountAgainstPostgres）。
-func TestUpsertRemoteLearningItemAcceptsSmallBotIDs(t *testing.T) {
+// 号段闸之外还有一道**语义闸**（碰库前 `SELECT home_node FROM accounts`，
+// 需要真库，见 bot_learning_fed_pg_test.go）：号段闸认「这个 id 是哪个节点发的」，
+// 认不出「本地这行账号的归属被人工改过」。两道判据互补，不是重复。
+//
+// 判据：bot_id 不在对端号段 → LearningSkippedForeign，且**一条 SQL 都不发**。
+// 用 nil store 恰好能证明"没碰库"：闸门若漏了，代码会走到 ErrDisabled。
+func TestUpsertRemoteLearningItemRefusesForeignBotID(t *testing.T) {
 	ctx := context.Background()
 	peer := int16(1)
 	base := int64(peer) << 43
 	var nilStore *Store
 
-	// 现实形态：条目 id 在 n1 号段内，bot_id 是 BIGSERIAL 给出的 55。
-	out, err := nilStore.UpsertRemoteLearningItem(ctx, peer, RemoteLearningItem{
-		ID: base | 11, BotID: 55, HomeNode: peer,
-	})
-	if !errors.Is(err, ErrDisabled) {
-		t.Fatalf("bot_id=55（合法小整数）应通过 Go 层闸门（nil store → ErrDisabled），"+
-			"得到 (outcome=%d, err=%v) —— 是否有人把 bot_id 也按号段校验了？", out, err)
+	// 每种都是"看起来像合法条目、只有 bot_id 不对"的形态：
+	// id 在对端号段内、home_node 就是 peer —— 唯一被拒的理由只能是 bot_id。
+	cases := []struct {
+		name  string
+		botID int64
+	}{
+		{"本机号段的机器人（伪造 / 库被改过的典型形态）", 7},
+		{"另一个节点（n0）号段的机器人", int64(0)<<43 | 5},
+		{"对端号段的上界（开区间之外）", base + (int64(1) << 43)},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			out, err := nilStore.UpsertRemoteLearningItem(ctx, peer, RemoteLearningItem{
+				ID: base | 11, BotID: c.botID, HomeNode: peer,
+			})
+			if err != nil {
+				t.Fatalf("bot_id=%d 应被静默拒绝（不是报错），得到 err=%v", c.botID, err)
+			}
+			if out != LearningSkippedForeign {
+				t.Fatalf("bot_id=%d 的结果 = %d，期望 LearningSkippedForeign"+
+					"（放行就意味着能写进别的机器人名下）", c.botID, out)
+			}
+		})
 	}
 
-	// 条目 id 越界仍然必须拒：那条闸是**真的**该有（id 有节点号段语义）。
+	// 反向对照：bot_id 在对端号段内 → 必须过闸，走到 nil store → ErrDisabled。
+	// 没有这一条，上面三个用例可能只是"什么入参都被拒"造成的假绿。
+	out, err := nilStore.UpsertRemoteLearningItem(ctx, peer, RemoteLearningItem{
+		ID: base | 11, BotID: base | 12, HomeNode: peer,
+	})
+	if !errors.Is(err, ErrDisabled) {
+		t.Fatalf("对端号段内的 bot_id 应通过闸门（nil store → ErrDisabled），得到 (%d, %v)", out, err)
+	}
+
+	// 条目 id 越界也必须拒：那是另一条判据，不要因为修 bot_id 顺手丢掉。
 	out, err = nilStore.UpsertRemoteLearningItem(ctx, peer, RemoteLearningItem{
-		ID: 11, BotID: 55, HomeNode: peer,
+		ID: 11, BotID: base | 12, HomeNode: peer,
 	})
 	if err != nil || out != LearningSkippedForeign {
 		t.Fatalf("号段外的条目 id 应返回 (LearningSkippedForeign, nil)，得到 (%d, %v)", out, err)

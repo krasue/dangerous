@@ -248,6 +248,15 @@ func TestDegradedWarnIsOncePerBlob(t *testing.T) {
 //  1. 退化路径那条分支调用 warnFetchedBlobDegraded；
 //  2. 那个固定的告警文案在文件里只出现**一次**（在 helper 里）——
 //     出现第二次就说明有人在别处又写了一遍 slog.Warn。
+//
+// 🔴 **本用例读磁盘，变异必须真改文件。**
+// 它用 os.ReadFile("federation_blob.go") 读的是**文件系统**，而任何「只改
+// 编译输入」的变异手段都改不到它：`go test -overlay`（overlay 只替换编译
+// 输入，磁盘上的文件一个字不变）、build tag、环境变量，全都一样。用它们做
+// 「调用点绕开 helper」的变异，这个守卫必然**假绿** —— 看起来像「守卫没牙」，
+// 其实是变异根本没进被测对象。正确做法：改文件 → 跑这条用例 → `git checkout`
+// 恢复（改前改后 `shasum -a 256` 必须一样，否则恢复没干净）。
+// QA 在 v0.56.0 上正是先用 -overlay 得到绿、再真改文件才把它跑红的。
 func TestDegradedWarnCallSiteIsTheHelper(t *testing.T) {
 	src, err := os.ReadFile("federation_blob.go")
 	if err != nil {

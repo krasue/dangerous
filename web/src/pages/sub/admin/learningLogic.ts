@@ -33,29 +33,35 @@ export const SPLIT_RULE_HINT =
 /**
  * 来源的中文名。
  *
- * 🔴 `extract` 的文案是「切块导入/抽取」，**不是**「它自己学的」：
- * server/internal/httpapi/bot_learning.go 的 import 分支落库时写的就是
- * `Source: learn.SourceExtract`，而 learn/types.go 的注释也明说这个值由
- * 「管理端切块导入」与「对话抽取管线」**两条入口共用**。把它写成
- * 「它自己学的」会让运营方刚导入的知识看起来像机器人瞎猜的 —— 那是要
- * 被删掉的东西，与事实相反。真正的区分依据只有详情里的 confidence，
- * 而它也只是倾向（导入恒为 1，抽取按模型自评）。
+ * 🔴 `extract` 的语义在 v0.52.0 之后是**单一**的：「机器代为抽取」——
+ * 对话抽取管线（server/internal/bot/extract_run.go）从对话里沉淀出来的条目。
+ * 管理端的批量导入**不再**写 extract：`bot_learning.go` 的 import 分支改成
+ * 走 `learningSource()` 解析请求体的可选 `source`，缺省 `admin`
+ * （与单条创建同一个解析器）。
+ *
+ * 所以现在可以放心把 extract 标成「它自己学的」—— 这正是运营方需要区分的：
+ * 哪些是我喂的，哪些是机器人自己拣的。值来自 learn/types.go 的 Source 常量。
+ *
+ * `admin` 用「后台录入」而不是「后台导入」：它同时覆盖**单条录入**
+ * （POST /learning）与**切块导入**（POST /learning/import），叫「导入」会把
+ * 手工录入的那条说错。
  *
  * 未知值原样返回：服务端将来加新枚举时，界面该显示那个值，而不是抛错或空白。
  */
 export function sourceLabel(source: string): string {
   if (source === 'admin') return '后台录入';
   if (source === 'cli') return '命令行';
-  if (source === 'extract') return '切块导入/抽取';
+  if (source === 'extract') return '它自己学的';
   if (source === 'chat') return '对话沉淀';
   return source;
 }
 
 /**
- * 是否是「机器代为写入」的条目（不是人手喂的单条）—— 界面据此给醒目标签。
+ * 是否是「机器代为写入」的条目（不是人喂的）—— 界面据此给醒目标签。
  *
- * 只有 extract 为真。语义是「不是管理员一条条敲的」，**不**等于「可信度低」
- * （见 sourceLabel 的注释：管理端批量导入也记 extract）。
+ * 只有 extract 为真，且这个判断现在**真的成立**：管理端导入落 admin，
+ * extract 只剩对话抽取管线。仍要保留一个独立函数而不是内联比较，
+ * 是因为服务端若将来再拆出新的机器来源（如 chat），改这一处即可。
  */
 export function isSelfLearned(source: string): boolean {
   return source === 'extract';
@@ -100,9 +106,12 @@ export interface LearningPreviewGate {
   text: string;
 }
 
-/** 导入闸门的输入 = 预览闸门 + 「本次输入是否已成功预览过」。 */
+/** 导入闸门的输入 = 预览闸门 + 「本次输入是否已成功预览过」+ 预览出来的块数。 */
 export interface LearningImportGate extends LearningPreviewGate {
+  /** 是否已经有**本次输入**的成功预览。 */
   previewed: boolean;
+  /** 预览回来要导入的块数（dry_run 响应里的 chunks）。 */
+  chunks: number;
 }
 
 export interface GateResult {
@@ -147,19 +156,30 @@ export function canPreview(input: LearningPreviewGate): GateResult {
 /**
  * 能不能点「确认导入」—— 这是本文件存在的核心理由。
  *
- * 「必须先预览」不是洁癖：import 是按 `## 小标题` 把一份文档切成 N 条独立条目，
- * 切错了**没有批量撤销**，只能一条条删。所以宁可多点一次按钮，也不让运营方
- * 在没看过切块结果的情况下把一份 20 KB 的文档倒进库里。
+ * 「必须先预览」不是洁癖：import 是按切块规则把一份文档切成 N 条独立条目，
+ * 切错了**没有批量撤销**，只能一条条删（删除是软删归档，界面再也取不到正文）。
+ * 所以宁可多点一次按钮，也不让运营方在没看过切块结果的情况下把一份 20 KB
+ * 的文档倒进库里。
  *
- * 注意 previewed 必须是「**本次输入**的预览」：组件里任何改动文本 / 归属 /
- * 类别 / tab 的动作都会把预览作废（见 BotLearningCard 的 invalidatePreview），
- * 否则「改了正文但还用旧预览导入」会绕过这道闸。
+ * 三条闸，缺一不可：
+ *   1. 输入本身合格（canPreview：有正文、记忆有归属用户、scope 合法）；
+ *   2. 本次输入已成功预览过（previewed）—— 组件里任何改动文本 / 归属 / 类别 /
+ *      tab 的动作都会把预览作废，否则「改了正文但还用旧预览导入」会绕过这道闸；
+ *   3. 预览切出来的块数 > 0（chunks）—— 全空白文档切片是 0 块
+ *      （split.go 的 `strings.TrimSpace(...) == ""` 直接返回 nil），
+ *      点下去等于白打一次请求、回来一句「新增 0 条」。
  */
 export function canImport(input: LearningImportGate): GateResult {
   const gate = canPreview(input);
   if (!gate.ok) return gate;
   if (!input.previewed) {
     return { ok: false, reason: '必须先预览切块再导入：切块不对时只能一条条删' };
+  }
+  if (input.chunks <= 0) {
+    return {
+      ok: false,
+      reason: '切不出任何分块（文档是空的或只有空白字符），导入只会白跑一次请求',
+    };
   }
   return { ok: true };
 }

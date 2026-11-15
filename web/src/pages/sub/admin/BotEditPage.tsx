@@ -665,7 +665,7 @@ export default function BotEditPage() {
           {!isNew && (
             <>
               <div className="ui-sec"><span className="ui-sec-title">知识与记忆</span>
-                <span className="ui-sec-note">每个机器人独立 · 内容加密存储 · 导入按 ## 小标题切块</span></div>
+                <span className="ui-sec-note">每个机器人独立 · 加密存储 · 按小标题切块（单条 4000 字上限）</span></div>
               <BotLearningCard botId={botId} />
             </>
           )}

@@ -375,7 +375,12 @@ export default function BotLearningCard({ botId }: Props) {
   // 三个闸门都在 learningLogic（纯函数、有断言），这里只叠加「正在请求中」。
   const previewGate = canPreview({ scope: tab, ownerUsername: ownerInput, text });
   const importGate = canImport({
-    scope: tab, ownerUsername: ownerInput, text, previewed: preview != null,
+    scope: tab,
+    ownerUsername: ownerInput,
+    text,
+    previewed: preview != null,
+    // 预览成功但切不出块（全空白文档）也要拦：导入只会白跑一次请求。
+    chunks: preview == null ? 0 : preview.chunks,
   });
   const canDoPreview = !importing && previewGate.ok;
   const canDoImport = !importing && importGate.ok;
@@ -655,9 +660,9 @@ export default function BotLearningCard({ botId }: Props) {
                 ))}
               </div>
               <div className="ui-hint">
-                来源说明：后台录入 = 在管理端单条提交；命令行 = 由 CLI 手喂；
-                「切块导入/抽取」= 上面的批量导入**或**对话抽取管线（两者后端同记 extract，
-                列表里无法区分，详情里的置信度只能作参考）。
+                来源说明：后台录入 = 管理端写入（单条录入，或上面这个切块导入）；命令行 = 由 CLI 手喂；
+                「它自己学的」= 对话抽取管线从聊天里沉淀的条目（不是人喂的 —— 它可能记错，
+                要看内容就点开详情，那里的置信度只能作参考）。
               </div>
               {total > PAGE_SIZE && (
                 <div className="ui-pager">

@@ -617,11 +617,14 @@ export type LearningKind = 'knowledge' | 'fact' | 'episode' | 'relation';
 /**
  * 条目来源，只有展示与审计意义。
  *
- * 🔴 `extract` 是**两条入口共用**的值（后端 learn.SourceExtract 的注释写明了）：
- *   · 管理端 import 接口按 Markdown 切块批量导入；
- *   · 对话抽取管线（模型按运营方提示词从对话里沉淀）。
- * 所以看到 extract 只能说明「不是手喂的单条」，**不能**直接判定为「机器人瞎猜」。
- * 若界面要区分，只能靠详情里的 confidence，且要照实说明这只是一种倾向。
+ * 口径（以 server/internal/httpapi/bot_learning.go 为准）：
+ *   · `admin` —— 管理端写入：单条录入（POST /learning）与切块导入
+ *     （POST /learning/import）都落这个值（import 的 source 走同一个
+ *     `learningSource()` 解析器，缺省 admin）；
+ *   · `cli` —— 命令行手喂（CLI 侧显式传 source=cli）；
+ *   · `extract` —— **机器代为抽取**，只剩对话抽取管线一条入口
+ *     （bot/extract_run.go）。所以界面上标「它自己学的」是成立的，
+ *     但它的可信度只能看详情里的 confidence 作参考。
  */
 export type LearningSource = 'admin' | 'cli' | 'extract' | 'chat';
 
@@ -741,6 +744,12 @@ export interface LearningImportInput {
   scope: LearningScope;
   owner_username?: string;
   kind?: LearningKind;
+  /**
+   * 来源，可省略。省略时服务端缺省 `admin`（与单条创建同一个解析器）——
+   * 管理界面就该落 admin，所以本组件的调用点**不传**。
+   * 将来若要区分「管理界面导入」与「CLI 导入」，CLI 侧显式传 `cli` 即可。
+   */
+  source?: LearningSource;
   /** 整篇文档原文。 */
   text: string;
   /** true = 只算不写（一个字节都不落库）。 */

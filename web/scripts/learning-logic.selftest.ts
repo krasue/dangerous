@@ -84,10 +84,9 @@ test('来源 cli → 命令行', () => {
   mustEqual(sourceLabel('cli'), '命令行', 'sourceLabel(cli)');
 });
 
-test('来源 extract → 切块导入/抽取（不能写成「它自己学的」：import 落库也是 extract）', () => {
+test('来源 extract → 它自己学的（v0.52.0 起 import 落 admin，extract 只剩抽取管线）', () => {
   const label = sourceLabel('extract');
-  mustEqual(label, '切块导入/抽取', 'sourceLabel(extract)');
-  mustInclude(label, '导入', 'sourceLabel(extract)');
+  mustEqual(label, '它自己学的', 'sourceLabel(extract)');
 });
 
 test('来源 chat → 对话沉淀', () => {
@@ -186,53 +185,67 @@ test('scope 异常 → 拦下（不把注定 400 的请求发出去）', () => {
 // ── canImport：六种组合（纪律的核心）─────────────────────────
 
 test('组合1：知识 + 有正文 + 已预览 → 允许导入', () => {
-  const r = canImport({ scope: 'bot', ownerUsername: '', text: '## 退款\n7 天内', previewed: true });
+  const r = canImport({ scope: 'bot', ownerUsername: '', text: '## 退款\n7 天内', previewed: true, chunks: 3 });
   mustEqual(r.ok, true, 'ok');
 });
 
 test('组合2：知识 + 有正文 + 未预览 → 拦下，原因必须提到「预览」', () => {
-  const r = canImport({ scope: 'bot', ownerUsername: '', text: '## 退款\n7 天内', previewed: false });
+  const r = canImport({ scope: 'bot', ownerUsername: '', text: '## 退款\n7 天内', previewed: false, chunks: 0 });
   mustEqual(r.ok, false, 'ok');
   mustInclude(String(r.reason), '预览', 'reason');
 });
 
 test('组合3：记忆 + 有归属用户 + 已预览 → 允许导入', () => {
   const r = canImport({
-    scope: 'user', ownerUsername: 'lisi', text: '他住在成都', previewed: true,
+    scope: 'user', ownerUsername: 'lisi', text: '他住在成都', previewed: true, chunks: 1,
   });
   mustEqual(r.ok, true, 'ok');
 });
 
 test('组合4：记忆 + 没归属用户 + 已预览 → 拦下，原因点名「归属用户」', () => {
-  const r = canImport({ scope: 'user', ownerUsername: '', text: '他住在成都', previewed: true });
+  const r = canImport({ scope: 'user', ownerUsername: '', text: '他住在成都', previewed: true, chunks: 0 });
   mustEqual(r.ok, false, 'ok');
   mustInclude(String(r.reason), '归属用户', 'reason');
 });
 
 test('组合5：知识 + 正文为空 + 已预览 → 拦下，原因点名「正文为空」', () => {
-  const r = canImport({ scope: 'bot', ownerUsername: '', text: '  ', previewed: true });
+  const r = canImport({ scope: 'bot', ownerUsername: '', text: '  ', previewed: true, chunks: 0 });
   mustEqual(r.ok, false, 'ok');
   mustInclude(String(r.reason), '正文为空', 'reason');
 });
 
 test('组合6：记忆 + 没归属用户 + 未预览 → 仍拦在归属用户（先说最该改的那件事）', () => {
-  const r = canImport({ scope: 'user', ownerUsername: '', text: '他住在成都', previewed: false });
+  const r = canImport({ scope: 'user', ownerUsername: '', text: '他住在成都', previewed: false, chunks: 0 });
   mustEqual(r.ok, false, 'ok');
   mustInclude(String(r.reason), '归属用户', 'reason');
 });
 
 test('组合7：记忆 + 有归属用户 + 未预览 → 拦在「预览」上', () => {
   const r = canImport({
-    scope: 'user', ownerUsername: 'lisi', text: '他住在成都', previewed: false,
+    scope: 'user', ownerUsername: 'lisi', text: '他住在成都', previewed: false, chunks: 0,
   });
   mustEqual(r.ok, false, 'ok');
   mustInclude(String(r.reason), '预览', 'reason');
 });
 
 test('组合8：scope 异常 + 已预览 + 有正文 → 拦在范围上', () => {
-  const r = canImport({ scope: 'all', ownerUsername: '', text: '正文', previewed: true });
+  const r = canImport({ scope: 'all', ownerUsername: '', text: '正文', previewed: true, chunks: 1 });
   mustEqual(r.ok, false, 'ok');
   mustInclude(String(r.reason), '范围异常', 'reason');
+});
+
+// 🔴 最值得钉的一条：预览成功了，但切出来 0 块。
+// split.go 对「全空白」直接返回 nil（chunks=0），点下去等于白打一次请求、
+// 回来一句「新增 0 条」。这条闸只在 canImport 的 chunks>0 上，没有测试就没人守着。
+test('组合9：已预览但 chunks=0 → 不可导入，原因点名「分块」', () => {
+  const r = canImport({ scope: 'bot', ownerUsername: '', text: '正文', previewed: true, chunks: 0 });
+  mustEqual(r.ok, false, 'ok');
+  mustInclude(String(r.reason), '分块', 'reason');
+});
+
+test('组合10：已预览 + chunks=1 → 可导入（上一条闸不能顺手把正常路径也拦掉）', () => {
+  const r = canImport({ scope: 'bot', ownerUsername: '', text: '正文', previewed: true, chunks: 1 });
+  mustEqual(r.ok, true, 'ok');
 });
 
 // ── splitPreviewSummary：too_long 是「几块」，不是「有没有」──

@@ -10,13 +10,17 @@ package httpapi
 // 三条断言，前两条是对外行为（无签名 / 未知名节点一律 401），第三条是顺序：
 // 反过来的话，陌生人能靠 503/500 的差异探出这台机器有没有连库 —— 对这条端点
 // 尤其糟，因为「这台机器有没有学习条目」本身就是一条隐私线索。
+// 另加一条钉错误码字面量（forged signature），理由见那个用例的注释。
 
 import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/qclaw/dangerous/internal/federation"
 )
 
 const learningPath = "/api/v1/federation/learning"
@@ -49,6 +53,47 @@ func TestFederationLearningRejectsUnknownNode(t *testing.T) {
 	}
 	if code := decodeErrCode(t, rec); code != "s2s_unknown_node" {
 		t.Fatalf("错误码 = %q，期望 s2s_unknown_node", code)
+	}
+}
+
+// TestFederationLearningRejectsForgedSignature 伪造签名必须 401，且错误码是
+// **长码** `s2s_bad_signature`。
+//
+// 为什么专门钉这个字面量：这条端点的错误映射走 `fedAuthReject`
+// （federation_msg.go），而那个助手是 /federation/message、/federation/bots、
+// /federation/learning 三家共用的；/federation/directory、/federation/articles
+// 那一族则各自在自己文件里写了一版 switch，码是长码。两族一度分别发
+// `s2s_bad_sig` 与 `s2s_bad_signature` —— 同一个原因两种写法，而**短码那一族
+// 当时没有任何断言**，等于"谁都能改、谁都不会发现"。这条用例就是那个钉子：
+// 谁把 fedAuthReject 的码改回短码，它立刻红。
+//
+// 用 n2（清单内的节点）+ 另一把私钥：节点号对、签名错 —— 这是唯一能验出
+// 「公钥只从已签名清单里取，不看请求自带的东西」的形态（与
+// TestFederationDirectoryRejectsForgedSignature 同一个手法）。
+func TestFederationLearningRejectsForgedSignature(t *testing.T) {
+	app := newFederationApp(t)
+	other, err := federation.LoadOrCreateNodeKey(filepath.Join(t.TempDir(), "other.key"))
+	if err != nil {
+		t.Fatalf("生成另一把密钥: %v", err)
+	}
+	ts, nonce, sig, err := federation.SignS2S(other, http.MethodGet, learningPath, "", nil)
+	if err != nil {
+		t.Fatalf("签名: %v", err)
+	}
+	req := httptest.NewRequest(http.MethodGet, learningPath, nil)
+	req.Header.Set("X-Fed-Node", "n2")
+	req.Header.Set("X-Fed-Ts", ts)
+	req.Header.Set("X-Fed-Nonce", nonce)
+	req.Header.Set("X-Fed-Sig", sig)
+
+	rec := httptest.NewRecorder()
+	NewRouter(app).ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("伪造签名状态码 = %d，期望 401，body=%s", rec.Code, rec.Body.String())
+	}
+	if code := decodeErrCode(t, rec); code != "s2s_bad_signature" {
+		t.Fatalf("错误码 = %q，期望 s2s_bad_signature（与 /federation/directory 同一族的长码）"+
+			"—— 改回 s2s_bad_sig 会让读日志的人以为这是两种故障", code)
 	}
 }
 

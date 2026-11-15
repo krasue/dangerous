@@ -62,7 +62,12 @@ func fedAuthReject(w http.ResponseWriter, err error) {
 	case errors.Is(err, federation.ErrS2SReplay):
 		writeError(w, http.StatusUnauthorized, "s2s_replay", "请求重放")
 	case errors.Is(err, federation.ErrS2SBadSig):
-		writeError(w, http.StatusUnauthorized, "s2s_bad_sig", "签名不匹配")
+		// 码用长码 s2s_bad_signature，与 /federation/directory 那一族（它们各自
+		// 文件里的 switch）逐字一致：同一个原因只有一种写法，读 outbox.last_error
+		// 的人才不需要先猜"这是哪条通道的码"。全仓没有任何代码按这个字面量分支，
+		// 改它不影响对端重试逻辑（401 本来就不可重试），但**必须有断言钉住** ——
+		// 见 federation_learning_test.go 的 TestFederationLearningRejectsForgedSignature。
+		writeError(w, http.StatusUnauthorized, "s2s_bad_signature", "签名不匹配")
 	case errors.Is(err, federation.ErrS2SNoHeaders):
 		writeError(w, http.StatusUnauthorized, "s2s_no_headers", "缺少签名头")
 	case errors.Is(err, errRealmMismatch):

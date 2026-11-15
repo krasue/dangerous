@@ -47,8 +47,8 @@ func (app *App) handleFederationLearning(w http.ResponseWriter, r *http.Request)
 	//
 	// 错误映射走 fedAuthReject（与 /federation/bots 同一个助手）：它覆盖
 	// federation_articles.go:36-48 那五条（realm_mismatch / s2s_expired /
-	// s2s_replay / s2s_unknown_node / 签名失败）之外还多两条
-	// （s2s_no_headers / s2s_bad_sig）。不在这里再抄一份 switch：
+	// s2s_replay / s2s_unknown_node / s2s_bad_signature）之外还多两条
+	// （s2s_no_headers、以及兜底的 s2s_rejected）。不在这里再抄一份 switch：
 	// 三份逐字相同的映射，改一处漏两处，而漏掉的那条会让对端拿到 500 并
 	// 每分钟重试一次。
 	peer, err := app.authenticateS2S(r, nil)

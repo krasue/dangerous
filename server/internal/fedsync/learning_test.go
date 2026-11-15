@@ -69,6 +69,17 @@ func TestValidateRemoteLearningItemAccepts(t *testing.T) {
 	if err := validateRemoteLearningItem(noTitle, 1); err != nil {
 		t.Fatalf("无标题条目被拒：%v", err)
 	}
+
+	// 🔴 bot_id 只校验"是个正整数"，**不校验号段**：bot 的归属由
+	// store.UpsertRemoteLearningItem 按 accounts.home_node 判（那里区分
+	// "账号还没到 → 挂起"与"归属不符 → 跳过"）。55 是序列抬高之前建的账号的
+	// 现实形态 —— 这种条目必须能过 Go 层，否则那种节点上"每一条都被判越权"，
+	// 而日志里只有一行行 Warn，看起来像对端数据坏了。
+	legacy := wireLearningItem()
+	legacy.BotID = 55
+	if err := validateRemoteLearningItem(legacy, 1); err != nil {
+		t.Fatalf("bot_id=55 被拒：%v —— bot 归属不该由号段推断", err)
+	}
 }
 
 // TestValidateRemoteLearningItemRejects 逐条钉住每道闸门。
@@ -86,9 +97,6 @@ func TestValidateRemoteLearningItemRejects(t *testing.T) {
 		{"id 不在对端号段", func(w *federation.WireLearningItem) { w.ID = 31 }, "号段"},
 		{"越权归属", func(w *federation.WireLearningItem) { w.HomeNode = 0 }, "越权"},
 		{"bot_id 为 0", func(w *federation.WireLearningItem) { w.BotID = 0 }, "bot_id"},
-		{"机器人不在对端号段", func(w *federation.WireLearningItem) {
-			w.BotID = (int64(2) << 43) | 21
-		}, "不属于节点"},
 		{"scope 非法", func(w *federation.WireLearningItem) { w.Scope = "everyone" }, "scope"},
 		{"知识带了 owner", func(w *federation.WireLearningItem) {
 			w.OwnerUserID = &owner

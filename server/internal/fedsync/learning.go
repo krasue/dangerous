@@ -225,10 +225,14 @@ func (s *Syncer) syncLearning(ctx context.Context, nodeID int16, apiBase string)
 // 送来任意归属、任意 id、任意枚举值、任意长度。逐字段校验，让坏数据在 Go 层
 // 被拒，而不是撞库里的 CHECK / FK → 整条语句失败（23514 / 23503）。
 //
-// 🔴 bot_id 也必须在**对端号段**里：条目跟着机器人走，而机器人属于它所在的
-// 节点。少了这条，一台节点就能往**本地**机器人的知识库里灌内容 —— 那是比
-// "读到别人的知识"更糟的方向：运营方会看到自己机器人的知识里出现陌生条目，
-// 而所有日志都正常。
+// 这里**不判** bot 归属：`bot_id` 就是 `accounts.id`，归属的权威事实是
+// `accounts.home_node`，由 store.UpsertRemoteLearningItem 的语义闸判定（并区分
+// "账号还没到 → 挂起等下一轮"与"归属不符 → 永久跳过"）。两处都判就会分叉 ——
+// 上一轮 fedAuthReject 与 articles 的 switch 就是现成例子。
+// 也不在这里用号段推归属：号段是**部署不变量**（序列在 v0.22.0 才被抬到
+// node_id<<43，之前建的账号 id 仍是小整数），拿它做准入会误杀那些账号，而报错
+// 写着"不属于节点 X"，与真因（这台节点的序列没抬过）毫无关系。
+//
 // 反过来，owner_user_id **不能**要求在对端号段：记忆的主人是**和机器人聊天的人**，
 // 他可能在第三个节点上（他的账号行由目录通道复制过来，本地存在即可）。
 func validateRemoteLearningItem(w federation.WireLearningItem, peerNode int16) error {
@@ -244,10 +248,6 @@ func validateRemoteLearningItem(w federation.WireLearningItem, peerNode int16) e
 	}
 	if w.BotID <= 0 {
 		return fmt.Errorf("条目 %d 的 bot_id 非法（%d）", w.ID, w.BotID)
-	}
-	if w.BotID < base || w.BotID >= base+(int64(1)<<43) {
-		return fmt.Errorf("条目 %d 挂在机器人 %d 名下，但那台机器人不属于节点 %d",
-			w.ID, w.BotID, peerNode)
 	}
 
 	scope := learn.Scope(w.Scope)

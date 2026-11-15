@@ -27,10 +27,10 @@
 |---|---|---|---|---|
 | **`bot-list`** | —（无参数） | `GET /admin/bots` | `{ok,total,bots:[{id,username,nickname,is_bot,enabled}],hint}` | `unauthorized` `forbidden` |
 | **`bot-teach <bot>`** | ★`--scope bot\|user`<br>★`--kind knowledge\|fact\|episode`<br>`--user <用户名>`（**scope=user 必填**）<br>正文二选一：`--body "<文本>"` / `--file <路径>`<br>`--title <标题>`（缺省取正文首行，≤60 字） | `POST /admin/bots/{id}/learning`<br>body `{scope,owner_username,kind,title,body,source:"cli"}` | `{ok,bot,id,deduped,scope,owner_username,kind,title,chars,source,source_path,message,next_step}` | `owner_required` `duplicate`(→`deduped:true`) `too_long` `unauthorized` `forbidden` |
-| **`bot-feed <bot>`** | ★`--scope`／★`--kind`／`--user`（同上）<br>★`--file <路径>` **可重复**（按出现顺序拼接）<br>`--dry-run` | ① 本地读文件并拼成带 `## <文件名>` 的整段<br>② `POST /admin/bots/{id}/learning/import`<br>body `{scope,owner_username,kind,text,dry_run}` | `{ok,mode:'dry-run'\|'import',bot,scope,owner_username,kind,files:[{path,title,chars}],text_chars,chunks,added,duplicates,too_long,preview,message,next_step}` | `missing_file` `empty_content` `invalid_file` `owner_required` `unauthorized` |
+| **`bot-feed <bot>`** | ★`--scope`／★`--kind`／`--user`（同上）<br>★`--file <路径>` **可重复**（按出现顺序拼接）<br>`--dry-run` | ① 本地读文件并拼成带 `## <文件名>` 的整段<br>② `POST /admin/bots/{id}/learning/import`<br>body `{scope,owner_username,kind,text,dry_run,source:"cli"}` | `{ok,mode:'dry-run'\|'import',bot,scope,owner_username,kind,files:[{path,title,chars}],source:'cli',text_chars,chunks,added,duplicates,too_long,preview,message,next_step}` | `missing_file` `empty_content` `invalid_file` `owner_required` `unauthorized` |
 | **`bot-knowledge <bot>`** | `--scope bot\|user`（可选）<br>`--user <用户名>`（只给它就等于 `--scope user`）<br>`--limit 50`（1–200）<br>`--offset 0` | `GET /admin/bots/{id}/learning?scope&owner_username&limit&offset` | `{ok,bot,filters:{scope,owner_username,limit,offset},total,count,items:[{id,scope,owner,kind,title,chars,source,created_at,last_used_at}],hint}`（**不含 body**） | `invalid_scope` `bad_request`（`--scope bot` 配 `--user`） |
-| **`bot-show <bot> <itemId>`** | `<itemId>` = `bot-knowledge` / `bot-search` 返回的 id | `GET /admin/bots/{id}/learning/{item_id}` | `{ok,bot,item:{...,body},chars}` | `learning_not_found`(404) |
-| **`bot-forget <bot> <itemId>`** | `--yes`（**不给就只预告，不发 DELETE**） | ① `GET …/learning/{item_id}`（**两个分支都先读**）<br>② 仅 `--yes` 时 `DELETE …/learning/{item_id}` | 不加 `--yes`：`{ok,dry_run:true,bot,item_id,would_delete:{id,scope,owner,kind,title,chars,created_at,last_used_at,excerpt},message,next_step,hint}`<br>加 `--yes`：`{ok,deleted:true,mode:'soft-delete',bot,item_id,deleted_item,next_step}` | `learning_not_found`(404) `unauthorized` `forbidden` |
+| **`bot-show <bot> <itemId>`** | `<itemId>` = `bot-knowledge` / `bot-search` 返回的 id | `GET /admin/bots/{id}/learning/{item_id}` | `{ok,bot,item:{...,body},chars}` | `not_found`(404) |
+| **`bot-forget <bot> <itemId>`** | `--yes`（**不给就只预告，不发 DELETE**） | ① `GET …/learning/{item_id}`（**两个分支都先读**）<br>② 仅 `--yes` 时 `DELETE …/learning/{item_id}` | 不加 `--yes`：`{ok,dry_run:true,bot,item_id,would_delete:{id,scope,owner,kind,title,chars,created_at,last_used_at,excerpt},message,next_step,hint}`<br>加 `--yes`：`{ok,deleted:true,mode:'soft-delete',bot,item_id,deleted_item,next_step}` | `not_found`(404) `unauthorized` `forbidden` |
 | **`bot-search <bot>`** | ★`--query "<问句>"`<br>`--user <用户名>`<br>`--limit 10`（1–50） | `POST /admin/bots/{id}/learning/search`<br>body `{query,owner_username,limit}` | `{ok,bot,query,owner_username,limit,count,hit_ids:[…],hits:[{id,kind,score,body}],verdict_hint}` | `missing_query` `unauthorized` |
 | **`bot-stats <bot>`** | — | `GET /admin/bots/{id}/learning/stats` | `{ok,bot,stats:{bot_items,user_items,users,last_24h},hint}` | `unauthorized` `forbidden` |
 
@@ -77,7 +77,7 @@ node "$D" bot-stats sora
 |---|---|---|---|
 | `bot-list` | `GET /api/v1/admin/bots` | —（不传 `page/limit/q`，用默认第一页） | `{bots:[…], total}`（CLI 同时兼容裸数组与 `{items:[]}`） |
 | `bot-teach` | `POST /api/v1/admin/bots/{id}/learning` | `{scope:"bot"\|"user", owner_username:"", kind:"knowledge"\|"fact"\|"episode", title:"", body:"", source:"cli"}` | `{id:1, deduped:false}` |
-| `bot-feed` | `POST /api/v1/admin/bots/{id}/learning/import` | `{scope, owner_username, kind, text, dry_run:bool}` | `{chunks, added, duplicates, too_long, preview:[{title,chars,sha8}]}` |
+| `bot-feed` | `POST /api/v1/admin/bots/{id}/learning/import` | `{scope, owner_username, kind, text, dry_run:bool, source:"cli"}` | `{chunks, added, duplicates, too_long,**int**（被硬切的块数，不是布尔）, preview:[{title,chars,sha8}]}` |
 | `bot-knowledge` | `GET /api/v1/admin/bots/{id}/learning` | `?scope=&owner_username=&limit=&offset=` | `{items:[{id,scope,owner,kind,title,chars,source,created_at,last_used_at}], total}` |
 | `bot-show` | `GET /api/v1/admin/bots/{id}/learning/{item_id}` | — | 含 `body` 的单条（CLI 同时兼容 `{item:{…}}` 包裹） |
 | `bot-forget` | `DELETE /api/v1/admin/bots/{id}/learning/{item_id}` | — | `204`（软删，无 body） |
@@ -188,8 +188,8 @@ node "$D" bot-stats sora
 | `too_long` | false | 单条太长：`## ` 分节或拆分后重喂 |
 | `body_chars` / `invalid_body` | false | 单条正文超 4000 字符硬上限（`learn.MaxBodyChars`）→ 整份文档改走 `bot-feed` |
 | `owner_forbidden` | false | `scope=bot` 带了 owner（后端 `ErrOwnerForbidden`）；CLI 已本地拦住 |
-| `learning_not_found` | false | 条目不存在或已删除（软删后不再被检索） |
-| `not_found` | false | 机器人或条目不存在（先 `bot-list`） |
+| `not_found` | false | 机器人不存在（先 `bot-list`），**或条目不存在/已软删**（服务端对这两种用同一个码） |
+| `learning_not_found` | false | 旧服务端的兼容键，当前服务端回 `not_found`；两个键文案相同 |
 | `rate_limited` / `db_unavailable` / 5xx | **true** | 沿用 `api()` 既有重试（500/1000/1500/2000ms，共约 5s）；4xx 不重试 |
 
 ### 4.3 重试策略

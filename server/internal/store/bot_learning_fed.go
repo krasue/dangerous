@@ -291,8 +291,28 @@ func (s *Store) UpsertRemoteLearningItem(ctx context.Context, peerNode int16, it
 	//     住址"，而所有日志都显示"同步成功"。
 	//   · 它是零成本的：一次比较，不发 SQL，挡在最前面。
 	//
-	// 号段闸只认"这个 id 是哪个节点发的"，认不出"这行账号的归属被人工改过"——
-	// 那种形态交给下面那道语义闸（它要一次 SELECT，所以排在号段闸之后）。
+	// **顺序也不能反**：号段闸必须在语义闸**之前**，这不是风格问题而是正确性问题。
+	// 若先查库：一条 bot_id 号段不对、本地又没有这行账号的条目会走
+	// `pgx.ErrNoRows → ParentMissing`，而 ParentMissing 在 fedsync 那里是
+	// **卡住游标**（holdback 到 `fedSeq-1`，下一轮重试）—— 可那行账号永远不会到
+	// （目录通道的 validateRemote 已经拒过它一次），于是游标永久钉在这一条上，
+	// 这台对端后续**所有**条目都同步不过来，日志里只有一行行「待补 N 条」。
+	// 号段闸先判 Foreign，走的是"计入 rejected、游标照常推进"。
+	// 一句话：**「永久缺失的父行」必须判成终态拒绝，不能判成可重试的挂起。**
+	//
+	// 已知误杀面（不是缺陷，是边界，必须写在代码里而不是只在交接里）：
+	// v0.22.0 才引入 `EnsureGlobalIDBase` 抬水位，**在那之前建的账号 id 仍是
+	// 小整数**。这类账号若被提升成机器人，它的知识会在镜像端被判 Foreign ——
+	// 永久跳过，不报错、不卡通道，症状是"这台机器人的知识一条都同步不过来，
+	// 没人知道为什么"。
+	// 现有部署是否踩到，由 QA 的真库查询裁定：
+	//	SELECT home_node, count(*), min(id), min(id) >= (home_node::bigint << 43)
+	//	  FROM accounts GROUP BY 1;
+	// 若出现越界行，处理方向是「那台机器人的条目不可跨节点」，**不是把闸删掉**
+	// —— 删掉会把上面那条"永久卡住整条通道"的失败模式换回来。
+	//
+	// 号段闸只认"这个 id 是哪个节点发的"，认不出"这行账号的归属被人工改过"、
+	// 也认不出"这行根本不是机器人"—— 那两种交给下面那道语义闸。
 	if it.BotID < base || it.BotID >= base+(int64(1)<<43) {
 		return LearningSkippedForeign, nil
 	}
@@ -300,29 +320,43 @@ func (s *Store) UpsertRemoteLearningItem(ctx context.Context, peerNode int16, it
 		return LearningApplied, ErrDisabled
 	}
 
-	// 归属闸：bot 必须存在，且**属于这个对端**。
+	// 归属闸：bot 必须存在、**属于这个对端**、而且**真的是机器人**。
 	//
-	// 三态必须分清，否则会把"账号还没到"变成"永远不写"：
-	//   · 查不到     → ParentMissing：与 FK 的 23503 同义（账号行由目录通道
-	//                  后到），fedsync 会卡住游标，下一轮补上；
-	//   · 归属不是它 → Foreign：对端想写进**本机**机器人名下。与上面的号段闸
-	//                  互补：号段闸认"这个 id 是哪个节点发的"，认不出"本地这行
-	//                  账号的归属被人工改过"（号段仍落在这个对端里、home_node 却
-	//                  已是本机）；这一道查的正是库里的**当下事实**。
-	//   · 相等       → 放行。
+	// 四态必须分清，否则会把"账号还没到"变成"永远不写"：
+	//   · 查不到       → ParentMissing：与 FK 的 23503 同义（账号行由目录通道
+	//                    后到），fedsync 会卡住游标，下一轮补上；
+	//   · 归属不是它   → Foreign：对端想写进**本机**机器人名下。与上面的号段闸
+	//                    互补：号段闸认"这个 id 是哪个节点发的"，认不出"本地这行
+	//                    账号的归属被人工改过"（号段仍落在这个对端里、home_node
+	//                    却已是本机）；这一道查的正是库里的**当下事实**。
+	//   · 不是机器人   → Foreign（**不是** ParentMissing）：`bot_id` 指向对端自己的
+	//                    普通用户账号时，两道号段/归属判据都会放行，条目会挂在
+	//                    一个永远不会被 PickCandidates 召回的父行下 —— 不报错、
+	//                    不卡通道、永久躺在库里。这种情况**不会**自愈（那行账号
+	//                    永远不会变成机器人），所以必须判成终态拒绝：Foreign 是
+	//                    "计入 rejected、游标推进"，ParentMissing 是"holdback
+	//                    重试"，把永久状态映射成可重试就等于把通道焊死。
+	//   · 相等且在      → 放行。
+	//
+	// account_kind 顺手在**同一次**查询里取回来（多一列，零 RTT）：这次查询本来
+	// 就要发，分成两条语句只会多一次往返、还会在两条之间留一个竞态窗口。
 	//
 	// 为什么放在 Go 层而不是加在 SQL 的 WHERE 里：`ON CONFLICT ... WHERE` 只管
 	// "更新谁"，管不到"插在谁名下"；而要管住 INSERT 得把语句改成
 	// `INSERT ... SELECT ... WHERE NOT EXISTS(...)`，那在没有真库可验的情况下
 	// 不值得动（本机无 PostgreSQL，改了只能等 QA 才知道对不对）。
 	var botHome int16
+	var botKind string
 	switch qerr := s.pool.QueryRow(ctx,
-		`SELECT home_node FROM accounts WHERE id = $1`, it.BotID).Scan(&botHome); {
+		`SELECT home_node, account_kind FROM accounts WHERE id = $1`,
+		it.BotID).Scan(&botHome, &botKind); {
 	case errors.Is(qerr, pgx.ErrNoRows):
 		return LearningSkippedParentMissing, nil
 	case qerr != nil:
 		return LearningApplied, fmt.Errorf("查机器人 %d 的归属失败: %w", it.BotID, qerr)
 	case botHome != peerNode:
+		return LearningSkippedForeign, nil
+	case botKind != "bot":
 		return LearningSkippedForeign, nil
 	}
 	// 时间列是 NOT NULL：对端送来的零值会让行落在 0001-01-01（能插进去，

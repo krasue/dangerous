@@ -142,9 +142,10 @@ func TestLearningExportColumnsMatchUpsertArity(t *testing.T) {
 //     重发（id 相同）。症状是「B 机器人突然知道 A 的用户住址」，而所有日志都
 //     显示"同步成功"。
 //
-// 号段闸之外还有一道**语义闸**（碰库前 `SELECT home_node FROM accounts`，
-// 需要真库，见 bot_learning_fed_pg_test.go）：号段闸认「这个 id 是哪个节点发的」，
-// 认不出「本地这行账号的归属被人工改过」。两道判据互补，不是重复。
+// 号段闸之外还有一道**语义闸**（碰库前 `SELECT home_node, account_kind FROM
+// accounts`，需要真库，见 bot_learning_fed_pg_test.go）：号段闸认「这个 id 是哪个
+// 节点发的」，认不出「本地这行账号的归属被人工改过」，也认不出「这行根本不是
+// 机器人」（bot_id 指向对端的普通用户账号）。三条判据互补，不是重复。
 //
 // 判据：bot_id 不在对端号段 → LearningSkippedForeign，且**一条 SQL 都不发**。
 // 用 nil store 恰好能证明"没碰库"：闸门若漏了，代码会走到 ErrDisabled。

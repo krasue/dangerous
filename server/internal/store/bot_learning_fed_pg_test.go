@@ -88,17 +88,25 @@ func insertFedBotAccount(t *testing.T, st *Store, homeNode int16, seq int64) int
 // insertFedBotAccountAt 是"人工改库"的模拟器：id 与 home_node 各给各的。
 //
 // 它唯一的用途是造出**正常写入不可能产生**的行 —— 「id 号段属于节点 1、归属却是
-// 本机」。这正是号段闸抓不到、只有碰库前那道 `SELECT home_node FROM accounts`
-// 能抓到的形态；没有它，语义闸就是一段没有用例钉住的代码。
+// 本机」。这正是号段闸抓不到、只有碰库前那道 `SELECT home_node, account_kind
+// FROM accounts` 能抓到的形态；没有它，语义闸就是一段没有用例钉住的代码。
 func insertFedBotAccountAt(t *testing.T, st *Store, id int64, homeNode int16) int64 {
 	t.Helper()
-	username := fmt.Sprintf("qa_fed_botat_%d_%d", homeNode, time.Now().UnixNano())
+	return insertFedAccountAt(t, st, id, homeNode, "bot")
+}
+
+// insertFedAccountAt 同上，但账号种类也由调用方指定 —— 用来造「bot_id 指向
+// 对端的**普通用户**账号」这种形态（两道号/归属判据都会放行，只有 account_kind
+// 能拦）。语义闸的第三种拦截理由，也需要自己的用例。
+func insertFedAccountAt(t *testing.T, st *Store, id int64, homeNode int16, kind string) int64 {
+	t.Helper()
+	username := fmt.Sprintf("qa_fed_accat_%s_%d_%d", kind, homeNode, time.Now().UnixNano())
 	if _, err := st.pool.Exec(context.Background(), `
 		INSERT INTO accounts (id, username, username_norm, password_hash,
 		                      account_status, account_kind, home_node)
-		VALUES ($1, $2, $2, 'x', 'active', 'bot', $3)`,
-		id, username, homeNode); err != nil {
-		t.Fatalf("造「id=%d 但归属 %d」的机器人账号失败：%v", id, homeNode, err)
+		VALUES ($1, $2, $2, 'x', 'active', $4, $3)`,
+		id, username, homeNode, kind); err != nil {
+		t.Fatalf("造「id=%d、归属 %d、%s」的账号失败：%v", id, homeNode, kind, err)
 	}
 	t.Cleanup(func() {
 		_, _ = st.pool.Exec(context.Background(), `DELETE FROM accounts WHERE id = $1`, id)
@@ -567,19 +575,22 @@ func TestLearningFedUpsertSQLRefusesForeignHomeNodeAgainstPostgres(t *testing.T)
 	}
 }
 
-// TestLearningFedApplyRefusesForeignBotAccountAgainstPostgres 跨 bot 的两道闸：
-// 对端不许把条目写进**本机机器人**名下。
+// TestLearningFedApplyRefusesForeignBotAccountAgainstPostgres 跨 bot 的三道闸：
+// 对端不许把条目写进**本机机器人**名下，也不许写到一个不存在的"机器人"名下。
 //
-// 两道闸判据不同，所以必须各造一个形态，否则总有一道没人钉：
+// 三道判据不同，所以必须各造一个形态，否则总有一道没人钉：
 //
 //	① 号段闸（零 RTT）：bot_id 不在对端号段 → 拒。形态是"bot_id 指向本机机器人"
 //	   （本机机器人的 id 在本机号段）。它挡在最前面，一条 SQL 都不发。
-//	② 语义闸（碰库前 SELECT home_node）：id **在**对端号段、但那行账号的 home_node
-//	   是本机 —— 号段闸看不出区别，只有查库才知道。这种行正常写入产生不了，
-//	   只能来自人工改库，正是语义闸存在的理由。
+//	② 语义闸 · 归属（碰库前 SELECT home_node）：id **在**对端号段、但那行账号的
+//	   home_node 是本机 —— 号段闸看不出区别，只有查库才知道。这种行正常写入
+//	   产生不了，只能来自人工改库。
+//	③ 语义闸 · 种类（同一次 SELECT 里的 account_kind）：id 与归属都对，但那行是
+//	   对端的**普通用户**账号，不是机器人 —— 条目落库后挂在一个永远不会被
+//	   PickCandidates 召回的父行下，不报错、不卡通道、永久躺在库里。
 //
-// ⚠️ 这两道闸都不是"防御性冗余"：① 的判据是「这个 id 是哪个节点发的」，② 的
-// 判据是「这行账号现在归谁」。判据不同，覆盖的形态就不同。
+// ⚠️ 这三道闸都不是"防御性冗余"：判据分别是「这个 id 是哪个节点发的」「这行账号
+// 现在归谁」「这行是不是机器人」。判据不同，覆盖的形态就不同。
 //
 // 注意 bot_id 的号段语义与条目 id 是**同一条**规则（accounts.id 也走
 // node_id<<43 那套，见 store.EnsureGlobalIDBase 的白名单与 main.go 的启动顺序），
@@ -590,7 +601,13 @@ func TestLearningFedApplyRefusesForeignBotAccountAgainstPostgres(t *testing.T) {
 	ctx := context.Background()
 
 	// peer = 1。localBot 是本机的机器人（home_node=0），peerBot 是对端的。
-	localBot := insertPendingFriendTestAccount(t, st, 0, "bot")
+	//
+	// 🔴 localBot 的 id 也**显式写死**（5），不用 BIGSERIAL 自发号：本机库若已被
+	// `EnsureGlobalIDBase(1)` 抬过水位（QA 拿一台真节点的库来跑就是这种），自发
+	// 号会得到 1 号段的 id，于是 ① 变成"落在对端号段"→ 号段闸放行 → 落到语义闸
+	// 也仍然 Foreign 而照样绿 —— **用例不红，但它一道闸都没测**。这种"静默变成
+	// 空测"比假红更难发现，所以这里不依赖序列水位。
+	localBot := insertFedBotAccountAt(t, st, 5, 0)
 	peerBot := insertFedBotAccount(t, st, 1, 990301)
 
 	const id = (int64(1) << 43) | 998201
@@ -643,6 +660,28 @@ func TestLearningFedApplyRefusesForeignBotAccountAgainstPostgres(t *testing.T) {
 	}
 	if n != 0 {
 		t.Fatalf("🔴 挂到归属被改过的账号上的条目被写进库了（%d 行）", n)
+	}
+
+	// ①c bot_id 指向对端**普通用户**账号：号段对、归属对，两道判据都放行 ——
+	//     只有 account_kind 能拦。放行后的后果是"永久躺在库里而永不召回"：
+	//     PickCandidates 的 WHERE 是 `bot_id = $1`，而这行账号永远不会被当成机器人
+	//     调度，所以没有任何一条路径会读到它，也没有任何东西会报错。
+	//     映射必须是 Foreign（终态、推进游标），不能是 ParentMissing（holdback 重试）。
+	peerHuman := insertFedAccountAt(t, st, (int64(1)<<43)|990303, 1, "human")
+	outcome, err = st.UpsertRemoteLearningItem(ctx, 1, mk(peerHuman))
+	if err != nil {
+		t.Fatalf("bot_id 指向普通用户账号时应被静默拒绝（不是报错），得到 %v", err)
+	}
+	if outcome != LearningSkippedForeign {
+		t.Fatalf("🔴 条目挂到对端的普通用户账号（bot_id=%d）结果 = %d，期望 LearningSkippedForeign"+
+			"（ParentMissing 会把游标卡死：这种行永远不会变成机器人）", peerHuman, outcome)
+	}
+	if err := st.pool.QueryRow(ctx,
+		`SELECT count(*) FROM bot_learning_items WHERE id = $1`, id).Scan(&n); err != nil {
+		t.Fatalf("统计越权条目失败：%v", err)
+	}
+	if n != 0 {
+		t.Fatalf("🔴 挂到普通用户账号上的条目被写进库了（%d 行）", n)
 	}
 
 	// ② 正向对照：同一个 id、同一份内容，只把 bot_id 换成**对端自己的**机器人

@@ -47,8 +47,9 @@
 -- 本文件在**单个事务**里执行（store.go 的 applyOne 把整份文件交给一次
 -- tx.Exec），所以这把锁持有到 COMMIT。窗口是 µs 级、与行数无关
 -- （前提：默认值非易失；本列**没有**默认值）。
--- ⚠️ 上面「只改元数据 / 与行数无关」是 PG 文档事实，**本机没有 PostgreSQL，
---    0046 未在真库上跑过**（见文件末的验证口径），别把它当成实测。
+-- ⚠️ 上面「只改元数据 / 与行数无关」是 PG 文档事实；本文件的**执行**已在
+--    真库上验过（见 E 段），但那一版验的是「能跑通、自检会红」，
+--    **没有**在几十万行的大表上量过锁等待 —— 别把文档结论当成实测数字。
 --
 -- ══════════════════════════════════════════════════════════════════
 -- A. 加列
@@ -73,13 +74,31 @@ COMMENT ON COLUMN image_blobs.stored_sha256 IS
 -- 🔴 「没有 NOT NULL」也是一条要断言的不变量：存量行拿不到这个值，
 --    加上 NOT NULL 会让迁移在存量表上直接失败（或者更糟：被人用
 --    DEFAULT '' 糊过去，于是读路径把空串当真摘要比对）。
+--
+-- 🔴🔴 变量名**不能**叫 `notnull`。PG 17.12 实测（见 E 段）：
+--
+--      ERROR: syntax error at or near "notnull"
+--      DO $$ DECLARE notnull boolean; BEGIN notnull := false; END $$;
+--
+--    `NOTNULL` 是 SQL 保留字（`x IS NOTNULL` 的另一种写法），当变量名会在
+--    PL/pgSQL 里直接语法错。第一版就是这么写的，而它只在**真库**上才会红 ——
+--    在本机"没有 PostgreSQL"的那段时间里，这份文件从没被执行过一次。
+--    改名成 `col_notnull`；错误信息里的人话仍写 NOT NULL（那是给运维看的）。
+--
+-- ⚠️ 这段自检的**第一条分支（列不存在）实际够不着**：它写在 COMMENT ON 之后，
+--    而 COMMENT ON 一个不存在的列会先报 PG 的 `column ... does not exist`。
+--    实测过（把 A 段的列名改成 stored_sha256x）：停在 COMMENT，走不到这里。
+--    所以别把它当成"A 段被删的告警"—— 那条告警是 PG 自己发的（英文、
+--    对运维不够直接，但**会**拦住启动）。这里真正的价值是后两条分支：
+--    「列在、但类型不是 bytea」与「列在、但被人加了 NOT NULL」，
+--    这两种 PG 自己不会报错，而 COMMENT 也照样成功 —— 实测两条都会红。
 DO $$
 DECLARE
-  typ       text;
-  notnull   boolean;
+  typ         text;
+  col_notnull boolean;
 BEGIN
   SELECT format_type(atttypid, atttypmod), attnotnull
-    INTO typ, notnull
+    INTO typ, col_notnull
     FROM pg_attribute
    WHERE attrelid = 'image_blobs'::regclass
      AND attname  = 'stored_sha256'
@@ -91,7 +110,7 @@ BEGIN
   IF typ <> 'bytea' THEN
     RAISE EXCEPTION '0046: image_blobs.stored_sha256 的类型是 %，不是 bytea', typ;
   END IF;
-  IF notnull THEN
+  IF col_notnull THEN
     RAISE EXCEPTION '0046: image_blobs.stored_sha256 带了 NOT NULL —— 存量行无法满足它（本列必须是可空）';
   END IF;
 END $$;
@@ -124,23 +143,41 @@ END $$;
 -- 真需要回填时，用一条独立的运维脚本（可重入、可限速），不要塞进迁移。
 --
 -- ══════════════════════════════════════════════════════════════════
--- E. 验证口径（本版**没有**在真库上跑过，如实写在这里）
+-- E. 验证口径（第一版**没跑过**，跑完发现它是坏的；这一版跑过了）
 -- ══════════════════════════════════════════════════════════════════
--- 🔴 本机（开发机）没有 PostgreSQL（`which psql pg_ctl initdb` 全空），
---    所以 0046 的 DDL **未在真库上执行过**，包括上面的自检段。
---    上生产前请在**本地容器 / 自己的库**（不是 n0/n1）上跑一遍：
+-- 时间线如实写下来，因为它比结论有用：
 --
---      -- 前置：一个迁移到 0045 的库
---      -- 1) 执行
---      --    psql "$DSN" -v ON_ERROR_STOP=1 -f 0046_image_blob_stored_sha256.sql
---      -- 2) 断言列在、可空、类型对
---      SELECT attname, format_type(atttypid, atttypmod), attnotnull
---        FROM pg_attribute
---       WHERE attrelid = 'image_blobs'::regclass AND attname = 'stored_sha256';
---      --    期望：stored_sha256 | bytea | f
---      -- 3) 断言重跑幂等（ADD COLUMN IF NOT EXISTS 不应报错）
---      -- 4) 断言自检段真的会红：把 A 段的列名改成 stored_sha256x 再跑一次，
---      --    必须 RAISE EXCEPTION 而不是静默通过（跑完记得改回来）
+--   v0.55 第一版：开发机没有 PostgreSQL（`which psql pg_ctl initdb` 全空），
+--     DDL 一次都没执行过，只在注释里写了「未在真库上验证」。
+--     结果：**它是坏的**。B 段把 PL/pgSQL 变量取名叫 `notnull`，而那是 SQL
+--     保留字，整份文件在 PG 17 上直接 42601：
+--
+--       ERROR:  syntax error at or near "notnull"
+--       DO $$ DECLARE notnull boolean; BEGIN notnull := false; END $$;
+--
+--     更贵的一层：applyOne 失败会 `os.Exit(1)`，也就是说这版一上生产，
+--     服务**起不来**。而被它修的那个 bug（跨节点回源）根本没机会跑。
+--
+--   现在：用 postgres:17-alpine（PostgreSQL 17.12, aarch64/musl）实测过：
+--     ① 全新库跑完全部迁移（0001→0046）：通过，46 个文件全 applied；
+--     ② 重跑（ADD COLUMN IF NOT EXISTS 幂等）：通过，只有 NOTICE skipping；
+--     ③ 自检**真会红**，两条能走到的分支都试了：
+--        · 列已存在但类型是 text → 「0046: … 的类型是 text，不是 bytea」；
+--        · 列已存在且 bytea NOT NULL DEFAULT ''::bytea →
+--          「0046: … 带了 NOT NULL —— 存量行无法满足它」。
+--        第三条分支（列不存在）够不着，见 B 段的 ⚠️。
+--
+-- 复现方式（容器是一次性的，不碰任何真节点）：
+--
+--   docker run -d --rm --name pg -e POSTGRES_PASSWORD=x postgres:17-alpine
+--   docker exec -i pg psql -U postgres -v ON_ERROR_STOP=1 \
+--     -c 'CREATE TABLE image_blobs(id int);' -f /tmp/0046.sql
+--
+-- 🔴 教训一句话：**「注释里写明没验证」不等于可以被接受**。它让这份文件
+--    在评审时看起来是诚实的，却没改变"它会在生产上把服务按死"这个事实。
+--    该做的是把它跑一遍 —— 一个容器两条命令的成本。
+--
+-- 上生产前仍建议在**自己的库**（不是 n0/n1）上再跑一遍上面的 ①②③。
 --
 -- ══════════════════════════════════════════════════════════════════
 -- F. 彻底回退用的 DROP 清单

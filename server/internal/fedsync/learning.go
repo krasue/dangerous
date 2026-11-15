@@ -1,0 +1,316 @@
+// 学习条目（知识 + 记忆）的跨节点复制（v0.53.0）。
+//
+// ── 为什么单开一条通道，而不是塞进 syncBots 的 payload ──
+// 机器人配置（profile / slot / persona）是按「台」组织的，一台机器人几十 KB，
+// 所以 syncBots 的分页游标是 account_id、每轮全量。知识库不是这个量级：
+// 一台机器人可以有几千条，而且**每喂一条都会变**。塞进同一个 payload 的后果
+// 是「一台带三千条知识的机器人把它那一页撑到几十 MB」——整轮同步撞隧道超时，
+// 而超时是整轮重来，于是这台机器人的配置也永远同步不完。
+//
+// ── 取舍：真增量 + 两条硬上限 ──
+// 本实现按 `fed_seq` 走**真增量**（每个对端一条 learning_cursor），不是全量：
+//
+//	· 单页 50 条（learningPageLimit）。单条正文上限 4000 字符
+//	  （learn.MaxBodyChars，与库里 body_chars 的 CHECK 同值），密文 base64
+//	  之后单条约 16KB，一页 ≈ 800KB。再大就会和文章一样撞隧道超时。
+//	· 每轮每对端最多 40 页（maxLearningPagesPerPeer）= **2000 条/轮**。
+//	  知识库上千条时第一轮就能拉完；更多则第二轮继续拉（游标不丢，自愈）。
+//	  触顶不是错误，只是一行 Warn —— 数据已经落库了，游标也已推进，
+//	  没有"半份数据要对账"的问题（本通道不做删除对账，见下）。
+//	· 页数上限同时是**防死循环**的上限：对端有 bug 一直回 more=true 时，
+//	  没有它这个循环会空转到超时。
+//
+// ── 为什么不做「摘要漂移对账」 ──
+// 文章 / 房间 / 目录都有一段 digest 对账（游标到顶但摘要变了 → 退回全量重拉），
+// 用来发现「对端硬删了一批行」。本通道不需要：**复制从不删除**，归档是软删
+// （state='archived'，行仍在目录里，而且软删本身会涨 fed_seq 通知对端）。
+// 硬删只发生在账号被删（ON DELETE CASCADE），那时对端连条目一起没掉，
+// 本地副本留着也不影响任何读路径（它的 bot_id 已经不在了）。
+//
+// ── 三条落库纪律（每一条少写一次就是一次事故）──
+//  1. **失败不推进游标**：推进了等于永久跳过那批知识，现象是「有些知识在别的
+//     节点上就是不存在」。唯一的例外是下面那条 holdback。
+//  2. **父行缺失要 holdback，不是丢掉**：bot / owner 账号还没落库时（三条通道
+//     之间有窗口），那条条目会撞 23503。如果照常推进游标，它就永远补不回来了。
+//     所以游标卡在**第一条**这样的条目前一格，下一轮从那里重发。
+//     （这正是 v0.29.0 那条教训的轻量版：那次是"跳过但推进游标"导致某个账号
+//     永久丢失；这里不退回 0 重拉全量，只卡住那一条之前的位置。）
+//  3. **内容相同但 id 不同 → 跳过并计数**：两边各自导入了同一份文档时会稳定
+//     撞 bot_learning_bot_uniq / bot_learning_user_uniq（23505）。这不是错误，
+//     也**不合并**（合并会丢掉一条机器的 id，而 id 是密文 AAD 的一部分）。
+package fedsync
+
+import (
+	"context"
+	"errors"
+	"fmt"
+
+	"github.com/qclaw/dangerous/internal/bot/learn"
+	"github.com/qclaw/dangerous/internal/federation"
+	"github.com/qclaw/dangerous/internal/store"
+)
+
+const (
+	// learningPageLimit 单页条数。50 条 ≈ 800KB 密文（估算见文件头），
+	// 与 articles 的 20 篇一个量级，但这条通道每个周期都跑，所以不能更重。
+	learningPageLimit = 50
+	// maxLearningPagesPerPeer 是一轮里单个对端最多翻多少页（50 × 40 = 2000 条）。
+	// 触顶不是错误：已落库的部分保留，游标推进到那里，下一轮接着拉。
+	maxLearningPagesPerPeer = 40
+)
+
+// syncLearning 增量拉一个对端的学习条目，返回本轮**写入**的条数。
+//
+// 出错时**不推进游标**（除 holdback 那一处刻意回退），直接返回 —— 下一轮重试。
+// 与目录 / 文章同一个理由：少了半份知识比"晚一轮"糟得多。
+func (s *Syncer) syncLearning(ctx context.Context, nodeID int16, apiBase string) (int, error) {
+	st, err := s.store.GetPeerLearningState(ctx, nodeID)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return 0, fmt.Errorf("读取学习条目同步进度失败：%w", err)
+	}
+	cursor := st.Cursor
+
+	// holdback 是本轮结束时的游标上限：第一条「父行缺失」条目的前一格。
+	// 0 号条目本身是合法的（fed_seq 从 1 起），所以 fed_seq-1 最小是 0，
+	// 与"还没同步过"同义 —— 不会出现负数游标。
+	var (
+		holdback    int64
+		hasHoldback bool
+		complete    bool
+	)
+	var (
+		applied    int
+		duplicated int
+		pending    int
+		rejected   int
+	)
+	// bots 只用于日志里报「涉及几台机器人」。用 map 而不是计数器：
+	// 一页 50 条多半都挂在同一台机器人身上，计数字不计数会报出"50 台"。
+	bots := make(map[int64]struct{}, 4)
+
+	for page := 0; page < maxLearningPagesPerPeer; page++ {
+		p, err := s.client.FetchLearning(ctx, apiBase, cursor, learningPageLimit)
+		if err != nil {
+			return applied, err
+		}
+		if p.Realm != s.cfg.Realm {
+			// 清单说同域、它自己说不是 → 清单过期或它被换过人。两种都不该继续写。
+			return applied, fmt.Errorf("对端 learning 的 realm=%q 与本节点 %q 不一致",
+				p.Realm, s.cfg.Realm)
+		}
+		if len(p.Items) == 0 {
+			if p.More {
+				// 空页却说还有更多：对端游标算错了。绝不能当成"本轮拉完"，
+				// 只能中止并留痕（此时不保存进度，下一轮从同一个游标重试）。
+				return applied, errors.New("对端返回空页但 more=true，已中止（本轮不保存进度）")
+			}
+			complete = true
+			break
+		}
+
+		for i := range p.Items {
+			w := p.Items[i]
+			if verr := validateRemoteLearningItem(w, nodeID); verr != nil {
+				// 单条脏数据不中止整轮：中止会让整台机器人的知识陪葬。
+				// 但也不静默 —— 这条在对端看来"已同步"，而这边它不存在。
+				// 🔴 只打 id 与原因，**绝不打正文 / 标题**（内容是运营方 + 真人的数据）。
+				rejected++
+				s.log.Warn("联邦：学习条目未通过校验，已跳过",
+					"node", federation.NodeIDString(nodeID),
+					"bot", w.BotID, "item", w.ID, "err", verr)
+				continue
+			}
+			outcome, uerr := s.store.UpsertRemoteLearningItem(ctx, nodeID, toRemoteLearningItem(w))
+			if uerr != nil {
+				// 真故障（连接断了 / 权限 / 表不存在）：中止且不保存进度。
+				// 吞掉它等于永久丢这批条目，而现象只是"有些知识不在"。
+				return applied, fmt.Errorf("写入学习条目 %d 失败：%w", w.ID, uerr)
+			}
+			switch outcome {
+			case store.LearningApplied:
+				applied++
+				bots[w.BotID] = struct{}{}
+			case store.LearningSkippedDuplicate:
+				// 本地已有同内容不同 id 的一行。正常（两边各自导入过同一份文档），
+				// 游标照常推进 —— 重发一万轮也不会改变结论。
+				duplicated++
+			case store.LearningSkippedParentMissing:
+				// 机器人或记忆主人的账号还没落库。**必须卡住游标**，否则这条永久丢失。
+				pending++
+				if !hasHoldback {
+					hasHoldback = true
+					holdback = w.FedSeq - 1
+					if holdback < 0 {
+						holdback = 0
+					}
+				}
+			case store.LearningSkippedInvalid, store.LearningSkippedForeign:
+				// 越权归属 / 撞 CHECK。这类是安全事件或对端 bug，重试一万轮也不会好，
+				// 所以游标照常推进（卡住它等于让一条脏数据冻住整个知识库），
+				// 但必须留一行可归因的 Warn。
+				rejected++
+				s.log.Warn("联邦：对端送来的学习条目被拒绝写入",
+					"node", federation.NodeIDString(nodeID),
+					"bot", w.BotID, "item", w.ID, "outcome", int(outcome))
+			}
+		}
+
+		last := p.Items[len(p.Items)-1].FedSeq
+		if last <= cursor {
+			// 对端送来的条目全都 <= 游标，说明它的筛选或排序坏了 ——
+			// 继续翻就是死循环。停手且不保存进度。
+			return applied, fmt.Errorf("对端学习条目游标未推进（%d），已中止（本轮不保存进度）", cursor)
+		}
+		cursor = last
+		if !p.More {
+			complete = true
+			break
+		}
+	}
+	if !complete {
+		// 触页数上限但还有更多。这不是失败：已落库的都在，游标也会存下来，
+		// 下一轮从那里继续。留一行 Warn 让人知道"知识库很大，需要几轮"。
+		s.log.Warn("联邦：学习条目本轮未拉完（到达页数上限），下一轮从游标继续",
+			"node", federation.NodeIDString(nodeID), "pages", maxLearningPagesPerPeer,
+			"cursor", cursor)
+	}
+
+	next := cursor
+	if hasHoldback && holdback < next {
+		// 卡在第一条父行缺失的条目前一格。下一轮从那里重发，
+		// 一旦账号落库（目录 / 机器人配置通道补上），这条与它后面的都会写进去。
+		next = holdback
+		s.log.Warn("联邦：有学习条目的机器人/主人账号尚未到达，游标已卡在其前一格",
+			"node", federation.NodeIDString(nodeID), "cursor", next, "pending", pending)
+	}
+	if err := s.store.SavePeerLearningProgress(ctx, nodeID, next); err != nil {
+		return applied, fmt.Errorf("保存学习条目同步进度失败：%w", err)
+	}
+
+	if applied > 0 || duplicated > 0 || rejected > 0 {
+		// 一行摘要：几台机器人、写了几条、跳过几条（重复）、拒绝几条、游标到哪。
+		// 🔴 绝不打正文 / 标题 —— 那是运营方的知识与人物的记忆，
+		// 一旦进了日志就等于绕过了整个加密存储。
+		s.log.Info("联邦：学习条目已同步",
+			"node", federation.NodeIDString(nodeID),
+			"bots", len(bots), "items", applied,
+			"duplicated", duplicated, "rejected", rejected, "cursor", next)
+	}
+	return applied, nil
+}
+
+// validateRemoteLearningItem 是「这条远端条目能不能落库」的最后一道闸。
+//
+// 能走到这里说明签名已经验过（对端确实是清单里那台机器）。但**签名只证明
+// 「是它发的」，不证明「它发的东西合法」**：一个有 bug 或已被改过的节点可以
+// 送来任意归属、任意 id、任意枚举值、任意长度。逐字段校验，让坏数据在 Go 层
+// 被拒，而不是撞库里的 CHECK / FK → 整条语句失败（23514 / 23503）。
+//
+// 🔴 bot_id 也必须在**对端号段**里：条目跟着机器人走，而机器人属于它所在的
+// 节点。少了这条，一台节点就能往**本地**机器人的知识库里灌内容 —— 那是比
+// "读到别人的知识"更糟的方向：运营方会看到自己机器人的知识里出现陌生条目，
+// 而所有日志都正常。
+// 反过来，owner_user_id **不能**要求在对端号段：记忆的主人是**和机器人聊天的人**，
+// 他可能在第三个节点上（他的账号行由目录通道复制过来，本地存在即可）。
+func validateRemoteLearningItem(w federation.WireLearningItem, peerNode int16) error {
+	if w.ID <= 0 {
+		return fmt.Errorf("条目 id 非法（%d）", w.ID)
+	}
+	base := int64(peerNode) << 43
+	if w.ID < base || w.ID >= base+(int64(1)<<43) {
+		return fmt.Errorf("条目 %d 不在节点 %d 的号段内", w.ID, peerNode)
+	}
+	if w.HomeNode != peerNode {
+		return fmt.Errorf("条目 %d 自称归属 %d（越权）", w.ID, w.HomeNode)
+	}
+	if w.BotID <= 0 {
+		return fmt.Errorf("条目 %d 的 bot_id 非法（%d）", w.ID, w.BotID)
+	}
+	if w.BotID < base || w.BotID >= base+(int64(1)<<43) {
+		return fmt.Errorf("条目 %d 挂在机器人 %d 名下，但那台机器人不属于节点 %d",
+			w.ID, w.BotID, peerNode)
+	}
+
+	scope := learn.Scope(w.Scope)
+	if !scope.Valid() {
+		return fmt.Errorf("条目 %d 的 scope %q 非法", w.ID, w.Scope)
+	}
+	switch scope {
+	case learn.ScopeBot:
+		if w.OwnerUserID != nil {
+			// 知识必须无主（bot_learning_scope_ck）。带 owner 的知识落库会 23514。
+			return fmt.Errorf("条目 %d 是知识却带了 owner（%d）", w.ID, *w.OwnerUserID)
+		}
+	case learn.ScopeUser:
+		if w.OwnerUserID == nil || *w.OwnerUserID <= 0 {
+			// 记忆必须有主：否则它就成了"所有人的记忆"，而库里 CHECK 也会拦。
+			return fmt.Errorf("条目 %d 是记忆却没有合法的 owner", w.ID)
+		}
+	}
+	if !learn.Kind(w.Kind).Valid() {
+		return fmt.Errorf("条目 %d 的 kind %q 非法", w.ID, w.Kind)
+	}
+	if !learn.Source(w.Source).Valid() {
+		return fmt.Errorf("条目 %d 的 source %q 非法", w.ID, w.Source)
+	}
+	switch learn.State(w.State) {
+	case learn.StateActive, learn.StateArchived:
+	default:
+		return fmt.Errorf("条目 %d 的 state %q 非法", w.ID, w.State)
+	}
+	// body_chars 的库层 CHECK 是 1..4000，Go 侧必须同值（learn.MaxBodyChars）。
+	// 越界在这里拒，而不是让它撞 23514 —— 后者会把一条不合规的数据
+	// 变成"这一条写不进去"的静默失败。
+	if w.BodyChars < 1 || w.BodyChars > learn.MaxBodyChars {
+		return fmt.Errorf("条目 %d 的正文字符数 %d 越界（1..%d）",
+			w.ID, w.BodyChars, learn.MaxBodyChars)
+	}
+	// 32 字节是去重键的输入。长度错了（比如把 hex 串当字节塞进来）会让
+	// 这条条目永远无法参与去重 —— 表现为"同一份知识被反复喂进去"。
+	if len(w.BodySHA256) != 32 {
+		return fmt.Errorf("条目 %d 的 body_sha256 长度 %d ≠ 32", w.ID, len(w.BodySHA256))
+	}
+	if len(w.BodyCipher) == 0 {
+		return fmt.Errorf("条目 %d 缺少正文密文", w.ID)
+	}
+	// confidence 落的是 NUMERIC(3,2) + CHECK BETWEEN 0 AND 1。
+	// 越界的入参不该让整条被拒（它只影响排序权重），但也不能让它撞 23514，
+	// 所以在 Go 层钳住 —— 与 learn 的 normalizeForCreate 同一个口径。
+	if w.Confidence < 0 || w.Confidence > 1 {
+		return fmt.Errorf("条目 %d 的置信度 %v 越界（0..1）", w.ID, w.Confidence)
+	}
+	if w.FedSeq <= 0 {
+		// 0 号永远落在「游标 > 0」之后，对端一条都拉不到。能在增量流里出现
+		// 一条 0 号行，说明源节点的写路径漏了赋号（0044 的注释写了这件事）。
+		return fmt.Errorf("条目 %d 的 fed_seq 非法（%d）", w.ID, w.FedSeq)
+	}
+	return nil
+}
+
+// toRemoteLearningItem 把线上格式转成 store 的行结构。
+//
+// 这里**没有**任何"修正式"转换（对比 toRemoteBot 清悬空指针那一段）：
+// 学习条目的外键只有 bot_id 与 owner_user_id，两者都由别人保证（前者已在
+// validateRemoteLearningItem 里按号段校验，后者缺失时 23503 会按
+// LearningSkippedParentMissing 跳过），不需要在这里猜。
+func toRemoteLearningItem(w federation.WireLearningItem) store.RemoteLearningItem {
+	return store.RemoteLearningItem{
+		ID:          w.ID,
+		BotID:       w.BotID,
+		Scope:       w.Scope,
+		OwnerUserID: w.OwnerUserID,
+		Kind:        w.Kind,
+		TitleCipher: w.TitleCipher,
+		BodyCipher:  w.BodyCipher,
+		BodySHA256:  w.BodySHA256,
+		BodyChars:   w.BodyChars,
+		Source:      w.Source,
+		Confidence:  w.Confidence,
+		State:       w.State,
+		HomeNode:    w.HomeNode,
+		FedSeq:      w.FedSeq,
+		CreatedAt:   w.CreatedAt,
+		UpdatedAt:   w.UpdatedAt,
+		LastUsedAt:  w.LastUsedAt,
+	}
+}

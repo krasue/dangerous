@@ -261,11 +261,18 @@ func (s *Store) Create(ctx context.Context, it Item) (int64, bool, error) {
 	}
 
 	digest := BodySHA256(it.Body)
+	// fed_seq 由**写路径**赋号（0041 的注释写着「编号由写路径负责」，0044 兑现它）。
+	//
+	// 🔴 为什么必须在这里显式写 nextval，而不是留给 DEFAULT：
+	// 列的 DEFAULT 是 0，而增量导出的条件是 `fed_seq > 游标` —— 0 号行永远落在
+	// 游标之后，一条都发不出去。persona 那边就是这个状态（fed_seq 恒为 0），
+	// 代价是它只能每轮全量；知识库没有那个体量，必须真增量。
 	_, err = s.db.Exec(ctx, `
 		INSERT INTO bot_learning_items
 			(id, bot_id, scope, owner_user_id, kind, title_cipher, body_cipher,
-			 body_sha256, body_chars, source, confidence, state, home_node)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
+			 body_sha256, body_chars, source, confidence, state, home_node, fed_seq)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,
+		        nextval('bot_learning_fed_seq'))`,
 		id, it.BotID, string(it.Scope), it.OwnerUserID, string(it.Kind),
 		titleCipher, bodyCipher, digest, it.BodyChars, string(it.Source),
 		it.Confidence, string(it.State), s.nodeID,
@@ -516,9 +523,21 @@ func (s *Store) Archive(ctx context.Context, botID, id int64) (bool, error) {
 	if !s.available() {
 		return false, ErrUnavailable
 	}
+	// 🔴 `fed_seq = nextval(...)` 与归档在**同一条语句**里，不能拆：
+	//
+	//	软删是"这条知识没了"的唯一信号，而联邦复制只按 `fed_seq > 游标` 拉增量。
+	//	少了这一项，归档事件永远不会离开本节点 —— 对端仍把这一行当 active，
+	//	于是用户删掉的知识（可能是某人的住址、病史）会继续被召回、继续被拼进
+	//	prompt 念出来。这比"没同步"严重得多：管理端显示"已删除"，而对端的
+	//	机器人还在用。
+	//
+	// WHERE 段（含 bot_id 守卫与 state='active'）一个字都没动：跨 bot 隔离的
+	// 判据全部在那里，与本次改动无关。
 	tag, err := s.db.Exec(ctx, `
 		UPDATE bot_learning_items
-		   SET state = 'archived', updated_at = now()
+		   SET state = 'archived',
+		       fed_seq = nextval('bot_learning_fed_seq'),
+		       updated_at = now()
 		 WHERE id = $1 AND bot_id = $2 AND state = 'active'`, id, botID)
 	if err != nil {
 		return false, fmt.Errorf("archive learning item: %w", err)

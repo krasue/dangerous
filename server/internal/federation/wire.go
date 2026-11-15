@@ -690,3 +690,63 @@ type BotPage struct {
 	Bots  []WireBot `json:"bots"`
 	More  bool      `json:"more"`
 }
+
+// ─────────────────── 学习条目复制（v0.53.0）───────────────────
+//
+// 单开一条通道，不塞进 WireBot：机器人的知识库可以有几千条，而 WireBot 的分页
+// 游标是 account_id（一次翻 20 台机器人）。塞进去的后果是「一台带三千条知识的
+// 机器人会让它那一页变成几十 MB」，整轮同步直接撞隧道超时，而超时是整轮重来。
+//
+// 与文章 / 朋友圈的关键差别：**这里搬的是密文，不是明文**。
+// 学习条目的 AAD 是 learn:<bot_id>:<item_id>:<field>（不含节点号），两端共享
+// 同一把消息 KEK，所以同一份 body_cipher 在接收端仍然解得开。好处是正文
+// **从不以明文离开源节点**（连 TLS 之内也不是），坏处是"两端 KEK 必须一致"
+// 从一条纪律变成了一条硬前提 —— 不一致时表现为"同步成功、条数对、正文解不开"，
+// 所以真实判据只能靠真库用例解密一次（见 learning_pg_test.go）。
+
+// WireLearningItem 是一条学习条目（bot_learning_items 一行）的线上格式。
+//
+// 🔴 ID 必须原样保留：(node_id << 43) | local_seq 是全局 ID 规则，
+// 而 LearnAAD 里含 item_id —— 接收端若用本地序列重新生成，两端 id 不同，
+// 密文就永远解不开（GCM 认证失败），表现为「知识同步过去了但一条都用不了」。
+//
+// State 带 archived 的条目：归档是软删，复制它是对端"这条被删了"的唯一信号
+// （见 store/bot_learning_fed.go 的文件头第 3 条）。
+type WireLearningItem struct {
+	ID          int64  `json:"id"`
+	BotID       int64  `json:"bot_id"`
+	Scope       string `json:"scope"`
+	OwnerUserID *int64 `json:"owner_user_id,omitempty"`
+	Kind        string `json:"kind"`
+	// TitleCipher 可空：按段落切出来的知识块没有标题（LearnAAD field = title）。
+	TitleCipher []byte `json:"title_cipher,omitempty"`
+	// BodyCipher 是 LearnAAD(bot_id, item_id, "body") 下的密文，原样搬运。
+	BodyCipher []byte `json:"body_cipher"`
+	// BodySHA256 是**明文正文**的摘要（32 字节），两端必须逐字节相同：
+	// 它是去重键（bot_learning_bot_uniq / bot_learning_user_uniq）的输入。
+	BodySHA256 []byte    `json:"body_sha256"`
+	BodyChars  int       `json:"body_chars"`
+	Source     string    `json:"source"`
+	Confidence float64   `json:"confidence"`
+	State      string    `json:"state"`
+	HomeNode   int16     `json:"home_node"`
+	FedSeq     int64     `json:"fed_seq"`
+	CreatedAt  time.Time `json:"created_at"`
+	UpdatedAt  time.Time `json:"updated_at"`
+	// LastUsedAt 只在"本机使用统计"有意义，接收端**不写出**（见 upsert SQL 的注释），
+	// 留在线上格式里是为了让两端结构对得上、便于排查"这条到底被谁用过"。
+	LastUsedAt *time.Time `json:"last_used_at,omitempty"`
+}
+
+// LearningPage 是 GET /api/v1/federation/learning 的响应体。
+//
+// 分页用 fed_seq 游标（`since`）：这张表的增量信号就是 fed_seq，
+// 与 articles / moments 同款。More=true 时 Items 必非空 ——
+// 空页 + more=true 是对端游标算错，调用方必须停手而不是空转。
+type LearningPage struct {
+	Node   string             `json:"node"`
+	Realm  string             `json:"realm"`
+	Cursor int64              `json:"cursor"`
+	Items  []WireLearningItem `json:"items"`
+	More   bool               `json:"more"`
+}

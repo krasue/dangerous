@@ -265,6 +265,12 @@ func NewRouter(app *App) http.Handler {
 	// 只导出本节点自己拥有的机器人（另一个节点复制来的副本不再吐回去）。
 	mux.HandleFunc("GET /api/v1/federation/bots", app.handleFederationBots)
 
+	// v0.53.0：学习条目（知识 + 记忆）导出。🔴 同样必须签名 —— 响应里是
+	// body_cipher / title_cipher，而两端共享同一把 KEK、AAD 不含节点号，
+	// 拿到它就等于拿到"这个人是做什么的、他住哪、他上週说了什么"。
+	// 只导出本节点自己拥有的条目（复制来的副本不再吐回去，否则两边互相回声）。
+	mux.HandleFunc("GET /api/v1/federation/learning", app.handleFederationLearning)
+
 	// v0.24.0：好友事件（申请 / 同意 / 拒绝 / 撤销 / 解除）。同样必须签名。
 	// 没有它，两个节点上的人永远加不上好友 —— 而"加不上好友"会让整套
 	// 消息互通变成没用的东西（消息通道只在好友之间才开）。

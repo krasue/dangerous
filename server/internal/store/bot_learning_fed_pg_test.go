@@ -1,0 +1,355 @@
+package store
+
+// 学习条目跨节点复制的**真库**用例（迁移 0044）。
+//
+// 🔴 本机没有 PostgreSQL，这个文件里的断言在未设 DANGEROUS_TEST_DATABASE_URL 时
+// 全部 SKIP —— `go test ./...` 全绿**不代表**它们跑过。请在 n0 或任意已迁移到
+// 0044 的测试库上跑一次（不要指向线上库）：
+//
+//	DANGEROUS_TEST_DATABASE_URL='postgres://user:pass@host:5432/db?sslmode=disable' \
+//	  go test ./internal/store/ -run TestLearningFedAgainstPostgres -v
+//
+// ── 为什么这几条必须真库 ──
+// 无库用例（bot_learning_fed_test.go）只能证明「SQL 里有那段条件」。而复制能不能
+// 真正工作，取决于四件只有跑起来才知道的事：
+//  1. 23505（同内容不同 id）到底会不会发生、会不会被我们**正确跳过**；
+//  2. 23503（父行缺失）会不会发生、会不会被挂起而不是中止整轮；
+//  3. 归档（软删）到底有没有涨 fed_seq —— 不涨就永远不进增量流；
+//  4. **密文搬过去还能不能用本机 KEK 解开**。这是复制的真正判据：
+//     条数对、scope 对、state 对，但正文解不开，功能上等于没同步
+//     （运行时 PickCandidates 会静默跳过解不开的条目）。
+//
+// 用例自己造账号、自己按 id 删（t.Cleanup，CASCADE 带走条目），不碰别处的数据。
+
+import (
+	"context"
+	"fmt"
+	"testing"
+
+	"github.com/qclaw/dangerous/internal/bot/learn"
+	"github.com/qclaw/dangerous/internal/crypto"
+)
+
+// learningFedCipher 造一把固定的消息 KEK（与 learn 包真库用例同一个值）。
+// 两端"共享同一把 KEK"这件事在这里用**同一把**来模拟：复制能解密的前提就是它。
+func learningFedCipher(t *testing.T) *crypto.MessageCipher {
+	t.Helper()
+	c, err := crypto.NewMessageCipher(fmt.Sprintf("%064x", 0x5a), "")
+	if err != nil {
+		t.Fatalf("NewMessageCipher：%v", err)
+	}
+	return c
+}
+
+// mustFedSeq 读一条条目的 fed_seq（断言"写路径真的赋了号"）。
+func mustFedSeq(t *testing.T, st *Store, id int64) int64 {
+	t.Helper()
+	var seq int64
+	if err := st.pool.QueryRow(context.Background(),
+		`SELECT fed_seq FROM bot_learning_items WHERE id = $1`, id).Scan(&seq); err != nil {
+		t.Fatalf("读 fed_seq（id=%d）失败：%v", id, err)
+	}
+	return seq
+}
+
+// TestLearningFedAgainstPostgres 走完「导出 → 接收端 upsert」一个来回，
+// 并逐条验证密文能被本机 KEK 解开。
+func TestLearningFedAgainstPostgres(t *testing.T) {
+	st := openRecallTestStore(t) // 会先跑迁移（含 0044）
+	ctx := context.Background()
+	cipher := learningFedCipher(t)
+
+	// 生产端 = 节点 1（id 落在 1<<43 号段，home_node = 1）。
+	// 🔴 用 1 而不是 0：n0 的 `0<<43|seq == seq`，号段判断在 n0 上**恒真**，
+	// 整个「id 必须在号段内」的闸门在本机永远看不出来（0041 文件头写过这件事）。
+	producer := learn.NewStore(st.pool, cipher, 1)
+	botID := insertPendingFriendTestAccount(t, st, 1, "bot")
+	// 记忆的主人是**和机器人聊天的人**，他可以住在别的节点上 —— owner 不要求在
+	// 对端号段内（他的账号行由目录通道复制过来，本地存在即可）。
+	ownerID := insertPendingFriendTestAccount(t, st, 0, "human")
+
+	bodyKnowledge := "退款政策：下单后七天内可申请退款，超过七天只能换货。"
+	one := 1.0
+	idKnowledge, _, err := producer.Create(ctx, learn.Item{
+		BotID: botID, Scope: learn.ScopeBot, Kind: learn.KindKnowledge,
+		Title: "退款政策", Body: bodyKnowledge, Source: learn.SourceAdmin, Confidence: one,
+	})
+	if err != nil {
+		t.Fatalf("Create（知识）：%v", err)
+	}
+	bodyMemory := "他养了一只叫豆豆的猫，2024 年领养的。"
+	idMemory, _, err := producer.Create(ctx, learn.Item{
+		BotID: botID, Scope: learn.ScopeUser, OwnerUserID: &ownerID,
+		Kind: learn.KindFact, Body: bodyMemory, Source: learn.SourceChat, Confidence: 0.6,
+	})
+	if err != nil {
+		t.Fatalf("Create（记忆）：%v", err)
+	}
+	bodyArchived := "这条是要被归档掉的片段。"
+	idArchived, _, err := producer.Create(ctx, learn.Item{
+		BotID: botID, Scope: learn.ScopeBot, Kind: learn.KindEpisode,
+		Body: bodyArchived, Source: learn.SourceCLI, Confidence: one,
+	})
+	if err != nil {
+		t.Fatalf("Create（待归档）：%v", err)
+	}
+
+	// ① 写路径必须赋号：0 号行永远落在「游标 > 0」之后，一条都发不出去。
+	if seq := mustFedSeq(t, st, idKnowledge); seq <= 0 {
+		t.Fatalf("🔴 新建条目的 fed_seq = %d，期望 > 0（增量流里永远看不到它）", seq)
+	}
+
+	// ② 归档（软删）也必须涨号 —— 这是"这条被删了"的唯一信号。
+	//    不涨号的话，对端会继续把这条当 active 召回，用户删掉的东西还被念出来。
+	seqBefore, seqArchivedBefore := mustFedSeq(t, st, idKnowledge), mustFedSeq(t, st, idArchived)
+	if ok, err := producer.Archive(ctx, botID, idArchived); err != nil || !ok {
+		t.Fatalf("Archive：ok=%v err=%v", ok, err)
+	}
+	if seq := mustFedSeq(t, st, idArchived); seq <= seqArchivedBefore {
+		t.Fatalf("🔴 归档没有涨 fed_seq（%d → %d）：软删永远传不到对端", seqArchivedBefore, seq)
+	}
+	if seq := mustFedSeq(t, st, idKnowledge); seq != seqBefore {
+		t.Fatalf("归档别的条目时顺带改了这一条的 fed_seq（%d → %d）：会让对端无谓重发", seqBefore, seq)
+	}
+
+	// ③ 导出：三条都要在，包括**已归档**的那条。
+	exported, cursor, more, err := st.ListLearningForNode(ctx, 1, 0, 50)
+	if err != nil {
+		t.Fatalf("ListLearningForNode：%v", err)
+	}
+	if more {
+		t.Fatalf("三条数据不该报 more=true")
+	}
+	if len(exported) != 3 {
+		t.Fatalf("导出条数 = %d，期望 3（含归档的那条）", len(exported))
+	}
+	if cursor <= 0 {
+		t.Fatalf("游标 = %d，期望 > 0", cursor)
+	}
+	states := make(map[int64]string, len(exported))
+	seqs := make(map[int64]int64, len(exported))
+	for _, it := range exported {
+		if it.HomeNode != 1 {
+			t.Fatalf("条目 %d 的 home_node = %d，期望 1", it.ID, it.HomeNode)
+		}
+		if it.FedSeq <= 0 {
+			t.Fatalf("条目 %d 的 fed_seq = %d，期望 > 0", it.ID, it.FedSeq)
+		}
+		if len(it.BodyCipher) == 0 {
+			t.Fatalf("条目 %d 导出时没有正文密文", it.ID)
+		}
+		states[it.ID] = it.State
+		seqs[it.ID] = it.FedSeq
+	}
+	if states[idArchived] != string(learn.StateArchived) {
+		t.Fatalf("归档条目导出时的 state = %q，期望 archived（软删必须原样同步）",
+			states[idArchived])
+	}
+
+	// ④ 增量语义：游标之后再取必须是空的（否则每轮都会重发整个知识库）。
+	again, _, _, err := st.ListLearningForNode(ctx, 1, cursor, 50)
+	if err != nil {
+		t.Fatalf("ListLearningForNode（游标之后）：%v", err)
+	}
+	if len(again) != 0 {
+		t.Fatalf("游标之后还取到 %d 条：增量失效（每轮重发全量）", len(again))
+	}
+
+	// ⑤ 把本地的行物理删掉，模拟「一台还没同步过的镜像节点」。
+	//    然后再走接收端 upsert —— 这一步才是真正的"复制"。
+	if _, err := st.pool.Exec(ctx,
+		`DELETE FROM bot_learning_items WHERE bot_id = $1`, botID); err != nil {
+		t.Fatalf("清空本节点副本失败：%v", err)
+	}
+
+	for _, it := range exported {
+		outcome, err := st.UpsertRemoteLearningItem(ctx, 1, it)
+		if err != nil {
+			t.Fatalf("接收端写入条目 %d：%v", it.ID, err)
+		}
+		if outcome != LearningApplied {
+			t.Fatalf("接收端写入条目 %d 的结果 = %d，期望 LearningApplied", it.ID, outcome)
+		}
+	}
+
+	// ⑥ 条数与逐列一致性。
+	var n int
+	if err := st.pool.QueryRow(ctx,
+		`SELECT count(*) FROM bot_learning_items WHERE bot_id = $1`, botID).Scan(&n); err != nil {
+		t.Fatalf("统计条目数失败：%v", err)
+	}
+	if n != 3 {
+		t.Fatalf("接收后条数 = %d，期望 3", n)
+	}
+
+	// ⑦ 🔴 复制的**真正判据**：密文能被本机 KEK 解开，且解出来的正文逐字相同。
+	//    条数对、state 对但正文解不开，功能上等于没同步 —— 运行时
+	//    PickCandidates 对解不开的条目是静默跳过的，日志里什么都没有。
+	want := map[int64]struct {
+		body  string
+		title string
+	}{
+		idKnowledge: {body: bodyKnowledge, title: "退款政策"},
+		idMemory:    {body: bodyMemory, title: ""}, // 没有标题 → title_cipher 必须是 NULL
+		idArchived:  {body: bodyArchived, title: ""},
+	}
+	for id, exp := range want {
+		var (
+			gotBody, gotTitle []byte
+			scope, state      string
+			owner             *int64
+			sha               []byte
+			homeNode          int16
+			fedSeq            int64
+			bodyChars         int
+		)
+		err := st.pool.QueryRow(ctx, `
+			SELECT title_cipher, body_cipher, scope, owner_user_id, state,
+			       body_sha256, home_node, fed_seq, body_chars
+			  FROM bot_learning_items WHERE id = $1`, id,
+		).Scan(&gotTitle, &gotBody, &scope, &owner, &state, &sha,
+			&homeNode, &fedSeq, &bodyChars)
+		if err != nil {
+			t.Fatalf("读回条目 %d：%v", id, err)
+		}
+
+		plain, err := cipher.Open(gotBody, crypto.LearnAAD(botID, id, "body"))
+		if err != nil {
+			t.Fatalf("🔴 条目 %d 的正文密文解不开（KEK 或 AAD 不一致）：%v", id, err)
+		}
+		if string(plain) != exp.body {
+			t.Fatalf("条目 %d 解密后的正文 = %q，期望 %q", id, plain, exp.body)
+		}
+		if bodyChars != len([]rune(exp.body)) {
+			t.Fatalf("条目 %d 的 body_chars = %d，期望 %d", id, bodyChars, len([]rune(exp.body)))
+		}
+		if exp.title == "" {
+			if gotTitle != nil {
+				t.Fatalf("条目 %d 没有标题，title_cipher 应为 NULL（写一段空密文会让「有没有标题」再也分不清）", id)
+			}
+		} else {
+			if gotTitle == nil {
+				t.Fatalf("条目 %d 的标题丢了", id)
+			}
+			tp, terr := cipher.Open(gotTitle, crypto.LearnAAD(botID, id, "title"))
+			if terr != nil {
+				t.Fatalf("🔴 条目 %d 的标题密文解不开：%v", id, terr)
+			}
+			if string(tp) != exp.title {
+				t.Fatalf("条目 %d 的标题 = %q，期望 %q", id, tp, exp.title)
+			}
+		}
+
+		// 内容列逐一对上。
+		if got, wantSHA := sha, learn.BodySHA256(exp.body); string(got) != string(wantSHA) {
+			t.Fatalf("条目 %d 的 body_sha256 不一致（去重键错位会让同一份知识被反复喂进去）", id)
+		}
+		switch id {
+		case idMemory:
+			if scope != string(learn.ScopeUser) || owner == nil || *owner != ownerID {
+				t.Fatalf("记忆条目的 scope/owner = (%q,%v)，期望 (user,%d)", scope, owner, ownerID)
+			}
+			if state != string(learn.StateActive) {
+				t.Fatalf("记忆条目的 state = %q，期望 active", state)
+			}
+		case idArchived:
+			// 软删原样写入：对端也是 archived，运行时召回取不到它 —— 这就够了，
+			// 不需要（也不该）把物理删除同步过去。
+			if state != string(learn.StateArchived) {
+				t.Fatalf("🔴 归档条目的 state = %q，期望 archived（软删没传过来）", state)
+			}
+		default:
+			if scope != string(learn.ScopeBot) || owner != nil {
+				t.Fatalf("知识条目的 scope/owner = (%q,%v)，期望 (bot,nil)", scope, owner)
+			}
+		}
+		// 归属与号段必须与导出时一致（复制不改归属）。
+		if homeNode != 1 {
+			t.Fatalf("条目 %d 接收后的 home_node = %d，期望 1", id, homeNode)
+		}
+		if fedSeq != seqs[id] {
+			t.Fatalf("条目 %d 接收后的 fed_seq = %d，期望 %d（对端带来的号要尊重）",
+				id, fedSeq, seqs[id])
+		}
+	}
+
+	// ⑧ 幂等：同一批再来一遍，条数不变（重复投递不该新增行、也不该报错）。
+	for _, it := range exported {
+		if outcome, err := st.UpsertRemoteLearningItem(ctx, 1, it); err != nil ||
+			outcome != LearningApplied {
+			t.Fatalf("重复投递条目 %d：outcome=%d err=%v", it.ID, outcome, err)
+		}
+	}
+	if err := st.pool.QueryRow(ctx,
+		`SELECT count(*) FROM bot_learning_items WHERE bot_id = $1`, botID).Scan(&n); err != nil {
+		t.Fatalf("重复投递后统计失败：%v", err)
+	}
+	if n != 3 {
+		t.Fatalf("重复投递后条数 = %d，期望 3（upsert 必须幂等）", n)
+	}
+
+	// ⑨ 去重冲突：本地已有一条 A（内容 X），对端送来内容相同但 id 不同的 B。
+	//    必须**跳过 B 且不报错**，本地仍是 A —— 而不是让整个同步轮次失败。
+	local := learn.NewStore(st.pool, cipher, 0)
+	bodyDup := "同一份 FAQ 被两边各自导入了一次。"
+	idLocal, _, err := local.Create(ctx, learn.Item{
+		BotID: botID, Scope: learn.ScopeBot, Kind: learn.KindKnowledge,
+		Body: bodyDup, Source: learn.SourceAdmin, Confidence: one,
+	})
+	if err != nil {
+		t.Fatalf("本地 Create（去重用例）：%v", err)
+	}
+	dupID := (int64(1) << 43) | 999001 // 对端号段里一个不存在、也不会被序列用掉的 id
+	dup := RemoteLearningItem{
+		ID: dupID, BotID: botID, Scope: string(learn.ScopeBot),
+		Kind: string(learn.KindKnowledge), BodyCipher: []byte("irrelevant-cipher"),
+		BodySHA256: learn.BodySHA256(bodyDup), BodyChars: len([]rune(bodyDup)),
+		Source: string(learn.SourceAdmin), Confidence: 1,
+		State: string(learn.StateActive), HomeNode: 1, FedSeq: 999001,
+	}
+	outcome, err := st.UpsertRemoteLearningItem(ctx, 1, dup)
+	if err != nil {
+		t.Fatalf("🔴 同内容不同 id 必须跳过而不是报错（否则整轮同步失败）：%v", err)
+	}
+	if outcome != LearningSkippedDuplicate {
+		t.Fatalf("同内容不同 id 的结果 = %d，期望 LearningSkippedDuplicate", outcome)
+	}
+	var shaCount int
+	var keptID int64
+	if err := st.pool.QueryRow(ctx, `
+		SELECT count(*), COALESCE(min(id), 0) FROM bot_learning_items
+		 WHERE bot_id = $1 AND body_sha256 = $2 AND state = 'active'`,
+		botID, learn.BodySHA256(bodyDup)).Scan(&shaCount, &keptID); err != nil {
+		t.Fatalf("查同内容行失败：%v", err)
+	}
+	if shaCount != 1 || keptID != idLocal {
+		t.Fatalf("同内容行 = %d 条、id=%d，期望 1 条且 id=%d（本地那条必须原样保留）",
+			shaCount, keptID, idLocal)
+	}
+	var dupExists bool
+	if err := st.pool.QueryRow(ctx,
+		`SELECT EXISTS (SELECT 1 FROM bot_learning_items WHERE id = $1)`, dupID).Scan(&dupExists); err != nil {
+		t.Fatalf("查冲突条目是否落库失败：%v", err)
+	}
+	if dupExists {
+		t.Fatal("被跳过的那条不该落库")
+	}
+
+	// ⑩ 父行缺失：机器人账号还没同步过来（23503）→ 挂起，不中止、不落库。
+	//    那个 id 在 1 号号段里但账号不存在（序列不会涨到 999002，测试库更不会）。
+	orphan := RemoteLearningItem{
+		ID: (int64(1) << 43) | 999003, BotID: (int64(1) << 43) | 999002,
+		Scope: string(learn.ScopeBot), Kind: string(learn.KindKnowledge),
+		BodyCipher: []byte("irrelevant-cipher"),
+		BodySHA256: learn.BodySHA256("孤儿条目"), BodyChars: 4,
+		Source: string(learn.SourceAdmin), Confidence: 1,
+		State: string(learn.StateActive), HomeNode: 1, FedSeq: 999003,
+	}
+	outcome, err = st.UpsertRemoteLearningItem(ctx, 1, orphan)
+	if err != nil {
+		t.Fatalf("🔴 父行缺失必须跳过而不是报错（v0.52.0 刚因为 23503 中止整轮修过一次）：%v", err)
+	}
+	if outcome != LearningSkippedParentMissing {
+		t.Fatalf("父行缺失的结果 = %d，期望 LearningSkippedParentMissing", outcome)
+	}
+}

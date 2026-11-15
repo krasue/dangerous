@@ -619,6 +619,28 @@ func (c *Client) FetchBots(ctx context.Context, apiBase string, afterAccountID i
 	return page, nil
 }
 
+// FetchLearning 拉一页对端权威的学习条目（v0.53.0）。
+//
+// since=0 表示全量第一页，调用方一直拉到 more=false；**中途失败就整轮放弃**，
+// 且不推进游标（推进了等于永久跳过那批知识，现象是「有些知识在别的节点上
+// 就是不存在」，而日志里只有一行"同步中断"）。
+//
+// 一页 50 条：每条正文最长 4000 字符（learn.MaxBodyChars），密文 base64 之后
+// 单条约 16KB，一页 ≈ 800KB —— 比文章页小一个数量级，但仍然不该更大：
+// 这条通道每个同步周期都在跑，而文章只在有人发文时才有增量。
+func (c *Client) FetchLearning(ctx context.Context, apiBase string, since int64, limit int) (LearningPage, error) {
+	var page LearningPage
+	q := url.Values{}
+	q.Set("since", fmt.Sprintf("%d", since))
+	if limit > 0 {
+		q.Set("limit", fmt.Sprintf("%d", limit))
+	}
+	if err := c.do(ctx, apiBase, "/api/v1/federation/learning", q, &page); err != nil {
+		return LearningPage{}, err
+	}
+	return page, nil
+}
+
 // PushFriendEvent 把一条好友事件推给对端（v0.24.0）。
 //
 // 不做重试：重试是 outbox 的职责（与消息投递同一分工）。

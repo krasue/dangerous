@@ -1,0 +1,350 @@
+// 学习条目的跨节点复制（v0.53.0）。
+//
+// 为什么需要它：知识库与记忆都在 bot_learning_items 里，而这张表从来没有被
+// 复制过。于是「机器人在哪台机器上」决定「它知道什么」—— 人在 n1 私聊一台
+// 住在 n0 的机器人，n1 的运行时 PickCandidates 查的是本地表，一条都没有，
+// 机器人照样回话、语气正常，但什么都不知道，两边日志全绿。
+//
+// 三条落库规则，每一条少写一次就是一次事故：
+//
+//  1. **`home_node` 只由归属节点写。** 接收端的 ON CONFLICT 段刻意**不含**
+//     `home_node = EXCLUDED.home_node`：归属只有归属节点能改（与 bot_personas
+//     不同 —— 那里因为要"整台机器人跟着走"而允许覆盖，这里不需要，也不该）。
+//     少了这条纪律，一台改坏的对端就能把别人的知识行改判成自己的，之后
+//     那一行会跟着对端的副本一起被清掉。
+//  2. **冲突不是错误，是两个计数。** 内容相同但 id 不同（两边各自导入了同一份
+//     文档）会撞 bot_learning_bot_uniq / bot_learning_user_uniq（23505）；
+//     机器人账号还没落库会撞外键（23503）。两者都必须**跳过并计数**，
+//     绝不能让整个同步轮次失败 —— v0.52.0 刚因为「23503 中止整轮」修过一次。
+//  3. **复制从不删除。** 归档（state='archived'）的条目照原样复制，对端落库后
+//     同样 archived：运行时召回（PickCandidates 的 `state='active'`）取不到它，
+//     这就够了。物理删除不同步 —— 硬删的行没有任何信号能表达"它没了"，
+//     而"复制从不删除"是本项目既定的纪律（见 0035 的墓碑设计）。
+//
+// 关于密文：**原样搬运，不解密也不重新加密**。两端共享同一把消息 KEK，
+// 且 LearnAAD 只绑 `learn:<bot_id>:<item_id>:<field>`、不含节点号 ——
+// 所以同一份 body_cipher 在两端都能解开。这与文章 / 朋友圈相反（那两条搬的是
+// 明文，由接收端用自己的 KEK 重加密），差别的原因是：学习条目的 AAD 里没有
+// 任何节点相关的东西，而"重新加密"会多一处必须两端同时正确的密钥路径。
+package store
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+)
+
+// RemoteLearningItem 是 bot_learning_items 的一行（跨节点格式，**含密文，不解密**）。
+//
+// Scope / Kind / Source / State 用的是 string 而不是 learn 包的具名类型：
+// 本包不依赖 internal/bot/learn（那会把 store 拉进一条它不需要的依赖边），
+// 合法性由 fedsync 的 validateRemoteLearningItem 在 Go 层逐字段校验，
+// 库层的 CHECK 只是最后一道闸。
+type RemoteLearningItem struct {
+	ID          int64
+	BotID       int64
+	Scope       string
+	OwnerUserID *int64
+	Kind        string
+	TitleCipher []byte
+	BodyCipher  []byte
+	BodySHA256  []byte
+	BodyChars   int
+	Source      string
+	Confidence  float64
+	State       string
+	HomeNode    int16
+	FedSeq      int64
+	CreatedAt   time.Time
+	UpdatedAt   time.Time
+	LastUsedAt  *time.Time
+}
+
+// ── 导出侧（归属节点 → 镜像节点）──
+
+// learningExportColumns 与 UpsertRemoteLearningItem 的参数顺序**逐列一致**，
+// 改一处就要改两处（下面有单测钉住"两边列数相同"）。
+const learningExportColumns = `id, bot_id, scope, owner_user_id, kind,
+	title_cipher, body_cipher, body_sha256, body_chars, source, confidence, state,
+	home_node, fed_seq, created_at, updated_at, last_used_at`
+
+// listLearningForNodeSQL 的 `home_node = $1` 是「只导出自己的」那条线。
+//
+// 少了它，每个节点都会把**从对端复制来的副本**再吐回去：n0 导出 n1 复制来的
+// 知识，n1 又导出 n0 复制来的同一批 —— 两台机器互相回声，行数一轮比一轮多，
+// 而 fed_seq 会来回打架（谁都不是权威，谁都在覆盖）。
+//
+// `fed_seq > $2` 是增量：0 表示全量第一页。回填在 0044 的 B 段做，
+// 所以现网的历史条目也有号（否则它们永远进不了这条流）。
+//
+// ORDER BY fed_seq 而不是 created_at：游标必须单调，而 created_at 会因为
+// 时钟回拨 / 批量导入而乱序 —— 那会让「翻到第 2 页时游标退回去」，
+// 表现为同一批条目每轮重发。
+const listLearningForNodeSQL = `
+		SELECT ` + learningExportColumns + `
+		  FROM bot_learning_items
+		 WHERE home_node = $1 AND fed_seq > $2
+		 ORDER BY fed_seq
+		 LIMIT $3`
+
+// ListLearningForNode 增量导出一页本节点自己拥有的学习条目。
+//
+// 返回 (本页条目, 新游标, 是否还有更多)。more 由「是否还有下一条」判定，
+// 不看 len == limit —— 正好整除时前者才不会误报"还有更多"（那会让接收端
+// 多拉一页空数据，而空页 + more=true 会被当成对端游标坏了，整轮放弃）。
+//
+// limit 上限 200：一页 200 条 × 每条最长 4000 字符（≈12KB 明文）≈ 3MB 密文
+// （base64 之后还要 ×1.33）。隧道上那是已经偏重的一口，服务端不许再放大。
+func (s *Store) ListLearningForNode(ctx context.Context, homeNode int16, since int64, limit int) ([]RemoteLearningItem, int64, bool, error) {
+	out := make([]RemoteLearningItem, 0, 16)
+	if s == nil || s.pool == nil {
+		return out, since, false, ErrDisabled
+	}
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	// 多取一条只为了回答"还有没有下一页"，返回前会丢掉。
+	rows, err := s.pool.Query(ctx, listLearningForNodeSQL, homeNode, since, limit+1)
+	if err != nil {
+		return out, since, false, fmt.Errorf("list learning for node: %w", err)
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var it RemoteLearningItem
+		if err := rows.Scan(&it.ID, &it.BotID, &it.Scope, &it.OwnerUserID, &it.Kind,
+			&it.TitleCipher, &it.BodyCipher, &it.BodySHA256, &it.BodyChars,
+			&it.Source, &it.Confidence, &it.State, &it.HomeNode, &it.FedSeq,
+			&it.CreatedAt, &it.UpdatedAt, &it.LastUsedAt); err != nil {
+			return out, since, false, fmt.Errorf("scan learning item: %w", err)
+		}
+		out = append(out, it)
+	}
+	if err := rows.Err(); err != nil {
+		return out, since, false, fmt.Errorf("iterate learning items: %w", err)
+	}
+
+	more := len(out) > limit
+	if more {
+		out = out[:limit]
+	}
+	cursor := since
+	if n := len(out); n > 0 {
+		cursor = out[n-1].FedSeq
+	}
+	return out, cursor, more, nil
+}
+
+// ── 接收侧（镜像节点落库）──
+
+// LearningUpsertOutcome 描述一次远端条目写入的结果。
+//
+// 单独区分五种，是因为该报的日志级别与后续动作完全不同：
+//   - Duplicate / ParentMissing 是**正常时序**（下一轮会好，或本来就不用管），
+//   - Invalid / Foreign 是**安全事件或对端 bug**（必须留一行可归因的 Warn），
+//   - 其余错误（连接断了）才是真故障，必须中止本轮。
+//
+// 糊成一个 bool 就只能靠猜，而猜错的代价是"某台机器人的知识永远少几条"。
+type LearningUpsertOutcome int
+
+const (
+	// LearningApplied 表示这一条写进去了（新行或覆盖更新）。
+	LearningApplied LearningUpsertOutcome = iota
+	// LearningSkippedDuplicate 表示本地已有**同内容不同 id**的行（23505）。
+	// 不是故障：两边各自导入了同一份文档时会稳定出现。
+	LearningSkippedDuplicate
+	// LearningSkippedParentMissing 表示 bot 或 owner 账号还没落库（23503）。
+	// 目录 / 机器人配置与学习条目是三条通道，中间有窗口，下一轮就补上。
+	LearningSkippedParentMissing
+	// LearningSkippedInvalid 表示撞了库里的 CHECK（23514）。
+	// 理论上不该出现（fedsync 已经在 Go 层逐字段校验），但它一旦出现，
+	// 唯一正确的处置是跳过这一条 —— 让整轮失败等于「一条脏数据冻住整个知识库」。
+	LearningSkippedInvalid
+	// LearningSkippedForeign 表示这一条的归属不是这个对端（越权），拒绝写入。
+	LearningSkippedForeign
+)
+
+// upsertRemoteLearningItemSQL 是 bot_learning_items 的唯一写语句（接收侧）。
+//
+// 冲突目标是**主键 id**，不是两条去重索引：复制要保持 id 与源节点一致
+// （LearnAAD 里含 item_id，id 一变密文就永远解不开）。
+//
+// 🔴 这里**没有** `home_node = EXCLUDED.home_node`，这是刻意的：
+//
+//	归属只有归属节点能改。接收端一旦允许改归属，一台改坏或伪造的对端就能把
+//	别人的知识行改判成自己的 —— 之后那一行会跟着对端的副本一起被对账清掉，
+//	而本地真正的归属节点再也导不出它（它的 home_node 变了）。
+//	learn/store.go 的本机 upsert 段同样不含这一项，两处是同一个纪律。
+//
+// 🔴 也没有 `last_used_at`：那是**本机**的使用统计（这条知识在本机被召回过几次、
+// 什么时候），不是对端的事实。搬过去只会让镜像上出现一个自己从没产生过的读数。
+//
+// `WHERE bot_learning_items.home_node = $13` 是第三道闸（前两道是 fedsync 的
+// validateRemoteLearningItem 与本函数的入参检查）：万一本地真有一行同 id 但
+// 归属别的节点（比如库被手工改过），这条 upsert 会**什么都不做**而不是覆盖它。
+// 条件不成立时 PG 不报错、RowsAffected=0 —— 正是我们要的"静默让位"。
+const upsertRemoteLearningItemSQL = `
+		INSERT INTO bot_learning_items
+			(id, bot_id, scope, owner_user_id, kind, title_cipher, body_cipher,
+			 body_sha256, body_chars, source, confidence, state, home_node, fed_seq,
+			 created_at, updated_at, last_used_at)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
+		ON CONFLICT (id) DO UPDATE SET
+			bot_id       = EXCLUDED.bot_id,
+			scope        = EXCLUDED.scope,
+			owner_user_id = EXCLUDED.owner_user_id,
+			kind         = EXCLUDED.kind,
+			title_cipher = EXCLUDED.title_cipher,
+			body_cipher  = EXCLUDED.body_cipher,
+			body_sha256  = EXCLUDED.body_sha256,
+			body_chars   = EXCLUDED.body_chars,
+			source       = EXCLUDED.source,
+			confidence   = EXCLUDED.confidence,
+			state        = EXCLUDED.state,
+			fed_seq      = EXCLUDED.fed_seq,
+			updated_at   = EXCLUDED.updated_at
+		 WHERE bot_learning_items.home_node = $13`
+
+// UpsertRemoteLearningItem 把对端的一条学习条目写成本地副本。
+//
+// 返回 LearningApplied 之外的值时**库里一个字都没动**：调用方只应计数并继续，
+// 不该把整轮同步判失败 —— 一条脏数据不值得让整台机器人的知识陪葬。
+//
+// 为什么不做事务、一条一条 Exec：整页放进一个事务的话，任何一条的 23505 /
+// 23503 都会把整页一起回滚，于是「本地已有一条同内容」就会变成「这一页的知识
+// 全都没同步」。单条语句天然隔离，代价只是多几个网络往返（一页 50 条）。
+func (s *Store) UpsertRemoteLearningItem(ctx context.Context, peerNode int16, it RemoteLearningItem) (LearningUpsertOutcome, error) {
+	if it.ID <= 0 || it.BotID <= 0 {
+		return LearningSkippedInvalid, nil
+	}
+	if it.HomeNode != peerNode {
+		// 越权：这一条自称归属别的节点。调用方（fedsync）已经拦过一道，
+		// 这里是第二道 —— 归属判定不该只有一个入口。
+		return LearningSkippedForeign, nil
+	}
+	base := int64(peerNode) << 43
+	if it.ID < base || it.ID >= base+(int64(1)<<43) {
+		return LearningSkippedForeign, nil
+	}
+	if s == nil || s.pool == nil {
+		return LearningApplied, ErrDisabled
+	}
+	// 时间列是 NOT NULL：对端送来的零值会让行落在 0001-01-01（能插进去，
+	// 但管理端按时间排序时它会永远排在最后，看起来像"这条坏了"）。
+	created, updated := it.CreatedAt, it.UpdatedAt
+	if created.IsZero() {
+		created = time.Now().UTC()
+	}
+	if updated.IsZero() {
+		updated = created
+	}
+
+	_, err := s.pool.Exec(ctx, upsertRemoteLearningItemSQL,
+		it.ID, it.BotID, it.Scope, it.OwnerUserID, it.Kind,
+		it.TitleCipher, it.BodyCipher, it.BodySHA256, it.BodyChars,
+		it.Source, it.Confidence, it.State, it.HomeNode, it.FedSeq,
+		created, updated, it.LastUsedAt)
+	if err == nil {
+		return LearningApplied, nil
+	}
+	outcome, classified := classifyLearningUpsertError(err)
+	if classified {
+		return outcome, nil
+	}
+	// 剩下的都是真故障（连接断了 / 权限 / 表不存在）：必须上抛，
+	// 由调用方中止本轮并且**不推进游标** —— 吞掉它等于永久丢这批条目。
+	return LearningApplied, fmt.Errorf("upsert remote learning item %d: %w", it.ID, err)
+}
+
+// classifyLearningUpsertError 把 PG 的 SQLSTATE 映射成「跳过还是中止」。
+//
+// 只认 SQLSTATE，不认文本：错误串里含表名 / 索引名 / 值片段，拿字符串匹配
+// 既脆（本地化 / 版本差异）又会把密文片段带进日志。
+//
+// 返回的第二个值表示「这个错误已经被归类，调用方按 outcome 处理即可」。
+// 它单独返回而不是用哨兵错误，是因为零值 LearningApplied 与"没事"的零值
+// 语义不能混 —— 一个 nil error 也会落到 0 号常量上。
+func classifyLearningUpsertError(err error) (LearningUpsertOutcome, bool) {
+	if err == nil {
+		return LearningApplied, true
+	}
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) {
+		return LearningApplied, false
+	}
+	switch pgErr.Code {
+	case "23505":
+		// unique_violation：bot_learning_bot_uniq / bot_learning_user_uniq。
+		// 本地已有同内容不同 id 的一行 —— 复制从不合并两行（合并会丢掉一条
+		// 机器的 id，而 id 是密文 AAD 的一部分），所以这里跳过。
+		return LearningSkippedDuplicate, true
+	case "23503":
+		// foreign_key_violation：bot_id 或 owner_user_id 指向的账号还没落库。
+		// 正常时序，下一轮（账号到了之后）就会成功。
+		return LearningSkippedParentMissing, true
+	case "23514":
+		// check_violation：scope/owner 一致性、body_chars 越界、state 枚举…
+		// 一条不合规的数据不该冻住整台机器人的知识库。
+		return LearningSkippedInvalid, true
+	}
+	return LearningApplied, false
+}
+
+// ── 每个对端的增量游标 ──
+
+// PeerLearningState 是某个对端的学习条目同步进度。
+//
+// 没有 Digest：本通道**不做摘要漂移对账**。理由是这张表没有物理删除
+// （归档是软删，行仍在目录里，且软删本身会涨 fed_seq 通知对端），
+// 所以"行数变少"只可能来自人工改库或账号级联删除 —— 前者重拉一遍也无从判断，
+// 后者对端会连 items 一起没掉，游标留着不影响任何读路径。
+type PeerLearningState struct {
+	Cursor int64
+}
+
+// GetPeerLearningState 读对端的学习条目同步进度。
+//
+// 单独一列（learning_cursor）：学习条目出问题时不该把文章 / 朋友圈 / 目录的
+// 游标一起冻住 —— 那会把「知识没同步」升级成「登录不了」。
+// 对端还没有 federation_peers 行时返回零值（游标 0 = 全量第一页），不报错。
+func (s *Store) GetPeerLearningState(ctx context.Context, nodeID int16) (PeerLearningState, error) {
+	var st PeerLearningState
+	if s == nil || s.pool == nil {
+		return st, ErrDisabled
+	}
+	err := s.pool.QueryRow(ctx,
+		`SELECT learning_cursor FROM federation_peers WHERE node_id = $1`, nodeID,
+	).Scan(&st.Cursor)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return PeerLearningState{}, nil
+	}
+	if err != nil {
+		return st, fmt.Errorf("get peer learning state %d: %w", nodeID, err)
+	}
+	return st, nil
+}
+
+// SavePeerLearningProgress 推进学习条目同步游标。
+//
+// 🔴 只在「本页全部处置完」时调用，且游标只许前进（调用方保证单调）。
+// 推进一个没消费完的游标等于永久跳过那批条目 —— 现象是「有些知识在别的
+// 节点上就是不存在」，而日志里只有一行"已同步 N 条"。
+func (s *Store) SavePeerLearningProgress(ctx context.Context, nodeID int16, cursor int64) error {
+	if s == nil || s.pool == nil {
+		return ErrDisabled
+	}
+	_, err := s.pool.Exec(ctx, `
+		INSERT INTO federation_peers (node_id, learning_cursor)
+		VALUES ($1, $2)
+		ON CONFLICT (node_id) DO UPDATE
+		   SET learning_cursor = EXCLUDED.learning_cursor,
+		       updated_at = now()`, nodeID, cursor)
+	if err != nil {
+		return fmt.Errorf("save peer learning progress %d: %w", nodeID, err)
+	}
+	return nil
+}

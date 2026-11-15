@@ -62,6 +62,16 @@ type PeerResult struct {
 	// BotsError 同理单独放：机器人配置同步失败不该把 OK 打成 false ——
 	// 登录、聊天、好友都还能用，只是那几台机器人不回话。
 	BotsError string `json:"bots_error,omitempty"`
+	// Learning 是本轮写入的学习条目副本数（知识 + 记忆，v0.53.0）。
+	//
+	// 与 Bots 分开计数的理由很实际：机器人的配置只有几十行，知识库可以有几千条，
+	// 两个数字混在一起时「本轮 300」到底是三台机器人还是三百条知识就分不清了，
+	// 而这两种情况的处置完全不同（前者该看 bots_error，后者该看 learning_error）。
+	Learning int `json:"learning"`
+	// LearningError 同样单独放：知识没同步不该把 OK 打成 false ——
+	// 机器人照样回话，只是"它不知道"（这是本项目最难查的一类故障，
+	// 所以更要把"哪一步坏了"单独标出来）。
+	LearningError string `json:"learning_error,omitempty"`
 	// Articles 是本轮写入的文章副本数（v0.33.0）。同样单独计数与单独报错。
 	Articles      int    `json:"articles"`
 	ArticlesError string `json:"articles_error,omitempty"`
@@ -260,6 +270,7 @@ func (s *Syncer) runOnce(ctx context.Context) RunStatus {
 		res.Friends += r.Friends
 		res.Rooms += r.Rooms
 		res.Bots += r.Bots
+		res.Learning += r.Learning
 	}
 	// 挂起计数放在最后读：这一轮自己就可能挂起、重放、判死若干条，
 	// 读完才是「本轮结束后」的真实读数。放前面会稳定落后一轮，
@@ -645,6 +656,19 @@ func (s *Syncer) syncPeer(ctx context.Context, nodeID int16, n federation.NodeEn
 		res.BotsError = berr.Error()
 	} else {
 		res.Bots = bc
+	}
+
+	// 机器人的知识库与记忆（v0.53.0）。**必须在 syncBots 之后**：
+	// bot_learning_items.bot_id 的外键指向 accounts，而"这台机器人到底在不在这"
+	// 的权威判断在 syncBots 之后的 accounts 行上；账号没落库时条目会撞 23503
+	// （那条会被跳过并把游标卡在它前面，下一轮补上，但白跑一轮没有意义）。
+	// 放在房间 / 文章 / 朋友圈之前，是因为"机器人知道什么"与"机器人能不能回话"
+	// 同属核心体验，而它的体量（增量、单页 50 条）比文章小一个数量级。
+	if lc, lerr := s.syncLearning(ctx, nodeID, n.API); lerr != nil {
+		s.log.Warn("联邦：学习条目同步失败", "node", n.ID, "err", lerr)
+		res.LearningError = lerr.Error()
+	} else {
+		res.Learning = lc
 	}
 
 	// 房间目录放在好友之后：两者都依赖账号先落库（room_members.account_id

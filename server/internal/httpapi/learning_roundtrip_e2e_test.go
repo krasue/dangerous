@@ -837,6 +837,26 @@ func (h *e2eHarness) phaseTamper(t *testing.T) {
 		t.Fatalf("篡改一条把别的条目也弄坏了（%d）: %v", h.knowledgeID, err)
 	}
 
+	// ④ v0.56.0（P0-1）：这一条虽然「同步成功」，但必须被**报成解不开**。
+	//
+	// 篡改落在密文末字节 → GCM 认证失败 → reason=auth。断言两件事：
+	//   a) PeerResult.LearningUndecryptable 涨了 —— 这是外部唯一能读到的信号
+	//      （/federation/status 的 peers[].learning_undecryptable）；
+	//   b) 日志里恰好一行可归因的 Warn，且**id 对得上**（不是别的条目）。
+	//
+	// 少任何一条，这条链路上的「同步成功」就与「真的能用」重新变成一回事 ——
+	// 而 A-3 的结论正是这两者在 KEK 分叉 / 字节被改时**不是**一回事。
+	if r.LearningUndecryptable != 1 {
+		t.Fatalf("被篡改的条目没有被报成「解不开」（LearningUndecryptable=%d）—— "+
+			"那它与正常落库在外部看起来一模一样", r.LearningUndecryptable)
+	}
+	if lines := e2eUndecryptWarnLines(h.logs.String(), tamperedID); len(lines) != 1 {
+		t.Fatalf("期望恰好 1 行指向条目 %d 的「解不开」告警，实际 %d 行（日志：%s）",
+			tamperedID, len(lines), h.logs.String())
+	} else if !strings.Contains(lines[0], "reason=auth") {
+		t.Fatalf("归因不是 auth（末字节被改应当是认证失败）：%s", lines[0])
+	}
+
 	h.tamper.setTarget(0)
 }
 
@@ -986,6 +1006,15 @@ func (h *e2eHarness) phaseBotKindGate(t *testing.T) {
 //
 // 🔴 这里**不修**。它是一条需要决策的发现：要么给学习条目加"解密自检 +
 // 上报"，要么规定 KEK 必须全网一致并有机制保证。两条都不该顺手做。
+//
+// ── v0.56.0（P0-1）之后 ──
+// 上面 ①–⑤ 描述的是**当时**（v0.55.0）的行为，它们仍然是这条路径的事实
+// （落库照旧、Get 照旧报错、List 照旧不报、PickCandidates 照旧跳过那一条）。
+// 新增的是第 ⑥ 条：同步端现在会**试解一次正文**，把「解不开」计数并归因
+// 告警（见 fedsync/learning_undecrypt.go）。所以本阶段从「证明它无声」
+// 变成「证明它有声音、只响一次、且不改变写入语义」。
+// 🔴 仍然**不修**密钥策略本身：P0-1 只做可见性。「自检出来之后怎么处置」
+// 与「KEK 必须全网一致」这两个选择还没做，本阶段只是让它们不可回避。
 func (h *e2eHarness) phaseKEKMismatch(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
@@ -1059,6 +1088,27 @@ func (h *e2eHarness) phaseKEKMismatch(t *testing.T) {
 		if c.ID == mismatchID {
 			t.Fatalf("解不开的条目 %d 出现在了候选集里（%q）", mismatchID, c.Body)
 		}
+	}
+
+	// ⑥ v0.56.0（P0-1）：本阶段存在的意义就是「这件事原本无声」。
+	//    P0-1 之后它必须**有声**，而且是可归因的两种声音：
+	//      a) PeerResult.LearningUndecryptable = 1（运维在面板 / 状态接口上能读到）；
+	//      b) 一行 reason=auth 的 Warn（日志里能查到，且**不再每轮重复** —— 去重
+	//         表在 fedsync 里，跨轮存活；这一阶段的单元用例见
+	//         fedsync/learning_undecrypt_test.go）。
+	//
+	//    注意这**不是**修好了密钥问题：落库照旧、召回照旧跳过那一条。
+	//    P0-1 只做可见性 —— 「要么加解密自检与上报，要么规定 KEK 必须全网一致」
+	//    这两个真正的选择仍然要做，而做选择的前提是这个问题先能被看见。
+	if r.LearningUndecryptable != 1 {
+		t.Fatalf("两端 KEK 不同却没有被报成「解不开」（LearningUndecryptable=%d）—— "+
+			"「拉得下来、解不开、没人知道」这个结论没有被修掉", r.LearningUndecryptable)
+	}
+	if lines := e2eUndecryptWarnLines(h.logs.String(), mismatchID); len(lines) != 1 {
+		t.Fatalf("期望恰好 1 行指向条目 %d 的「解不开」告警，实际 %d 行（日志：%s）",
+			mismatchID, len(lines), h.logs.String())
+	} else if !strings.Contains(lines[0], "reason=auth") {
+		t.Fatalf("归因不是 auth（两把不同的 KEK 应当表现为认证失败）：%s", lines[0])
 	}
 
 	// 恢复：后面的收尾不该受这把错 KEK 影响。
@@ -1160,9 +1210,27 @@ func e2eFindLearningRejectLine(t *testing.T, logs string, itemID int64) string {
 	return ""
 }
 
+// e2eUndecryptWarnLines 找出「正文解不开」的告警行，且只算指向 itemID 的那些。
+//
+// 为什么必须过滤 id：phases 共用一个日志 sink，phase 2 与 phase 4 都会产出
+// 这个形状的行。只按消息匹配会命中上一阶段的，于是「这一阶段有没有说实话」
+// 变成「历史上有没有说过」—— 那是假绿。
+//
+// needle 后面带一个空格：TextHandler 的下一个 attr 一定是 `reason=`（见
+// fedsync 的 args 顺序），带空格才不会把 item=123 与 item=1234 混为一谈。
+func e2eUndecryptWarnLines(logs string, itemID int64) []string {
+	needle := "item=" + e2eItoa(itemID) + " "
+	out := make([]string, 0, 2)
+	for _, line := range strings.Split(logs, "\n") {
+		if strings.Contains(line, "学习条目正文解不开") && strings.Contains(line, needle) {
+			out = append(out, line)
+		}
+	}
+	return out
+}
+
 // e2eItoa 是 strconv.FormatInt 的小包装，避免为一处引用多导一个包。
-func e2eItoa(n int64) string {
-	if n == 0 {
+func e2eItoa(n int64) string {	if n == 0 {
 		return "0"
 	}
 	neg := n < 0

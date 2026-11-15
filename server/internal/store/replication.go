@@ -67,6 +67,12 @@ func (s *Store) ListRemoteAccountMedia(ctx context.Context, self int16) ([]Remot
 //
 // 排序按 created_at 升序：先把最老的补齐。老的图片被引用得更多，
 // 也更容易因为源节点的 30 天 TTL 先过期 —— 先救快过期的。
+//
+// 🔴 `fetch_gave_up_at IS NULL` 是 v0.57.0 加的，它不是一个可选的条件：
+// 本查询按 created_at 取最老的 N 条（N = replBlobBatch），所以任何一条
+// **永远失败**的行都会一直占着队头的一个位置。生产上这件事的形状是：
+// 同一批回源失败从 2026-11-11 起每 5 分钟一条、累计 1307 条，没有一条消失过，
+// 而排在它们后面的图**一次都没被轮到**。放弃状态就是「让位」。
 func (s *Store) ListBlobsMissingBytes(ctx context.Context, self int16, limit int) ([]ImageBlobRow, error) {
 	if s == nil || s.pool == nil {
 		return nil, ErrDisabled
@@ -77,13 +83,16 @@ func (s *Store) ListBlobsMissingBytes(ctx context.Context, self int16, limit int
 	rows, err := s.pool.Query(ctx, `
 		SELECT blob_id, owner_id, conversation_key, storage_path, byte_size,
 		       width, height, mime, sha256, key_version, expires_at, created_at,
-		       purged_at, origin_node, fetched_at, stored_sha256
+		       purged_at, origin_node, fetched_at, stored_sha256,
+		       fetch_attempts, fetch_first_failed_at, fetch_gave_up_at,
+		       COALESCE(fetch_last_error, '')
 		  FROM image_blobs
 		 WHERE storage_path = ''
 		   AND origin_node IS NOT NULL
 		   AND origin_node <> $1
 		   AND purged_at IS NULL
 		   AND expires_at > now()
+		   AND fetch_gave_up_at IS NULL
 		 ORDER BY created_at
 		 LIMIT $2`, self, limit)
 	if err != nil {
@@ -96,7 +105,8 @@ func (s *Store) ListBlobsMissingBytes(ctx context.Context, self int16, limit int
 		if err := rows.Scan(&b.BlobID, &b.OwnerID, &b.ConversationKey, &b.StoragePath,
 			&b.ByteSize, &b.Width, &b.Height, &b.Mime, &b.SHA256, &b.KeyVersion,
 			&b.ExpiresAt, &b.CreatedAt, &b.PurgedAt, &b.OriginNode, &b.FetchedAt,
-			&b.StoredSHA256); err != nil {
+			&b.StoredSHA256,
+			&b.FetchAttempts, &b.FetchFirstFailedAt, &b.FetchGaveUpAt, &b.FetchLastError); err != nil {
 			return nil, fmt.Errorf("scan blob missing bytes: %w", err)
 		}
 		out = append(out, b)

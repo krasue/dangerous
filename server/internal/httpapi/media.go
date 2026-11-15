@@ -472,6 +472,13 @@ func (app *App) handleGetImage(w http.ResponseWriter, r *http.Request, a store.A
 	if b.StoragePath == "" {
 		// 既没有本地文件，也没有可回源的出处：这一行是坏数据。
 		// 明确按「不存在」处理，而不是 500 —— 用户看到的应该是「图片没了」。
+		//
+		// v0.57.0：**已放弃回源**的行也走到这里（Remote() 对它们返回 false）。
+		// 这里必须保持 404 `not_found`，不许改成 410：
+		//   410 = 这张图过期了（源节点说 blob_expired），前端有对应的「已过期」文案；
+		//   404 = 我这儿没有。
+		// 「放弃」是后者 —— 图可能还在源节点上、只是这台机器拿不到，说成「过期」
+		// 会让用户以为图片到期了，而它其实还有效。
 		writeError(w, http.StatusNotFound, "not_found", "图片不存在")
 		return
 	}

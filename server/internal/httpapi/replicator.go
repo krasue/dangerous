@@ -24,9 +24,16 @@
 //     图片看 storage_path 是否为空。文件被误删、磁盘换过、快照没带全，
 //     下一轮自动补回来 —— 「记账」做不到这一点，反而会记住一个假的完成状态。
 //
-//   - **失败只留痕、不重排队**：源节点离线时每轮都会失败一次，日志按 5 分钟
-//     节流成一行汇总。不做「失败计数 + 判死」：这些内容会一直有效，
-//     源节点回来说不定还能拿到，永远重试才是对的（与 outbox 的语义相反）。
+//     ⚠️ v0.57.0 的例外：**失败**要记账（`fetch_attempts` / `fetch_gave_up_at`
+//     四列）。上面那段说的是「成功状态不记账」—— 成功的真相永远是磁盘上那个
+//     文件，记一笔反而会与磁盘失配。而失败的真相只有「试过、没成」这件事，
+//     磁盘上什么都没有，不记就只能靠「每次再试一遍」去表达，于是永远失败的行
+//     会一直占着队头（见本文件 replicateBlobBytes 与 blob_fetch_accounting.go）。
+//
+//   - **失败留痕，但不再无限重试**：源节点离线时每轮都会失败一次，日志按 5 分钟
+//     节流成一行汇总。v0.57.0 起加了判死：原因终态（源端 404）当场放弃，
+//     不可判（网络 / 5xx / 401）等满 7 天放弃。放弃只影响**这张图**，
+//     一行一个状态，复活入口是 store.ReviveBlobFetches。
 package httpapi
 
 import (
@@ -95,7 +102,8 @@ func (app *App) RunReplicator(ctx context.Context) {
 		if lastSum != "" {
 			report(false)
 		}
-		lastBlob, lastSum = app.replicateBlobBytes(ctx)
+		blobRes, blobSum := app.replicateBlobBytes(ctx)
+		lastBlob, lastSum = blobRes.copied, blobSum
 		if lastSum != "" {
 			report(false)
 		}
@@ -236,38 +244,61 @@ func (app *App) copyAccountMedia(ctx context.Context, client *federation.Client,
 	return nil
 }
 
+// blobReplOutcome 是一轮补图片的结果。分开计数是因为三件事的运维含义不同：
+// copied 是「真的补回来了」；gaveUp 是「这一轮放弃了 N 张」（会永久退出队列）；
+// failed 是「仍然取不到、下轮还会试」。
+type blobReplOutcome struct {
+	copied int
+	gaveUp int
+	failed int
+}
+
 // replicateBlobBytes 把「只有元数据」的图片字节补到本机。
 //
 // 复用懒拉那条路径（fetchBlobIntoLocal）：它已经做了摘要校验、
 // 用本机 KEK 重新加密、失败不写盘三件事。再写一份「主动复制专用」的
 // 取数逻辑，等于让同一个不变量有两个实现 —— 早晚会有一个忘了校验摘要。
-func (app *App) replicateBlobBytes(ctx context.Context) (int, string) {
+//
+// 🔴 v0.57.0：失败要记账，并在该判死时判死。这是**唯一**写
+// fetch_attempts / fetch_first_failed_at / fetch_gave_up_at / fetch_last_error
+// 的地方 —— 懒拉路径不写（读的人不该改变被读对象的寿命，见
+// blob_fetch_accounting.go 文件头）。
+func (app *App) replicateBlobBytes(ctx context.Context) (blobReplOutcome, string) {
+	var out blobReplOutcome
 	if app.MsgCipher == nil {
 		// 没有消息密钥就没法把字节重新加密落盘。不算失败（是配置状态），
 		// 安静跳过 —— 配好 KEK 之后下一轮自然会补。
-		return 0, ""
+		return out, ""
 	}
 	blobs, err := app.Store.ListBlobsMissingBytes(ctx, app.Config.NodeID, replBlobBatch)
 	if err != nil {
-		return 0, "查询待补图片失败: " + err.Error()
+		return out, "查询待补图片失败: " + err.Error()
 	}
-	copied, failed := 0, 0
 	var firstErr string
 	for _, b := range blobs {
 		if _, err := app.fetchBlobIntoLocal(ctx, b); err != nil {
-			failed++
+			out.failed++
 			if firstErr == "" {
 				firstErr = b.BlobID + ": " + err.Error()
 			}
+			// 记账 + 判死。放弃之后这一行立刻退出候选谓词，下一轮的 20 个位置
+			// 就轮到后面的图了 —— 这才是「队头不再被坏消息堵死」的实现。
+			if app.recordBlobFetchFailure(ctx, b, err) {
+				out.gaveUp++
+			}
 			continue
 		}
-		copied++
+		out.copied++
 	}
-	if failed == 0 {
-		return copied, ""
+	if out.failed == 0 {
+		return out, ""
 	}
-	return copied, fmt.Sprintf("%d 张图片字节未补齐（首批 %d 张），首个错误：%s",
-		failed, len(blobs), firstErr)
+	sum := fmt.Sprintf("%d 张图片字节未补齐（首批 %d 张），首个错误：%s",
+		out.failed, len(blobs), firstErr)
+	if out.gaveUp > 0 {
+		sum += fmt.Sprintf("；其中 %d 张本轮已放弃回源", out.gaveUp)
+	}
+	return out, sum
 }
 
 // probeImageSize 只读图片头拿宽高，不解码像素。

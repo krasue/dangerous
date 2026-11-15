@@ -82,6 +82,12 @@ func TestStoredSHA256AgainstPostgres(t *testing.T) {
 	owner := int64(1)
 	expires := time.Now().UTC().Add(time.Hour)
 
+	// v0.57.0：这个库可能是一个**刚跑完迁移的空库**（`image_blobs.owner_id`
+	// 有 `REFERENCES accounts(id)`）。本用例原来直接拿 owner=1 插行，在空库上报
+	// 23503 外键失败，而失败信息长得像「代码写错列名」。
+	// 这条用例此前从未被执行过（文件头自己写着），所以这个坑一直没露出来。
+	ensureBlobTestAccount(t, s, owner, "blob-stored-sha-test")
+
 	// ── 1. 本机行，带 stored_sha256 ──
 	localID := "blob_pgtest_local"
 	cleanBlob(t, s, localID)
@@ -188,6 +194,8 @@ func TestListBlobsMissingBytesCarriesStoredSHA(t *testing.T) {
 	owner := int64(1)
 	origin := int16(0)
 	stored := seqDigest(9)
+	// 同 TestStoredSHA256AgainstPostgres：空库上 owner=1 会撞外键（v0.57.0）。
+	ensureBlobTestAccount(t, s, owner, "blob-stored-sha-test")
 	if err := s.InsertRemoteImageBlob(ctx, ImageBlobRow{
 		BlobID: blobID, OwnerID: &owner, ConversationKey: "d:1:2",
 		Width: 10, Height: 20, Mime: "image/jpeg", ByteSize: 123,

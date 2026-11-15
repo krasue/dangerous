@@ -56,10 +56,39 @@ type ImageBlobRow struct {
 	OriginNode *int16
 	// FetchedAt 是回源成功的时刻（nil = 还没拉过）。
 	FetchedAt *time.Time
+
+	// ── 回源失败的记账（迁移 0047 / v0.57.0）──
+	//
+	// 在此之前「回源失败」在库里没有状态：候选谓词只看 storage_path='' 与
+	// origin_node，失败的行完全符合它，于是每 30 秒被捞出来一次、永远。
+	// 而候选是按 created_at 取最老的 20 条，所以 20 张永久失败的图就能把
+	// 队头占满，排在它们后面的图永远轮不到（生产上累计 1307 条同样的告警）。
+
+	// FetchAttempts 是 replicator 回源失败的次数。**只用于排查，不参与判死** ——
+	// 用次数表达时长会把策略绑在 tick 间隔上（见 0047 迁移头）。
+	FetchAttempts int
+	// FetchFirstFailedAt 是第一次失败的时刻，**刻意不随重试刷新**。
+	// 刷新一次就等于「永远不到 7 天」，时间兜底永不触发（0043 的 first_seen_at
+	// 记过同一个坑）。
+	FetchFirstFailedAt *time.Time
+	// FetchGaveUpAt 是放弃回源的时刻。非 NULL = 这一行**不再被回源**：
+	// 候选谓词排除它、Remote() 返回 false。它是「放弃」唯一的表示方式。
+	// 🔴 不许拿 OriginNode = NULL 表达放弃 —— 那是「字节真的在本机」的唯一
+	// 可信信号（qa-v034.py check 10 拿它当判据）。
+	FetchGaveUpAt *time.Time
+	// FetchLastError 是最近一次失败的错误串（写入时截断到 300 字符）。只给人看。
+	FetchLastError string
 }
 
 // Remote 报告这一行是否需要回源。
+//
+// 🔴 已放弃的行必须返回 false：它在候选谓词里已经被排除，若这里还返回 true，
+// 用户每点开一次就会单独再打一次源节点 —— 那是一条绕过记账的侧门，
+// 放弃就成了「后台不再试、前台还在试」，而运维看到的「已放弃」是假的。
 func (b ImageBlobRow) Remote(selfNode int16) bool {
+	if b.FetchGaveUpAt != nil {
+		return false
+	}
 	return b.OriginNode != nil && *b.OriginNode != selfNode
 }
 
@@ -250,6 +279,107 @@ func (s *Store) MarkBlobFetched(ctx context.Context, blobID, storagePath string,
 	return err
 }
 
+// ── 回源失败的记账 · 判死 · 复活（迁移 0047 / v0.57.0）──
+//
+// 三个函数分工明确，**不要合并**：
+//   - NoteBlobFetchFailure 只记账，不做判断；
+//   - MarkBlobFetchGaveUp 只落「放弃」这个事实；
+//   - ReviveBlobFetches 只做复活，且四个字段一起清。
+//
+// 「什么时候该放弃」是策略，放在 httpapi（blobGiveUpDecision）—— 这个包没有
+// 本机 PG，写在这里的策略就用例钉不住；而这段策略恰恰是最不该靠猜的：
+// 判早了永久缺图（30 天 TTL 一到连复活都没东西可救），判晚了队头继续堵。
+
+// BlobFetchFailure 是一次失败记账之后的现场：调用方拿它决定要不要判死。
+type BlobFetchFailure struct {
+	// Attempts 是累计失败次数（含这一次）。
+	Attempts int
+	// FirstFailedAt 是**第一次**失败的时刻；本次记账不会把它往后推。
+	FirstFailedAt time.Time
+	// GaveUpAt 非 nil 表示这一行已处于「已放弃」状态（可能是并发下别的会话
+	// 先判死的）。调用方看到它就不该再打一条「刚刚放弃」的日志。
+	GaveUpAt *time.Time
+}
+
+// NoteBlobFetchFailure 记一次回源失败：次数 +1、首次失败时刻只在为空时写入、
+// 错误串截断到 300 字符。
+//
+// 三件事必须在**同一条 UPDATE** 里做完：分成两条会让「次数加了、首次失败没写」
+// 这种中间态在超时 / 崩溃下留痕，而那正是判死最依赖的两列。
+//
+// 截断用 SQL 的 left($2, 300)：PG 的 left() 按**字符**截，不是按字节，
+// 所以一条中文错误不会被截成半个 UTF-8 序列（按字节截会在日志里变成乱码）。
+func (s *Store) NoteBlobFetchFailure(ctx context.Context, blobID, errMsg string) (BlobFetchFailure, error) {
+	var f BlobFetchFailure
+	if s == nil || s.pool == nil {
+		return f, ErrDisabled
+	}
+	err := s.pool.QueryRow(ctx, `
+		UPDATE image_blobs
+		   SET fetch_attempts = fetch_attempts + 1,
+		       fetch_first_failed_at = COALESCE(fetch_first_failed_at, now()),
+		       fetch_last_error = left($2, 300)
+		 WHERE blob_id = $1
+		RETURNING fetch_attempts, fetch_first_failed_at, fetch_gave_up_at`, blobID, errMsg,
+	).Scan(&f.Attempts, &f.FirstFailedAt, &f.GaveUpAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		// 行已经不在了（TTL 清理 / 撤回）。不是错误，也不该记日志刷屏：
+		// 下一轮候选里自然不会再出现它。
+		return f, ErrNotFound
+	}
+	if err != nil {
+		return f, fmt.Errorf("note blob fetch failure: %w", err)
+	}
+	return f, nil
+}
+
+// MarkBlobFetchGaveUp 把一行标成「放弃回源」。
+//
+// `AND fetch_gave_up_at IS NULL` 让它幂等**且不推进时间**：放弃的时刻是
+// 「第一次判死」那一刻，重复调用只该什么都不做。刷新它会让人算错「离 30 天
+// TTL 还有多久」—— 那是运维决定要不要复活时唯一的依据。
+func (s *Store) MarkBlobFetchGaveUp(ctx context.Context, blobID, errMsg string) error {
+	if s == nil || s.pool == nil {
+		return ErrDisabled
+	}
+	_, err := s.pool.Exec(ctx, `
+		UPDATE image_blobs
+		   SET fetch_gave_up_at = now(),
+		       fetch_last_error = left($2, 300)
+		 WHERE blob_id = $1 AND fetch_gave_up_at IS NULL`, blobID, errMsg)
+	if err != nil {
+		return fmt.Errorf("mark blob fetch gave up: %w", err)
+	}
+	return nil
+}
+
+// ReviveBlobFetches 让一批「已放弃」的图片重新进入回源队列，返回受影响行数。
+//
+// 🔴 四个字段**一起清**。只清 fetch_gave_up_at 而留着 fetch_first_failed_at，
+// 下一次失败会立刻看到「首次失败在 8 天前」（> 7 天）→ 当场再次放弃；于是
+// 运维会以为「复活没生效」，而库里每一列看起来都有值（只是那个值说的是八天前）。
+// 0034 的 dead_at / done_at 是同一个坑：半活状态比全死更难查。
+//
+// 没有批量上限：调用场景是人工的（对端修好了 / 隧道恢复 / KEK 对齐了），
+// 调用方给什么就复活什么。
+func (s *Store) ReviveBlobFetches(ctx context.Context, blobIDs []string) (int64, error) {
+	if s == nil || s.pool == nil {
+		return 0, ErrDisabled
+	}
+	if len(blobIDs) == 0 {
+		return 0, nil
+	}
+	tag, err := s.pool.Exec(ctx, `
+		UPDATE image_blobs
+		   SET fetch_gave_up_at = NULL, fetch_attempts = 0,
+		       fetch_first_failed_at = NULL, fetch_last_error = NULL
+		 WHERE blob_id = ANY($1)`, blobIDs)
+	if err != nil {
+		return 0, fmt.Errorf("revive blob fetches: %w", err)
+	}
+	return tag.RowsAffected(), nil
+}
+
 // GetImageBlob 按 blob_id 查元数据（含过期 / 清理标记，由 handler 判定 410）。
 func (s *Store) GetImageBlob(ctx context.Context, blobID string) (ImageBlobRow, error) {
 	var b ImageBlobRow
@@ -259,12 +389,15 @@ func (s *Store) GetImageBlob(ctx context.Context, blobID string) (ImageBlobRow, 
 	err := s.pool.QueryRow(ctx, `
 		SELECT blob_id, owner_id, conversation_key, storage_path, byte_size,
 		       width, height, mime, sha256, key_version, expires_at, created_at, purged_at,
-		       origin_node, fetched_at, stored_sha256
+		       origin_node, fetched_at, stored_sha256,
+		       fetch_attempts, fetch_first_failed_at, fetch_gave_up_at,
+		       COALESCE(fetch_last_error, '')
 		  FROM image_blobs WHERE blob_id = $1`, blobID,
 	).Scan(&b.BlobID, &b.OwnerID, &b.ConversationKey, &b.StoragePath, &b.ByteSize,
 		&b.Width, &b.Height, &b.Mime, &b.SHA256, &b.KeyVersion,
 		&b.ExpiresAt, &b.CreatedAt, &b.PurgedAt, &b.OriginNode, &b.FetchedAt,
-		&b.StoredSHA256)
+		&b.StoredSHA256,
+		&b.FetchAttempts, &b.FetchFirstFailedAt, &b.FetchGaveUpAt, &b.FetchLastError)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return b, ErrNotFound
 	}

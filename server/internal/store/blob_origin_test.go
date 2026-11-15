@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"testing"
+	"time"
 )
 
 // TestRemoteBlobOriginZeroIsLegal 0 是**合法节点号**，不能被当成「没有源节点」。
@@ -13,24 +14,35 @@ import (
 func TestRemoteBlobOriginZeroIsLegal(t *testing.T) {
 	zero := int16(0)
 	one := int16(1)
+	// 放弃时刻：非 nil = 这张图不再回源（v0.57.0 / 0047）。
+	gaveUp := time.Date(2026, 11, 16, 5, 0, 0, 0, time.UTC)
 
 	cases := []struct {
 		name   string
 		origin *int16
 		self   int16
-		want   bool
+		// 放弃态。与 origin 分开是两个独立维度：放弃是「不再试了」，
+		// origin 是「字节在谁那儿」。混成一个字段就是 v0.55.0 那种
+		// 「一个字段担两个语义」。
+		gaveUpAt *time.Time
+		want     bool
 	}{
 		// 源是 n0、本机是 n1 → 需要回源。
-		{"n0 的图在 n1 上", &zero, 1, true},
+		{"n0 的图在 n1 上", &zero, 1, nil, true},
 		// 源是 n0、本机也是 n0 → 字节就在本机（不该回源到自己）。
-		{"n0 的图在 n0 上", &zero, 0, false},
-		{"n1 的图在 n0 上", &one, 0, true},
+		{"n0 的图在 n0 上", &zero, 0, nil, false},
+		{"n1 的图在 n0 上", &one, 0, nil, true},
 		// 没有 source → 字节在本机（正常上传的行）。
-		{"本地图", nil, 0, false},
-		{"本地图（非零节点）", nil, 7, false},
+		{"本地图", nil, 0, nil, false},
+		{"本地图（非零节点）", nil, 7, nil, false},
+		// 🔴 v0.57.0：已放弃的行**必须**返回 false。它在候选谓词里已被排除，
+		// 若这里还返回 true，用户每点开一次就单独再打一次源节点 ——
+		// 放弃变成「后台不试、前台还试」，而运维看到的「已放弃」是假的。
+		{"n0 的图在 n1 上、已放弃", &zero, 1, &gaveUp, false},
+		{"n1 的图在 n0 上、已放弃", &one, 0, &gaveUp, false},
 	}
 	for _, c := range cases {
-		b := ImageBlobRow{OriginNode: c.origin}
+		b := ImageBlobRow{OriginNode: c.origin, FetchGaveUpAt: c.gaveUpAt}
 		if got := b.Remote(c.self); got != c.want {
 			t.Fatalf("%s：Remote(%d) = %v，期望 %v", c.name, c.self, got, c.want)
 		}

@@ -121,4 +121,26 @@ func TestMigration0045DDLShape(t *testing.T) {
 			t.Errorf("0045 的 C 段缺少边界判据 %s —— 自检必须同时钉住下界与上界的具体值", want)
 		}
 	}
+
+	// 10) 🔴 「NOT VALID = 不锁表」这个理由是**错的**，不许写回来。
+	//
+	// 反面教材（v0.54.0 第一版）：文件头写着「NOT VALID：对新写入立刻生效、
+	// 不扫存量、不锁表、不会失败」。QA 在 PG 17.11 上实测：`DROP CONSTRAINT` /
+	// `ADD CONSTRAINT ... NOT VALID` 取的是 **ACCESS EXCLUSIVE**，而整份 0045
+	// 在一个事务里（applyOne），所以这把锁**持有到 COMMIT** —— 她甚至观测到
+	// 「跑 0045 期间另一个会话纯读 accounts 被挡 5 秒」。
+	// NOT VALID 真正省掉的是**校验扫描**（于是存量脏行不会 23514 → 迁移不会
+	// 因此失败），与锁无关。
+	//
+	// 为什么这条要用**未剥注释**的 sql 断言：要钉的恰恰是注释里的论据。
+	// 错论据比缺注释贵 —— 下一个人照「不锁表」评估上线风险，结论会是错的。
+	if strings.Contains(sql, "不扫存量、不锁表") {
+		t.Error("🔴 0045 的文件头又出现了「不扫存量、不锁表」这个错论据：" +
+			"NOT VALID 省的是校验扫描，不是锁。ADD CONSTRAINT 取 ACCESS EXCLUSIVE " +
+			"且持到 COMMIT（QA 在 PG 17.11 实测，含「纯读 accounts 被挡 5 秒」）")
+	}
+	if !strings.Contains(sql, "ACCESS EXCLUSIVE") {
+		t.Error("0045 的文件头必须写明真实的锁级别 ACCESS EXCLUSIVE 与「持到 COMMIT」，" +
+			"否则后人读到的只有「不锁表」这个错误印象")
+	}
 }

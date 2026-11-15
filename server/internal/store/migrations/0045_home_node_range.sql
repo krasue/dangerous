@@ -27,9 +27,40 @@
 --    而启动流程会因为这个错误**起不来**。而 `ADD CONSTRAINT ... CHECK (...)`
 --    不带 NOT VALID 会**立刻全表校验**：存量只要有一行越界 → 23514 →
 --    整支迁移回滚 → 服务停机。一条脏行不该让整台服务起不来，所以分两步：
---      a) NOT VALID：对新写入**立刻生效**、不扫存量、不锁表、不会失败；
---      b) 再扫一遍存量，**干净才** VALIDATE（VALIDATE 只取 SHARE UPDATE
---         EXCLUSIVE 锁，不阻塞读写）。
+--      a) NOT VALID：对新写入**立刻生效**、**不扫存量**、不会因存量脏行失败；
+--      b) 再扫一遍存量，**干净才** VALIDATE。
+--
+-- 🔴 上面 a) 的理由是「不扫存量」，**不是**「不锁表」。
+--    v0.54.0 的第一版注释在这里写了「不锁表」，是**错的**，QA 在 PG 17.11 上用
+--    临时库实测推翻了它（错论据比缺注释贵：下一个人照着「不锁表」评估风险，
+--    会得出错的结论）。真实情况是：
+--      · `DROP CONSTRAINT` / `ADD CONSTRAINT ... NOT VALID` 取的是
+--        **ACCESS EXCLUSIVE** —— 与扫不扫存量无关。NOT VALID 省掉的是
+--        **校验扫描**，不是锁；
+--      · 整份 0045 在一个事务里（applyOne 把整份文件交给一次 tx.Exec），
+--        所以 A 段拿到的 ACCESS EXCLUSIVE **一直持有到 COMMIT**：
+--        B 段的全表扫描、C 段的自检全在这把锁底下；
+--      · 实测：会话 A 占住 bot_learning_items 的 ACCESS SHARE，会话 B 跑 0045
+--        卡在 bot_learning_items，此时**另一个会话纯读 accounts**
+--        （`SELECT count(*)`）被挡了 5 秒 —— 直接证明 accounts 的
+--        ACCESS EXCLUSIVE 从第一条 ALTER 一直持有到 COMMIT；
+--      · 锁窗口实测：几十行规模 20 ms 级、灌到 5 万行 27 ms 级。
+--    「VALIDATE 只取 SHARE UPDATE EXCLUSIVE、不阻塞读写」这半句单独看是对的，
+--    但在这里**没有意义**：它跑在 A 段那把锁之下，读者根本进不来。
+--    所以它不再是本迁移的理由，删掉。
+--
+-- ── 那真正的风险是什么（别拿「不锁表」当挡箭牌，也别把它当 0045 特产）──
+-- 最坏情形：启动那一刻有别的会话正持有冲突锁（长事务 / 人工 psql / 备份），
+-- 于是进入 FIFO 锁队列，最长等到 Migrate 的 ctx 超时
+-- （cmd/dangerous-server/main.go 里是 **30 s**）→ 超时 → applyOne 返回 err →
+-- os.Exit(1) → **服务起不来**。本仓 internal/store 下**没有** lock_timeout /
+-- statement_timeout，所以等待上限是那个 30 s ctx，不是数据库给的。
+-- 这不是 0045 新引入的：**任何 DDL 迁移都是这个形态**。本仓此前加过 CHECK 的
+-- 0018/0039/0041 同样是 ACCESS EXCLUSIVE + 持到 COMMIT；0044 是建表，虽然也取
+-- ACCESS EXCLUSIVE，但新表上没有并发读者，所以那个窗口没人会撞上。
+-- 0045 能做的就是别把它做大：只有两条 ALTER，窗口在毫秒级，比建索引小得多。
+-- 超时之后是**干净回滚**（QA 实测：失败后约束保持上一状态，不留半应用），
+-- 所以「重试一次启动」是安全处置，不需要人工修库。
 --
 -- ── 跳过 VALIDATE 意味着什么（必须写清，否则等于撒谎）──
 -- 若存量有越界行，本次迁移只 RAISE WARNING 打出计数与样例 id，**跳过 VALIDATE

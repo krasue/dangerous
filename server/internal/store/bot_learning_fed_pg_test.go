@@ -342,10 +342,19 @@ func TestLearningFedAgainstPostgres(t *testing.T) {
 	}
 
 	// ⑧ 幂等：同一批再来一遍，条数不变（重复投递不该新增行、也不该报错）。
+	//
+	// 这里也断言 reason：重复投递走的是 `ON CONFLICT (id) DO UPDATE`，1 行受影响
+	// → Applied + none。若哪天它退化成 no_op_upsert（0 行受影响），outcome 会从
+	// Applied 变成 Foreign，上面那条会红 —— 但**只断言 outcome 的话**，
+	// 「Applied + 非零 reason」这种自相矛盾的组合是看不出来的。
 	for _, it := range exported {
-		if res, err := st.UpsertRemoteLearningItem(ctx, 1, it); err != nil ||
-			res.Outcome != LearningApplied {
+		res, err := st.UpsertRemoteLearningItem(ctx, 1, it)
+		if err != nil || res.Outcome != LearningApplied {
 			t.Fatalf("重复投递条目 %d：%+v err=%v", it.ID, res, err)
+		}
+		if res.Reason != LearningSkipNone {
+			t.Fatalf("重复投递条目 %d 的 reason = %q，期望 LearningSkipNone（\"\"）"+
+				"—— 幂等重放是「真的写进去了」，不是「跳过」", it.ID, res.Reason)
 		}
 	}
 	if err := st.pool.QueryRow(ctx,
@@ -483,6 +492,12 @@ func TestLearningFedApplyKeepsBotOwnershipAgainstPostgres(t *testing.T) {
 		if res, uerr := st.UpsertRemoteLearningItem(ctx, 1, it); uerr != nil ||
 			res.Outcome != LearningApplied {
 			t.Fatalf("Apply：%+v err=%v", res, uerr)
+		} else if res.Reason != LearningSkipNone {
+			// 这条用例的主体是"归属没被改"，但签名里多了一维就得两维都断：
+			// 只断 outcome 的话，"Applied + 某个 reason"这种自相矛盾的返回值
+			// 会原样通过 —— 而那正是「既说写成了、又解释为什么没写」的形态。
+			t.Fatalf("Apply 的 reason = %q，期望 LearningSkipNone（\"\"）："+
+				"能写进去就不该带跳过原因", res.Reason)
 		}
 	}
 	if !found {

@@ -452,21 +452,46 @@ func TestLearningSkipReasonNotEmptyOnEverySkip(t *testing.T) {
 		}
 	}
 
-	// 运行期对照：无库路径上的四处跳过必须各自给出非空 reason。
+	// 运行期对照：无库路径上的四处跳过必须各自给出**指定的** reason。
+	//
+	// 🔴 v0.54.0 发版前 QA 用变异实验抓到一个缺口，就在这里：这一组原来只断言
+	// 「reason != 空」，不断言「等于哪个」。于是把 `malformed` 与 `item_segment`
+	// 的 reason **互相对调**之后，整包 + fedsync 包全绿 —— 因为这两个常量在整个
+	// 测试树里各只出现一次，且都在上面那张静态表里，从来没有作为某个调用点的
+	// **期望值**出现过。
+	//
+	// 这就是「守卫本身没有被守卫」：静态表验的是"值域干净 + 常量都进了表"，
+	// 验不了"这个返回点返回的是它自己那个常量"。所以每个 case 必须带 want。
+	//
 	// （有库的那几处由 bot_learning_fed_pg_test.go 逐条断言，那里能造出真状态。）
 	ctx := context.Background()
 	peer := int16(1)
 	base := int64(peer) << 43
 	var nilStore *Store
-	for _, c := range []struct {
+	cases := []struct {
 		name string
 		item RemoteLearningItem
+		want LearningSkipReason
 	}{
-		{"malformed（id 非正数）", RemoteLearningItem{ID: 0, BotID: base | 12, HomeNode: peer}},
-		{"item_home", RemoteLearningItem{ID: base | 11, BotID: base | 12, HomeNode: 0}},
-		{"item_segment", RemoteLearningItem{ID: 11, BotID: base | 12, HomeNode: peer}},
-		{"bot_segment", RemoteLearningItem{ID: base | 11, BotID: 7, HomeNode: peer}},
-	} {
+		{"malformed（id 非正数）", RemoteLearningItem{ID: 0, BotID: base | 12, HomeNode: peer}, LearningSkipMalformed},
+		{"item_home", RemoteLearningItem{ID: base | 11, BotID: base | 12, HomeNode: 0}, LearningSkipItemHome},
+		{"item_segment", RemoteLearningItem{ID: 11, BotID: base | 12, HomeNode: peer}, LearningSkipItemSegment},
+		{"bot_segment", RemoteLearningItem{ID: base | 11, BotID: 7, HomeNode: peer}, LearningSkipBotSegment},
+	}
+	// 四条期望值必须互不相同：否则"每条都等于自己的期望值"这件事，在期望值
+	// 本身写错（复制粘贴时两行都写成 item_segment）的情况下会一起变绿。
+	wantOwner := make(map[LearningSkipReason]string, len(cases))
+	for _, c := range cases {
+		if c.want == LearningSkipNone {
+			t.Fatalf("%s：期望 reason 不能是零值（这四条都是跳过路径，零值 = 没归因）", c.name)
+		}
+		if prev, dup := wantOwner[c.want]; dup {
+			t.Fatalf("🔴 %s 与 %s 的期望 reason 都是 %q —— 期望值自己撞了，"+
+				"那么它俩中必然有一个返回点没被钉住", c.name, prev, string(c.want))
+		}
+		wantOwner[c.want] = c.name
+	}
+	for _, c := range cases {
 		res, err := nilStore.UpsertRemoteLearningItem(ctx, peer, c.item)
 		if err != nil {
 			t.Fatalf("%s：应被静默跳过（不是报错），得到 err=%v", c.name, err)
@@ -474,8 +499,11 @@ func TestLearningSkipReasonNotEmptyOnEverySkip(t *testing.T) {
 		if res.Outcome == LearningApplied {
 			t.Fatalf("%s：outcome 不能是 Applied（库里一个字都没动）", c.name)
 		}
-		if res.Reason == LearningSkipNone {
-			t.Fatalf("%s：跳过却没有 reason", c.name)
+		if res.Reason != c.want {
+			t.Fatalf("%s：reason = %q，期望 %q —— 返回点与常量对不上。"+
+				"返回点顺序见 bot_learning_fed.go 的实际代码："+
+				"Malformed → HomeNode → 条目号段 → bot 号段 → no_store",
+				c.name, string(res.Reason), string(c.want))
 		}
 	}
 }
@@ -489,9 +517,15 @@ func TestLearningSkipReasonNotEmptyOnEverySkip(t *testing.T) {
 //	② HomeNode 不是本对端   → item_home（归属闸）
 //	③ 全部闸通过、没有库    → no_store（走到最后一步才停下）
 //
-// 这三条覆盖了返回值的前、中、后三段。若哪天有人把某个返回点的 reason 写成
-// 别的常量（比如顺手把 bot_segment 写成 bot_home），三条里必然有两条相等，
-// 这条用例立刻炸 —— 而其它所有用例仍然是绿的。
+// 这三条覆盖了返回值的前、中、后三段。**在这三条覆盖的那三个返回点上**，
+// 若哪天有人把 reason 写成别的常量（比如顺手把 bot_segment 写成 bot_home），
+// 三条里必然有两条相等，这条用例立刻炸 —— 而其它所有用例仍然是绿的。
+//
+// ⚠️ 这句话原来写的是「某个返回点」，那是**过头**的：它管不到这三条之外的返回点。
+// 反证就在 v0.54.0 发版前 —— 把 malformed 与 item_segment 的 reason 互相对调，
+// 三条里没有一条涉及它们，于是整包 + fedsync 全绿。那两处现在由
+// TestLearningSkipReasonNotEmptyOnEverySkip 的运行期循环用 want 逐个钉住。
+// 教训：**一条能挡住 A 的断言，不要写成"能挡住 A 到 Z"的注释。**
 //
 // ⚠️ 返回点顺序（照 bot_learning_fed.go 的**实际**代码，不是猜）：
 //

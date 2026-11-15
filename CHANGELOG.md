@@ -131,6 +131,18 @@ UPDATE bot_learning_items
 fedsync 校验器里那份**第三份**号段闸（`learning.go:248`）最终删了：它是 `return fmt.Errorf`，
 会让整页/整轮失败、游标不推进，与 store 的逐条跳过**不等价**，而它的检测能力已被 store 完全覆盖。
 
+**误杀面已由 QA 真库裁定：0 行，零暴露。** 判据（两端只读实测）：
+
+```
+n0：全局仅 1 台 bot（id=472，home_node=0，legacy 小 id）；home_node=0 的 human 17 行、home_node=1 的 human 11 行
+n1：无任何 bot；home_node=0 的 bot 1 行（同理 legacy）、human 28 行；home_node=1 的 human 5 行，legacy_small_id=0
+n1：accounts_id_seq.last_value = 8796093022381 = (1<<43) + 173   ← 序列确实被抬过
+```
+
+对端拉取时 `peerNode=0 → base=0`，号段闸恒真，一条都不会误杀。**所以「v0.22.0 之前的账号 id 是小整数」
+是一条真实存在但当前零暴露的边界，不是活着的缺陷**：闸保留，出现越界行时的处置是「那台机器人的条目
+不可跨节点」，不是删闸。
+
 ### 四、来源语义：三条入口分得清
 
 原来批量导入接口硬编码 `Source: learn.SourceExtract`，而 `SourceExtract` 的定义是「机器代为抽取
@@ -180,8 +192,15 @@ fedsync 校验器里那份**第三份**号段闸（`learning.go:248`）最终删
 | 无库（假 DB） | 11 条路径 × 2 个 botID 必带 `bot_id` | 本机全绿 |
 | 前端纯函数 | `learning-logic.selftest.ts` 51 项，已进 `npm run build` | 全绿 |
 | 前端反向验证 | 把 `canImport` 的预览闸短路成 `if (false && …)` → 1/51 失败 → 还原 | 证明断言有效 |
-| 后端全量 | `go test ./...` | 见发布时的验收报告 |
-| 真库 | 跨 bot 七步 + 联邦复制来回 + 迁移 0044 四项（全链 / 序列索引 / 存量回填 / 重复执行幂等） | 见发布时的验收报告 |
+| 后端全量 | `go test ./...`（ref `7ac4f2f`） | **858 PASS / 0 FAIL / 25 SKIP**，`build` 0、`vet` 0 |
+| 真库 · 学习条目联邦 | `go test ./internal/store/ -run TestLearningFed` | **5/5 PASS，0 SKIP**（来回 + 归属不被顶掉 + 越权 home_node + 越权 bot + `RowsAffected=0` 不算写入） |
+| 真库 · 学习条目本体 | `go test ./internal/bot/learn/ -run 'TestLearning(Migration0041Applied\|StoreAgainstPostgres\|IsolationAcrossBots)'` | **3/3 PASS，0 SKIP**（跨 bot 七步含第 ⑦ 正向对照） |
+| 真库 · 迁移 0044 | 空库迁到 head，四项 | 全链 44 条 `numbering_gaps=0`；`bot_learning_fed_seq` + 部分索引 `WHERE (fed_seq > 0)` + `federation_peers.learning_cursor` 都在；存量回填 `fed_seq` 由 0 → 17 且进增量窗口；再跑一次 `ROW_COUNT=0`、值不变 |
+| 线上两端（只读） | 迁移水位 / 表行数 / 序列 | 均为 `max=0043`、`bot_learning_items=0`、`bot_learning_fed_seq` 尚不存在、`learning_cursor` 列尚无 |
+
+> 两条门禁纪律写在这里，因为它们是这一轮唯一挡在「SKIP 也绿」前面的东西：
+> **(a)** `-run` 用**前缀** `TestLearningFed` 而不是单个函数名 —— 这一族现在 5 条，只钉一条会让后四条悄悄 SKIP，而包级仍然打印 `ok`；
+> **(b)** `SKIP > 0` 直接判红，不看 `go exit`。不带 DSN 时 `--- SKIP: …` 四条 + `ok  package` 是同时出现的。
 
 ### 七、已知遗留（不在本版范围，记账）
 
@@ -192,7 +211,27 @@ fedsync 校验器里那份**第三份**号段闸（`learning.go:248`）最终删
 | 3 | **对端夹具 10 处**用 `insertPendingFriendTestAccount` 让 `BIGSERIAL` 发号、手填 `home_node=peer`，造出的是线上产生不出来的行；另有 `peer := int16(1000 + nano%30000)`（1000..30999）超出合法域 0..1023，而 `accounts.home_node` 恰好没有域 CHECK，所以插得进去 | 它修的是**潜伏的假红**（今天不红，将来收紧校验就集体红，而红的样子会让人以为新校验错了——本轮已经发生过一次）；且改夹具会动 QA 正在跑的 ref | 发版后第一笔：`allocRemoteAccountID(node)` + `insertRemoteAccountWithID(id, home)` 两个 helper，10 处各改一行，节点号收到 `1..1023`。`home_node=0` 的调用点**不换**（本机账号本来就该是小 id） |
 | 4 | **两层对同一个输入故意得出相反结论**：fedsync 校验器接受 `bot_id=55`（遗留账号必须能同步，`01e8fc3` 的 `legacy` 用例），store 却按号段判 `Foreign` 永久跳过。只看单侧测试会得到「遗留机器人的知识能同步到镜像」这个**错误心智模型**，而实际语义是「只在这一层合法」 | 纯注释改动，牵涉两个包，与本版行为无关 | 两处测试各加一句交叉引用：「本层接受的合法性不代表能落库，归属判定见 `store.UpsertRemoteLearningItem`」 |
 | 5 | `fedsync/bots.go:151` 对 `AccountID`（同样就是 `accounts.id`）也有一条号段闸，与本次同源；本轮只审了 learning 通道 | 未审的通道，改它有连锁影响（机器人配置通道的既有行为） | 单独一轮，把「号段 vs 归属」这件事在那一层也判一次，并补遗留账号用例 |
-| 6 | **`05cfafd` 的提交信息里有一条假陈述**（「`bot_id` 是 `accounts.id`（BIGSERIAL），没有节点号段语义」），`git log --grep=号段` 第一个命中的就是它 | 提交信息不能 amend | 以本版「三、联邦复制」下的 `🔴 号段闸：删掉又放回` 为准；`d5795ac` 与 `01e8fc3` 是它的取代者。**别照那条信息去删闸** |
+| 7 | **拒绝理由不可归因**：store 侧 6 处拒绝返回点（`bot_learning_fed.go` 的 `:265/:269/:317/:358/:360/:390`）**全部塌缩成 `LearningSkippedForeign`**，`fedsync/learning.go:171` 的 Warn 只带 `outcome` 整数，**没有任何理由字符串**。真出事时（「B 机器人突然知道 A 的知识」）日志无法区分是号段闸、归属闸、类别闸还是静默让位拦下的，也就无法区分「被闸拦下」与「23505 跳过」 | 新枚举值若落进 fedsync 那个 `switch` 的空档就没人计数（v0.52.0 的教训）；要改就得「枚举 + switch + `String()`」同一笔做完，不适合在冻树期动 | **下一版硬需求**（不是可选优化）。形状：保留计数用的大类，另加归因维度 —— `LearningUpsertOutcome`（值域不变，计数逻辑一行不改）+ `LearningSkipReason`（`bot_segment` / `bot_home` / `bot_kind` / `item_segment` / `item_home` / `no_op_upsert` / `check_violation` / `no_store`），Warn 直接打 `reason`。**「日志无法归因，就是对运维者撒谎的一种」** —— 与 v0.49.1 那个 `error_class=unknown` 把上游 402 伪装成代码 bug 同族 |
+| 8 | **同一个错数字有两个副本**：`node_config.go:105` 的注释与 `node_config_test.go:22` 用例表里的注释都写着 `1023<<43 = 8998093269532672`，真值 `8998403161718784`，**差 `309892186112`**（到 `MAX_SAFE_INTEGER` 的真余量是 `2^43-1 = 8796093022207`）。真正的硬理由也比注释里那句强：`1023<<43 + 2^43 - 1 = 9007199254740991` **恰好等于** `MAX_SAFE_INTEGER`，`1024<<43` 是第一个溢出值 —— **10 位节点号是紧的，一个 bit 都不能多给**。测试里那一份更值得记：同一张表上 `{1, 1<<43}`、`{2, 2<<43}` 两行的注释**是对的**，读者看到一行对一行错，没有依据判断该信哪个；而**注释里的字面量没有任何断言能抓住**（`TestGlobalIDBaseFitsJSNumber` 比的是 `globalIDBase(1023)+(2^43-1) <= 2^53-1`，两边同步变，注释永远是自由文本） | 运行时不参与（`globalIDBase` 只用 `nodeID<<43`）；`node_config.go` 有既有 gofmt 漂移，单独立一笔、不与夹具提交混 | 下一版**单独一笔、两个文件**。**修法不要换成另一个手算常数**（换成 `8998403161718784` 仍然依赖手算，下次改 `GlobalIDShift` 还会错），写成不依赖手算的等价式：`(1023<<43)+(2^43-1)` 恰好等于 `Number.MAX_SAFE_INTEGER`、`1024<<43` 是第一个溢出值 —— 与测试用同一个式子，将来改位移位数时注释和测试会一起显得可疑。**发现来源：工程师二（`node_config.go`）、工程师一（补出测试里那一份）** |
+| 9 | **迁移 0044 的 `E4` 段「兜底再补一次号」在真库里恒为 0 行**（B 段已补完），只在滚动重启的并发窗口里才有意义 | 一次性临时库里造不出并发写入，QA 如实记为「设计上接受、**未验证**」——不为了让它绿去构造场景 | 不处理；记录在此，避免日后有人把它当「已验证」 |
+| 10 | 迁移 0044 的 `E4` 之外，本版**没有**其它未验证假设 | — | — |
+
+### 八、这一轮的方法论（比代码更该留下的东西）
+
+写在这里因为它是本版唯一可复用的产出：**四个人在同一件事上各栽了一次，栽的方式互不相同。**
+
+| 谁 | 怎么栽的 | 判据 |
+|---|---|---|
+| 我（负责人） | 把「拒绝理由不同」推成「错误码不同」，没看返回点 | 断言「返回什么、日志写什么」必须去看返回点和日志行 |
+| 工程师一 | 在 node=0 的测试库里造 `bot_id=55, home_node=1`，跑出 `SkippedForeign` 就报「阻塞级」，并删掉了闸 | 注入前先确认「喂进去的输入，生产里能不能产生」 |
+| 工程师二 | 照着自己上一轮写的代码删闸，注释里写「bot_id 没有号段语义」 | 注释不能当选据；DDL 只说明号是谁发的，不说明号从哪开始 |
+| QA | 按 `05cfafd` 的**注释**认定号段闸是 bug，写了探针当证据 | 同上，注释不是证据，执行路径才是 |
+
+四次都指向同一句话：**能引用但不可验证的说法，比没有说法更危险。** 它的三个变体在本版各出现过：
+注释里的判据（工程师一/二）、注释里的数字（`1023<<43` 错 3.1×10^11）、以及一个不存在的用例名
+（我编的 `AcceptsOnlyInSegment`，真实是 `TestUpsertRemoteLearningItemRefusesForeignBotID`）。
+**机械对策**：引用任何 hash / 函数名 / 用例名 / 行号 / 数字前，先跑一次 `git rev-parse --short`
+或 `grep -n` 或算一遍，把原始输出贴出来；没贴就算没说。
 
 ## v0.52.0 — 已发（2026-11-15 01:26，双节点）
 

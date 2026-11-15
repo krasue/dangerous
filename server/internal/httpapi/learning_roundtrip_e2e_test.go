@@ -648,13 +648,23 @@ func (h *e2eHarness) phaseRoundTrip(t *testing.T) {
 	// 之所以能搬密文，是因为 LearnAAD 只绑 learn:<bot_id>:<item_id>:<field>、
 	// 不含节点号 —— 这条理由必须被验一次，否则"搬密文"就只是一句注释。
 	//
-	// ⚠️ 它比看起来弱：`body_cipher` 是 []byte，encoding/json 会把它编成
-	// base64，所以"正文原文出现在响应体里"只有在**字段类型被改成 string**
-	// （或有人手写了一段 html/template）时才会命中。真正咬住"落库/过线的
-	// 是密文"的是下面 ② 那条按字节比的断言 —— 变异实验证实过：
-	// 把 learn.Store.Create 改成「正文原样当密文落库」，红的是 ②，不是这条。
-	// 留着它是因为"字段变 string"确实是本仓库发生过的一类错（见 wire.go
-	// 里关于 json tag 的注释），而它在这个位置上零成本。
+	// ⚠️ 它比看上去弱得多，边界按 QA 的实测写清楚（她做了一张四格表）：
+	//
+	//     场景                                  Contains(正文明文)
+	//     []byte → base64                       false
+	//     string + 正文**含换行**                false   ← JSON 把换行编成字面 \n
+	//     string + 正文含 < & >                  false   ← 默认转义成 \u003c
+	//     string + 无换行 + 无 HTML 特殊字符       true    ← 只有这一格命中
+	//
+	// 而**本夹具那条正文正好属于「含换行」那一类**（h.knowledgeBody 里是真换行），
+	// 也就是无论字段类型是 []byte 还是 string，这两条 Contains 都不会响。
+	// 上一版注释写「改成 string 就会咬住」，那是错的 —— 只对上面第四格成立。
+	//
+	// 所以它现在真正值钱的只有两件事，两件都留着：
+	//   1. 有人**新增一个明文 body_text 字段**并把它塞进线上格式时，这里会红；
+	//   2. 下面 `"body_cipher"` 那行键存在性检查 —— 线路格式改名 / 漏字段会红。
+	// 真正咬住「落库与过线的是密文」的是 ② 那条按字节比的断言 —— 变异实验证实过：
+	// 把 learn.Store.Create 改成「正文原样当密文落库」，红的是 ②（:683），① 全程不响。
 	raw := h.tamper.lastLearningBody()
 	if len(raw) == 0 {
 		t.Fatal("没抓到 /federation/learning 的响应体，①号断言失效")
@@ -946,6 +956,31 @@ func (h *e2eHarness) phaseBotKindGate(t *testing.T) {
 // 数据库里有那一行，管理端列表里也能看到（标题为空），只有真正要用的那一刻
 // （PickCandidates / Get）才会失败 —— 而那两个失败点都不上报。
 //
+// 行号按 QA 逐条核过的写（基线 learning_roundtrip_e2e_test.go = d90ed76f；
+// 这些行号要进 CHANGELOG，错一个就是又一条错论据）：
+//
+//	PickCandidates  bot/learn/store.go:587 函数、:623 openField、
+//	                :624–627 `continue`（无日志、无计数）、:630 标题解不开就留空
+//	List            bot/learn/store.go:390 函数、:453 解不开就写空串
+//	Get             bot/learn/store.go:483 函数、:503 标题 / :507 正文，
+//	                derr != nil 时**直接 return err**（三个读点里只有它报）
+//	落库侧（接收端） store/bot_learning_fed.go:492 `pool.Exec`，不试解
+//	校验侧（拉取端） fedsync/learning.go:246 validateRemoteLearningItem、
+//	                :300 只查 len(BodyCipher) == 0
+//
+// 🔴 这条链上**唯一完全无痕迹**的失败形态就是「静默少一条」，全流程复盘：
+//
+//	learn/store.go:624–627 不记日志地少一条
+//	  → 若候选因此变空，learn/budget.go:95–98 的 len(items) == 0 直接 return ""
+//	    （**整个知识段不产出**，连一句"我没知识"都没有）
+//	  → bot/service.go:1007 拿到的是 err=nil
+//	  → 走 :1015 正常 BuildSegment，没有降级、没有提示
+//
+// 对比：PickCandidates **真报错**时 bot/service.go:1011 至少还有一行
+// `Warn("bot learning pick failed")`。也就是说"坏得有声音"和"坏得没声音"
+// 之间，唯一的分界就是 store.go:624 那个 continue —— 它把错误吞成了"没这条"。
+// 最坏形态：运营方特意教过的那条被稳定跳过，机器人照常给出相反的回答。
+//
 // 本阶段把这个判断**变成实测**，因为"读代码得出的结论"在这个项目里已经错过
 // 不止一次（v0.49.1 的 error_class=unknown 就是靠读码推出来的错误结论）。
 //
@@ -1003,8 +1038,8 @@ func (h *e2eHarness) phaseKEKMismatch(t *testing.T) {
 	}
 
 	// ④ 列表**不报错**（这就是"没人知道"的机制）：
-	//    标题解不开时 List 留空、不抛错，所以管理端看得到一行标题为空的知识，
-	//    而它不会触发任何告警。
+	//    标题解不开时 List 留空、不抛错（store.go:453），所以管理端看得到一行
+	//    标题为空的知识，而它不会触发任何告警。
 	if _, _, lerr := h.learnB.List(ctx, learn.ListQuery{
 		BotID: h.botID, Scope: learn.ScopeBot, Limit: 20,
 	}); lerr != nil {
@@ -1012,9 +1047,9 @@ func (h *e2eHarness) phaseKEKMismatch(t *testing.T) {
 			"本阶段的结论要改写", lerr)
 	}
 
-	// ⑤ 全文：Get 是**唯一**会报错的地方，而它的调用方是管理端单条详情。
-	//    机器人回话走 PickCandidates，那里对解不开的行是 `continue`
-	//    （learn/store.go 的 PickCandidates），一声不吭地少一条知识。
+	// ⑤ 全文：Get 是**唯一**会报错的地方（store.go:507），而它的调用方是
+	//    管理端单条详情。机器人回话走 PickCandidates，那里对解不开的行是
+	//    `continue`（store.go:623–627），一声不吭地少一条知识。
 	//    这条断言钉住"少一条"这件事：候选集里没有它，但没有错误。
 	cands, cerr := h.learnB.PickCandidates(ctx, h.botID, learn.ScopeBot, nil, 50)
 	if cerr != nil {
@@ -1255,8 +1290,9 @@ func (r *e2eClosingRow) Scan(dest ...any) error {
 //	    → phase1 红：「库里的 body_cipher 里竟然是明文」（②号断言，不是①号）
 //
 // **没被变异覆盖的**（别以为绿就是全覆盖）：
-//   · phase1 ①号（响应体不含明文）只在"字段类型从 []byte 变成 string"这类
-//     错误下才会命中，没有为它构造变异 —— 理由见那段注释。
+//   · phase1 ①号（响应体不含明文）在**本夹具的正文上根本不会响**，而且不是
+//     "改成 string 就行"：正文含换行 → JSON 编成 \n 字面，含 <>& → 编成 \u003c。
+//     四格实测表在 phase1 ①号的注释里。所以我没为它构造变异，也没把它当覆盖率。
 //   · phase4 的 ④⑤（List 不报错 / PickCandidates 静默跳过）是**观察性**断言：
 //     它们记录"现在的代码会静默"，而不是"应该静默"。若哪天有人给这两处
 //     加上报错，这两条会红 —— 那时要判断的是"这是修复还是回归"，不是改测试。

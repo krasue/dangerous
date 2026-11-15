@@ -262,8 +262,21 @@ func fedBlobE2ESetup(t *testing.T) *fedBlobE2EEnv {
 	fedBlobE2EEnsureOwner(t, srcStore, "src", fedBlobE2EOwnerID)
 	fedBlobE2EEnsureOwner(t, rcvStore, "rcv", fedBlobE2EOwnerID)
 
-	src := fedBlobE2EBuildApp(t, "src", 0, srcStore, fedBlobE2EHexKEK("src"))
-	rcv := fedBlobE2EBuildApp(t, "rcv", 1, rcvStore, fedBlobE2EHexKEK("rcv"))
+	// 🔴 两把 KEK **必须不同**，而且这必须是断言，不是约定。
+	//
+	// 这组夹具唯一不可替代的主张就是「回源不依赖两端 KEK 一致」：生产上两端
+	// KEK 到底一不一样是运维事实、不是设计保证（见 federation_blob.go 文件头）。
+	// 如果哪天有人为了「简化」把这里改成同一个常量，五条用例**仍然全绿**，
+	// 而那条主张会悄悄消失 —— 这比"因为错误的原因通过"更坏：连错误原因都没有，
+	// 就是彻底不验了。所以让「简化」这个动作自己红。
+	srcKEK := fedBlobE2EHexKEK("src")
+	rcvKEK := fedBlobE2EHexKEK("rcv")
+	if srcKEK == rcvKEK {
+		t.Fatalf("🔴 两端 KEK 相同（前缀 %s）—— 这组夹具因此不再证明"+
+			"「回源不依赖两端 KEK 一致」。要改就改成两个不同值，不要改成同一把", srcKEK[:8])
+	}
+	src := fedBlobE2EBuildApp(t, "src", 0, srcStore, srcKEK)
+	rcv := fedBlobE2EBuildApp(t, "rcv", 1, rcvStore, rcvKEK)
 
 	// 源节点：清单里必须有 n1，否则 authenticateS2S 找不到调用方公钥。
 	srcB64 := base64.StdEncoding.EncodeToString(src.pub)
@@ -287,9 +300,22 @@ func fedBlobE2ESetup(t *testing.T) *fedBlobE2EEnv {
 	tamperMux.HandleFunc("GET /api/v1/federation/blobs/{blob_id}", func(w http.ResponseWriter, r *http.Request) {
 		rec := httptest.NewRecorder()
 		mux.ServeHTTP(rec, r)
-		body := append([]byte(nil), rec.Body.Bytes()...)
-		if len(body) > 0 {
+		before := append([]byte(nil), rec.Body.Bytes()...)
+		body := append([]byte(nil), before...)
+		// 断言「真的改到了」。没有这一步的话，这一格有两种静默失效：
+		//   · 应答体是空的（源节点提前返回错误）→ 没得改，"篡改被拒收"其实
+		//     是"空体被拒收"，仍然绿；
+		//   · 将来应答变成流式 / 压缩 / 分块 → rec.Body 可能不是我们以为的那串
+		//     字节，改了个空，仍然绿。
+		// 用 Errorf 而不是 Fatalf：这段跑在 httptest 的服务 goroutine 上。
+		if len(body) == 0 {
+			t.Errorf("🔴 中间人没改到字节：源节点应答体是空的（HTTP %d）—— "+
+				"这一格验的就不是篡改了", rec.Code)
+		} else {
 			body[len(body)/2] ^= 0xff
+			if bytes.Equal(body, before) {
+				t.Errorf("🔴 中间人没改到字节：改完与改前逐字节相同")
+			}
 		}
 		for k, vs := range rec.Header() {
 			for _, v := range vs {
@@ -427,14 +453,23 @@ func fedBlobE2EAssertLanded(t *testing.T, env *fedBlobE2EEnv, blobID string, wan
 	}
 }
 
-// fedBlobE2EBlobID 造一个合法的 blob_id。
+// fedBlobE2EBlobID 造一个合法的 blob_id，**并当场断言它合法**。
 //
 // 🔴 body 必须只含 [a-f0-9]：validBlobID（httpapi/media.go）就是这么判的。
 // 第一版夹具用了 "blob_qa055"（含 q/5 等非 hex 字符），源节点直接 404，
-// 于是「篡改被拒收」那条用例**因为错误的原因通过了** —— 所以下面每条
-// 拒收断言都要额外检查错误文本里的原因。
-func fedBlobE2EBlobID(tag string) string {
-	return "blob_" + hex.EncodeToString(media.SHA256([]byte("fed-blob-e2e-"+tag)))[:32]
+// 于是「篡改被拒收」那条用例**因为错误的原因通过了** —— 所以：
+//   1. 下面每条拒收断言都额外检查错误文本里的原因，不只看 err != nil；
+//   2. 这里断言 validBlobID 为真。之前这件事实只靠"改夹具的人记得 hex 编码"
+//      撑着，而它就是上面那次假绿的成因。断言放在这个唯一生成点上，
+//      所有调用方都跑得到，不会有人新加一条用例时忘了加。
+func fedBlobE2EBlobID(t *testing.T, tag string) string {
+	t.Helper()
+	id := "blob_" + hex.EncodeToString(media.SHA256([]byte("fed-blob-e2e-"+tag)))[:32]
+	if !validBlobID(id) {
+		t.Fatalf("🔴 夹具生成了非法 blob_id %q —— 源节点会 404，"+
+			"于是每条「拒收」断言都会**因为错误的原因通过**（validBlobID 只认 [a-f0-9]）", id)
+	}
+	return id
 }
 
 // ── 用例 ─────────────────────────────────────────────────────────
@@ -456,7 +491,7 @@ func TestE2EFedBlobReencodedImageFetches(t *testing.T) {
 	t.Logf("前置条件成立：原图 %d 字节 → 落盘 %d 字节（%dx%d, %s），摘要必然不同",
 		len(decoded.Original), len(decoded.Bytes), decoded.Width, decoded.Height, decoded.Mime)
 
-	blobID := fedBlobE2EBlobID("reencoded")
+	blobID := fedBlobE2EBlobID(t, "reencoded")
 	srcRow := fedBlobE2ESeedSource(t, env, blobID, decoded, true)
 	fedBlobE2ESeedReceiver(t, env, blobID, srcRow, media.SHA256(decoded.Bytes))
 
@@ -488,7 +523,7 @@ func TestE2EFedBlobLegacyNullStoredSHAHeals(t *testing.T) {
 		t.Fatalf("🔴 前置条件不成立：这张图没有被重编码")
 	}
 
-	blobID := fedBlobE2EBlobID("legacy-null")
+	blobID := fedBlobE2EBlobID(t, "legacy-null")
 	srcRow := fedBlobE2ESeedSource(t, env, blobID, decoded, false) // 源节点也没有 stored_sha256（老行）
 	fedBlobE2ESeedReceiver(t, env, blobID, srcRow, nil)            // 接收端同样没有
 
@@ -565,7 +600,7 @@ func TestE2EFedBlobTamperedByteRejected(t *testing.T) {
 	if err != nil {
 		t.Fatalf("构造重编码图失败：%v", err)
 	}
-	blobID := fedBlobE2EBlobID("tampered")
+	blobID := fedBlobE2EBlobID(t, "tampered")
 	srcRow := fedBlobE2ESeedSource(t, env, blobID, decoded, true)
 	fedBlobE2ESeedReceiver(t, env, blobID, srcRow, media.SHA256(decoded.Bytes))
 
@@ -591,7 +626,7 @@ func TestE2EFedBlobTamperedByteRejectedEvenForLegacyRow(t *testing.T) {
 	if err != nil {
 		t.Fatalf("构造重编码图失败：%v", err)
 	}
-	blobID := fedBlobE2EBlobID("tampered-legacy")
+	blobID := fedBlobE2EBlobID(t, "tampered-legacy")
 	srcRow := fedBlobE2ESeedSource(t, env, blobID, decoded, false)
 	fedBlobE2ESeedReceiver(t, env, blobID, srcRow, nil)
 
@@ -615,7 +650,7 @@ func TestE2EFedBlobExpiredNotFetched(t *testing.T) {
 	if err != nil {
 		t.Fatalf("构造图失败：%v", err)
 	}
-	blobID := fedBlobE2EBlobID("expired")
+	blobID := fedBlobE2EBlobID(t, "expired")
 	srcRow := fedBlobE2ESeedSource(t, env, blobID, decoded, true)
 	// 把源节点的过期时刻推到过去。
 	pool := env.src.store.DB()
@@ -729,3 +764,28 @@ func e2eProvisionTwoDatabases(t *testing.T, adminDSN string) (srcDSN, rcvDSN str
 
 	return e2eDSNForDB(t, adminDSN, dbSrc), e2eDSNForDB(t, adminDSN, dbRcv)
 }
+
+// ────────────────────────── 夹具守卫的变异记录 ──────────────────────────
+//
+// 一套全绿的 e2e 里，**夹具错了**和**产品对了**在输出上是同一件事。所以下面
+// 三条守卫（QA Round 3 要求补的）都当场做了变异，确认它们真的会红，而不是
+// 写着好看。每条都是改一处 → 跑一条用例 → 从备份恢复（`cp file.bak file`，
+// 不用 git checkout：当时这些改动还没提交，checkout 会把真改动一起丢掉）。
+//
+//	M-A  把 fedBlobE2EBlobID 的前缀改成 "blob_qa055"（复刻第一次那个坑）
+//	    → 红在守卫本身：「🔴 夹具生成了非法 blob_id "blob_qa055dda5…" ——
+//	      源节点会 404，于是每条「拒收」断言都会**因为错误的原因通过**」
+//	M-B  把 rcvKEK 改成和 srcKEK 同一个值（模拟"简化"）
+//	    → 红在守卫本身：「🔴 两端 KEK 相同（前缀 0dcb0f84）—— 这组夹具因此
+//	      不再证明「回源不依赖两端 KEK 一致」」
+//	    ⚠️ 注意这条变异**不会**让任何一条功能断言变红：五条照样全绿。
+//	    这正是它必须存在的原因 —— 没有它，这个主张可以静默消失。
+//	M-C  删掉中间人里翻字节那一行（模拟"应答变成流式/压缩，改了个空"）
+//	    → 两处同时红：守卫「🔴 中间人没改到字节：改完与改前逐字节相同」
+//	      与功能断言「🔴 篡改了一个字节却回源成功」。守卫的价值是把原因
+//	      指出来 —— 否则读日志的人会去查校验逻辑，而真正坏的是夹具。
+//
+// 这三条都不覆盖：产品代码本身的拒收逻辑（那由 federation_blob_digest_test.go
+// 的纯函数用例 + 本文件的功能断言管），也不覆盖"两个进程 / TLS / nginx"
+// （边界见文件头）。
+

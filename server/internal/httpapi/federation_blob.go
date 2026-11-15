@@ -221,10 +221,48 @@ func (app *App) fetchBlobIntoLocal(ctx context.Context, b store.ImageBlobRow) (s
 	// 落盘摘要就是刚收到的那串字节的摘要 —— 写进库，让本行自愈成
 	// 「有 stored_sha256」的形态（老行回源一次之后就不再走退化路径）。
 	storedSHA := media.SHA256(payload.Bytes)
+	// 记下「回源前这行有没有**可比的**摘要」，因为下面 b.StoredSHA256 会被覆盖。
+	//
+	// 三种长度必须分开记，否则日志会撒谎（QA Round 2 指出的）：
+	//   · 32   → 权威路径，这次写回的值是**跟它比过**的，不是自愈；
+	//   · 0    → 真的没有（NULL / v0.55 之前的存量行）→ 无任何东西可比，属自愈；
+	//   · 其它 → **有过一个坏摘要**（0046 刻意没加 CHECK，写得进）。
+	//     这一格不能说成「无可比摘要」：那会让排查的人以为这行一直是空的，
+	//     于是漏掉「谁把它写坏了」这个真问题。
+	hadStored := len(b.StoredSHA256)
+	originNode := *b.OriginNode
 	if err := app.Store.MarkBlobFetched(ctx, b.BlobID, rel, len(cipherBytes), storedSHA); err != nil {
 		// 落库失败：文件已经写了，留着就是孤儿。登记删除，交给清理队列。
 		_ = app.Store.EnqueueObjectDelete(ctx, rel)
 		return b, err
+	}
+	// 🔴 自愈必须留痕（slog.Info，不是 Warn）。
+	//
+	// 为什么：写回的摘要**没有跟任何东西比过** —— 它的全部依据是「源节点发的
+	// 那串字节」。而第 1 层（X-Blob-Sha256）是源节点对同一串字节算的，所以
+	// 「源节点发错字节」时两层都拦不住；退化路径下连第 2 层都没有。
+	// 也就是说这一行一旦写错，错值会被**固化**，还会随 PushBlob.StoredSHA256
+	// 传给别的节点（fedsync/outbox.go 与 httpapi/federation_articles.go）。
+	// 上限是 TTL 到期带走它 —— 可以接受，但那唯一的审计线索不该只挂在一条
+	// 会被去重、重启还会重现的 WARN 上。
+	//
+	// 用 Info 而不是 Warn：这是**正常路径上的自愈**（老行第一次回源），
+	// 打成 Warn 会让「真实告警」被淹没第二次。
+	switch hadStored {
+	case 32:
+		// 权威路径：写回值刚跟旧值比过，不是「没有可比摘要」，不必单独一条。
+		// （也不该打：权威路径每回源一次就写一次，Info 会把日志冲垮。）
+	case 0:
+		slog.Info("联邦图片回源：已写回落盘摘要（首次落盘时没有可比摘要，属自愈）",
+			"blob", b.BlobID, "origin_node", originNode,
+			"stored_sha256", hex.EncodeToString(storedSHA), "bytes", len(payload.Bytes))
+	default:
+		// 旧值长度非法：真正的措辞是「有过一个坏摘要」，不是「没有」。
+		slog.Info("联邦图片回源：已写回落盘摘要（回源前的 stored_sha256 长度非法，"+
+			"按无可比处理并覆盖；这一行的旧值是被写坏的）",
+			"blob", b.BlobID, "origin_node", originNode,
+			"prev_len", hadStored,
+			"stored_sha256", hex.EncodeToString(storedSHA), "bytes", len(payload.Bytes))
 	}
 	b.StoragePath = rel
 	b.ByteSize = len(cipherBytes)
@@ -243,8 +281,15 @@ func (app *App) fetchBlobIntoLocal(ctx context.Context, b store.ImageBlobRow) (s
 //
 //  1. 传输一致性（依赖源节点的 X-Blob-Sha256 头，v0.55）：
 //     头在就打、且**不匹配就拒收**。这是「我收到的这几百 KB 就是该收到的
-//     那几百 KB」的凭据 —— 截断、代理改写、对端发错 blob 都会在这里露头。
+//     那几百 KB」的凭据 —— **截断、代理改写**会在这一层露头。
 //     头不在（老对端）→ 这一层没有，落到 warn 里说明。
+//
+//     ⚠️ 「对端发错 blob」**不**在这一层露头，这里原本写了那一项，是错的：
+//     那个头是源节点在**同一个 handler 里**对它即将发出的那串字节算的
+//     （`hex.EncodeToString(media.SHA256(plain))`，见 handleFederationBlob），
+//     所以它发错图时，头与体是**自洽**的，第 1 层照样通过。
+//     「发错」只有第 2 层能抓（有 stored_sha256 才有）。这条区别很重要：
+//     它决定了「退化路径还剩什么保证」这句话的边界。
 //
 //  2. 身份校验（依赖 stored_sha256，v0.55）：
 //     `stored_sha256` 是「落盘那份明文字节」的摘要，回源拿到的正是它，
@@ -257,6 +302,16 @@ func (app *App) fetchBlobIntoLocal(ctx context.Context, b store.ImageBlobRow) (s
 //     本来就不存在 —— 元数据里只有原图摘要，拿它比只会像这次一样必然失败。
 //
 // 返回值：err 非 nil = 拒收；warn 非空 = 放行但需要说一句。
+//
+// 🔴 「谁有最终裁决权」这件事必须有用例钉住，因为两道校验各自独立的拒收
+// 理由看上去都能解释同一个坏字节。v0.55 初版**没有**钉（QA 的变异实验：
+// 把「传输不一致」改成只记 warn、由身份校验放行 → 全仓用例仍全绿）。
+// 现在钉在两个方向上：
+//   - TestVerifyFetchedBlobTransportOutranksIdentity
+//     头不对、stored_sha256 相符 → **必须拒收**（传输优先）；
+//   - TestVerifyFetchedBlobIdentityOutranksTransport
+//     头相符、stored_sha256 不符 → **必须拒收**（身份优先）。
+// 两条合起来才叫「互相独立」，少一条都是「改坏了也不会红」。
 func verifyFetchedBlob(b store.ImageBlobRow, payload federation.BlobPayload) (warn string, err error) {
 	got := media.SHA256(payload.Bytes)
 
@@ -268,7 +323,13 @@ func verifyFetchedBlob(b store.ImageBlobRow, payload federation.BlobPayload) (wa
 		case derr != nil || len(want) != 32:
 			// 对端给了个解不开的值。**不拒收**：一个格式 bug 不该让整条
 			// 回源路径不可用。按「没有这个头」处理，走 warn。
-			warn = fmt.Sprintf("对端的 %s 头无法解析（%q），已忽略该头",
+			//
+			// 🔴 但这是一个**新增的可静默降级点**，必须在文案里点出来：
+			// 对端哪天把头写成 base64（而不是 hex），全网回源会一起退化成
+			// 「无传输校验」，而每台机器上只留一条 warn —— 没人会注意到
+			// 防护等级下降了。所以这句话里要带「对端版本可能不兼容」。
+			warn = fmt.Sprintf("对端的 %s 头无法解析（%q），已按「没有该头」处理"+
+				"（对端版本可能不兼容：本端期望 64 位十六进制）",
 				federation.HdrBlobSHA256, payload.SHA256)
 		case !bytes.Equal(got, want):
 			// 这是真的坏了：同一串字节在两端算出两个摘要。拒收。

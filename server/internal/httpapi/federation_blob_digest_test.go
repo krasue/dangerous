@@ -288,3 +288,75 @@ func TestFetchedDigestIsWrittenBackToStore(t *testing.T) {
 		t.Fatalf("🔴 写回的摘要必须是对 payload.Bytes 实算出来的，不能是元数据里搬过来的值")
 	}
 }
+
+// ── 两道校验的优先级：必须被钉住，否则"谁说了算"可以随便改 ──
+//
+// 这两条是 QA 的变异实验逼出来的。当时把「传输不一致就拒收」改成
+// 「只记 warn、交给身份校验放行」，**全仓 httpapi 用例仍然全绿** ——
+// 也就是说两道校验的裁决顺序此前无人守。
+//
+// 为什么会漏：每一层各自都有一条「不符就拒收」的用例，但它们构造的场景
+// 都是「另一层恰好也说得通」（退化路径没有 stored_sha256 / 传输头缺失）。
+// 而真正会打架、也真正会决定线上行为的是那个交叉组合：
+// **一层相符、另一层不符**。下面两条就是那个组合的两个方向。
+
+// TestVerifyFetchedBlobTransportOutranksIdentity
+// 头不符、stored_sha256 相符 → **必须拒收**。
+//
+// 为什么它必须由传输层赢：这一格正好是「源节点发错字节，而且它自己也
+// 按这串错字节算了头」。身份校验此时相符（因为库里那行的摘要本来也是
+// 同一串错字节 —— 种子数据/上一次写回），所以身份层会放行。
+// 如果实现改成"身份相符就算过"，这个组合就会被**静默接受**，
+// 而它恰恰是"把错图固化成本地副本"的唯一入口。
+func TestVerifyFetchedBlobTransportOutranksIdentity(t *testing.T) {
+	payloadBytes := []byte("元数据说就是这份，但头报的是另一份")
+	b := store.ImageBlobRow{
+		BlobID:       "blob_precedence_transport",
+		StoredSHA256: digestOf(payloadBytes), // 身份：说得通
+	}
+	sourceReported := digestOf([]byte("源节点头里报的东西"))
+	_, err := verifyFetchedBlob(b, federation.BlobPayload{
+		Bytes:  payloadBytes,
+		SHA256: hex.EncodeToString(sourceReported), // 传输：对不上
+	})
+	if err == nil {
+		t.Fatal("🔴 头不符、身份相符竟然放行了 —— 传输层失去了裁决权，" +
+			"「源节点发错字节」会变成静默接受")
+	}
+	if !strings.Contains(err.Error(), "传输中不一致") {
+		t.Fatalf("拒收理由不是传输层（说明是别的层凑巧拦下，这条用例不再覆盖本意）：%v", err)
+	}
+}
+
+// TestVerifyFetchedBlobIdentityOutranksTransport
+// 头相符、stored_sha256 不符 → **必须拒收**。
+//
+// 这一格是「路上字节完好，但不是我们要的那张图」（源节点发错 blob，
+// 且头是对它发的那串字节算的 —— 于是头与体自洽、传输层完全通过）。
+// 只有身份层能抓，所以它必须独立有效：不能因为"传输已通过"就免检。
+func TestVerifyFetchedBlobIdentityOutranksTransport(t *testing.T) {
+	payloadBytes := []byte("路上没坏，但不是那张图")
+	b := store.ImageBlobRow{
+		BlobID:       "blob_precedence_identity",
+		StoredSHA256: digestOf([]byte("我们要的是这串字节")), // 身份：对不上
+	}
+	_, err := verifyFetchedBlob(b, federation.BlobPayload{
+		Bytes:  payloadBytes,
+		SHA256: hex.EncodeToString(digestOf(payloadBytes)), // 传输：自洽
+	})
+	if err == nil {
+		t.Fatal("🔴 头相符、身份不符竟然放行了 —— 「发错 blob」会变成静默接受")
+	}
+	if !strings.Contains(err.Error(), "stored_sha256") {
+		t.Fatalf("拒收理由不是身份层（说明是别的层凑巧拦下）：%v", err)
+	}
+}
+
+// resetFedBlobWarnForTest 清空进程内去重表。
+//
+// 放在 _test.go 里而不是 federation_blob.go：生产二进制里不需要一个
+// "把告警去重表清空"的入口，而测试需要它来互不污染（将来想加
+// "跨用例验证告警内容"的断言时，不去重才会让第二条断言看到空字符串）。
+func resetFedBlobWarnForTest() {
+	fedBlobDegradedOnce = newBlobWarnOnce(2048)
+}

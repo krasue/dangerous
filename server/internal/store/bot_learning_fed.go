@@ -266,12 +266,13 @@ type LearningUpsertResult struct {
 //	① **能落到这里的行本来就是对端的**。条目 id 与 bot_id **都**有节点号段语义：
 //	   条目 id 是 `(node_id<<43)|seq`（0041 文件头），而 bot_id 就是
 //	   `accounts.id`，accounts 同样在这套全局 ID 里 —— `store.EnsureGlobalIDBase`
-//	   的白名单第一行就是 `accounts/accounts_id_seq`（node_config.go:141，
-//	   判据是"这个 id 会不会出现在发给别的节点的数据里"），main.go 在**任何业务
-//	   插入之前**把它抬到 `node_id<<43`（main.go:133-136）。所以 n1 上新建的
+//	   的白名单第一行就是 `accounts/accounts_id_seq`（store.EnsureGlobalIDBase 的
+//	   targets 列表，判据是"这个 id 会不会出现在发给别的节点的数据里"），main.go 在
+//	   **任何业务插入之前**把它抬到 `node_id<<43`（cmd/dangerous-server/main.go:582
+//	   是调用点，顺序纪律写在同一文件 :133-135）。所以 n1 上新建的
 //	   机器人，id 一定 ≥ 1<<43；而 id 落在 n1 却归属别处的账号，连目录通道都
 //	   进不来（fedsync/sync.go 的 validateRemote 对 accounts.id 用同一条号段规则，
-//	   机器人通道 bots.go:151 对 AccountID 也是）。
+//	   机器人通道 fedsync/bots.go 的 validateRemoteBot 对 AccountID 也是）。
 //	   于是本函数有两道归属闸，判据不同、覆盖面也不同：
 //	   **号段闸**（下面的 `it.BotID < base`）—— 免费、零 RTT，与上面三处既有
 //	   校验同一条规则；**语义闸**（碰库前的 `SELECT home_node FROM accounts`）——
@@ -345,11 +346,12 @@ func (s *Store) UpsertRemoteLearningItem(ctx context.Context, peerNode int16, it
 	// 为什么这条容易写错（我自己在这里绕过一次弯，把结论记下来）：
 	// `accounts.id` 的列类型是 `BIGSERIAL`（0001_init.sql:6），看起来就是普通
 	// 自增小整数；但序列的**起点**被启动流程抬到了 `node_id<<43`
-	// （store.EnsureGlobalIDBase，node_config.go:141 的白名单第一行就是
-	// accounts/accounts_id_seq；main.go:133-136 要求它"必须在任何业务插入之前"）。
+	// （store.EnsureGlobalIDBase 的白名单第一行就是 accounts/accounts_id_seq；
+	// cmd/dangerous-server/main.go:133-135 要求它"必须在任何业务插入之前"）。
 	// 也就是说 BIGSERIAL 只说明号是谁发的，不说明号从哪开始。
 	// 旁证三条：账号目录通道 validateRemote 对 accounts.id 用同一条号段规则
-	// （fedsync/sync.go）、机器人配置通道对 AccountID 也是（fedsync/bots.go:151）、
+	// （fedsync/sync.go）、机器人配置通道对 AccountID 也是（fedsync/bots.go 的
+	// validateRemoteBot）、
 	// CHANGELOG 的全局 ID 方案明说"只抬 accounts / messages / rooms 三张表 ——
 	// 只有它们的 id 会被别的节点引用"。
 	//
@@ -377,9 +379,41 @@ func (s *Store) UpsertRemoteLearningItem(ctx context.Context, peerNode int16, it
 	// 小整数**。这类账号若被提升成机器人，它的知识会在镜像端被判 Foreign ——
 	// 永久跳过，不报错、不卡通道，症状是"这台机器人的知识一条都同步不过来，
 	// 没人知道为什么"。
-	// 现有部署是否踩到，由 QA 的真库查询裁定：
-	//	SELECT home_node, count(*), min(id), min(id) >= (home_node::bigint << 43)
-	//	  FROM accounts GROUP BY 1;
+	// 现有部署是否踩到，由 QA 的真库查询裁定。
+	//
+	// 🔴 旧判据 `min(id) >= (home_node::bigint << 43)` 有**两个**缺陷，两端生产库
+	// 复核后已弃用（留在这里是为了让后来者知道它为什么被换掉）：
+	//   1. **恒真**：`home_node = 0` 时右边是 0，任何正整数都 ≥ 0 —— 而 0 号节点
+	//      是唯一有机器人的那台（id=472），等于这一行什么都没测；
+	//   2. **只查下界**：`min(id)` 看不见高于上界的越界（`id = base + 2^43`
+	//      不改变 min），而号段闸查的恰恰是**上下两端**。
+	//
+	// 换成下面两段。第一段是**已知答案样本**，必须放在前面：谓词本身要先被验一次，
+	// 再用它去验数据 —— 没有它，「out_of_range 全 false」与「谓词写反了（或
+	// 恒真）」看起来完全一样，而这个项目的判据坑已经踩过不止一次。
+	//
+	//	-- 已知答案样本：两行 false、一行 true（true 那行是越界，必须被抓到）
+	//	WITH v(home_node, id) AS (
+	//	  VALUES (0::smallint,        1::bigint),   -- false
+	//	         (0::smallint,      472::bigint),   -- false
+	//	         (1::smallint, (1::bigint<<43)),    -- false（恰好在下界）
+	//	         (1::smallint,        1::bigint)    -- true （越界）
+	//	)
+	//	SELECT home_node, id,
+	//	       id <  (home_node::bigint << 43)
+	//	    OR id >= (home_node::bigint << 43) + (1::bigint << 43) AS out_of_range
+	//	  FROM v;
+	//
+	//	-- 生产判据（逐行、带上下界）
+	//	SELECT home_node, account_kind, count(*) AS n,
+	//	       count(*) FILTER (WHERE id <  (home_node::bigint << 43)
+	//	                           OR id >= (home_node::bigint << 43) + (1::bigint << 43)) AS out_of_range
+	//	  FROM accounts GROUP BY 1,2 ORDER BY 1,2;
+	//
+	// v0.53.0 发布后两端实测（只读）：n0 0/bot 1 行(id=472)、0/human 17 行(1..479)、
+	// 1/human 11 行；n1 0/bot 1 行(472)、0/human 28 行、1/human 5 行 —— 越界行两端均为 0。
+	// home_node=1 的最小 id 恰好 = 1<<43，说明序列抬高之后没有号漏到下面去。
+	//
 	// 若出现越界行，处理方向是「那台机器人的条目不可跨节点」，**不是把闸删掉**
 	// —— 删掉会把上面那条"永久卡住整条通道"的失败模式换回来。
 	//

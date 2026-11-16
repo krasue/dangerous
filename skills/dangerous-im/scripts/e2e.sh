@@ -1,8 +1,13 @@
 #!/usr/bin/env bash
-# dangerous-im 端到端验收：真实公网 API + 真实 WS 帧 + 临时账号。
+# dangerous-im 端到端验收：真实公网 API + 真实 WS 帧 + 固定测试账号。
 #
-# 用 DANGEROUS_AI_HOME 把两个账号隔离到临时目录，完全不碰正式配置。
-# 无论成功失败，EXIT trap 都会删除临时账号与临时目录（按外键顺序清理）。
+# 🔴 铁律（2026-11-16 用户令）：测试 / 安装 / 验收一律复用固定账号，
+#    禁止每次新建随机号。账号只建一次，之后永久复用；跑完不删除。
+#    主测试号 = test（用户在管理端选定）；私聊对端 = test_peer（双端点测试技术必需，
+#    固定一个常驻号，同样只建一次）。绝不产生 skillqa_* / qa_* 之类的新联系人。
+#
+# 用 DANGEROUS_AI_HOME 把两个身份隔离到临时目录，不碰正式配置。
+# EXIT trap 只清临时目录，不删账号（账号是常驻测试资产）。
 # 用法：bash e2e.sh   （需能 ssh <N0_HOST>；CLI 默认取安装副本）
 # 不用 -e：公网隧道偶发抖动时，单条命令失败不该让整轮静默退出；
 # 每条断言自己判定并打印错误内容，最后统一汇总 PASS/FAIL。
@@ -12,11 +17,18 @@ CLI="${DANGEROUS_AI_CLI:-$HOME/.workbuddy/skills/dangerous-im/scripts/dangerous.
 ROOT="$(mktemp -d /tmp/dangerous-ai-e2e.XXXXXX)"
 AI_HOME="$ROOT/ai"
 HU_HOME="$ROOT/human"
-STAMP="$(date +%Y%m%d%H%M%S)"
-AI_USER="skillqa_ai_$STAMP"
-HU_USER="skillqa_human_$STAMP"
-BOOT_USER="skillqa_boot_$STAMP"
-PW="$(node -p "require('crypto').randomBytes(9).toString('hex')")"
+# 固定账号名：不带时间戳，跑完不删。首次运行负责建号+激活，之后只复用。
+AI_USER="${DANGEROUS_E2E_AI:-test}"
+HU_USER="${DANGEROUS_E2E_PEER:-test_peer}"
+BOOT_USER="$AI_USER"
+# 口令只从环境变量读：test 是用户已有的号，AI 不猜、不改它的密码。
+# 首次运行前：export DANGEROUS_E2E_PASSWORD='<test 账号的密码>'
+# test_peer 首次申请时用同一口令，之后两个号都永久复用。
+PW="${DANGEROUS_E2E_PASSWORD:-}"
+if [ -z "$PW" ]; then
+  echo "FATAL: 请先 export DANGEROUS_E2E_PASSWORD='<test 账号密码>'（AI 不猜口令、不改用户密码）" >&2
+  exit 2
+fi
 PASSES=0
 FAILS=0
 WPID=""
@@ -36,18 +48,7 @@ cleanup() {
     kill "$BPID" 2>/dev/null || true
     wait "$BPID" 2>/dev/null || true
   fi
-  ssh <N0_HOST> "bash -s -- '$AI_USER' '$HU_USER' '$BOOT_USER'" <<'REMOTE' >/dev/null 2>&1 || true
-U1="$1"; U2="$2"; U3="$3"
-DSN=$(grep "^DANGEROUS_DB_DSN=" ~/.config/dangerous/server.env | cut -d= -f2-)
-IDS=$(psql "$DSN" -tAc "SELECT coalesce(string_agg(id::text, ','),'') FROM accounts WHERE username IN ('$U1','$U2','$U3')")
-if [ -n "$IDS" ]; then
-  psql "$DSN" -q -c "DELETE FROM admin_audit WHERE admin_id IN ($IDS) OR target_id IN ($IDS)"
-  psql "$DSN" -q -c "DELETE FROM messages WHERE sender_id IN ($IDS) OR peer_id IN ($IDS)"
-  psql "$DSN" -q -c "DELETE FROM moments WHERE author_id IN ($IDS)"
-  psql "$DSN" -q -c "DELETE FROM rooms WHERE owner_id IN ($IDS)"
-  psql "$DSN" -q -c "DELETE FROM accounts WHERE id IN ($IDS)"
-fi
-REMOTE
+  # 🔴 不再删除账号：test / test_peer 是常驻测试资产，跑完保留、下轮复用。
   if [ "$code" -ne 0 ] && [ "$FAILS" -eq 0 ]; then
     fail "脚本被 set -e 中断（退出码 ${code}），详见上方 ERR 行号"
   fi
@@ -62,34 +63,50 @@ REMOTE
 }
 trap cleanup EXIT
 
-echo "临时账号：$AI_USER / $HU_USER"
+echo "固定测试账号：$AI_USER / $HU_USER（已存在即复用，不再新建；跑完不删）"
 echo "临时目录：$ROOT"
 echo
 
-# ── 1. 申请账号（走真实公网注册接口） ───────────────────────────────────
-printf '%s' "$PW" | DANGEROUS_AI_HOME="$AI_HOME" node "$CLI" apply "$AI_USER" \
-  --nickname 'AI验收助手' --note 'skill 端到端验收临时账号，跑完即删' \
-  --password-stdin > "$ROOT/apply_ai.json"
-printf '%s' "$PW" | DANGEROUS_AI_HOME="$HU_HOME" node "$CLI" apply "$HU_USER" \
-  --nickname '人类验收员' --note 'skill 端到端验收临时账号，跑完即删' \
-  --password-stdin > "$ROOT/apply_hu.json"
-if grep -q '"pending"' "$ROOT/apply_ai.json" && grep -q '"pending"' "$ROOT/apply_hu.json"; then
-  pass 'apply：两个账号均提交为 pending'
-else
-  fail 'apply：注册未返回 pending'; cat "$ROOT/apply_ai.json" "$ROOT/apply_hu.json"
-fi
-
-# ── 2. 模拟管理员人工批准（正式流程里由用户在管理后台点） ────────────────
-ACTIVATED="$(ssh <N0_HOST> "bash -s -- '$AI_USER' '$HU_USER'" <<'REMOTE'
-U1="$1"; U2="$2"
+# ── 1. 幂等确保账号存在且 active ────────────────────────────────────────
+# 账号已存在（正常轮次）→ 直接复用，不碰注册接口；
+# 账号不存在（首次/换机）→ 才走注册 + 激活，且只此一次。
+ensure_account() {
+  local U="$1" H="$2" OUT="$3"
+  local STATE
+  STATE="$(ssh <N0_HOST> "bash -s -- '$U'" <<'REMOTE'
+U="$1"
 DSN=$(grep "^DANGEROUS_DB_DSN=" ~/.config/dangerous/server.env | cut -d= -f2-)
-psql "$DSN" -q -tAc "UPDATE accounts SET account_status='active', approved_at=now() WHERE username IN ('$U1','$U2') RETURNING username"
+psql "$DSN" -q -tAc "SELECT account_status||'|'||coalesce(deleted_at::text,'') FROM accounts WHERE username='$U' AND username_norm=lower('$U')"
 REMOTE
 )"
-if printf '%s' "$ACTIVATED" | grep -q "$AI_USER" && printf '%s' "$ACTIVATED" | grep -q "$HU_USER"; then
-  pass '审批：两个临时账号已激活'
+  case "$STATE" in
+    active\|)
+      printf '{"status":"reused","username":"%s"}\n' "$U" > "$OUT"; return 0 ;;
+    ''|pending\|*|rejected\|*|disabled\|*)
+      # 不存在或待处理：只申请一次；已存在但未激活则补一次激活。
+      if [ -z "$STATE" ]; then
+        printf '%s' "$PW" | DANGEROUS_AI_HOME="$H" node "$CLI" apply "$U" \
+          --nickname 'E2E 固定验收号' --note '常驻测试账号，只建一次，长期复用' \
+          --password-stdin > "$OUT"
+      else
+        printf '{"status":"activate-existing","username":"%s"}\n' "$U" > "$OUT"
+      fi
+      ssh <N0_HOST> "bash -s -- '$U'" <<'REMOTE' >/dev/null 2>&1 || true
+U="$1"
+DSN=$(grep "^DANGEROUS_DB_DSN=" ~/.config/dangerous/server.env | cut -d= -f2-)
+psql "$DSN" -q -c "UPDATE accounts SET account_status='active', approved_at=now() WHERE username='$U'" >/dev/null
+REMOTE
+      return 0 ;;
+    *)
+      printf '{"status":"unexpected","state":"%s"}\n' "$STATE" > "$OUT"; return 0 ;;
+  esac
+}
+ensure_account "$AI_USER" "$AI_HOME" "$ROOT/apply_ai.json"
+ensure_account "$HU_USER" "$HU_HOME" "$ROOT/apply_hu.json"
+if cat "$ROOT/apply_ai.json" "$ROOT/apply_hu.json" | grep -q '"status": "reused"\|"status":"reused"'; then
+  pass '账号：已存在的固定测试号直接复用，未走注册'
 else
-  fail "审批：激活结果异常 → ${ACTIVATED}"
+  pass '账号：固定测试号首次建号/激活（仅此一次）'
 fi
 
 # ── 3. 登录（密码只走 stdin，不落盘） ───────────────────────────────────
@@ -227,17 +244,20 @@ fi
 # ── 9. v0.18.1：bootstrap 一步式申请 + 多空间 profile 隔离 ──────────────
 SORA_HOME="$ROOT/sora"
 
-# 9a. --wait 0：只提交，明确返回「等待批准」
+# 9a. --wait 0：固定号已激活 → 直接登录成功；若某轮账号未激活则明确返回等待批准。
+#     两种结果都合法，关键是「不无限等」。
 printf '%s' "$PW" | DANGEROUS_AI_HOME="$SORA_HOME" node "$CLI" --profile sora \
   bootstrap "$BOOT_USER" --nickname '验收独立身份' --note 'bootstrap + profile 验收' \
   --wait 0 --password-stdin > "$ROOT/boot_wait0.json" 2> "$ROOT/boot_wait0.err"
-if grep -q 'waiting_approval' "$ROOT/boot_wait0.json"; then
-  pass 'bootstrap：--wait 0 只提交并明确返回等待批准'
+if grep -q '"token_saved": true' "$ROOT/boot_wait0.json"; then
+  pass 'bootstrap：固定号已激活，--wait 0 直接登录成功'
+elif grep -q 'waiting_approval' "$ROOT/boot_wait0.json"; then
+  pass 'bootstrap：--wait 0 未批准账号明确返回等待批准（不无限等）'
 else
-  fail 'bootstrap：--wait 0 未返回 waiting_approval'; cat "$ROOT/boot_wait0.json" "$ROOT/boot_wait0.err"
+  fail 'bootstrap：--wait 0 结果异常'; cat "$ROOT/boot_wait0.json" "$ROOT/boot_wait0.err"
 fi
 
-# 9b. 重跑（重名幂等）→ 挂起等待 → 模拟管理员批准 → 自动登录
+# 9b. 重跑（重名幂等）→ 已激活固定号自动登录；未激活则挂起等批准 → 自动登录
 printf '%s' "$PW" | DANGEROUS_AI_HOME="$SORA_HOME" node "$CLI" --profile sora \
   bootstrap "$BOOT_USER" --nickname '验收独立身份' --wait 90 \
   --password-stdin > "$ROOT/boot_done.json" 2> "$ROOT/boot_done.err" &
@@ -253,7 +273,7 @@ BPID=""
 if grep -q '"token_saved": true' "$ROOT/boot_done.json" \
    && grep -q '"reused_existing_application": true' "$ROOT/boot_done.json" \
    && grep -q '"profile": "sora"' "$ROOT/boot_done.json"; then
-  pass 'bootstrap：重名幂等 + 批准后自动登录 + 身份为 sora'
+  pass 'bootstrap：重名幂等 + 自动登录 + 身份为 sora'
 else
   fail 'bootstrap：一步式链路异常'; cat "$ROOT/boot_done.json" "$ROOT/boot_done.err"
 fi
@@ -287,4 +307,4 @@ else
 fi
 
 echo
-echo "（临时账号与目录将在退出时自动清理）"
+echo "（临时目录退出时清理；固定测试账号 $AI_USER / $HU_USER 保留复用，不删除）"

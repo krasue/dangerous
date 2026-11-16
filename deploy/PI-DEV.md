@@ -230,3 +230,47 @@ tail -f ~/.local/share/dangerous/logs/server.log
 | `GET /healthz`、`/api/healthz` | 存活 | 200，`status=degraded`、`database=down` |
 | `GET /readyz`、`/api/readyz` | 就绪 | **503**，供流量摘挂 |
 | `healthz` 的 `database` | `up` / `down` / `disabled`（未配 DSN） | — |
+
+## 9. 运维：复活已放弃回源的图片（v0.57.0）
+
+判死之后（源端 404 当场放弃，或连续不可达满 7 天），那一行会被候选谓词排除，
+不再尝试。**「放弃」是可撤销的**，但入口只有这个脚本 —— 不要手敲 SQL：
+漏清一列（尤其是 `fetch_first_failed_at`）会让下一轮失败立刻按「首次失败在 8 天前」
+再判死一次，现象是「复活没生效」，而库里每一列都有值。
+
+```bash
+# 只看计数，什么都不改
+~/dangerous/tools/revive-blob-fetch.sh --stats
+
+# 列出已放弃的行（含放弃原因、剩余 TTL、state）。永不写库。
+~/dangerous/tools/revive-blob-fetch.sh --list
+
+# 复活指定几条（仍是预览），确认后加 --apply
+~/dangerous/tools/revive-blob-fetch.sh blob_xxx blob_yyy
+~/dangerous/tools/revive-blob-fetch.sh blob_xxx blob_yyy --apply
+
+# 批量：默认只取最早的 20 条，--max 上限 200
+~/dangerous/tools/revive-blob-fetch.sh --all --apply
+```
+
+**默认 dry-run，`--apply` 才落库。** 这是刻意的：查一下不该顺手改数据，
+尤其这个动作会把图重新塞回队头。
+
+**自动跳过两类行**：`purged_at` 非空（字节已被 TTL 清理）与 `expires_at <= now()`
+（源端也过期了）。7 天判死窗口总是先于 30 天 TTL，所以「能复活」和「还值得复活」
+是同一个小窗口；复活一条注定被清的行，只会让候选谓词再排除一次。脚本**不提供**
+`--include-expired`。
+
+复活后会发生什么：下一轮复制循环（30 秒）重新拉；拉到了就落盘、`stored_sha256`
+写回；**源端仍是 404 会当场再判死** —— 那是预期，不是失败，别再反复复活。
+
+### 两端路径
+
+| 节点 | 脚本位置 | DSN 自动来自 |
+|---|---|---|
+| n0 树莓派 | `~/dangerous/tools/revive-blob-fetch.sh` | `~/.config/dangerous/server.env` |
+| n1 阿里云 | `/opt/dangerous/tools/revive-blob-fetch.sh` | `/etc/dangerous/server.env` |
+
+正本是仓库的 `deploy/revive-blob-fetch.sh`。`tools/` 里那份是给「还没发版」用的
+运维副本（脚本只依赖 bash + psql，生命周期独立于服务版本）；改了仓库那份之后
+记得 `scp` 覆盖一次。输出里的 DSN 一律脱敏成 `user:***@host/db`。

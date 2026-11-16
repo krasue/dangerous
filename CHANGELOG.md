@@ -128,10 +128,33 @@ tick 间隔上，哪天有人把 tick 调到 5 分钟，同一句「N 次」就�
 - e2e 两端仍是**同一个进程**里的两个 App（沿用 A-1 / A-3 的边界），验不到进程重启。
 - 0047 的 `ALTER TABLE` 取 `ACCESS EXCLUSIVE`。锁等待**没量过**（没有并发压测）；
   别把「拿得到锁」读成「拿锁不伤业务」。两端这次都是**开机即迁**（表只有 20 行）。
-- n0 的用户级 journal **仍然是空的**（`journalctl --user -u dangerous` 只有 1 行），
-  所以树莓派上的启动日志与回源告警**完全不可见** —— 这次 n0 的验证全靠 healthz +
-  check-live + 直接查库。修它要 root（`deploy/fix-node0-logging.sh` 已待命）。
+- n0 的日志已改为**落盘**（`StandardOutput=append:.../logs/server.log` + logrotate
+  copytruncate，细节见 `deploy/fix-node0-logging.sh` 尾部与 `pitfalls.md`）。
+  本版发布时这条写的是「用户级 journal 是空的、日志完全不可见」——
+  那句话**一半是错的**：日志一直在系统 journal 里（`journalctl -t dangerous` 实测 29425 行），
+  是 `journalctl --user` 这个量具找不到 `user-<uid>.journal` 才报 `No journal files`。
+  真问题是 Pi OS 把 journald 钉在 `Storage=volatile`（重启即丢）：实测 `persistent`
+  改不动 —— 键能解析（`bogus-value` 会报 `Failed to parse`），`systemd-analyze cat-config`
+  也显示最后应用的是 persistent，但 strace 证明它启动时**只 stat `/run/log/journal`、
+  从不碰 `/var/log/journal`**。排除容器误判、沙箱、磁盘 I/O 之后仍未定因，于是绕开它。
 - 客户端下载页仍广告 `0.46.0`（APK 是 WebView 壳，网页随服务端走）。
+
+### 八、发布后补：复活的人工入口（不含在 v0.57.0 二进制里）
+
+这一版给了判死，但「撤销判死」只有 `store.ReviveBlobFetches` 一个方法，而非测试代码
+里**零调用** —— 文件头写着「入口是 psql 或运维脚本」，而 `deploy/` 下二十多个脚本
+没有一个提 revive。现场只能手敲 SQL，手敲必漏列，漏了 `fetch_first_failed_at`
+就会「复活后立刻再判死」，现象是「复活没生效」而库里每一列都有值。
+
+发布后补上 `deploy/revive-blob-fetch.sh`：默认 dry-run、`--apply` 才落库、四列一起清、
+自动跳过已过期（`expires_at <= now()`）与已清理（`purged_at`）的行、`--max` 上限 200
+且默认 20（一次把几百张坏图塞回队头 = 把这一版修掉的事故装回去）。
+守卫 `server/internal/store/revive_script_test.go` **动态比对**两处的 SET 列集合
+（不写死列名，加第五列忘了同步就红），四条变异全部红在预期行。
+
+**它不改二进制、不改前端**，所以没有 bump 版本。两端手工放到 `~/dangerous/tools/`（n0）
+与 `/opt/dangerous/tools/`（n1），用法见 `deploy/PI-DEV.md` §9。已在两端真库上跑过
+`--stats` / `--list`（DSN 自动发现、密码脱敏生效，现状都是已放弃 0）。
 
 ## v0.56.0 — 已发（2026-11-16 06:28，双节点，tag `v0.56.0`；学习条目解不开时终于有人说话 · 同一套去重语义曾经有三份）
 

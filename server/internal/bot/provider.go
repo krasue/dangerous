@@ -156,6 +156,8 @@ func NewProvider(protocol string) (Provider, error) {
 		return &AnthropicMessagesProvider{}, nil
 	case ProtocolGeminiGenerate:
 		return &GeminiGenerateProvider{}, nil
+	case ProtocolCodeBuddyCLI:
+		return &CodeBuddyCLIProvider{}, nil
 	default:
 		return nil, fmt.Errorf("未知协议族 %q", protocol)
 	}
@@ -163,7 +165,7 @@ func NewProvider(protocol string) (Provider, error) {
 
 // ValidProtocols 返回全部合法协议族（前端 .ui-seg / 后端校验共用）。
 func ValidProtocols() []string {
-	return []string{ProtocolOpenAIChat, ProtocolAnthropicMessages, ProtocolGeminiGenerate}
+	return []string{ProtocolOpenAIChat, ProtocolAnthropicMessages, ProtocolGeminiGenerate, ProtocolCodeBuddyCLI}
 }
 
 func isValidProtocol(p string) bool {

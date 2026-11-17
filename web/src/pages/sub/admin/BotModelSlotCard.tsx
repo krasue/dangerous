@@ -148,6 +148,12 @@ export default function BotModelSlotCard(props: BotModelSlotCardProps) {
               ))}
             </div>
             <div className="ui-hint">协议族稳定，厂商 / 本地部署靠下面的 Base URL + 模型名 + 自定义头覆盖。</div>
+            {value.protocol === 'codebuddy_cli' && (
+              <div className="ui-hint" style={{ color: 'var(--danger, #c0392b)' }}>
+                CodeBuddy CLI 模式：本服务器需已安装并登录 codebuddy。下方“可执行路径”留空 = 用 PATH 里的
+                codebuddy；“模型名”对应 --model，留空用默认。此模式强制禁用所有工具，机器人只回答不执行。
+              </div>
+            )}
           </div>
 
           <label className="ui-field">
@@ -162,17 +168,21 @@ export default function BotModelSlotCard(props: BotModelSlotCardProps) {
           </label>
 
           <label className="ui-field">
-            <span className="ui-label">Base URL</span>
+            <span className="ui-label">{value.protocol === 'codebuddy_cli' ? '可执行路径' : 'Base URL'}</span>
             <input
               className="ui-input"
               value={value.base_url}
               onChange={(e) => patch({ base_url: e.target.value })}
-              placeholder="https://api.deepseek.com/v1 或 http://localhost:11434/v1"
+              placeholder={value.protocol === 'codebuddy_cli'
+                ? '留空 = PATH 里的 codebuddy，或填 /opt/codebuddy/bin/codebuddy'
+                : 'https://api.deepseek.com/v1 或 http://localhost:11434/v1'}
               autoComplete="off"
               autoCapitalize="none"
               spellCheck={false}
             />
-            <div className="ui-hint">可填完整端点（含 /chat/completions 或 :generateContent），原样使用。</div>
+            <div className="ui-hint">{value.protocol === 'codebuddy_cli'
+              ? 'CLI 可执行文件位置；服务器需预先安装并登录。'
+              : '可填完整端点（含 /chat/completions 或 :generateContent），原样使用。'}</div>
           </label>
 
           <label className="ui-field">
@@ -181,7 +191,9 @@ export default function BotModelSlotCard(props: BotModelSlotCardProps) {
               className="ui-input"
               value={value.model}
               onChange={(e) => patch({ model: e.target.value })}
-              placeholder="自由文本，如 deepseek-chat / qwen3 / gemini-2.5-pro"
+              placeholder={value.protocol === 'codebuddy_cli'
+                ? '留空 = CLI 默认模型，或填模型别名（如 sonnet）'
+                : '自由文本，如 deepseek-chat / qwen3 / gemini-2.5-pro'}
               autoComplete="off"
               autoCapitalize="none"
               spellCheck={false}

@@ -6,12 +6,15 @@ import { api, apiBlob, getToken, toApiError, uploadXHR } from '../../../api';
 import type { UploadProgress } from '../../../api';
 import { AVATAR_IMAGE_OPTIONS, compressImage, fileForUpload } from '../../../upload';
 
-export type BotProtocol = 'openai_chat' | 'anthropic_messages' | 'gemini_generate';
+export type BotProtocol = 'openai_chat' | 'anthropic_messages' | 'gemini_generate' | 'codebuddy_cli';
 
 export const BOT_PROTOCOLS: { value: BotProtocol; label: string }[] = [
   { value: 'openai_chat', label: 'OpenAI 兼容' },
   { value: 'anthropic_messages', label: 'Anthropic' },
   { value: 'gemini_generate', label: 'Gemini' },
+  // v0.59.0：本机 CodeBuddy CLI 当大脑。接口地址栏填 CLI 路径（留空 = PATH 里的 codebuddy），
+  // 模型名对应 --model（留空 = CLI 默认），API Key 不用（走 CLI 自己的登录态）。
+  { value: 'codebuddy_cli', label: 'CodeBuddy CLI' },
 ];
 
 /** 脱敏后的自定义请求头视图：只有 key 与 value_set，绝无 value。 */

@@ -2,6 +2,54 @@
 
 > 格式：每个发布版本一节，倒序。版本号真源在 `VERSION`；打 tag 前必须先更新本文件。
 
+## v0.59.0 — CodeBuddy CLI 可当机器人大脑（2026-11-17；第四种协议族 · 机器人只说话不干活）
+
+> **一句话：给机器人加第四种 Provider —— `codebuddy_cli`，调本机的 `codebuddy -p`
+> 代替 HTTP 大模型。收发 / 人设 / 联邦 / 推送全保留，只换「大脑」。**
+
+### 一、接入形态（用户选定）
+
+用户在两种形态里选了「换后端：CLI 当大脑」：保留机器人现有全部机制，只把
+「调 DeepSeek」换成「fork 一个 `codebuddy -p`，取 `.result` 当回复」。
+不是让 CodeBuddy 连进 IM 当客户端；也不放开 CodeBuddy 的工具能力。
+
+### 二、实现
+
+- `bot/models.go`：新增 `ProtocolCodeBuddyCLI = "codebuddy_cli"`。
+- `bot/provider_codebuddy_cli.go`（新）：实现 `Provider` 接口。
+  - `exec.CommandContext` 跑 `codebuddy -p --output-format json`，stdin 传对话，
+    system 走 `--system-prompt`；解析 JSON 的 `.result` 为答案、`.usage` 为 token。
+  - 槽位字段复用：`base_url` = CLI 可执行路径（空=PATH 里的 codebuddy），
+    `model` = `--model`（空=CLI 默认），API Key 不用（走 CLI 自身登录态）。
+  - 错误映射到既有 `ErrorClass`（未登录→auth / 限流→rate_limit / 未安装→network / 超时→timeout）。
+  - 主链路、failover、净化、记账、sendAnswer、联邦复制全部自动兼容，无需改动。
+- `provider.go`：工厂 + `ValidProtocols` 加第四族。
+- 迁移 `0048_bot_protocol_codebuddy_cli.sql`：动态删旧 CHECK 再加含 `codebuddy_cli` 的新约束
+  （不写死约束名，兼容历史库；真库事务验证通过）。
+- 前端 `botApi.ts` + `BotModelSlotCard.tsx`：加协议选项，选中后字段标签/占位符按 CLI 语义切换。
+
+### 三、🔴 安全红线（变异验证过）
+
+`--tools ""` 强制禁用 CodeBuddy 全部内置工具 —— IM 消息不可信，绝不能借它驱动服务器
+读写文件、执行命令或外联。守卫 `TestCodeBuddyCLIDisablesAllTools` 钉死这一条：
+把 `""` 变异成 `"default"` 后守卫准确报错，还原后绿。同时禁止 `-y` / permission-mode 放行。
+
+### 四、测试
+
+新增 `provider_codebuddy_cli_test.go`：行为测试 11 组（args/stdin/解析/usage/错误分类/超时/
+非法 JSON/白名单不泄漏 thinking/注册契约）+ 1 个安全守卫；全量 `go test ./...` 绿。
+前端 `npm run build` 全绿。
+
+### 五、部署交接（需要用户本人参与）
+
+机器人 `<BOT_ACCOUNT>`(472) 的 `home_node=0` → CLI 必须装在 **n0 树莓派**（aarch64，官方原生
+安装器支持 arm64）。**API Key 只能用户本人从 copilot.tencent.com/profile 取**，AI 不代劳。
+完整步骤见 `docs/CODEBUDDY-BRAIN-SETUP.md`；切换脚本 `deploy/use-codebuddy-brain.sh`
+（默认 dry-run、`--apply` 生效、带 `--rollback` 和原值备份表）。
+
+> 本次发布只让 `codebuddy_cli` 协议**可用**；是否把一个机器人切过去由用户决定 ——
+> 切之前必须先在对应节点装好 CLI 并登录，否则机器人会答不出。
+
 ## v0.58.0 — 机器人回复终于能跨节点（2026-11-17；换服务器登录看不到机器人的话 · 回复从未入联邦 outbox）
 
 > **一句话：真人在 A 说的话能在 B 看到，因为发送链路会把消息排进联邦 outbox；

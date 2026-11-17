@@ -13,6 +13,9 @@ const (
 	ProtocolOpenAIChat        = "openai_chat"        // A：OpenAI Chat Completions 兼容
 	ProtocolAnthropicMessages = "anthropic_messages" // B：Anthropic Messages
 	ProtocolGeminiGenerate    = "gemini_generate"    // C：Gemini generateContent
+	// ProtocolCodeBuddyCLI = v0.59.0：本机 CodeBuddy CLI 当大脑（codebuddy -p）。
+	// 与前三族的差别：不是 HTTP 上游，而是 fork 一个本地进程；按 --tools "" 禁全部工具。
+	ProtocolCodeBuddyCLI = "codebuddy_cli"
 )
 
 // ── 默认值（§11.2，三层取最小者）──

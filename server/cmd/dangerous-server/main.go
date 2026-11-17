@@ -323,8 +323,12 @@ func main() {
 			Learn:   learnStore,
 			Extract: extractStore,
 			Build:   app.BuildMessageViews,
-			Config:  cfg,
-			Logger:  slog.Default(),
+			// v0.58.0：机器人回复的联邦广播。app.ReplicateMessage 内部复用真人
+			// 发送路径的同一套 allPeerNodes + enqueueFederationMessage（广播给
+			// 所有邻居），不新开分发链路 —— outbox 的重试/退避/幂等全在那套里。
+			Replicate: app.ReplicateMessage,
+			Config:    cfg,
+			Logger:    slog.Default(),
 		})
 		app.Bot = botService
 		slog.Info("AI 机器人子系统已启用", "queue_size", cfg.BotQueueSize,

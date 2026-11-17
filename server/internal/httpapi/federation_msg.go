@@ -644,6 +644,25 @@ func mustParseNodeID(id string) int16 {
 
 // ────────────────────────── 出站入队（发送 / 撤回侧）──────────────────────────
 
+// ReplicateMessage 把一条**已落库**的消息广播给清单里所有邻居节点（v0.58.0）。
+//
+// 这是给 bot.Service 的 FederationReplicator 装配用的导出入口：机器人回复走的是
+// bot 包内部的 sendAnswer，拿不到 App 的非导出方法，而 bot 又不能 import httpapi
+// （循环依赖）。于是把「查邻居 + 入 outbox」这一组合打成导出方法，由 main.go 直接
+// 注入 app.ReplicateMessage。语义与真人发送路径（messages.go 落库后调
+// allPeerNodes + enqueueFederationMessage）逐字一致，不新开分发链路。
+//
+// 🔴 两个保证：① 入队失败只 warn 不返回错误 —— 不能让一条已经落库的回复被当成
+// 发送失败；② context.WithoutCancel —— 机器人异步链路的 ctx 会超时/取消，
+// 但入队只是一条 INSERT，不该被上游 ctx 的生命周期连坐。
+// 调用方（sendAnswer）保证 messageID 对应的消息已经落库，否则派发器读不到密文。
+func (app *App) ReplicateMessage(ctx context.Context, convKey, messageID string) {
+	cctx := context.WithoutCancel(ctx)
+	if targets := app.allPeerNodes(cctx); len(targets) > 0 {
+		app.enqueueFederationMessage(cctx, convKey, messageID, targets)
+	}
+}
+
 // fedEnqueueTimeout 是入队的超时。入队只是一条 INSERT，5 秒足够；
 // 但**不能用 r.Context()**：客户端在收到响应前一秒断开是很常见的，
 // 那会把「本地已成功、只是还没发出去」的消息直接取消掉，

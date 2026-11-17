@@ -36,6 +36,20 @@ type ChatStore interface {
 // 定义在 bot 包可避免 bot → httpapi 的循环依赖（与 realtime.MessageViewBuilder 同理）。
 type MessageViewBuilder func(ctx context.Context, rows []store.MessageRow) ([]view.MessageView, error)
 
+// FederationReplicator 把一条**已落库**的机器人回复广播给所有邻居节点（v0.58.0）。
+//
+// 定义在 bot 包、由 main.go 注入（用 app.allPeerNodes + app.enqueueFederationMessage
+// 组装），是为了避免 bot → httpapi 的循环依赖，与 MessageViewBuilder 同理。
+//
+// 🔴 为什么必须有它：真人消息在 httpapi/messages.go 落库后会入联邦 outbox，
+// 所以「我在 A 说的话」能在 B 看到；而机器人回复此前只在本地落库 + WS/Web Push，
+// 从未入 outbox，于是 B 的库里根本没有这条回复 —— 换节点登录后只剩自己说的话。
+// 广播目标由注入方决定（allPeerNodes 广播给所有邻居），bot 包不碰节点清单。
+//
+// nil = 未接线（单节点 / 单测）：回复只在本地落库，行为与修复前完全一致。
+// 入队失败由注入方吞掉（只 warn），绝不让一条已经落库的回答变成「失败」。
+type FederationReplicator func(ctx context.Context, conversationKey, messageID string)
+
 // SyncPusher 是在线下行推送契约（*realtime.Sync 满足）。
 type SyncPusher interface {
 	NotifyNewMessage(ctx context.Context, accountIDs []int64, msg view.MessageView)
@@ -137,6 +151,9 @@ type ServiceDeps struct {
 	// sendAnswer 静默跳过推送，其余链路一个字都不变（绝不因为「推不出去」
 	// 让一条已经落库的回答变成失败）。
 	Push PushNotifier
+	// Replicate 把机器人回复广播给所有邻居节点（v0.58.0）。nil = 未接线：
+	// 回复只在本地落库，跨节点看不到机器人回复。生产装配必填。
+	Replicate FederationReplicator
 }
 
 // Service 是机器人异步编排器：触发判定 / 上下文 / 限流 / failover / 发送。
@@ -154,6 +171,7 @@ type Service struct {
 	sync      SyncPusher
 	hub       HubPusher
 	push      PushNotifier
+	replicate FederationReplicator
 	build     MessageViewBuilder
 	cfg       config.Config
 	logger    *slog.Logger
@@ -245,6 +263,7 @@ func NewService(d ServiceDeps) *Service {
 		sync:      d.Sync,
 		hub:       d.Hub,
 		push:      d.Push,
+		replicate: d.Replicate,
 		build:     d.Build,
 		cfg:       d.Config,
 		logger:    logger,
@@ -1154,6 +1173,16 @@ func (s *Service) sendAnswer(ctx context.Context, bot BotTarget, ev TriggerEvent
 	if err != nil {
 		return err
 	}
+
+	// v0.58.0：把这条已落库的回复排进联邦出站队列，广播给所有邻居。
+	// 与真人发送路径（messages.go）落库后入 outbox 完全同一语义：本地权威先落，
+	// 对端送达交给后台派发器；入队失败由注入方吞掉，不让已落库的回答变成失败。
+	// 🔴 必须在 CreateMessage 之后：库里还没有这条消息时入队，派发器按 message_id
+	// 读不到密文会判死，而对端永远不会收到 —— 一个「成功」的空队列。
+	if s.replicate != nil {
+		s.replicate(ctx, ev.ConversationKey, messageID)
+	}
+
 	sender := &view.PublicUser{
 		ID: bot.ID, Username: bot.Username, Nickname: bot.Nickname,
 		AvatarObject: bot.AvatarObject, IsBot: true, // R7：显式 AI 标识

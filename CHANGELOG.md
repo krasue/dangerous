@@ -2,6 +2,61 @@
 
 > 格式：每个发布版本一节，倒序。版本号真源在 `VERSION`；打 tag 前必须先更新本文件。
 
+## v0.58.0 — 机器人回复终于能跨节点（2026-11-17；换服务器登录看不到机器人的话 · 回复从未入联邦 outbox）
+
+> **一句话：真人在 A 说的话能在 B 看到，因为发送链路会把消息排进联邦 outbox；
+> 机器人的回复只做了「本地落库 + WS/Web Push」，从来没排进 outbox —— 回复只活在 A 的库里。**
+
+### 一、用户报障
+
+在 A 节点登录和机器人对话，换到 B 节点，只看得到自己说的话，看不到机器人的任何回复。
+两节点均为 v0.57.0（先核 healthz，排除部署问题）。这是功能缺陷，不是版本不一致。
+
+### 二、根因（结构性缺失，不是判断失误）
+
+| 路径 | 落库 | WS/Push | 入联邦 outbox |
+|---|---|---|---|
+| 真人消息 `httpapi/messages.go:409` | ✅ | ✅ | ✅ `enqueueFederationMessage` |
+| 机器人回复 `bot/service.go:sendAnswer` | ✅ | ✅ | ❌ **从未** |
+
+`bot` 包根本不持有 outbox 依赖：`ChatStore` 只有 `ListHistory / CreateMessage / ListRoomMemberIDs`
+三个方法，没有任何 enqueue 能力。加上 v0.49.0 起的守卫钉死了「联邦入库不触发机器人二次回复」
+（每个节点都有机器人副本，入库处再触发会双回复），机器人回复**只可能在发生节点 A 产生**，
+而 A 又不把它送出网 —— 没有任何机制把回复送到 B。B 端查询/会话判据全部正常，纯粹是「库里没有」。
+
+### 三、修复（复用真人链路，不新开分发）
+
+- `bot` 包新增窄接口 `FederationReplicator func(ctx, convKey, messageID)`（仿 `MessageViewBuilder`，
+  避免 bot→httpapi 循环依赖）。`ServiceDeps.Replicate` 注入，`sendAnswer` 在 `CreateMessage`
+  **成功之后**调用，参数用**回复自己的 messageID**（不是 trigger 的）。
+- `httpapi/federation_msg.go` 导出 `ReplicateMessage`：内部组合 `allPeerNodes` +
+  `enqueueFederationMessage`，与真人发送路径逐字同语义（广播给所有邻居，outbox 的重试/
+  退避/幂等全复用）。`context.WithoutCancel` 防止机器人异步 ctx 超时连坐入队。
+- `cmd/dangerous-server/main.go` 装配 `Replicate: app.ReplicateMessage`。
+- 落库失败不广播（否则对端拿到一个本地不存在的 messageID）；nil 未接线 = 单机行为不变。
+
+### 四、为什么不会产生「双回复」
+
+回复广播到 B 后，B 走 `handleFederationMessage` 入库，**不触发** `app.Bot.Enqueue`
+（唯一的触发点在 messages.go 本地发送路径，有 `bot_single_reply_guard_test.go` 钉死）。
+所以 B 只是多了这条回复的记录，不会让 B 的机器人再答一次。已有守卫全部保持绿。
+
+### 五、测试（行为 + 装配两层，防「测了零件没测装配」）
+
+- `bot/replication_test.go`（行为级，真调 sendAnswer）：私聊回复广播恰好 1 次且参数正确、
+  群聊回复也广播、落库失败不广播、未接线 nil 不 panic。
+- `httpapi/replication_wiring_test.go`（装配级，源码断言）：main.go 接的是 `app.ReplicateMessage`
+  而非空实现、`ReplicateMessage` 真调了 allPeerNodes+enqueueFederationMessage、
+  `sendAnswer` 的 `s.replicate` 在落库之后。**变异验证**：把装配改成空函数，守卫准确红在预期行。
+- 全量 `go test ./...` 绿；原有「单回复入口」「联邦入库不触发机器人」两条守卫仍绿。
+
+### 六、存量数据
+
+此修复只影响**新产生**的回复。部署前在 A 节点产生的历史机器人回复仍在 A 的库里。
+如需补齐，用已有的管理端 `POST /api/v1/admin/federation/backfill`（把本节点原创消息补排进
+所有邻居 outbox）—— 机器人回复落库时 `origin_node` 为空，符合补推条件。对端按 message_id
+幂等去重，重复补推安全。
+
 ## v0.57.0 — 已发（2026-11-16 07:04，双节点，tag `v0.57.0`；永远取不到的图片终于让开队头 · 我的第一条断言是空转的）
 
 > **一句话：一张永远取不到的图，过去会一直占着回源队列的头 20 个位置之一，

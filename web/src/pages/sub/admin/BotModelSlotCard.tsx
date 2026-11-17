@@ -150,8 +150,9 @@ export default function BotModelSlotCard(props: BotModelSlotCardProps) {
             <div className="ui-hint">协议族稳定，厂商 / 本地部署靠下面的 Base URL + 模型名 + 自定义头覆盖。</div>
             {value.protocol === 'codebuddy_cli' && (
               <div className="ui-hint" style={{ color: 'var(--danger, #c0392b)' }}>
-                CodeBuddy CLI 模式：本服务器需已安装并登录 codebuddy。下方“可执行路径”留空 = 用 PATH 里的
-                codebuddy；“模型名”对应 --model，留空用默认。此模式强制禁用所有工具，机器人只回答不执行。
+                CodeBuddy 模式（强制禁用所有工具，机器人只回答不执行）：下方“CLI 路径 / 桥接地址”填 http(s):// 开头的
+                地址 = 远程桥接（CLI 装在另一台机器，API Key 栏填访问令牌）；填本机路径或留空 = 本机执行。
+                “模型名”对应 --model，留空用默认。
               </div>
             )}
           </div>
@@ -168,20 +169,20 @@ export default function BotModelSlotCard(props: BotModelSlotCardProps) {
           </label>
 
           <label className="ui-field">
-            <span className="ui-label">{value.protocol === 'codebuddy_cli' ? '可执行路径' : 'Base URL'}</span>
+            <span className="ui-label">{value.protocol === 'codebuddy_cli' ? 'CLI 路径 / 桥接地址' : 'Base URL'}</span>
             <input
               className="ui-input"
               value={value.base_url}
               onChange={(e) => patch({ base_url: e.target.value })}
               placeholder={value.protocol === 'codebuddy_cli'
-                ? '留空 = PATH 里的 codebuddy，或填 /opt/codebuddy/bin/codebuddy'
+                ? 'https://host/api/brain（远程桥接）或 /opt/codebuddy/bin/codebuddy（本机）'
                 : 'https://api.deepseek.com/v1 或 http://localhost:11434/v1'}
               autoComplete="off"
               autoCapitalize="none"
               spellCheck={false}
             />
             <div className="ui-hint">{value.protocol === 'codebuddy_cli'
-              ? 'CLI 可执行文件位置；服务器需预先安装并登录。'
+              ? 'http(s):// 开头 = 远程桥接地址；否则 = 本机 CLI 路径（留空用 PATH 里的 codebuddy）。'
               : '可填完整端点（含 /chat/completions 或 :generateContent），原样使用。'}</div>
           </label>
 
@@ -201,7 +202,11 @@ export default function BotModelSlotCard(props: BotModelSlotCardProps) {
           </label>
 
           <div className="ui-field">
-            <span className="ui-label">API Key</span>
+            <span className="ui-label">{value.protocol === 'codebuddy_cli'
+              ? '访问令牌（桥接模式用）' : 'API Key'}</span>
+            {value.protocol === 'codebuddy_cli' && (
+              <div className="ui-hint">远程桥接模式下填桥接口的 Bearer 令牌；本机 CLI 模式留空。</div>
+            )}
             {view?.api_key_set && mask ? (
               <div className="bot-key-mask">
                 <span className="ui-val">{mask}</span>

@@ -2,6 +2,30 @@
 
 > 格式：每个发布版本一节，倒序。版本号真源在 `VERSION`；打 tag 前必须先更新本文件。
 
+## v0.60.0 — CodeBuddy 大脑真正接管（2026-11-18；桥接第三台机器 · 新版输出解析 · 已切换上线）
+
+> **一句话：v0.59.0 只让 `codebuddy_cli` 协议可用，但 CLI 装在第三台机器 <N2_MACHINE>、
+> 机器人节点本机调不到。这一版加 HTTP 桥接模式 + 修 CodeBuddy 2.185 的输出格式，
+> 并把 <BOT_ACCOUNT> 真正切过去 —— 机器人现在由 CodeBuddy 回答。**
+
+- **背景**：用户已在 <N2_MACHINE>（Gentoo，`<N2_PUBLIC_HOST>`）装好并登录 CodeBuddy，
+  不用再装、不用 API Key。但机器人大脑在 n0/n1 节点本地触发，跨机器 `exec` 不到 CLI。
+- **桥接口**（`deploy/<N2_MACHINE>-brain/brain.js`，部署到 <N2_MACHINE> 控制面板 `/api/brain`）：
+  独立 Bearer token 鉴权（不走面板 cookie）、并发上限 2、body/prompt 限长、超时钳制；
+  🔴 服务端强制 `--tools ""`，对话正文只走 stdin，客户端无法覆盖工具开关；不记正文日志。
+  主 server.js 只加一行 require，原文件备份可回滚。本机 + 公网实测 401/200 两路通。
+- **新版输出解析**：CodeBuddy 2.185 的 `-p --output-format json` 输出 **JSON 数组**
+  （答案在 `type=result` 元素的 `.result`），不是旧版单对象 `.result`。桥接口兼容两代格式。
+- **Provider 双模式**（`provider_codebuddy_cli.go`）：`BaseURL` 以 `http(s)://` 开头 → HTTP 桥接
+  （`APIKey` 作 Bearer token）；否则保持本机 exec（v0.59.0 行为）。请求体字段白名单守卫防塞工具开关。
+- **切换脚本**（`deploy/use-codebuddy-brain.sh`）：改为走管理 API 写槽位（token 由服务端 KEK 加密），
+  支持 `--url/--token` 桥接模式与 `--bin` 本机模式，psql 备份表 + `--rollback`。
+- **已切换**：<BOT_ACCOUNT>(472) 槽1 → `codebuddy_cli` @ `https://<N2_PUBLIC_HOST>/api/brain`，
+  模型 `hy4flash`。robots 回复跨节点可见由 v0.58.0 outbox 修复保证（正交）。
+- **测试**：桥接模式 11 组行为测试 + 请求体白名单守卫（变异验证：塞 `tools` 字段准确红）；
+  brain.js 解析自检 8 项；全量 `go test ./...` 绿、前端 `tsc` 绿。
+- **文档**：`docs/CODEBUDDY-BRAIN-SETUP.md` 重写为桥接方案运维手册。
+
 ## v0.59.0 — CodeBuddy CLI 可当机器人大脑（2026-11-17；第四种协议族 · 机器人只说话不干活）
 
 > **一句话：给机器人加第四种 Provider —— `codebuddy_cli`，调本机的 `codebuddy -p`

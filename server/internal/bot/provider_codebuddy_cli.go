@@ -5,6 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
+	"net/http"
 	"os/exec"
 	"strings"
 	"time"
@@ -27,11 +30,16 @@ import (
 //	Model   = --model 参数（空 = 用 CLI 默认模型）
 //	其余（APIKey / Headers / Temperature / MaxTokens）对 CLI 无意义，忽略。
 type CodeBuddyCLIProvider struct {
-	// run 可注入，便于无 CLI 环境做行为测试；nil = 真实执行。
+	// run 可注入，便于无 CLI 环境做行为测试；nil = 真实执行（本机模式）。
 	run codeBuddyCLIRunner
+	// post 可注入，便于无 HTTP 环境测试桥接模式；nil = 真实 http.Client。
+	post codeBuddyBridgePoster
 }
 
 type codeBuddyCLIRunner func(ctx context.Context, bin string, args []string, stdin string) (stdout []byte, stderr string, err error)
+
+// codeBuddyBridgePoster 是桥接模式的注入点。返回原始响应体与 HTTP 状态码。
+type codeBuddyBridgePoster func(ctx context.Context, url, token string, body []byte) (resp []byte, status int, err error)
 
 func (p *CodeBuddyCLIProvider) Protocol() string { return ProtocolCodeBuddyCLI }
 
@@ -125,6 +133,12 @@ func (p *CodeBuddyCLIProvider) Complete(ctx context.Context, call CallParams, em
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
+	// v0.60.0：BaseURL 是 http(s):// → 桥接模式（CLI 装在另一台机器上）；
+	// 否则保持本机 exec 模式（v0.59.0 行为，向后兼容）。
+	if isCodeBuddyBridgeURL(call.BaseURL) {
+		return p.completeViaBridge(ctx, call, emit, timeout)
+	}
+
 	bin := codeBuddyCLIBin(call)
 	args := buildCodeBuddyCLIArgs(call)
 	stdin := buildCodeBuddyCLIStdin(call)
@@ -206,4 +220,127 @@ func runCodeBuddyCLI(ctx context.Context, bin string, args []string, stdin strin
 	cmd.Stderr = &errBuf
 	err := cmd.Run()
 	return out.Bytes(), errBuf.String(), err
+}
+
+// ── v0.60.0 桥接模式：CLI 装在另一台机器上 ─────────────────────────
+//
+// 机器人大脑在收到消息的节点本地触发，但 CodeBuddy CLI 可能装在第三台机器。
+// 这时 BaseURL 填桥接口 URL（如 https://host/api/brain），APIKey 填 Bearer token。
+// 桥接服务端强制 --tools ""，本侧只发 system + prompt，不传任何工具开关。
+
+// isCodeBuddyBridgeURL 判断 BaseURL 是否为 HTTP 桥接地址而非本机 CLI 路径。
+func isCodeBuddyBridgeURL(baseURL string) bool {
+	s := strings.TrimSpace(baseURL)
+	return strings.HasPrefix(s, "http://") || strings.HasPrefix(s, "https://")
+}
+
+// codeBuddyBridgeRequest 是发给桥接口的请求体。字段名与 <N2_MACHINE> brain.js 对齐。
+// 🔴 没有 tools / permission 字段 —— 禁用工具是服务端硬约束，客户端无法覆盖。
+type codeBuddyBridgeRequest struct {
+	System    string `json:"system,omitempty"`
+	Prompt    string `json:"prompt"`
+	Model     string `json:"model,omitempty"`
+	TimeoutMS int    `json:"timeout_ms,omitempty"`
+}
+
+// codeBuddyBridgeResponse 是桥接口响应。只声明需要的白名单字段。
+type codeBuddyBridgeResponse struct {
+	OK     bool   `json:"ok"`
+	Result string `json:"result"`
+	Error  string `json:"error"`
+	Kind   string `json:"kind"`
+}
+
+func (p *CodeBuddyCLIProvider) completeViaBridge(ctx context.Context, call CallParams, emit func(Chunk) error, timeout time.Duration) error {
+	// system 取 CallParams.SystemPrompt；对话正文按与本机模式相同的规则渲染（跳过 role=system）。
+	reqBody := codeBuddyBridgeRequest{
+		System:    strings.TrimSpace(call.SystemPrompt),
+		Prompt:    buildCodeBuddyCLIStdin(call),
+		Model:     strings.TrimSpace(call.Model),
+		TimeoutMS: int(timeout / time.Millisecond),
+	}
+	body, err := json.Marshal(reqBody)
+	if err != nil {
+		return &CallError{Class: ErrUnknown, Cause: err, Snippet: "marshal bridge request"}
+	}
+
+	url := strings.TrimSpace(call.BaseURL)
+	token := strings.TrimSpace(call.APIKey)
+	post := p.post
+	if post == nil {
+		post = runCodeBuddyBridgePost
+	}
+	respBytes, status, err := post(ctx, url, token, body)
+	if err != nil {
+		class := classifyTransportError(err)
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			class = ErrTimeout
+		}
+		return &CallError{Class: class, Cause: err, Snippet: upstreamSnippet(err.Error(), upstreamSnippetLimit)}
+	}
+
+	if status < 200 || status >= 300 {
+		class := ErrNetwork
+		switch status {
+		case http.StatusUnauthorized, http.StatusForbidden:
+			class = ErrAuth
+		case http.StatusTooManyRequests:
+			class = ErrRateLimit
+		}
+		return &CallError{Class: class, Snippet: fmt.Sprintf("bridge HTTP %d", status)}
+	}
+
+	var resp codeBuddyBridgeResponse
+	if jerr := json.Unmarshal(bytes.TrimSpace(respBytes), &resp); jerr != nil {
+		return &CallError{Class: ErrUnknown, Cause: jerr, Snippet: upstreamSnippet(string(respBytes), upstreamSnippetLimit)}
+	}
+	if !resp.OK {
+		class := classifyBridgeError(resp.Kind)
+		return &CallError{Class: class, Snippet: upstreamSnippet(resp.Error, upstreamSnippetLimit)}
+	}
+	if strings.TrimSpace(resp.Result) == "" {
+		return &CallError{Class: ErrUnknown, Snippet: "bridge empty result"}
+	}
+	if err := emit(Chunk{Content: resp.Result}); err != nil {
+		return err
+	}
+	return emit(Chunk{Done: true})
+}
+
+// classifyBridgeError 把桥接口返回的粗分类映射到现有 ErrorClass（与 brain.js 对齐）。
+func classifyBridgeError(kind string) ErrorClass {
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case "auth":
+		return ErrAuth
+	case "rate_limit":
+		return ErrRateLimit
+	case "quota":
+		return ErrQuota
+	case "timeout":
+		return ErrTimeout
+	case "network":
+		return ErrNetwork
+	default:
+		return ErrUnknown
+	}
+}
+
+// runCodeBuddyBridgePost 是真实 HTTP 执行器：Context 控制超时，Bearer token 走头。
+func runCodeBuddyBridgePost(ctx context.Context, url, token string, body []byte) ([]byte, int, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+	if err != nil {
+		return nil, 0, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	client := &http.Client{}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	return data, resp.StatusCode, err
 }

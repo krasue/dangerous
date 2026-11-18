@@ -2,6 +2,22 @@
 
 > 格式：每个发布版本一节，倒序。版本号真源在 `VERSION`；打 tag 前必须先更新本文件。
 
+## v0.61.0 — 修复机器人配置的联邦同步白名单（2026-11-18；codebuddy_cli 漏配导致 n1/n2 配置全空）
+
+> **一句话：v0.60.0 把机器人切到 codebuddy_cli，但联邦同步白名单没跟上——n0 下发的配置被
+> n1/n2 判"协议非法"整台跳过，导致非权威节点的机器人三表全空、无法本地回话。本版补上白名单。**
+
+- **根因**：`fedsync/bots.go` 的 `validateRemoteBot` 协议白名单只有 openai_chat /
+  anthropic_messages / gemini_generate 三种，缺 v0.59 新增的 codebuddy_cli。DB CHECK 与 bot
+  store 都支持该协议，唯独同步层拦下 → 对端日志每分钟刷 `协议 "codebuddy_cli" 非法 skipped=1`，
+  而 n1/n2 的 bot_profiles / bot_model_slots / bot_personas 三表全空。
+- **修复**：同步白名单补 `codebuddy_cli`，与 DB CHECK、bot 包 Protocol* 常量三处对齐。
+- **守卫**：新增 `TestValidateRemoteBotAcceptsEverySupportedProtocol`——遍历全部四种合法协议
+  必须放行。新增协议时漏改此处会在测试阶段变红，不再等到上线静默失声。
+- **影响**：修复后 n1/n2 能拉到完整机器人配置；配合三节点"机器人在收消息节点本地回话"的既有
+  架构（无 home_node 限制、联邦复制消息不回触发旁路），登任意节点都能由本机机器人回话，无需改架构。
+- **注意**：本版只动同步层，不改配置数据、不动已有密钥；升级后需观察一个同步周期确认配置拉取。
+
 ## v0.60.0 — CodeBuddy 大脑真正接管（2026-11-18；桥接第三台机器 · 新版输出解析 · 已切换上线）
 
 > **一句话：v0.59.0 只让 `codebuddy_cli` 协议可用，但 CLI 装在第三台机器 <N2_MACHINE>、

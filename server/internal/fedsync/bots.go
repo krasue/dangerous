@@ -185,7 +185,9 @@ func validateRemoteBot(b federation.WireBot, peerNode int16) error {
 		}
 		seenSlot[sl.Slot] = true
 		switch sl.Protocol {
-		case "openai_chat", "anthropic_messages", "gemini_generate":
+		// 四种协议必须与 bot 包 Protocol* 常量集合、DB CHECK 约束三处保持一致。
+		// codebuddy_cli（v0.59）曾漏在此处 → 整台机器人配置被跳过（见守卫测试）。
+		case "openai_chat", "anthropic_messages", "gemini_generate", "codebuddy_cli":
 		default:
 			return fmt.Errorf("机器人 %d 槽位 %d 的协议 %q 非法", p.AccountID, sl.Slot, sl.Protocol)
 		}

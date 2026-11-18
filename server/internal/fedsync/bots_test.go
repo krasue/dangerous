@@ -95,6 +95,24 @@ func TestValidateRemoteBotAccepts(t *testing.T) {
 	}
 }
 
+// TestValidateRemoteBotAcceptsEverySupportedProtocol 必须与 bot 包支持的协议集合一致。
+//
+// 🔴 守卫理由：v0.60.0 的槽位协议 codebuddy_cli 在 DB CHECK 与 bot store 都合法，
+// 却漏了本文件的同步白名单，导致整台机器人配置在联邦复制时被跳过、三表全空、
+// n1/n2 的机器人彻底失声（日志只有一行 "协议非法"，极易被当成脏数据）。
+// 新增任何协议时，这里必须同步加一行；漏了就会在测试阶段变红，而不是上线后静默故障。
+func TestValidateRemoteBotAcceptsEverySupportedProtocol(t *testing.T) {
+	for _, proto := range []string{
+		"openai_chat", "anthropic_messages", "gemini_generate", "codebuddy_cli",
+	} {
+		b := wireBot()
+		b.Slots[0].Protocol = proto
+		if err := validateRemoteBot(b, 1); err != nil {
+			t.Errorf("协议 %q 应被同步白名单接受，实际被拒：%v", proto, err)
+		}
+	}
+}
+
 // TestValidateRemoteBotRejects 逐条钉住每道闸门。
 //
 // 这些都不是"格式不对"而拒，而是安全与可用性边界：撞库里的 CHECK / FK 的

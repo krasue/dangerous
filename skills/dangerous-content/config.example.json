@@ -1,0 +1,107 @@
+{
+  "schema": "dangerous-content.config.v1",
+  "_comment": "示例模板：所有域名 / bot_id / UID / 目录均为占位示例值，请改为你自己的。可用环境变量覆盖：DANGEROUS_CONTENT_CONFIG(config.json 路径) / DANGEROUS_AI_TOKEN(token 值) / DANGEROUS_AI_TOKEN_FILE(token 文件路径) / DANGEROUS_CONTENT_DATA_DIR(数据目录)。",
+
+  "base_url": "https://your-dangerous-server.example.com",
+  "_comment_base_url": "用户自建「危险」服务器地址；token 只发往这里，不发第三方。",
+
+  "bot_id": "0",
+  "_comment_bot_id": "接收图文知识的目标机器人账号 id（字符串或数字均可）。",
+
+  "token_file": "~/.config/dangerous-ai/token",
+  "_comment_token_file": "token 只读这个文件（权限 600）；也可用 DANGEROUS_AI_TOKEN 直接提供值（优先级更高）。绝不写 Cookie / 密码。",
+
+  "data_dir": "~/.config/dangerous-content",
+  "_comment_data_dir": "本地抓取产物 / 状态 / 图片缓存目录；可用 DANGEROUS_CONTENT_DATA_DIR 覆盖。",
+
+  "scrape": {
+    "targets": [
+      {
+        "adapter_id": "weibo",
+        "source_type": "weibo",
+        "home_url": "https://weibo.com/example_account",
+        "kind": "official",
+        "note": "示例：某官方账号主页。改成你要抓的账号。"
+      },
+      {
+        "adapter_id": "news",
+        "source_type": "news",
+        "home_url": "https://news.example.com/entertainment",
+        "kind": "authorized",
+        "note": "示例：某授权新闻源列表页。"
+      }
+    ],
+    "official_uids": ["1234567890"],
+    "_comment_official_uids": "本人 / 官方账号 UID 白名单：命中则 L3 品牌站台不判广告。",
+    "whitelist_uids": ["1234567890", "0987654321"],
+    "_comment_whitelist_uids": "可信来源 UID（含白名单公益 / 政务账号）：L1-4 不标疑、L3 公益转发不判 is_repost_ad。",
+    "target_account_names": {
+      "示例官方账号": "1234567890"
+    },
+    "_comment_target_account_names": "目标账号名→UID 映射，用于 L1-5 同名污染检测（名相似但 uid 不匹配→丢弃）。",
+    "rate_limit": {
+      "min_delay_ms": 3000,
+      "max_delay_ms": 8000,
+      "_comment": "每次请求间隔随机毫秒；大站调大。",
+      "retry_backoff_ms": [1000, 4000, 16000],
+      "_comment": "失败退避序列（毫秒）。",
+      "max_retries": 3
+    },
+    "max_body_chars": 4000,
+    "_comment_max_body_chars": "守服务端 body_chars CHECK(1..4000)。",
+    "time_lower_bound": null,
+    "_comment_time_lower_bound": "全量时间下界（ISO8601）；null=无下界（推荐，靠 checkpoint 控冲击）。"
+  },
+
+  "schedule": {
+    "daily_incremental": "00:00",
+    "timezone": "Asia/Shanghai",
+    "utc_byhour": 16,
+    "_comment_timezone": "若调度器按 UTC 解释 RRULE，上海 00:00 = UTC 16:00（前一日），BYHOUR 填 16；若按本地解释填 0。必须与 automation 实测一致。",
+    "lock_file": "~/.config/dangerous-content/ingest.lock",
+    "_comment_lock_file": "flock 锁文件，保证同账号同时刻只跑一次。"
+  },
+
+  "llm": {
+    "ad_verdict": {
+      "model": "your-model-for-ad-verdict",
+      "version": "ad-verdict-prompt-v1.2",
+      "temperature": 0.0,
+      "stream": false,
+      "_comment": "L3 判定模型 / 提示词版本固定并落表，保证可复现；temperature 固定低值、不流式。"
+    },
+    "structuring": {
+      "model": "your-model-for-structuring",
+      "version": "cog-prompt-v1.0",
+      "temperature": 0.2,
+      "stream": false
+    },
+    "low_confidence_drop": 0.75,
+    "_comment_low_confidence_drop": "is_ad=true 但置信度低于此值 → 转人工抽检、默认不入库。",
+    "event_cluster_confidence": 0.85,
+    "_comment_event_cluster_confidence": "事件聚类置信度阈值；低于阈值标疑，可 revoked 拆错判。"
+  },
+
+  "ad_filter": {
+    "seed_terms_path": "references/ad-seed-terms.txt",
+    "_comment_seed_terms_path": "可选：外部词库路径（每行一个词，# 注释）。留空或文件不存在时用 content.mjs 内置种子词。词库为数据注入，不写死进程序。",
+    "link_density_threshold": 2,
+    "_comment_link_density_threshold": "L2-3：正文短链/外链数 ≥ 此值且正文/链接字符比过低 → 丢弃。",
+    "contact_patterns": [
+      "加\\s*微信", "扫\\s*码", "私\\s*聊", "联系电话", "QQ\\s*群"
+    ],
+    "_comment_contact_patterns": "L2-4 联系方式正则（数据在配置，不写死进程序）；命中标疑转 L3。"
+  },
+
+  "ingest": {
+    "server_v4_retrofit_done": false,
+    "_comment_server_v4_retrofit_done": "服务端是否完成 v4.0 §6 改造（关联表 / 证据接口）。false 时 upload-image / ingest-text 封装会优雅报错并提示先完成改造；完成改造后改 true。",
+    "image_permanent": true,
+    "image_expires_at": "9999-12-31T23:59:59+00:00",
+    "_comment_image_expires_at": "永久图远景过期时间，配合 permanent=true 免 cleaner 清理。",
+    "images_per_answer": 9,
+    "_comment_images_per_answer": "每轮召回发图上限 N（服务端用，skill 仅记录供联调参考）。",
+    "content_addressed_images": true,
+    "_comment": "图片按 sha256 内容寻址存 images/<sha前2>/<sha>.bin。"
+  }
+}

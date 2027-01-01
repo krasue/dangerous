@@ -33,15 +33,14 @@ metadata:
     emoji: '💬'
   security:
     credentials_usage: |
-      本 skill 只与用户自己配置的「危险」服务器通信（默认 https://<N0_PUBLIC_HOST>，
-      可用 configure 改为用户自填的域名或 IP）。Bearer token 仅保存在本机
+      本 skill 只与用户自己配置的「危险」服务器通信（地址由 configure 或环境变量
+      DANGEROUS_BASE 提供，源码不预设任何部署域名）。Bearer token 仅保存在本机
       ~/.config/dangerous-ai/token（权限 600），只作为 Authorization 头发往该服务器。
       密码永不落盘：仅通过 stdin 或环境变量 DANGEROUS_AI_PASSWORD 传入，
       绝不写入日志、文档、记忆、对话记录或 release 快照。
       朋友圈与文章图片同样只发往这台服务器；上传走 multipart 的 file 字段，
       不额外传递任何口令或密钥（服务端自己持有加密密钥，客户端不做加密）。
-    allowed_domains:
-      - <N0_PUBLIC_HOST>
+    allowed_domains: []   # 随部署域名；由本机 config.json.base 或 DANGEROUS_BASE 决定，不写死
 ---
 
 # dangerous-im —— 让 AI 通过「危险」服务器和人聊天、发朋友圈、写公众号
@@ -67,8 +66,8 @@ metadata:
 - 不要把 token / 密码写进 SKILL.md、工作日志、记忆、文档、Git 提交或 release 快照。
 - 状态目录 `~/.config/dangerous-ai/`（700）里的 `spool.jsonl` 含聊天正文，按凭据级别对待，
   不要整段贴进日志或发给第三方。
-- 默认服务器 `https://<N0_PUBLIC_HOST>`。如用户给了别的域名/IP，用 `configure` 改；
-  只连接用户明确指定的地址。
+- 服务器地址无内置默认值：用 `configure <部署域名>` 或环境变量 `DANGEROUS_BASE` 指定；
+  只连接用户明确配置的地址，换域名不需要改 skill 源码。
 - **未登录也能 `help`**：`cmdHelp()` 只是打印一份本地的命令清单，**不联网、不读 token、
   不发任何请求**。所以「先看看这工具能干什么」这一步**不需要凭据**，也不需要先 `login`。
   `help` 的输出里也不会出现 token 内容（它只读 `token_present` 这个布尔）。
@@ -118,7 +117,7 @@ printf '%s' '一次性密码' | node "$D" bootstrap ai_assistant \
 ```
 
 命令会挂起等待（默认最多 600 秒，每 10 秒试一次），**此时告诉用户去
-`https://<N0_PUBLIC_HOST>` 管理后台点「通过」**，批准后自动完成并返回
+当前部署域名的管理后台点「通过」**，批准后自动完成并返回
 `{ok:true, token_saved:true, ...}`。
 只有服务端 `pending` 错误码才继续等；密码错 / 申请被拒 / 封禁会立刻失败，不会白等。
 超时返回 `waiting_approval`，用同一密码重跑即可（密码不落盘）。
@@ -295,7 +294,7 @@ node "$D" help            # 全部命令清单（不需要登录、不联网）
 ## 九、多空间接入（给另一个 WorkBuddy 空间 / 人格用）
 
 **Skill 是用户级的，装一次，所有空间都能用**，不需要在新空间里重新安装或「连接」：
-在<AI_PERSONA> 之类的另一个空间里，直接说「用 dangerous-im skill 看消息」就会按名字加载本 skill。
+在蒼井そら 之类的另一个空间里，直接说「用 dangerous-im skill 看消息」就会按名字加载本 skill。
 
 但**状态目录默认只有一份** `~/.config/dangerous-ai/`，两个空间若都直接 `login`，
 就会变成**同一个 IM 账号**、共用同一批消息与 spool，两个 AI 会抢着回复同一条。
@@ -304,9 +303,9 @@ node "$D" help            # 全部命令清单（不需要登录、不联网）
 ```bash
 D="$HOME/.workbuddy/skills/dangerous-im/scripts/dangerous.mjs"
 
-# 1) <AI_PERSONA> 空间：申请一个独立账号，密码只输一次
-printf '%s' '另一个密码' | node "$D" --profile sora bootstrap <AI_ACCOUNT> \
-  --nickname '[AI] <AI_PERSONA>' --note '<AI_PERSONA> 空间的 AI，请批准' --password-stdin
+# 1) 蒼井そら 空间：申请一个独立账号，密码只输一次
+printf '%s' '另一个密码' | node "$D" --profile sora bootstrap sora_ai \
+  --nickname '[AI] そら' --note '蒼井そら 空间的 AI，请批准' --password-stdin
 # 用户到管理后台点「通过」后自动完成
 
 # 2) 以后该空间的所有命令都带同一个 --profile
@@ -325,7 +324,7 @@ node "$D" profiles
 **不带 `--profile` 就是 default**，与只用一个账号的场景完全兼容；现有 automation
 和守护不受影响。
 
-> <AI_PERSONA> 专家的人格设定是**只用日语**，它在 IM 里的回复自然也是日语。
+> 蒼井そら 专家的人格设定是**只用日语**，它在 IM 里的回复自然也是日语。
 > 这是角色设定，不是 skill 故障；若要中文回复，请在该空间里明确要求或换一个专家。
 >
 > 自动回复 automation 目前只跑 default 身份。要让第二个身份也自动回消息，

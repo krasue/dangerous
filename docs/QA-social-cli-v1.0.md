@@ -35,7 +35,7 @@
 | 报告提交后的 HEAD | 在本报告之上只会多出 **docs-only** 的提交（`e10d9bd` 及后续修订）。**自证方法**：`git log --oneline 3f14c60..HEAD -- skills/dangerous-im/` 应为**空** |
 | 工作区 | 干净（`git status --short` 为空） |
 | Node | `v22.22.2` |
-| 受测服务器 | `https://<N0_PUBLIC_HOST>`，`health.version = v0.41.0`，`database = up` |
+| 受测服务器 | `https://dangerous.vip.cpolar.cn`，`health.version = v0.41.0`，`database = up` |
 | 本机凭据 | `token_present: false`（无可用账号，`~/.config/dangerous-ai/token` 不存在） |
 
 **「代码基线」与「当前 HEAD」必须分开看**，这也是本仓库最容易出错的地方——本报告自己就制造了一次 HEAD 位移：
@@ -183,7 +183,7 @@
 |---|---|---|---|
 | 28 | 跑 `bash install.sh`（先备份） | ✓ | 备份到 `/tmp/qa-social/installed-backup-211256`；输出 `✓ Skill 已安装到 /Users/qclaw/.workbuddy/skills/dangerous-im`、`✓ node: .../22.22.2-6/bin/node`、`✓ LaunchAgent: .../com.dangerous.im-watch.plist`；未加 `--start`，守护未启动 |
 | 29 | 对**安装副本**复跑 `help`，21 条都在 | ✓ | 安装副本 `help` 三组齐全、21 条命令**全部出现**；`dangerous.mjs` 与 `SKILL.md` 的 sha256 **与源码逐字节相同**（`f0ba1b46…` / `76c53cb0…`） |
-| 30 | frontmatter 合法 YAML | ✓ | `python3 -c "yaml.safe_load(...)"` 真解析：`顶层键 = ['name','description','metadata']`，`name='dangerous-im'`，`description` 759 字，`metadata.openclaw.emoji='💬'`，`metadata.security.allowed_domains=['<N0_PUBLIC_HOST>']` |
+| 30 | frontmatter 合法 YAML | ✓ | `python3 -c "yaml.safe_load(...)"` 真解析：`顶层键 = ['name','description','metadata']`，`name='dangerous-im'`，`description` 759 字，`metadata.openclaw.emoji='💬'`，`metadata.security.allowed_domains=['dangerous.vip.cpolar.cn']` |
 | 31a | `description` 有「危险内置公众号 ≠ 微信公众号平台」消歧，且点名 `yanxu-publisher` | ✓ | 两处都在（`💬` `微信公众号` 关键词命中，`yanxu-publisher` 命中）。`metadata.security.credentials_usage` 也补了 multipart `file` 字段说明 |
 | 31b | 路由判断：「帮我发一篇公众号」会不会漂 | **✗** | 仍有三路歧义，详见「四、失败项 2」 |
 | 32 | 凭据安全 | ✓ | 见下 |
@@ -262,7 +262,7 @@ return raw.flatMap((s) => String(s).split(','))   // ← 对 multi 的每个值�
 |---|---|---|---|
 | `baoyu-post-to-wechat` | `~/.workbuddy/skills/baoyu-post-to-wechat` | `Use when user mentions "发布公众号", "post to wechat", "微信公众号", or "贴图/图文/文章"` | **最强命中**：「发布公众号」几乎是逐字 |
 | `yanxu-publisher` | `~/.workbuddy/plugins/cache/.../yanxu/.../skills/yanxu-publisher` | `触发场景：用户提到公众号文章、排版、建稿、草稿箱、言序` | 命中「公众号文章」 |
-| `<OWNER_NAME>日记自动发布` | `~/.workbuddy/skills/<OWNER_NAME>日记自动发布` | WordPress 博客 | 无重合，排除 |
+| `温知新日记自动发布` | `~/.workbuddy/skills/温知新日记自动发布` | WordPress 博客 | 无重合，排除 |
 
 `dangerous-im` 的消歧段只写了「如果用户说的是『微信公众号／公众号平台／群发图文／粉丝／素材库／同步到微信』，那是另一个 skill（`yanxu-publisher`）」。问题是：
 
@@ -456,7 +456,7 @@ return raw.flatMap((s) => String(s).split(','))   // ← 对 multi 的每个值�
 
 | # | 命令 | 结果 | 退出码 |
 |---|---|---|---|
-| ① | `node "$DEST" --profile sora whoami` | `{"id":109,"username":"<AI_ACCOUNT>","nickname":"<AI_PERSONA>","status":"active","role":"user","is_admin":false}` | **0** ✓ |
+| ① | `node "$DEST" --profile sora whoami` | `{"id":109,"username":"sora_ai","nickname":"蒼井そら","status":"active","role":"user","is_admin":false}` | **0** ✓ |
 | ② | `DANGEROUS_AI_PROFILE=sora node "$DEST" whoami` | **与 ① 完全一致**（同上 JSON） | **0** ✓ |
 | ③ | `node "$DEST" whoami`（不带任何 profile） | `{"ok":false,"error":{"message":"缺少认证令牌","status":401,"code":"unauthorized"}}` | **1** ✓ |
 
@@ -466,11 +466,11 @@ return raw.flatMap((s) => String(s).split(','))   // ← 对 multi 的每个值�
 
 | 命令 | 结果 |
 |---|---|
-| `DANGEROUS_AI_PROFILE=sora node "$DEST" status` | `profile="sora"`、`token_present=true`、`account="<AI_ACCOUNT>"`、`base=https://<N0_PUBLIC_HOST>`、`health=v0.41.0` → **环境变量对所有命令生效，不是 whoami 特例** |
-| `node "$DEST" whoami --profile sora`（flag 放在**命令后面**） | 同样返回 `<AI_ACCOUNT>` / `exit 0` → agent 把 flag 写在尾部也不会错位（比文档承诺的更宽容） |
-| `node "$DEST" profiles` | `current="default"`；`default → token_present:false, username:null`；`sora → token_present:true, username:"<AI_ACCOUNT>"` → **Step 0 的判据本身成立**，照着读就能得出「已有可用身份，不要 bootstrap」 |
+| `DANGEROUS_AI_PROFILE=sora node "$DEST" status` | `profile="sora"`、`token_present=true`、`account="sora_ai"`、`base=https://dangerous.vip.cpolar.cn`、`health=v0.41.0` → **环境变量对所有命令生效，不是 whoami 特例** |
+| `node "$DEST" whoami --profile sora`（flag 放在**命令后面**） | 同样返回 `sora_ai` / `exit 0` → agent 把 flag 写在尾部也不会错位（比文档承诺的更宽容） |
+| `node "$DEST" profiles` | `current="default"`；`default → token_present:false, username:null`；`sora → token_present:true, username:"sora_ai"` → **Step 0 的判据本身成立**，照着读就能得出「已有可用身份，不要 bootstrap」 |
 
-**Step 0 文案与实测逐句对照**（确认文档在讲真话）：文档说「只要有一个是 `true` ⇒ 不要再 `bootstrap`，直接 `--profile <名>` 或 `export DANGEROUS_AI_PROFILE=<名>`」——实测两条路径都通；文档说「用 `--profile <名> whoami` 验证：能返回 `username` 与 `status` 就是找对了」——实测正是 `username: <AI_ACCOUNT>` + `status: active`。
+**Step 0 文案与实测逐句对照**（确认文档在讲真话）：文档说「只要有一个是 `true` ⇒ 不要再 `bootstrap`，直接 `--profile <名>` 或 `export DANGEROUS_AI_PROFILE=<名>`」——实测两条路径都通；文档说「用 `--profile <名> whoami` 验证：能返回 `username` 与 `status` 就是找对了」——实测正是 `username: sora_ai` + `status: active`。
 
 ### 8.7 本轮**未做**的事（按指示）
 

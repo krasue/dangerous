@@ -45,7 +45,7 @@ func newCBBridgeTestProvider(f *cbBridgeFake) *CodeBuddyCLIProvider {
 
 func cbBridgeCallParams() CallParams {
 	return CallParams{
-		BaseURL:      "https://<N2_PUBLIC_HOST>/api/brain",
+		BaseURL:      "https://brain.example/api/brain",
 		APIKey:       "test-token-123",
 		Model:        "hy4flash",
 		SystemPrompt: "你是客服",
@@ -86,7 +86,7 @@ func TestCodeBuddyBridgeRequestAndToken(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("Complete: %v", err)
 	}
-	if f.got.url != "https://<N2_PUBLIC_HOST>/api/brain" {
+	if f.got.url != "https://brain.example/api/brain" {
 		t.Fatalf("URL 错: %q", f.got.url)
 	}
 	if f.got.token != "test-token-123" {

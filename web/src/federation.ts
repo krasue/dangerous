@@ -46,7 +46,7 @@ export interface FedPolicy {
 export interface FedNode {
   id: string;
   name: string;
-  /** 对外基址，如 https://<N0_PUBLIC_HOST>；空串表示不可达，选点时跳过。 */
+  /** 对外基址（部署时由服务端 DANGEROUS_API_BASE 写进清单）；空串表示不可达，选点时跳过。 */
   api: string;
   pubkey: string;
   realm: string;

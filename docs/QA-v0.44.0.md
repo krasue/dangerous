@@ -3,7 +3,7 @@
 - 验收对象：tag `v0.44.0` = commit `2a3a42f345f1e9807032acfe3bae512e4fb9c793`
 - 执行人：QA（Edward）
 - 执行环境：macOS（darwin/arm64）、Go `go1.27.3`、Node `v22.22.2`、仓库根 `VERSION` = `v0.44.0`
-- 线上环境：n1 阿里云 `<N1_PUBLIC_IP>`（`/opt/dangerous`，system 单元）、n0 树莓派（`/home/<DEPLOY_USER>/dangerous`，user 单元）
+- 线上环境：n1 阿里云 `139.224.196.89`（`/opt/dangerous`，system 单元）、n0 树莓派（`/home/lingofstyle/dangerous`，user 单元）
 
 > **基准锚定（重要）**：本报告验的代码是 `v0.44.0` = `2a3a42f`；报告的提交落在**冻结点 `d222e08`** 之上（`git rev-parse 5bbe86c^` = `d222e089f1…`）。
 >
@@ -74,8 +74,8 @@ ok  github.com/qclaw/dangerous/internal/store      3.870s
 | C2 | n1 `/api/v1/version` | `version==build_version==v0.44.0`，`build_time` 非空 | `{"version":"v0.44.0","build_version":"v0.44.0","build_time":"2026-11-13T10:08:53Z","min_client":null,"fed_version":"1"}` | ✅ |
 | C3 | n0 `/healthz` | 同上 | `{"status":"ok","version":"v0.44.0","go_version":"go1.27.3","database":"up","time":"2026-11-13T10:19:16Z"}` | ✅ |
 | C4 | n0 `/api/v1/version` | 同上 | `{"version":"v0.44.0","build_version":"v0.44.0","build_time":"2026-11-13T10:08:53Z","min_client":null,"fed_version":"1"}` | ✅ |
-| C5 | 公网 `https://www.<USER_DOMAIN>/` 的 meta | `content="v0.44.0"`，且恰好 1 条 | 第 1 次即 `HTTP 200`（重试 0 次），`<meta name="dangerous-version" content="v0.44.0" />`，`meta count=1`，40983 字节 | ✅ |
-| C6 | 公网 `https://<N0_PUBLIC_HOST>/` 的 meta | 同上 | 第 1 次即 `HTTP 200`（重试 0 次），同上 meta，`meta count=1`，sha256 与 n1 **完全相同**（`ceb0f23a…`） | ✅ |
+| C5 | 公网 `https://www.lingofstyle.com/` 的 meta | `content="v0.44.0"`，且恰好 1 条 | 第 1 次即 `HTTP 200`（重试 0 次），`<meta name="dangerous-version" content="v0.44.0" />`，`meta count=1`，40983 字节 | ✅ |
+| C6 | 公网 `https://dangerous.vip.cpolar.cn/` 的 meta | 同上 | 第 1 次即 `HTTP 200`（重试 0 次），同上 meta，`meta count=1`，sha256 与 n1 **完全相同**（`ceb0f23a…`） | ✅ |
 | C7 | 两边 `check-live.sh` 的 4 / 4b / 4c | 三条都 ✓ | 见下方原始输出，两边均 `自检通过`，`EXIT=0` | ✅ |
 
 n1（带 `FRONT_URL/FRONT_HOST/TUNNEL_DOMAIN`）：
@@ -89,7 +89,7 @@ n1（带 `FRONT_URL/FRONT_HOST/TUNNEL_DOMAIN`）：
   ✓ env 与二进制版本一致：v0.44.0                       ← 4b
   ✓ 前端哨兵 meta 与 VERSION 一致：v0.44.0              ← 4c
   ✓ 首页 200（端口 80；注意：预期端口 8080 未应答）
-  ✓ 公网 https://www.<USER_DOMAIN> 200
+  ✓ 公网 https://www.lingofstyle.com 200
 
 自检通过。
 ```
@@ -97,7 +97,7 @@ n1（带 `FRONT_URL/FRONT_HOST/TUNNEL_DOMAIN`）：
 n0：
 
 ```
-=== 部署自检：/home/<DEPLOY_USER>/dangerous ===
+=== 部署自检：/home/lingofstyle/dangerous ===
   ✓ current → v0.44.0_20261113_180854
   ✓ web/dist 存在（22 个文件）
   ✓ healthz：{"status":"ok","version":"v0.44.0",...}
@@ -105,7 +105,7 @@ n0：
   ✓ env 与二进制版本一致：v0.44.0
   ✓ 前端哨兵 meta 与 VERSION 一致：v0.44.0
   ✓ 首页 200（端口 8080）
-  ✓ 公网 https://<N0_PUBLIC_HOST> 200
+  ✓ 公网 https://dangerous.vip.cpolar.cn 200
 
 自检通过。
 ```
@@ -119,7 +119,7 @@ n0：
 | D1 | 部署后 `dist/sw.js` vs 仓库 `public/sw.js` | 逐字节相同 | 四方 sha256 全等：`889c8ed46ced4c3b9e1393842fc54d36041f90d5c8c1cc65192cf2cfcd072913`（本地 public / 本地 dist / n1 dist / n0 dist），大小 6389 字节；本地 `dist/index.html` sha256 亦与两个公网首页相同（`ceb0f23a…`） | ✅ |
 | D1b | 用 v0.45.0 新门禁 `check-frontend-version.sh` 机器化复验（退出码 0/2/3/4/5/**6**） | `exit 0`；篡改 dist 后必须 `exit 6` | 正常：`v0.44.0` / `EXIT=0`。**反向验证**：向 `dist/sw.js` 尾部追加一行 `// qa-probe` → `EXIT=6` 且给出 `产物里的静态资源与源不符（public/** ↔ dist/**）：内容不同：sw.js`；还原后 `EXIT=0`、sha256 回到 `889c8ed4…` | ✅ 新门禁真活 |
 | D2 | 零缓存 | 无 `caches` | `grep -c caches` = **1**（唯一命中是 **注释** `* fetch handler 只转发，一个 caches 都不碰。`）。真调用层面：`grep -c 'caches\.'` = 0、`grep -c 'caches\['` = 0、剥注释后 `code-only contains caches: false` / `CacheStorage: false` / `cache.addAll: false` | ⚠️ 见 §4-记账-4 |
-| D3 | 公网 `https://www.<USER_DOMAIN>/sw.js` | 200 + 合理 Content-Type + 内容一致 | `HTTP/2 200`，`content-type: application/javascript`，`content-length: 6389`，`cache-control: no-cache, must-revalidate`，sha256 与本地相同（重试 0 次） | ✅ |
+| D3 | 公网 `https://www.lingofstyle.com/sw.js` | 200 + 合理 Content-Type + 内容一致 | `HTTP/2 200`，`content-type: application/javascript`，`content-length: 6389`，`cache-control: no-cache, must-revalidate`，sha256 与本地相同（重试 0 次） | ✅ |
 | D4 | n0 公网 `sw.js` | 同上 | `HTTP/2 200`，`application/javascript`，6389，sha256 相同（重试 0 次） | ✅ |
 | D5 | 「没有白屏」三类请求（n1） | 三个都 200 | `200 /`、`200 /assets/index-D3FpGN5m.js`、`200 /api/v1/version` | ✅ |
 | D6 | 「没有白屏」三类请求（n0，隧道） | 三个都 200 | `200 /`、`200 /assets/index-D3FpGN5m.js`、`200 /api/v1/version`（各第 1 次即成功） | ✅ |
@@ -154,7 +154,7 @@ n0：
 |---|---|---|---|---|
 | G1 | 两边 `releases/v0.43.0_20261113_103259` 仍在且产物齐全 | 在 + `bin/` + `web/dist/` | n1：`bin/` 有 `dangerous-server -> dangerous-server-amd64`（+arm64），`web/dist` **22 个文件**；n0：`dangerous-server -> dangerous-server-arm64`，`web/dist` **22 个文件** | ✅ |
 | G2 | `./deploy/verify-release.sh <快照>` | 校验通过 | 两边均 `✓ 校验通过：…/v0.43.0_20261113_103259`，`"commit": "24411f0"`，`EXIT=0` | ✅ |
-| G3 | env 备份 | 存在 | n1 `/etc/dangerous/server.env.bak-v0.43.0`（2030B，`-rw------- root:dangerous`）；n0 `/home/<DEPLOY_USER>/.config/dangerous/server.env.bak-before-v0.44.0`（1414B，`-rw-------`） | ✅ |
+| G3 | env 备份 | 存在 | n1 `/etc/dangerous/server.env.bak-v0.43.0`（2030B，`-rw------- root:dangerous`）；n0 `/home/lingofstyle/.config/dangerous/server.env.bak-before-v0.44.0`（1414B，`-rw-------`） | ✅ |
 | G4 | 本地 `./deploy/rollback.sh` dry-run | 建议回 `v0.43.0` | `当前版本: releases/v0.44.0_20261113_180854` / `上一版本: releases/v0.43.0_20261113_103259`；`✓ 上一版快照完整性校验通过`；建议命令全部指向 `v0.43.0`；`EXIT=0` | ✅ |
 
 ### H. 兼容与禁用 API
@@ -633,17 +633,17 @@ cd web && node --experimental-strip-types scripts/push-entry.selftest.ts
 cd web && npm run test:fed && node --experimental-strip-types scripts/version-meta.selftest.ts
 
 # C/D
-ssh root@<N1_PUBLIC_IP> 'curl -s localhost:8081/healthz; curl -s localhost:8081/api/v1/version'
-ssh <N0_HOST> 'curl -s localhost:8081/healthz; curl -s localhost:8081/api/v1/version'
-curl -s https://www.<USER_DOMAIN>/ | grep -o '<meta name="dangerous-version"[^>]*>'
-curl -s https://<N0_PUBLIC_HOST>/ | grep -o '<meta name="dangerous-version"[^>]*>'
-ssh root@<N1_PUBLIC_IP> 'cd /opt/dangerous/current && FRONT_URL=https://127.0.0.1/ FRONT_HOST=www.<USER_DOMAIN> TUNNEL_DOMAIN=https://www.<USER_DOMAIN> bash deploy/check-live.sh /opt/dangerous 8081'
-ssh <N0_HOST> 'bash /home/<DEPLOY_USER>/dangerous/current/deploy/check-live.sh /home/<DEPLOY_USER>/dangerous 8081 8080'
+ssh root@139.224.196.89 'curl -s localhost:8081/healthz; curl -s localhost:8081/api/v1/version'
+ssh pi 'curl -s localhost:8081/healthz; curl -s localhost:8081/api/v1/version'
+curl -s https://www.lingofstyle.com/ | grep -o '<meta name="dangerous-version"[^>]*>'
+curl -s https://dangerous.vip.cpolar.cn/ | grep -o '<meta name="dangerous-version"[^>]*>'
+ssh root@139.224.196.89 'cd /opt/dangerous/current && FRONT_URL=https://127.0.0.1/ FRONT_HOST=www.lingofstyle.com TUNNEL_DOMAIN=https://www.lingofstyle.com bash deploy/check-live.sh /opt/dangerous 8081'
+ssh pi 'bash /home/lingofstyle/dangerous/current/deploy/check-live.sh /home/lingofstyle/dangerous 8081 8080'
 sha256sum <节点>/web/dist/sw.js   # 与本地 web/public/sw.js 比对
 
 # E/F
 # 见正文：注入短会话 → 6 类请求 → 查 admin_audit → 删除会话
-ssh <N0_HOST> 'systemctl --user restart dangerous.service'   # ×2，每次等 12s 后查 version_announcements
+ssh pi 'systemctl --user restart dangerous.service'   # ×2，每次等 12s 后查 version_announcements
 
 # G
 ssh <node> 'bash <release>/deploy/verify-release.sh <release>'

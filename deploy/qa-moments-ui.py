@@ -28,7 +28,7 @@ for line in open(ENV, encoding="utf-8"):
         break
 
 PW = "QaUiPass2026"
-A_USER, A_NICK = "qa_ui_a", "<OWNER_NAME>"
+A_USER, A_NICK = "qa_ui_a", "温知新"
 B_USER, B_NICK = "qa_ui_b", "Dr.阿甘"
 
 

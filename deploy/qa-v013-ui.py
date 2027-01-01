@@ -29,7 +29,7 @@ for line in open(ENV, encoding="utf-8"):
         break
 
 PW = "QaV13!Ui2026"
-A = ("qa13_ui_a", "<OWNER_NAME>")
+A = ("qa13_ui_a", "温知新")
 B = ("qa13_ui_b", "小林同学")
 C = ("qa13_ui_c", "陈默")
 ADM = ("qa13_ui_adm", "Dr.阿甘")

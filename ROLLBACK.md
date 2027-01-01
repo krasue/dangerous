@@ -129,12 +129,12 @@ UPDATE bot_profiles SET persona_id = NULL WHERE persona_id IS NOT NULL;
 v0.48.0（机器人加好友 / 单聊触发 / 机器人头像 / 两处前端静默失败）**没有任何迁移**，所以没有第 2 层、第 3 层之分：按路径 B 切回上一份快照即可，不需要碰数据库。
 
 ```bash
-ssh <N0_HOST> 'ls -l /opt/dangerous/'
+ssh pi 'ls -l /opt/dangerous/'
 # 切回上一份快照的软链（路径以 releases/PREVIOUS 为准）
-ssh <N0_HOST> 'ln -sfn /opt/dangerous/releases/<上一份快照目录> /opt/dangerous/current.new && mv -Tf /opt/dangerous/current.new /opt/dangerous/current'
-ssh <N0_HOST> 'sudo systemctl restart dangerous && sleep 3 && systemctl is-active dangerous'
+ssh pi 'ln -sfn /opt/dangerous/releases/<上一份快照目录> /opt/dangerous/current.new && mv -Tf /opt/dangerous/current.new /opt/dangerous/current'
+ssh pi 'sudo systemctl restart dangerous && sleep 3 && systemctl is-active dangerous'
 curl -s https://<n0>/healthz
-ssh <N0_HOST> '/opt/dangerous/current/deploy/check-live.sh /opt/dangerous 8081'
+ssh pi '/opt/dangerous/current/deploy/check-live.sh /opt/dangerous 8081'
 ```
 
 ### 它写进库里的数据，旧代码读得懂

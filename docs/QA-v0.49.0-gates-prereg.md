@@ -34,8 +34,8 @@ v0.48.0 的代码是好的，但**从未部署**。用户报的三个问题全�
 ### P0 · 线上版本与本地一致
 
 ```bash
-curl -s https://<USER_DOMAIN>/healthz | grep -o '"version":"[^"]*"'
-curl -s https://<N0_PUBLIC_HOST>/healthz | grep -o '"version":"[^"]*"'
+curl -s https://lingofstyle.com/healthz | grep -o '"version":"[^"]*"'
+curl -s https://dangerous.vip.cpolar.cn/healthz | grep -o '"version":"[^"]*"'
 ```
 
 **通过条件**：两处都 `>= v0.49.0`。写「不低于」不写「等于」——版本会长大，写死等于的断言
@@ -49,7 +49,7 @@ printf %s "$DANGEROUS_MESSAGE_KEK" | sha256sum | cut -c1-12
 ```
 
 **通过条件**：两节点指纹相同。**不同则 E2 的修复不成立**（密文搬过去解不开，症状是
-「机器人收到消息但永不回话」，零报错）。2026-11-14 实测：两节点均为 `<KEK_FINGERPRINT>`。
+「机器人收到消息但永不回话」，零报错）。2026-11-14 实测：两节点均为 `fcd80663e31c`。
 
 ### P2 · `DANGEROUS_MESSAGE_KEK_OLD`
 
@@ -60,8 +60,8 @@ printf %s "$DANGEROUS_MESSAGE_KEK" | sha256sum | cut -c1-12
 
 ## 2. A 组 · 跨节点机器人（本版核心）
 
-> 现场拓扑：机器人 `账号 472 / <BOT_ACCOUNT>` 的 `home_node = 0`（树莓派）；
-> 用户从 `<USER_DOMAIN>`（n1，阿里云）访问。**这就是全部矛盾所在。**
+> 现场拓扑：机器人 `账号 472 / mengziyi` 的 `home_node = 0`（树莓派）；
+> 用户从 `lingofstyle.com`（n1，阿里云）访问。**这就是全部矛盾所在。**
 
 ### A0 · 配置确实复制过去了
 
@@ -88,7 +88,7 @@ SELECT bot_id, slot, protocol, model, (api_key_cipher IS NOT NULL) AS has_key FR
 
 ### A2 · 反向再验一次（防「只是 n0 在回」）
 
-在 **n0**（`<N0_PUBLIC_HOST>`）上用同一账号重复 A1。
+在 **n0**（`dangerous.vip.cpolar.cn`）上用同一账号重复 A1。
 
 **通过条件**：同样回话。
 **为什么必须两边都测**：只测 n1 时，「n1 本地回话」与「n0 回话后复制回 n1」在现象上**无法区分**。
@@ -194,7 +194,7 @@ SELECT owner_id, friend_id, status FROM friendships
 echo v0.49.0 > VERSION
 (cd web && npm run build && cd ..)      # 顺序反了页脚版本号会错
 ./deploy/make-release.sh v0.49.0
-./deploy/sync-to-server.sh pi /home/<DEPLOY_USER>/dangerous/releases/<新快照> "releases/<新快照>"
+./deploy/sync-to-server.sh pi /home/lingofstyle/dangerous/releases/<新快照> "releases/<新快照>"
 ```
 
 > 🔴 `DANGEROUS_VERSION` 是 `server.env` 的环境变量，换二进制必须同步改 env + 重启，

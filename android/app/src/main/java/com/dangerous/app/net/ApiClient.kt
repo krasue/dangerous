@@ -33,7 +33,7 @@ import java.util.concurrent.TimeUnit
  */
 object ApiClient {
 
-    /** 服务端基址：由用户在设置页填写，未配置时用公网入口做占位提示。 */
+    /** 服务端基址：由用户在设置页填写（随部署域名，客户端不预设任何地址）。 */
     var baseUrl: String = Prefs.DEFAULT_BASE_URL
 
     /** 从本地偏好恢复基址。Activity / Service / Application 启动时各调一次。 */

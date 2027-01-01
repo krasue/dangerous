@@ -18,15 +18,26 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"strings"
 
 	"github.com/qclaw/dangerous/internal/push"
 )
 
 func main() {
 	asEnv := flag.Bool("env", false, "输出可直接追加到 server.env 的 KEY=VALUE 三行")
-	subject := flag.String("subject", "https://<N0_PUBLIC_HOST>",
-		"VAPID 的 sub 声明：推送服务出问题时联系谁（mailto: 或 https:）")
+	// sub 声明随部署域名走：优先 -subject，其次部署机 server.env 里的 DANGEROUS_VAPID_SUBJECT，
+	// 都没有时用 RFC 2606 保留域名占位（绝不在源码里写死任何真实部署域名）。
+	subject := flag.String("subject", "",
+		"VAPID 的 sub 声明：推送服务出问题时联系谁（mailto: 或 https:）；默认读 DANGEROUS_VAPID_SUBJECT")
 	flag.Parse()
+
+	sub := strings.TrimSpace(*subject)
+	if sub == "" {
+		sub = strings.TrimSpace(os.Getenv("DANGEROUS_VAPID_SUBJECT"))
+	}
+	if sub == "" {
+		sub = "mailto:admin@invalid"
+	}
 
 	pub, priv, err := push.GenerateVAPID()
 	if err != nil {
@@ -37,7 +48,7 @@ func main() {
 	if *asEnv {
 		fmt.Printf("DANGEROUS_VAPID_PUBLIC_KEY=%s\n", pub)
 		fmt.Printf("DANGEROUS_VAPID_PRIVATE_KEY=%s\n", priv)
-		fmt.Printf("DANGEROUS_VAPID_SUBJECT=%s\n", *subject)
+		fmt.Printf("DANGEROUS_VAPID_SUBJECT=%s\n", sub)
 		return
 	}
 
@@ -47,5 +58,5 @@ func main() {
 	fmt.Println("VAPID 私钥（等同于推送签名凭据，只写进 server.env）：")
 	fmt.Println(priv)
 	fmt.Println()
-	fmt.Printf("DANGEROUS_VAPID_SUBJECT=%s\n", *subject)
+	fmt.Printf("DANGEROUS_VAPID_SUBJECT=%s\n", sub)
 }

@@ -4,7 +4,7 @@
 # ══════════════════════════════════════════════════════════════════════════
 # 一、主理人给的现象（原文照抄，2026-11-15 在 n0 上跑的）
 # ══════════════════════════════════════════════════════════════════════════
-#   $ ssh <N0_HOST> 'journalctl --user -u dangerous --no-pager'
+#   $ ssh pi 'journalctl --user -u dangerous --no-pager'
 #   No journal files were found.
 #   -- No entries --
 #   $ systemctl --user cat dangerous | grep Standard
@@ -25,7 +25,7 @@
 #   2026-11-15T20:27:39+08:00 ... version=v0.54.1 sent=0 failed=0
 #
 #   $ journalctl --user-unit dangerous -n 1 --no-pager
-#   Nov 15 20:27:39 <DEPLOY_USER> dangerous[275298]: ... version=v0.54.1 ...
+#   Nov 15 20:27:39 lingofstyle dangerous[275298]: ... version=v0.54.1 ...
 #
 #   $ journalctl --user -u dangerous -n 1 --no-pager     # 主理人用的这条
 #   No journal files were found.
@@ -54,7 +54,7 @@
 #     /etc/systemd/journald.conf 本体只有 `[Journal]` 一行，journald.conf.d/ 不存在）；
 #   · 全部 journal 文件在 `/run/log/journal/<machine-id>/`（tmpfs，**内存**），
 #     `du -sh /run/log/journal` = **52M**，`df -h /run` 显示 tmpfs 758M 用了 53M；
-#   · `Linger=yes`（实测 `loginctl show-user <DEPLOY_USER> -p Linger`）——
+#   · `Linger=yes`（实测 `loginctl show-user lingofstyle -p Linger`）——
 #     所以「没开 linger 导致 user journal 没建」这个解释**在 n0 上不成立**；
 #   · 真实原因在本脚本的实测范围内**没有定论**，只能确定：
 #     条目进了系统 journal（`_RUNTIME_SCOPE=system`），没进用户 journal。
@@ -188,7 +188,7 @@ set -uo pipefail
 
 APPLY=0
 MODE="zero"
-ROOT="${DANGEROUS_ROOT:-/home/<DEPLOY_USER>/dangerous}"
+ROOT="${DANGEROUS_ROOT:-/home/lingofstyle/dangerous}"
 UNIT="dangerous"
 
 while [ $# -gt 0 ]; do

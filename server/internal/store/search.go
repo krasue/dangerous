@@ -124,7 +124,7 @@ func (s *Store) SearchInviteCandidates(ctx context.Context, q string, viewerID i
 	}
 
 	like := "%" + escapeLike(q) + "%"
-	// 账号通道用子串而非前缀：用户记得住「<COMMUNITY_MEMBER>」却未必记得开头，输入中间几个字也该匹配得到。
+	// 账号通道用子串而非前缀：用户记得住「一洹」却未必记得开头，输入中间几个字也该匹配得到。
 	// 归一化后为空（例如只输入了标点）时传 NULL 把该通道关掉——
 	// 不能用空串或控制字符兜底：`%%` 会退化成全表匹配，而 PostgreSQL 的 text 不接受 NUL。
 	var userLike any

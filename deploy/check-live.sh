@@ -275,7 +275,14 @@ fi
 # 访问自己的公网域名走的是 hairpin NAT，实测单次失败率 33%（全部是 000、
 # 耗时 0.07s，与隧道死活无关）。若把 000 当成"隧道断了"，这条检查会随机
 # 报红，把「部署是否完整」的判据变成掷骰子。
-TUNNEL="${TUNNEL_DOMAIN:-https://<N0_PUBLIC_HOST>}"
+# 部署域名不硬编码：优先 TUNNEL_DOMAIN / DANGEROUS_ORIGIN，其次 deploy-origin.sh 写的记录文件。
+TUNNEL="${TUNNEL_DOMAIN:-${DANGEROUS_ORIGIN:-}}"
+if [ -z "$TUNNEL" ] && [ -f "$HOME/.config/dangerous/deploy-origin" ]; then
+  TUNNEL="$(head -1 "$HOME/.config/dangerous/deploy-origin" | tr -d '\r\n')"
+fi
+if [ -z "$TUNNEL" ]; then
+  printf '  ⚠️  未配置部署域名（TUNNEL_DOMAIN / DANGEROUS_ORIGIN / deploy-origin.sh），跳过公网探活\n'
+else
 TCODE=000
 for _i in 1 2 3; do
   _c="$(curl -s -o /dev/null -w '%{http_code}' -m 12 "$TUNNEL/healthz" 2>/dev/null || echo 000)"
@@ -291,13 +298,12 @@ if [ "$TCODE" = "200" ]; then
   ok "公网 ${TUNNEL} 200"
 elif [ "$TCODE" = "502" ] || [ "$TCODE" = "503" ] || [ "$TCODE" = "504" ]; then
   printf '  ⚠️  公网 %s → %s（边缘活着、隧道没连上：本机全绿但对外不通）\n' "$TUNNEL" "$TCODE"
-  printf '      ⇒ 这是用户看到的那种 502。自愈巡检每 60s 一轮，连续 2 轮 502 会重启 cpolar\n'
-  printf '      ⇒ 手动恢复：sudo systemctl restart cpolar（约 6–30 秒隧道重建）\n'
-  printf '      ⇒ 现场：tail -20 /var/log/cpolar/watch.log\n'
+  printf '      ⇒ 手动恢复入口见部署文档；不要只看 healthz 就宣布上线完成\n'
 else
-  printf '  ⚠️  公网 %s → %s（连 cpolar 边缘都没连上）\n' "$TUNNEL" "$TCODE"
-  printf '      ⇒ 这台机器访问自己的公网域名走 hairpin NAT，单次失败率约 33%，多半是假警报\n'
-  printf '      ⇒ 请从另一台机器复核一次；若那边也连不上，再查本机出网与 cpolar 服务状态\n'
+  printf '  ⚠️  公网 %s → %s（连不上入口）\n' "$TUNNEL" "$TCODE"
+  printf '      ⇒ 这台机器访问自己的公网域名可能走 hairpin NAT，请从另一台机器复核\n'
+  printf '      ⇒ 若那边也连不上，查公网入口（nginx / 反向隧道 / 边缘节点）状态\n'
+fi
 fi
 
 echo

@@ -22,7 +22,7 @@
 ──────────────────────────────────────────────────────────────────
 🔴 护栏（team-lead 明确要求，不许绕过）
 
-  · **只碰临时机器人**：新建 → 验收 → 删除。**绝不在 472（<BOT_ACCOUNT>）或任何真实
+  · **只碰临时机器人**：新建 → 验收 → 删除。**绝不在 472（mengziyi）或任何真实
     机器人身上写哨兵串** —— 写进去再删也会在 `admin_audit`、WAL 与备份里留痕。
   · 哨兵串用 `qa-sentinel-<时间戳>-请删除`：一眼看出是人造、且自带处置指令，
     万一清理失败留在库里也不会被当成「被注入的垃圾」。
@@ -59,13 +59,13 @@ import urllib.request
 # ── 拓扑（2026-11-14 实测）────────────────────────────────────
 NODES = {
     "n0": {
-        "base": "https://<N0_PUBLIC_HOST>",
+        "base": os.environ.get("N0", ""),
         "host": "pi",
         "env": "$HOME/.config/dangerous/server.env",
     },
     "n1": {
-        "base": "https://<USER_DOMAIN>",
-        "host": "root@<N1_PUBLIC_IP>",
+        "base": os.environ.get("N1", ""),
+        "host": os.environ.get("SSH1", ""),
         "env": "/etc/dangerous/server.env",
     },
 }

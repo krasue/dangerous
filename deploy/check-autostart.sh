@@ -134,12 +134,19 @@ fi
 
 # 公网探活：本机访问自己的公网域名走 hairpin NAT，实测单次失败率 33%
 # （全是 000、耗时 0.07s，与隧道死活无关），所以打 3 次且区分 502 / 000。
+PUB_ORIGIN="${DANGEROUS_ORIGIN:-${TUNNEL_DOMAIN:-}}"
+if [ -z "$PUB_ORIGIN" ] && [ -f "$HOME/.config/dangerous/deploy-origin" ]; then
+  PUB_ORIGIN="$(head -1 "$HOME/.config/dangerous/deploy-origin" | tr -d '\r\n')"
+fi
+if [ -z "$PUB_ORIGIN" ]; then
+  inf "⚠ 未配置部署域名（deploy-origin.sh / DANGEROUS_ORIGIN），跳过公网探活"
+else
 pub=""
 pub_code=000
 TMPHZ=/tmp/_hz.$$
 for i in 1 2 3; do
   pub_code=$(curl -s -o "$TMPHZ" -w '%{http_code}' --max-time 20 \
-               https://<N0_PUBLIC_HOST>/api/healthz 2>/dev/null || echo 000)
+               "${PUB_ORIGIN}/api/healthz" 2>/dev/null || echo 000)
   [ -z "$pub_code" ] && pub_code=000
   case "$pub_code" in
     200) pub=$(cat "$TMPHZ" 2>/dev/null); break ;;
@@ -152,11 +159,10 @@ rm -f "$TMPHZ"
 if [ -n "$pub" ]; then
   ok "公网：$pub"
 elif [ "$pub_code" = "502" ] || [ "$pub_code" = "503" ] || [ "$pub_code" = "504" ]; then
-  bad "公网 ${pub_code} —— 边缘活着但隧道没连上（自愈定时器连续 2 轮后会重启 cpolar）"
-  inf "手动恢复：sudo systemctl restart cpolar"
+  bad "公网 ${PUB_ORIGIN} → ${pub_code} —— 入口活着但后端没连上"
 else
-  inf "⚠ 公网探活 3 次都没连上边缘（${pub_code}）—— 多半是 hairpin 抖动，请从另一台机器复核"
-  inf "  若那边也不通，再查本机出网与 cpolar 状态"
+  inf "⚠ 公网探活 3 次都没连上 ${PUB_ORIGIN}（${pub_code}）—— 可能是 hairpin 抖动，请从另一台机器复核"
+fi
 fi
 
 # ── 5. 启动日志 ───────────────────────────────────────────────

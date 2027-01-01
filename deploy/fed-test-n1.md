@@ -28,7 +28,7 @@ initdb -D ~/fed-test/pg -U fedtest --auth-local=trust --auth-host=trust
 
 # 5433 + 只监听回环 + socket 也放进集群目录（避免和系统 PG 的 /var/run 抢）
 pg_ctl -D ~/fed-test/pg \
-  -o "-p 5433 -k /home/<DEPLOY_USER>/fed-test/pg -c listen_addresses=127.0.0.1" \
+  -o "-p 5433 -k /home/lingofstyle/fed-test/pg -c listen_addresses=127.0.0.1" \
   -l ~/fed-test/pg.log start
 
 createdb -h 127.0.0.1 -p 5433 -U fedtest dangerous_n1
@@ -57,13 +57,13 @@ DANGEROUS_MESSAGE_KEK=<32 字节 hex，openssl rand -hex 32>
 DANGEROUS_ADMIN_USERNAME=admin
 DANGEROUS_ADMIN_PASSWORD=<随机 hex，首登强制改密>
 DANGEROUS_SESSION_TTL_HOURS=720
-DANGEROUS_OBJECT_DIR=/home/<DEPLOY_USER>/fed-test/n1/objects
+DANGEROUS_OBJECT_DIR=/home/lingofstyle/fed-test/n1/objects
 DANGEROUS_NODE_ID=1
 DANGEROUS_NODE_NAME=测试节点n1
 DANGEROUS_REALM=main
 DANGEROUS_REALM_MODE=owner
 DANGEROUS_API_BASE=http://127.0.0.1:8082
-DANGEROUS_NODE_KEY=/home/<DEPLOY_USER>/fed-test/n1/node.key
+DANGEROUS_NODE_KEY=/home/lingofstyle/fed-test/n1/node.key
 DANGEROUS_FED_SYNC_INTERVAL_SEC=10
 ```
 
@@ -91,9 +91,9 @@ Description=Dangerous IM node n1 (federation test harness, loopback only)
 
 [Service]
 Type=simple
-WorkingDirectory=/home/<DEPLOY_USER>/fed-test/n1
-EnvironmentFile=/home/<DEPLOY_USER>/fed-test/n1/server.env
-ExecStart=/home/<DEPLOY_USER>/dangerous/current/bin/dangerous-server
+WorkingDirectory=/home/lingofstyle/fed-test/n1
+EnvironmentFile=/home/lingofstyle/fed-test/n1/server.env
+ExecStart=/home/lingofstyle/dangerous/current/bin/dangerous-server
 Restart=no
 NoNewPrivileges=true
 StandardOutput=journal

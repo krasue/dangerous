@@ -9,7 +9,7 @@
 //	set -a; source ~/.config/dangerous/server.env; set +a
 //	go run ./cmd/dangerous-bot-brain \
 //	  -dsn "$DANGEROUS_DB_DSN" -bot 472 -slot 1 \
-//	  -url https://<N2_PUBLIC_HOST>/api/brain -token '<BRAIN_TOKEN>' -model hy4flash
+//	  -url https://brain.example/api/brain -token '<BRAIN_TOKEN>' -model hy4flash
 //
 // 默认 dry-run，只打印将要执行的 SQL；加 -apply 才写库。
 // 写库前把原槽位存入备份表 bot_model_slots_cbcli_bak（-rollback 可恢复）。

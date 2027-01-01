@@ -331,9 +331,9 @@
       (function () {
         'use strict';
 
-        // ⚠️ 必须与 src/seed-nodes.ts 的 SEED_NODES 逐字一致（内联脚本不能 import）。
-        // 一致性由 web/scripts/rescue-inline.selftest.ts 比对。
-        var DANGEROUS_SEEDS = ['https://<N0_PUBLIC_HOST>', 'https://<USER_DOMAIN>'];
+        // ⚠️ 不要手改这里：唯一真源是 web/seed-nodes.json（默认 []，随部署域名由 location.origin 获得），
+        // 构建期由 vite.config.ts 的 seedNodesPlugin 注入（产物由 seed-inject.selftest.ts 断言）。
+        var DANGEROUS_SEEDS = /* @dangerous:seeds */ [];
 
         var PROBE_TIMEOUT_MS = 1200;
         var PROBE_PATH = '/api/v1/federation/status';

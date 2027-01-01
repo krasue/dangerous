@@ -2,6 +2,9 @@ import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 import type { Plugin } from 'vite';
 import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { dirname } from 'node:path';
+import { readSeedNodes } from './scripts/seed-source.ts';
 
 // 版本号唯一真源是仓库根的 VERSION 文件（make-release.sh 会校验它与 tag 一致）。
 // （页面里的版本号曾经写死成 v0.7.0 一路发到 v0.9.2；改读 package.json 后又没人
@@ -50,11 +53,39 @@ function versionMetaPlugin(v: string): Plugin {
   };
 }
 
+/**
+ * 把 `web/seed-nodes.json`（唯一真源）注入 index.html 内联 ES5 救援脚本。
+ *
+ * 种子必须随代码下发（自举链不能循环依赖远端），但不必在两处各抄一份硬编码：
+ * 源文件写 `var DANGEROUS_SEEDS = [];`（带 @dangerous:seeds 占位注释）占位，构建期替换为
+ * ES5 字面量（单引号，禁模板字符串/const，见 rescue-inline.selftest.ts 的 A 段）。
+ * 占位符找不到就直接报错，绝不静默产出一份没有种子的救援脚本。
+ */
+function seedNodesPlugin(): Plugin {
+  const seeds = readSeedNodes(dirname(fileURLToPath(import.meta.url)));
+  const literal = '[' + seeds.map((s) => "'" + s + "'").join(', ') + ']';
+  const PLACEHOLDER = '/* @dangerous:seeds */ []';
+  return {
+    name: 'dangerous-seed-nodes',
+    transformIndexHtml: {
+      order: 'pre',
+      handler(html: string): string {
+        if (html.indexOf(PLACEHOLDER) < 0) {
+          throw new Error('index.html 缺少 /* @dangerous:seeds */ [] 占位符，无法注入内置种子');
+        }
+        return html.replace(PLACEHOLDER, `/* @dangerous:seeds */ ${literal}`);
+      },
+    },
+  };
+}
+
 // 开发时代理 /api 到 Go 后端；生产由 nginx 反向代理，前端只发同源请求。
 export default defineConfig({
-  plugins: [react(), versionMetaPlugin(version)],
+  plugins: [react(), versionMetaPlugin(version), seedNodesPlugin()],
   define: {
     __APP_VERSION__: JSON.stringify(version),
+    // 与 seedNodesPlugin 同一个 readSeedNodes 真源：构建期同时驱动 bundle 与内联救援脚本。
+    __DANGEROUS_SEEDS__: JSON.stringify(readSeedNodes(dirname(fileURLToPath(import.meta.url)))),
   },
   server: {
     host: '127.0.0.1',

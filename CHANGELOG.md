@@ -2,6 +2,42 @@
 
 > 格式：每个发布版本一节，倒序。版本号真源在 `VERSION`；打 tag 前必须先更新本文件。
 
+## v0.62.1 — 部署域名支持多公网入口，备用域名纳入部署配置
+
+- `deploy/deploy-origin.sh` 新增 `list` / `add` / `rm` / `check`：主入口仍由 `set` 写入
+  `DANGEROUS_API_BASE` 与 `DANGEROUS_VAPID_SUBJECT`，备用访问入口单独记在
+  `~/.config/dangerous/deploy-origins`（每行一个裸 origin，首行为主入口），
+  不写入任何源码、前端产物或联邦清单。
+- 两个公网域名指向同一后端（前端默认 `location.origin`，零硬编码），均可通过
+  `/healthz`、首页、`/api/`、`/api/v1/ws`、`/dl/` 正常访问；`check` 带 3 次重试以抵消
+  hairpin NAT 抖动。
+
+## v0.62.0 — 全栈去除硬编码部署域名，配置随部署域名单一真源
+
+- 前端内置种子 `web/seed-nodes.json` 清空为 `[]`：默认只有 `location.origin`（随部署域名），
+  换域名无需重建；多节点自举由构建期 `DANGEROUS_SEED_NODES` 注入，`seed-source.ts`
+  作为唯一真源同时驱动 bundle 与内联 ES5 救援脚本，种子为空时登录页隐藏种子按钮。
+- 服务端 `dangerous-vapid` 去掉写死的 subject 默认值，改读 `DANGEROUS_VAPID_SUBJECT`
+  环境变量（缺省用 RFC 2606 中性占位）；联邦清单与单测 fixture 去生产域名。
+- 安卓客户端 `Prefs.DEFAULT_BASE_URL` 改为空串、设置页提示去具体域名：地址完全由用户填写，
+  随部署域名变化，换域名不必重发 APK。
+- `dangerous-im` / `dangerous-bot-teach` skill 去掉默认域名与 `allowed_domains` 写死项：
+  CLI 由 `configure` 或 `DANGEROUS_BASE` 提供地址，无配置时明确报错，不静默连旧域名。
+- 新增 `deploy/deploy-origin.sh`：部署域名唯一真源管理，一键同步 `DANGEROUS_API_BASE` 与
+  `DANGEROUS_VAPID_SUBJECT`（带备份、不碰密钥）；`check-live.sh`、`check-autostart.sh`、
+  `publish-apk.sh`、`watch-tunnel.sh`、`qa-*.py` 全部去掉硬编码默认域名，改由部署配置推导。
+
+## v0.61.1 — 登录页新增安卓客户端下载入口（2027-01-01；公网入口切换至 chat.lingofstyle.com 后补齐分发）
+
+- 登录卡片内新增「安卓客户端」下载条：版本号、安装包大小与地址全部读 `/dl/latest.json`，
+  页面零硬编码域名或 APK 文件名；沿用白袖章 / 微信绿设计语言，登录仍是页面唯一主色大按钮。
+- 下载判据复用 `install.ts` 的 `resolveDownloadPlan`（单一真源）：真浏览器直接下载；
+  微信 / 安卓老壳 / 原生壳展开可复制地址面板（`ApkDownloadPanel`），含重试。
+- 单一真源种子节点配置 `web/seed-nodes.json` + Vite 构建期注入，默认入口 `https://chat.lingofstyle.com`；
+  内联救援脚本与源码种子由 `seed-inject.selftest.ts` 逐字互校。
+- 修复 `/dl/` 在树莓派 nginx 落入前端 SPA 兜底的问题：显式 `^~ /dl/` 反代后端；
+  `latest.json` 的 `url` 改为相对路径，彻底消除旧域名硬编码。
+
 ## v0.61.0 — 修复机器人配置的联邦同步白名单（2026-11-18；codebuddy_cli 漏配导致 n1/n2 配置全空）
 
 > **一句话：v0.60.0 把机器人切到 codebuddy_cli，但联邦同步白名单没跟上——n0 下发的配置被
@@ -20,13 +56,13 @@
 
 ## v0.60.0 — CodeBuddy 大脑真正接管（2026-11-18；桥接第三台机器 · 新版输出解析 · 已切换上线）
 
-> **一句话：v0.59.0 只让 `codebuddy_cli` 协议可用，但 CLI 装在第三台机器 <N2_MACHINE>、
+> **一句话：v0.59.0 只让 `codebuddy_cli` 协议可用，但 CLI 装在第三台机器 voltaire、
 > 机器人节点本机调不到。这一版加 HTTP 桥接模式 + 修 CodeBuddy 2.185 的输出格式，
-> 并把 <BOT_ACCOUNT> 真正切过去 —— 机器人现在由 CodeBuddy 回答。**
+> 并把 mengziyi 真正切过去 —— 机器人现在由 CodeBuddy 回答。**
 
-- **背景**：用户已在 <N2_MACHINE>（Gentoo，`<N2_PUBLIC_HOST>`）装好并登录 CodeBuddy，
+- **背景**：用户已在 voltaire（Gentoo，`voltaire.vip.cpolar.cn`）装好并登录 CodeBuddy，
   不用再装、不用 API Key。但机器人大脑在 n0/n1 节点本地触发，跨机器 `exec` 不到 CLI。
-- **桥接口**（`deploy/<N2_MACHINE>-brain/brain.js`，部署到 <N2_MACHINE> 控制面板 `/api/brain`）：
+- **桥接口**（`deploy/voltaire-brain/brain.js`，部署到 voltaire 控制面板 `/api/brain`）：
   独立 Bearer token 鉴权（不走面板 cookie）、并发上限 2、body/prompt 限长、超时钳制；
   🔴 服务端强制 `--tools ""`，对话正文只走 stdin，客户端无法覆盖工具开关；不记正文日志。
   主 server.js 只加一行 require，原文件备份可回滚。本机 + 公网实测 401/200 两路通。
@@ -36,7 +72,7 @@
   （`APIKey` 作 Bearer token）；否则保持本机 exec（v0.59.0 行为）。请求体字段白名单守卫防塞工具开关。
 - **切换脚本**（`deploy/use-codebuddy-brain.sh`）：改为走管理 API 写槽位（token 由服务端 KEK 加密），
   支持 `--url/--token` 桥接模式与 `--bin` 本机模式，psql 备份表 + `--rollback`。
-- **已切换**：<BOT_ACCOUNT>(472) 槽1 → `codebuddy_cli` @ `https://<N2_PUBLIC_HOST>/api/brain`，
+- **已切换**：mengziyi(472) 槽1 → `codebuddy_cli` @ `https://voltaire.vip.cpolar.cn/api/brain`，
   模型 `hy4flash`。robots 回复跨节点可见由 v0.58.0 outbox 修复保证（正交）。
 - **测试**：桥接模式 11 组行为测试 + 请求体白名单守卫（变异验证：塞 `tools` 字段准确红）；
   brain.js 解析自检 8 项；全量 `go test ./...` 绿、前端 `tsc` 绿。
@@ -82,7 +118,7 @@
 
 ### 五、部署交接（需要用户本人参与）
 
-机器人 `<BOT_ACCOUNT>`(472) 的 `home_node=0` → CLI 必须装在 **n0 树莓派**（aarch64，官方原生
+机器人 `mengziyi`(472) 的 `home_node=0` → CLI 必须装在 **n0 树莓派**（aarch64，官方原生
 安装器支持 arm64）。**API Key 只能用户本人从 copilot.tencent.com/profile 取**，AI 不代劳。
 完整步骤见 `docs/CODEBUDDY-BRAIN-SETUP.md`；切换脚本 `deploy/use-codebuddy-brain.sh`
 （默认 dry-run、`--apply` 生效、带 `--rollback` 和原值备份表）。
@@ -1489,7 +1525,7 @@ nginx 端口**传进去（`./check-live.sh ~/dangerous 8080 8080`）就全绿 �
 
 ```
 机器人 472 的家在 n0，对话在 n0 处理
-在 <USER_DOMAIN>（n1）导入一份知识 → 界面显示「导入成功，12 条」
+在 lingofstyle.com（n1）导入一份知识 → 界面显示「导入成功，12 条」
                                      → n1 的列表里也确实看得到
                                      → 但 n0 一条都没有 → 永远召回不到，不报错
 ```
@@ -1688,7 +1724,7 @@ SELECT home_node, id, id >= (home_node::bigint << 43)
 | 8 | **同一个错数字有两个副本**：`node_config.go:105` 的注释与 `node_config_test.go:22` 用例表里的注释都写着 `1023<<43 = 8998093269532672`，真值 `8998403161718784`，**差 `309892186112`**（到 `MAX_SAFE_INTEGER` 的真余量是 `2^43-1 = 8796093022207`）。真正的硬理由也比注释里那句强：`1023<<43 + 2^43 - 1 = 9007199254740991` **恰好等于** `MAX_SAFE_INTEGER`，`1024<<43` 是第一个溢出值 —— **10 位节点号是紧的，一个 bit 都不能多给**。测试里那一份更值得记：同一张表上 `{1, 1<<43}`、`{2, 2<<43}` 两行的注释**是对的**，读者看到一行对一行错，没有依据判断该信哪个；而**注释里的字面量没有任何断言能抓住**（`TestGlobalIDBaseFitsJSNumber` 比的是 `globalIDBase(1023)+(2^43-1) <= 2^53-1`，两边同步变，注释永远是自由文本） | 运行时不参与（`globalIDBase` 只用 `nodeID<<43`）；`node_config.go` 有既有 gofmt 漂移，单独立一笔、不与夹具提交混 | 下一版**单独一笔、两个文件**。**修法不要换成另一个手算常数**（换成 `8998403161718784` 仍然依赖手算，下次改 `GlobalIDShift` 还会错），写成不依赖手算的等价式：`(1023<<43)+(2^43-1)` 恰好等于 `Number.MAX_SAFE_INTEGER`、`1024<<43` 是第一个溢出值 —— 与测试用同一个式子，将来改位移位数时注释和测试会一起显得可疑。**发现来源：工程师二（`node_config.go`）、工程师一（补出测试里那一份）** |
 | 9 | **迁移 0044 的 `E4` 段「兜底再补一次号」在真库里恒为 0 行**（B 段已补完），只在滚动重启的并发窗口里才有意义 | 一次性临时库里造不出并发写入，QA 如实记为「设计上接受、**未验证**」——不为了让它绿去构造场景 | 不处理；记录在此，避免日后有人把它当「已验证」 |
 | 10 | 迁移 0044 的 `E4` 之外，本版**代码层面**的假设都已被真库门禁覆盖（**但生产端到端未实证，见第 11 项**） | — | — |
-| 11 | **生产环境跨节点复制的一次真实往返：未实证（裁决 C）** | 唯一能实证它的办法是往**活着的** `<BOT_ACCOUNT>`（id=472，7 天内还有 11 条消息）里写一条学习条目。三个选项摆过：**A** 写一句我发明的内容并保留 —— 等于把我刚删掉的「机器人台词」从后门放回来（用户红线：机器人说什么归他）；**B** 写标记串再 SQL 硬删 —— 残留 `admin_audit` + WAL + 备份，且软删走 `state='archived'` 还会涨 `fed_seq`，`items_total` 0→2 回不到 0，等于把本版刚验收的「两端 0 行」自己作废；**C** 不写 | **选 C**。替代覆盖三层：① `WireLearningItem` 逐字段 golden（精确 json 键名 + `[]byte` 走 base64 而非数组）；② `toWireLearningItem` → marshal → unmarshal → `validateRemoteLearningItem` → `toRemoteLearningItem` 往返等价（证明这两个映射函数互逆 —— **此前没有任何东西保证这一点**，17 条既有用例全是手工构造结构体、一个字节都不过）；③ 真 KEK 做 `Seal` → marshal → unmarshal → `Open`，断言明文逐字相同。**传输层另有活证**：n0 每 60 秒收到 n1 的报文且**解码成功**（失败发生在解码**之后**的归属判据），说明 HTTP / S2S 验签 / 信封解包 / JSON 解码四层在两端之间是活的。**仍未覆盖的只剩「学习条目那几个键名在真实进程间的那一次往返」——这一条不许被任何人写成"已验证"** |
+| 11 | **生产环境跨节点复制的一次真实往返：未实证（裁决 C）** | 唯一能实证它的办法是往**活着的** `mengziyi`（id=472，7 天内还有 11 条消息）里写一条学习条目。三个选项摆过：**A** 写一句我发明的内容并保留 —— 等于把我刚删掉的「机器人台词」从后门放回来（用户红线：机器人说什么归他）；**B** 写标记串再 SQL 硬删 —— 残留 `admin_audit` + WAL + 备份，且软删走 `state='archived'` 还会涨 `fed_seq`，`items_total` 0→2 回不到 0，等于把本版刚验收的「两端 0 行」自己作废；**C** 不写 | **选 C**。替代覆盖三层：① `WireLearningItem` 逐字段 golden（精确 json 键名 + `[]byte` 走 base64 而非数组）；② `toWireLearningItem` → marshal → unmarshal → `validateRemoteLearningItem` → `toRemoteLearningItem` 往返等价（证明这两个映射函数互逆 —— **此前没有任何东西保证这一点**，17 条既有用例全是手工构造结构体、一个字节都不过）；③ 真 KEK 做 `Seal` → marshal → unmarshal → `Open`，断言明文逐字相同。**传输层另有活证**：n0 每 60 秒收到 n1 的报文且**解码成功**（失败发生在解码**之后**的归属判据），说明 HTTP / S2S 验签 / 信封解包 / JSON 解码四层在两端之间是活的。**仍未覆盖的只剩「学习条目那几个键名在真实进程间的那一次往返」——这一条不许被任何人写成"已验证"** |
 | 12 | 🔴 **朋友圈跨节点同步在 n0 上已中断（现网，非本版引入）**：n1 把 n0 **自己的墓碑**抖回给 n0 —— `validateRemoteMoment:282` 的 `tombstoneClaimsAllowed` 放行墓碑，`applyRemoteMoment:178` 的裸比较又拒绝，两个判据对同一行给出**相反**结论；随后 `sync_moments.go:111` 回退全量重拉、游标归 0、下一轮同一颗。自 11-13 00:00:54 起每 60 秒重演，6900 条 WARN，**n0 一条 n1 的动态都没收到** | 与本版功能无关：它是 v0.38.5「把 feed 归属条件放宽到墓碑」时留下的两套判据；本版发布后复核时由 QA 发现 | **v0.53.1 处理中**：源端 `ListDirectoryMoments` 增加 peer 入参、过滤 `home_node <> peer`（`MomentDirectoryDigest` **必须同口径**，否则拔掉楔子换来「条数减少 → 全量重拉」的同一个症状）；接收端仅在「墓碑 + 归属本机 + 本机该行已删」三条**同时**成立时跳过。**不得放宽成"墓碑一律放行"** —— 那等于允许对端删我自己的动态，名字叫墓碑不代表谁都能替你立碑 |
 | 13 | 客户端下载清单 `/dl/latest.json` 仍是 `0.46.0`，服务端已是 `v0.53.0` | 本版不动客户端产物 | 下次发客户端时一并更新；在此之前别让 `check-live.sh` 或任何人把它当成「版本没发上去」 |
 
@@ -1942,7 +1978,7 @@ ON CONFLICT (bot_id) DO UPDATE SET
 
 ### 九、边界
 
-- 不碰 `web/`、`skills/`、`deploy/check-live.sh`；不动 `<BOT_ACCOUNT>`（`accounts.id=472`）线上数据。
+- 不碰 `web/`、`skills/`、`deploy/check-live.sh`；不动 `mengziyi`（`accounts.id=472`）线上数据。
 - `enabled` 默认 false：**这一版上线后不配提示词就不产生任何费用**，行为与 v0.51.1 逐字相同。
 
 ## v0.51.1 — 已发（2026-11-15 00:27，双节点）
@@ -1952,7 +1988,7 @@ ON CONFLICT (bot_id) DO UPDATE SET
 > QA 回归 `deploy/qa-v051.py` **55 PASS / 0 FAIL / 0 SKIP**（脚本 996 → 1054 行，
 > 提交 `8b02ada` / `4b8e1cf`）：L9c 直接转 PASS，另补 `L9d 归档后 search 不再召回`、
 > `CLI9 非管理员文案` 两条护栏。残留复查：两端 `bot_learning_items` 整表 0 行，
-> 472/<BOT_ACCOUNT> 的条目 0 → 0。
+> 472/mengziyi 的条目 0 → 0。
 
 QA 在真库双节点验收里打出来的唯一 FAIL（run=1115002129）。属于 v0.51.0 的源码缺陷，
 不是环境问题。
@@ -2153,7 +2189,7 @@ v0.51.x 没有任何入口需要读归档条目（List 也不给管理员看归�
 
 > **部署实测**：tag `v0.50.3` @ `df7ca4f`，快照 `releases/v0.50.3_20261114_233532`；双端 `check-live.sh` 全绿。
 > 二进制字节核对（`grep -a`）：「平台规则（最高优先级」**0 命中**、「直接给出结论，不要输出思考过程」**0 命中**。
-> 线上机器人实况（n1 库查）：`<BOT_ACCOUNT>` 槽位 1 的 `system_prompt` 长度 **0**、生效角色卡 **1 张**
+> 线上机器人实况（n1 库查）：`mengziyi` 槽位 1 的 `system_prompt` 长度 **0**、生效角色卡 **1 张**
 > → 它的 system 现在**逐字等于角色卡分区**，无任何程序附加文本。
 
 > **一句话：程序里的系统提示全删了 —— system 现在只由「角色卡 + 槽位提示词」决定，程序一个字都不加。**
@@ -2499,7 +2535,7 @@ v0.19.0 / R7 起，机器人发送者的气泡旁恒定挂一个蓝色「AI」ch
 
 ### 现场
 
-用户报「按测试无法接通」，要求直接读<BOT_ACCOUNT>的配置看能不能接通。读出来的配置是
+用户报「按测试无法接通」，要求直接读孟子义的配置看能不能接通。读出来的配置是
 DeepSeek（`deepseek-flash` + `api.deepseek.com`），然后用真实密钥直连上游做对照实验：
 
 ```
@@ -3141,7 +3177,7 @@ v0.44.0 做的「安装到桌面」是 PWA 语义 —— 装的是一个网页�
 
 老壳里点同源 APK 链接会落到它那个**静默吞异常**的 `DownloadManager`（Android 7–9 上表现为「点了没反应」），所以：
 
-- `latest.json` 的 `url` 指向 **apex 域名** `https://<USER_DOMAIN>/dl/...`，与页面 `https://www.<USER_DOMAIN>` **不同 host** → 老壳必然 `ACTION_VIEW` 跳系统浏览器；
+- `latest.json` 的 `url` 指向 **apex 域名** `https://lingofstyle.com/dl/...`，与页面 `https://www.lingofstyle.com` **不同 host** → 老壳必然 `ACTION_VIEW` 跳系统浏览器；
 - 网页运行时比较两者 origin，**相同且在老壳里**时改为展开「可长按复制的地址 + 三步说明」面板，绝不做一个点了没反应的按钮；
 - 真浏览器即使同源也直接下（Chrome 本来就能下，不该让人手抄地址）。
 
@@ -4231,7 +4267,7 @@ S2S 侧单独补了三处：邀请落库、接受、拒绝。转发过来的操�
 ### 一、事故：cpolar 边缘拒了我们
 
 验收跑到一半，`qa-v038.py` 从 58/59 掉成 20/55。明细里是
-`Tunnel <N0_PUBLIC_HOST> not found` —— 不是代码回归。
+`Tunnel dangerous.vip.cpolar.cn not found` —— 不是代码回归。
 
 查下来 Pi 完全正常：`127.0.0.1:8080/healthz` 一直 200、后端 `database=up`、
 nginx 在跑。断的是 cpolar 那头：
@@ -4450,8 +4486,8 @@ v0.37.2 的 `deploy/qa-ws-push.py` 第 1 项写成了
 
 1. **不是服务端不推**。用裸 WebSocket 连 n1，从 n0 发一条，1 秒内收到
    `{"type":"message"}` 帧。推送链路本身是通的。
-2. **不是隧道不支持 WebSocket**。两个公网入口（`<N0_PUBLIC_HOST>` 与
-   `<USER_DOMAIN>`）都能完成 101 升级，并正常收到 `hello / sync_start / sync_end`。
+2. **不是隧道不支持 WebSocket**。两个公网入口（`dangerous.vip.cpolar.cn` 与
+   `lingofstyle.com`）都能完成 101 升级，并正常收到 `hello / sync_start / sync_end`。
 
 ### 真因：推送名单按「家节点」算，而连接与家节点无关
 
@@ -5335,7 +5371,7 @@ into binary format for int4 (OID 23): greater than maximum value for int4
 v0.28.3 真跑撞出来的：跨节点同名时同步器不覆盖也不改名，只报错跳过，
 但**游标照常推进、摘要照存**。后果是那条账号被永久丢失 —— 增量永远看不到它，
 摘要又等于对端当前摘要所以不会漂移、不会触发全量重拉，日志让人"改名后重试"
-却根本没有重试入口。实测：在阿里云把 admin 改名 <ACCOUNT_ALIAS> 之后等了 20 分钟，
+却根本没有重试入口。实测：在阿里云把 admin 改名 admin_ali 之后等了 20 分钟，
 n0 的 account 1 依然不在 n1 上，两边账号集合永久不对称（手工把游标归零才补回来）。
 
 修法：`peerProgressAfterRound` 抽出成纯函数并由单测钉住 —— 只要有账号被跳过，
@@ -6826,7 +6862,7 @@ iOS 11、Android 5、微信 X5(Chromium 66) 的 WebCrypto **都没有 Ed25519** 
 | 库内实况 | ✅ 两串原文 + `police_code` + `updated_by=1` 全部正确 |
 | 审计留痕 | ✅ `admin_audit` 有 `site_filing_update` 行 |
 | 清空（两项都留空） | ✅ 200，读回全空，登录页不再渲染该块（无残留分隔线） |
-| 公网匿名读 | ✅ `https://<N0_PUBLIC_HOST>/api/v1/site/filing` 200 |
+| 公网匿名读 | ✅ `https://dangerous.vip.cpolar.cn/api/v1/site/filing` 200 |
 | 公网登录页渲染 | ✅ 截图确认两项居中显示在卡片底部，版本徽标 `v0.21.0` |
 | Pi 部署 | ✅ `current` 已切、`DANGEROUS_VERSION=v0.21.0`、healthz `v0.21.0` + `database=up`、readyz 200 |
 
@@ -7337,7 +7373,7 @@ v0.19.0 上线 Pi 后，端到端验收发现「删除机器人」必然失败�
 
 **性质：dangerous-im Skill 的「一步式账号申请」与「多空间独立身份」。服务端、前端 dist、安卓客户端仍为零改动，无需部署 Pi。**
 
-用户问「我如何让 AI 申请账号，我有个<AI_PERSONA> 的空间要用这个，如何连接」。核查后发现 v0.18.0 有两个真实缺口，本版补齐。
+用户问「我如何让 AI 申请账号，我有个蒼井そら 的空间要用这个，如何连接」。核查后发现 v0.18.0 有两个真实缺口，本版补齐。
 
 ### 缺口一：账号申请做不到「一步到位」
 
@@ -7364,7 +7400,7 @@ Skill 是用户级安装的（`~/.workbuddy/skills/`），**所有 WorkBuddy 空
 
 - 网络重试从 3 次加到 4 次（约 5 秒窗口），降低 cpolar 隧道瞬时 `fetch failed` 导致的无人值守漏轮。
 - 端到端验收从 15 项扩到 **20 项**：新增 `--wait 0` 等待态、重名幂等 + 模拟管理员批准后自动登录、profile token 隔离、`profiles` 列表、独立 LaunchAgent 合法性。WS 段从固定 `sleep 9` 改成**轮询等真实连接**（最多 40 秒），隧道抖动重连后也能验到，不再误报。
-- SKILL.md 新增 §九「多空间接入」，给出<AI_PERSONA> 空间的完整命令，并注明该专家人格设定为**只用日语**（IM 回复自然也是日语，属角色设定而非故障），以及第二个身份若要自动回复需另建 automation。
+- SKILL.md 新增 §九「多空间接入」，给出蒼井そら 空间的完整命令，并注明该专家人格设定为**只用日语**（IM 回复自然也是日语，属角色设定而非故障），以及第二个身份若要自动回复需另建 automation。
 
 ### 验收
 
@@ -7375,7 +7411,7 @@ Skill 是用户级安装的（`~/.workbuddy/skills/`），**所有 WorkBuddy 空
 
 ### 边界
 
-- 第二个身份的自动回复 automation **未自动创建**：现有「危险 IM · AI 自动回消息」只跑 default 身份。要让<AI_PERSONA> 也自动回消息，需另建一个 automation 并统一加 `--profile sora`，否则两个 AI 会抢同一批消息。
+- 第二个身份的自动回复 automation **未自动创建**：现有「危险 IM · AI 自动回消息」只跑 default 身份。要让蒼井そら 也自动回消息，需另建一个 automation 并统一加 `--profile sora`，否则两个 AI 会抢同一批消息。
 - 本次未替用户创建任何正式 AI 账号，也未生成任何密码或 token —— 凭据必须由用户提供，批准必须由用户点击。
 
 ---
@@ -7576,7 +7612,7 @@ OkHttp 会抛 `method POST must have a request body.`。`PushService.connect()` 
 
 ### 已验证（真机端到端，v0.16.1-debug / Pi 服务端 v0.14.1 旧 dist）
 
-- 全新安装 → 设置页填 `https://<N0_PUBLIC_HOST>` → 「连接成功：服务端 v0.14.1，数据库 up」。
+- 全新安装 → 设置页填 `https://dangerous.vip.cpolar.cn` → 「连接成功：服务端 v0.14.1，数据库 up」。
 - 开启通知开关（未登录时提示「已开启。登录网页后会自动开始接收消息」）→ 返回聊天 → 登录。
 - **登录当次** PushService 即启动，日志 `DangerousPush: 原生 WS 已连接`，不再有 `取 ticket 失败`。
 - 另一账号发私聊 → 通知栏出现 `tag=d:74:75` 的消息通知，标题「危险」、正文与发送内容一致，
@@ -8848,7 +8884,7 @@ v0.9.2 把写死的 `v0.7.0` 改成读 `web/package.json`，但这个字段同�
 - 已注册登录用户一年内免重新登录：token 有效期一年，前端 `localStorage` 保留 token，页面加载自动走 `/me` 续会话。
 
 ### 配套（部署层，非代码）
-- 移除 cpolar 隧道 HTTP Basic，公网 `https://<N0_PUBLIC_HOST>` 直达登录/注册页；准入改由「管理员审批」承担。
+- 移除 cpolar 隧道 HTTP Basic，公网 `https://dangerous.vip.cpolar.cn` 直达登录/注册页；准入改由「管理员审批」承担。
 
 ### 验证
 - `go build/test/vet` ✅；部署后 `/healthz` 版本号切到 v0.3.2、公网首页返回登录页。
@@ -8905,7 +8941,7 @@ v0.9.2 把写死的 `v0.7.0` 改成读 `web/package.json`，但这个字段同�
 
 ### 环境 / 部署（Pi 工作副本）
 - 一次性提权安装 `postgresql-17` **17.11**（南京大学 trixie 源）；`listen_addresses='localhost'`，5432 仅 `127.0.0.1` / `::1`，未对外。
-- 建 `dangerous` 角色与同名库；DSN 使用 48 位随机口令，只写入 `~/.config/dangerous/server.env`（`600 <DEPLOY_USER>:<DEPLOY_USER>`）。**口令不入库、不进快照、不进文档/日志/记忆**；提权脚本用完即删。
+- 建 `dangerous` 角色与同名库；DSN 使用 48 位随机口令，只写入 `~/.config/dangerous/server.env`（`600 lingofstyle:lingofstyle`）。**口令不入库、不进快照、不进文档/日志/记忆**；提权脚本用完即删。
 - 服务重启后 `/healthz` → `status=ok, database=up`、`/readyz` → 200；`0001_init.sql` 自动落表（`accounts` 11 列、`schema_migrations` 一条记录）。
 - 公网暴露面未改动：nginx 8080 占位站、cpolar 固定域名 + Basic、公网 SSH 关闭、dashboard 关闭均复核通过。
 

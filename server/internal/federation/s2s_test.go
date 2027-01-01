@@ -177,7 +177,7 @@ func TestCheckScheme(t *testing.T) {
 		url string
 		ok  bool
 	}{
-		{"https://<N0_PUBLIC_HOST>", true},
+		{"https://n0.example.test", true},
 		{"https://a.example:8443", true},
 		{"http://127.0.0.1:8091", true},
 		{"http://localhost:8091", true},

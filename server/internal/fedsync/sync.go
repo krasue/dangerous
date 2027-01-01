@@ -654,7 +654,7 @@ func (s *Syncer) syncPeer(ctx context.Context, nodeID int16, n federation.NodeEn
 	// 而且**没有任何办法补回来**：游标已经越过它的 seq，增量永远看不到它；
 	// 摘要存的又是对端当前摘要，所以下一轮也不会漂移、不会触发全量重拉。
 	// 日志让管理员「改名后重试」，可根本没有重试的入口。
-	// （实测：2026-11-10 在阿里云把 admin 改名 <ACCOUNT_ALIAS> 后等了 20 分钟，
+	// （实测：2026-11-10 在阿里云把 admin 改名 admin_ali 后等了 20 分钟，
 	//  n0 的 account 1 依然不在 n1 上，两边永久不对称。）
 	//
 	// 压回 0 的语义与「首次同步」一致（`full := cursor == 0`）：下一轮整份重拉，

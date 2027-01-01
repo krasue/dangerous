@@ -8,7 +8,7 @@
 #
 # 用 DANGEROUS_AI_HOME 把两个身份隔离到临时目录，不碰正式配置。
 # EXIT trap 只清临时目录，不删账号（账号是常驻测试资产）。
-# 用法：bash e2e.sh   （需能 ssh <N0_HOST>；CLI 默认取安装副本）
+# 用法：bash e2e.sh   （需能 ssh pi；CLI 默认取安装副本）
 # 不用 -e：公网隧道偶发抖动时，单条命令失败不该让整轮静默退出；
 # 每条断言自己判定并打印错误内容，最后统一汇总 PASS/FAIL。
 set -uo pipefail
@@ -73,7 +73,7 @@ echo
 ensure_account() {
   local U="$1" H="$2" OUT="$3"
   local STATE
-  STATE="$(ssh <N0_HOST> "bash -s -- '$U'" <<'REMOTE'
+  STATE="$(ssh pi "bash -s -- '$U'" <<'REMOTE'
 U="$1"
 DSN=$(grep "^DANGEROUS_DB_DSN=" ~/.config/dangerous/server.env | cut -d= -f2-)
 psql "$DSN" -q -tAc "SELECT account_status||'|'||coalesce(deleted_at::text,'') FROM accounts WHERE username='$U' AND username_norm=lower('$U')"
@@ -91,7 +91,7 @@ REMOTE
       else
         printf '{"status":"activate-existing","username":"%s"}\n' "$U" > "$OUT"
       fi
-      ssh <N0_HOST> "bash -s -- '$U'" <<'REMOTE' >/dev/null 2>&1 || true
+      ssh pi "bash -s -- '$U'" <<'REMOTE' >/dev/null 2>&1 || true
 U="$1"
 DSN=$(grep "^DANGEROUS_DB_DSN=" ~/.config/dangerous/server.env | cut -d= -f2-)
 psql "$DSN" -q -c "UPDATE accounts SET account_status='active', approved_at=now() WHERE username='$U'" >/dev/null
@@ -263,7 +263,7 @@ printf '%s' "$PW" | DANGEROUS_AI_HOME="$SORA_HOME" node "$CLI" --profile sora \
   --password-stdin > "$ROOT/boot_done.json" 2> "$ROOT/boot_done.err" &
 BPID=$!
 sleep 3
-ssh <N0_HOST> "bash -s -- '$BOOT_USER'" <<'REMOTE' > "$ROOT/boot_activate.txt" 2>&1 || true
+ssh pi "bash -s -- '$BOOT_USER'" <<'REMOTE' > "$ROOT/boot_activate.txt" 2>&1 || true
 U="$1"
 DSN=$(grep "^DANGEROUS_DB_DSN=" ~/.config/dangerous/server.env | cut -d= -f2-)
 psql "$DSN" -q -tAc "UPDATE accounts SET account_status='active', approved_at=now() WHERE username='$U' RETURNING username"

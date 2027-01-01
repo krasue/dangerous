@@ -40,7 +40,6 @@ const TOKEN_FILE = path.join(DIR, 'token');
 const SPOOL_FILE = path.join(DIR, 'spool.jsonl');
 const PID_FILE = path.join(DIR, 'watch.pid');
 const WATCH_LOG = path.join(DIR, 'watch.log');
-const DEFAULT_BASE = 'https://<N0_PUBLIC_HOST>';
 const SCRIPT = path.basename(process.argv[1] || 'dangerous.mjs');
 
 // ── 基础工具 ────────────────────────────────────────────────────────────
@@ -66,12 +65,33 @@ function writeSecret(file, text) {
   try { fs.chmodSync(file, 0o600); } catch { /* ignore */ }
 }
 
+// 服务器地址没有内置默认值（随部署域名变化）：
+//   优先 DANGEROUS_BASE / DANGEROUS_BASE_URL 环境变量，其次本机 config.json 的 base。
+//   环境变量不写回磁盘，避免临时换域名被固化进配置。
+function envBase() {
+  const s = String(process.env.DANGEROUS_BASE || process.env.DANGEROUS_BASE_URL || '')
+    .trim().replace(/\/+$/, '');
+  return /^https?:\/\//.test(s) ? s : '';
+}
+
 function config() {
   const c = readJSON(CONFIG_FILE, null);
-  if (c && c.base) return c;
-  const init = { base: DEFAULT_BASE, device_id: 'ai-' + crypto.randomUUID() };
-  writeJSON(CONFIG_FILE, init);
+  const env = envBase();
+  const init = {
+    base: '',
+    device_id: 'ai-' + crypto.randomUUID(),
+    ...(c || {}),
+  };
+  if (env) init.base = env;
   return init;
+}
+
+function requireBase(cfg) {
+  const base = String(cfg.base || '').trim().replace(/\/+$/, '');
+  if (!/^https?:\/\//.test(base)) {
+    die('尚未配置服务器地址：先执行 configure <部署域名>，或设置环境变量 DANGEROUS_BASE');
+  }
+  return base;
 }
 
 function token() {
@@ -98,7 +118,7 @@ const NO_RETRY_CODES = new Set(['msg_kek_missing', 'msg_cipher_unavailable']);
 /** 调 /api/v1/*；opts.raw=true 时直接拼路径（用于 /api/healthz）。 */
 async function api(method, p, body, opts = {}) {
   const cfg = config();
-  const base = cfg.base.replace(/\/+$/, '');
+  const base = requireBase(cfg);
   const url = base + (opts.raw ? '' : '/api/v1') + p;
   const headers = { Accept: 'application/json' };
   if (body !== undefined) headers['Content-Type'] = 'application/json';
@@ -479,7 +499,7 @@ async function textOf(flags, pos, from) {
  */
 async function postMultipart(endpoint, filePath) {
   const cfg = config();
-  const base = cfg.base.replace(/\/+$/, '');
+  const base = requireBase(cfg);
   const url = base + '/api/v1' + endpoint;
   const headerBase = { Accept: 'application/json' };
   const t = token();
@@ -549,7 +569,7 @@ async function uploadBlob(scope, filePath) {
  */
 async function getBinary(p) {
   const cfg = config();
-  const base = cfg.base.replace(/\/+$/, '');
+  const base = requireBase(cfg);
   const url = base + '/api/v1' + p;
   const headers = { Accept: '*/*' };
   const t = token();
@@ -662,7 +682,7 @@ function readSpoolRecent(n) {
 
 async function cmdConfigure(flags, pos) {
   let s = (pos[0] || '').trim().replace(/\/+$/, '');
-  if (!s) die('用法：configure <服务器地址>，例如 configure https://<N0_PUBLIC_HOST>');
+  if (!s) die('用法：configure <服务器地址>（填写当前部署域名或 IP，不预设默认值）');
   if (!/^https?:\/\//.test(s)) s = 'https://' + s;
   const c = config();
   c.base = s;
@@ -1737,7 +1757,7 @@ async function cmdWatch() {
       }
       const cfg = config();
       const tk = await api('POST', '/ws/ticket', {}, { throwOnError: true });
-      const u = new URL(cfg.base);
+      const u = new URL(requireBase(cfg));
       const scheme = u.protocol === 'https:' ? 'wss:' : 'ws:';
       const deviceId = (cfg.device_id || 'ai-watch').replace(/[^A-Za-z0-9._-]/g, '').slice(0, 128);
       const url = `${scheme}//${u.host}/api/v1/ws?ticket=${encodeURIComponent(tk.ticket)}&device_id=${encodeURIComponent(deviceId)}`;

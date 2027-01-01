@@ -1,34 +1,27 @@
-// 内置种子节点：整个自举链里**唯一不循环的锚点**。
+// 内置种子节点：联邦多节点自举的可选锚点，**仓库内默认为空 []**。
 //
-// 为什么必须是编译期常量（写死在随 JS 下发的代码里），不能读远端、不能读配置：
-//   要拉一份节点清单，得先知道去哪台机器拉清单；而「去哪台」这个答案本身
-//   就写在清单里。这是一个自指的死结 —— 除了「随代码一起发出去」，没有第二个
-//   解法。所以这里**故意**是两个 hardcode 的字符串常量。
+// 为什么默认必须是空数组（不写任何具体域名）：
+//   - 单节点部署没有「另一台机器」可写死；当前部署域名由浏览器 location.origin 自动获得，
+//     换域名、换服务器都不需要重新构建前端，也不必改任何源码或配置。
+//   - 任何写进产物里的域名都会随构建发出去，一旦该域名下线，旧包就带着一个永不消失的死入口。
 //
-// 🔴 后来者请注意，以下三种「优化」都会把自举链打断，一个都别做：
-//   1. 改成从 /api/v1/federation/manifest 读种子 —— 那台机器正是可能已经挂了的
-//      那台，等于「需要清单才能拉清单」；
-//   2. 改成从 localStorage 读 —— 新设备第一次打开时它是空的，等于没有种子；
-//   3. 改成从构建期环境变量注入 —— 现在两个部署共用同一份产物，
-//      换一次地址就得重发一次前端，而前端恰恰是在「换地址」这种时刻最难送达。
+// 种子机制何时才需要：多节点联邦且首屏域名挂了、需要给用户一个备用入口时。
+// 构建命令注入即可，不落进源码：
+//   DANGEROUS_SEED_NODES='https://node-a.example,https://node-b.example' npm run build
+//
+// 唯一真源读取函数见 web/scripts/seed-source.ts（vite.config.ts 与两个 selftest 共用）：
+//   - 源码侧从本 JSON 导入 SEED_NODES；
+//   - 构建期把同一份列表注入 index.html 内联 ES5 救援脚本的占位符；
+//   - 守卫：scripts/rescue-inline.selftest.ts + scripts/seed-inject.selftest.ts。
 //
 // 种子的用途只有两处（都不参与「自动切换」，都只是给用户多一个可点的入口）：
 //   - index.html 里那段内联 ES5 探测脚本（bundle 加载不出来时，它是最后一根救命绳）；
-//   - 登录页「从内置种子节点拉取目录」按钮。
-//
-// ⚠️ 这段列表与 `web/index.html` 里的 `DANGEROUS_SEEDS` **必须逐字一致**：
-// 内联脚本不能 import 本文件（它要在 bundle 之外跑），只能抄一份。
-// 抄写的一致性由 `web/scripts/rescue-inline.selftest.ts` 逐字节比对守住。
+//   - 登录页「从内置种子节点拉取目录」按钮（种子为空时按钮隐藏）。
 
-/**
- * 种子节点的 origin（不含路径、不含尾斜杠）。
- *
- * 主 + 备两台：主是公网隧道入口（cpolar 固定二级域名），备是同一网络里另一台
- * 自建机器的域名。两台同时不可达时，客户端只能退到「手动填地址 / 导入目录文件」。
- */
-export const SEED_NODES: string[] = [
-  // 主：公网唯一入口（cpolar 隧道），见 deploy/tunnel-watch.md
-  'https://<N0_PUBLIC_HOST>',
-  // 备：同一网络里的另一台机器
-  'https://<USER_DOMAIN>',
-];
+import seeds from '../seed-nodes.json';
+
+declare const __DANGEROUS_SEEDS__: string[] | undefined;
+
+/** 种子节点的 origin（不含路径、不含尾斜杠）；默认空数组，构建期可由 DANGEROUS_SEED_NODES 注入。 */
+export const SEED_NODES: string[] =
+  typeof __DANGEROUS_SEEDS__ !== 'undefined' ? __DANGEROUS_SEEDS__ : seeds;

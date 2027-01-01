@@ -43,10 +43,10 @@
 ### A0 · 备份（**不通过则整组终止，不许往下走**）
 
 ```bash
-ssh <N0_HOST> 'set -a; . ~/.config/dangerous/server.env; set +a; \
+ssh pi 'set -a; . ~/.config/dangerous/server.env; set +a; \
   pg_dump "$DANGEROUS_DB_DSN" -Fc -f ~/backup_v046_$(date +%Y%m%d_%H%M).dump'
-ssh <N0_HOST> 'ls -l ~/backup_v046_*.dump | tail -1'
-ssh <N0_HOST> 'pg_restore -l ~/backup_v046_*.dump | head -5'   # 能列出目录项才算完整备份
+ssh pi 'ls -l ~/backup_v046_*.dump | tail -1'
+ssh pi 'pg_restore -l ~/backup_v046_*.dump | head -5'   # 能列出目录项才算完整备份
 ```
 
 **通过条件**：文件存在、大小 > 0、`pg_restore -l` 能列出条目（不是半截文件）。
@@ -57,10 +57,10 @@ ssh <N0_HOST> 'pg_restore -l ~/backup_v046_*.dump | head -5'   # 能列出目录
 部署 v0.47.0 后重启服务（`store.Migrate` 会自动应用 0039）。
 
 ```bash
-ssh <N0_HOST> 'sudo systemctl restart dangerous && sleep 3 && systemctl is-active dangerous'
-ssh <N0_HOST> 'journalctl -u dangerous --since "3 min ago" | grep -i "migrat\|0039" || echo "（无迁移日志行）"'
+ssh pi 'sudo systemctl restart dangerous && sleep 3 && systemctl is-active dangerous'
+ssh pi 'journalctl -u dangerous --since "3 min ago" | grep -i "migrat\|0039" || echo "（无迁移日志行）"'
 curl -s https://<n0>/healthz
-ssh <N0_HOST> 'set -a; . ~/.config/dangerous/server.env; set +a; \
+ssh pi 'set -a; . ~/.config/dangerous/server.env; set +a; \
   psql "$DANGEROUS_DB_DSN" -tAc "SELECT to_regclass('"'"'public.bot_personas'"'"');"'
 ```
 
@@ -85,11 +85,11 @@ python3 deploy/qa-v047.py            # 在开发机跑，ssh 到 n0
 
 ```bash
 # 迁移前记下的行数（A0 之后、A1 之前执行）
-ssh <N0_HOST> 'set -a; . ~/.config/dangerous/server.env; set +a; \
+ssh pi 'set -a; . ~/.config/dangerous/server.env; set +a; \
   psql "$DANGEROUS_DB_DSN" -tAc "SELECT count(*) FROM bot_profiles;"'
 # 迁移后
-ssh <N0_HOST> '... 同上 ...'
-ssh <N0_HOST> '... psql -tAc "SELECT count(*) FROM bot_profiles WHERE persona_id IS NOT NULL;"'
+ssh pi '... 同上 ...'
+ssh pi '... psql -tAc "SELECT count(*) FROM bot_profiles WHERE persona_id IS NOT NULL;"'
 ```
 
 **通过条件**：行数与迁移前**相等**；`persona_id IS NOT NULL` 计数为 **0**。
@@ -98,7 +98,7 @@ ssh <N0_HOST> '... psql -tAc "SELECT count(*) FROM bot_profiles WHERE persona_id
 
 ```bash
 # 1) 置 NULL 不产生副作用
-ssh <N0_HOST> '... psql -c "UPDATE bot_profiles SET persona_id = NULL;"'
+ssh pi '... psql -c "UPDATE bot_profiles SET persona_id = NULL;"'
 # 2) 确认服务仍正常、机器人仍能回答（今天的行为）
 # 3) 指回 v0.46 二进制（若手上有上一份快照），确认 healthz 的 version 变化
 ```
@@ -216,7 +216,7 @@ git rev-list -n 1 v0.47.0
 # 3) 生成快照
 ./deploy/make-release.sh
 # 4) 发布后必跑（web/dist 不在 Git 里，漏带就是 healthz 全绿而站点 404）
-ssh <N0_HOST> '/opt/dangerous/current/deploy/check-live.sh /opt/dangerous 8081'
+ssh pi '/opt/dangerous/current/deploy/check-live.sh /opt/dangerous 8081'
 ```
 
 > 🔴 `DANGEROUS_VERSION` 是 `server.env` 里的环境变量。换二进制必须**同步改 env + 重启**，否则 healthz 报旧版本。

@@ -23,10 +23,10 @@ import urllib.error
 import urllib.request
 import zlib
 
-N0 = os.environ.get("N0", "https://<N0_PUBLIC_HOST>")
-N1 = os.environ.get("N1", "https://<USER_DOMAIN>")
+N0 = os.environ.get("N0", "")
+N1 = os.environ.get("N1", "")
 SSH0 = os.environ.get("SSH0", "pi")
-SSH1 = os.environ.get("SSH1", "root@<N1_PUBLIC_IP>")
+SSH1 = os.environ.get("SSH1", "")
 
 PW = "QaArticle2026!zz"
 AUTHOR = "qa_a0_writer"

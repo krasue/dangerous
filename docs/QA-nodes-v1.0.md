@@ -443,8 +443,8 @@ ok   合法地址 → ok=true origin=https://a.com
 ### 2.4 内置种子节点 —— PASS（与内联脚本逐字一致）
 
 ```
-内联 DANGEROUS_SEEDS = ["https://<N0_PUBLIC_HOST>","https://<USER_DOMAIN>"]
-src SEED_NODES      = ["https://<N0_PUBLIC_HOST>","https://<USER_DOMAIN>"]
+内联 DANGEROUS_SEEDS = ["https://dangerous.vip.cpolar.cn","https://lingofstyle.com"]
+src SEED_NODES      = ["https://dangerous.vip.cpolar.cn","https://lingofstyle.com"]
 逐字一致： ✅ 一致
 数量： 2 (主 + 备 → ✅ 至少 2 个 )
 全部是纯 origin 且 https： ✅

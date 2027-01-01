@@ -9,17 +9,16 @@
 只有「从两个入口各发一条、数清楚回了几条」能同时排掉这三种。
 
 拓扑（2026-11-14 实测）：
-  n0 = 树莓派 pi（192.0.2.230，LAN 直连），node_id=0，入口 https://<N0_PUBLIC_HOST>
-  n1 = 阿里云 root@<N1_PUBLIC_IP>，node_id=1，入口 https://<USER_DOMAIN>
-  待测机器人：accounts.id = 472（<BOT_ACCOUNT>），home_node = 0
+  n0 = 树莓派 pi（LAN 直连），node_id=0，入口由 N0 环境变量提供（随部署域名）
+  n1 = 阿里云节点，node_id=1，入口由 N1 环境变量提供
+  待测机器人：accounts.id = 472（mengziyi），home_node = 0
 
 用法：
     python3 deploy/qa-v049.py                # 全跑
     python3 deploy/qa-v049.py --keep         # 跑完不清理测试账号（排查用）
     BOT_ID=472 python3 deploy/qa-v049.py
 
-前置：两台机器都能 ssh（`pi` 别名 + `root@<N1_PUBLIC_IP>` 免密），
-且已部署 >= v0.49.0。
+前置：设置 N0 / N1 / SSH1（或用 --node），两台机器均可 ssh，且已部署 >= v0.49.0。
 
 🔴 设计原则（照 qa-v047.py 的规矩）：
   · 版本断言只写「不低于」，不写「等于」；
@@ -29,6 +28,7 @@
 import argparse
 import base64
 import json
+import os
 import random
 import ssl
 import string
@@ -38,10 +38,10 @@ import time
 import urllib.error
 import urllib.request
 
-N0 = "https://<N0_PUBLIC_HOST>"
-N1 = "https://<USER_DOMAIN>"
+N0 = os.environ.get("N0", "")
+N1 = os.environ.get("N1", "")
 HOST0 = "pi"
-HOST1 = "root@<N1_PUBLIC_IP>"
+HOST1 = os.environ.get("SSH1", "")
 BOT_ID = 472
 PW = "QaV049!Pass2026"
 
@@ -69,7 +69,7 @@ def sh(host, cmd, stdin=None):
 def psql(host, sql_text):
     """用 base64 传 SQL，绕开 ssh + su 的三层引号地狱。
 
-    历史教训：`ssh <N0_HOST> "su postgres -c 'psql ... \"SELECT ...\"'"` 这种嵌套
+    历史教训：`ssh pi "su postgres -c 'psql ... \"SELECT ...\"'"` 这种嵌套
     在本机 zsh 与远端 sh 之间会被吃掉一层引号，报的错与真故障完全不同形。
     """
     b64 = base64.b64encode(sql_text.encode()).decode()

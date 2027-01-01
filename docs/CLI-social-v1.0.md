@@ -507,7 +507,7 @@ description: |
   即使用户没说出「危险」二字，只要上下文是「用户自己搭的这台 IM 服务器」，也应加载本 skill。
 ```
 
-`metadata` 段保持不变（`emoji: '💬'`、`allowed_domains: [<N0_PUBLIC_HOST>]`）；`credentials_usage` 里补一句：
+`metadata` 段保持不变（`emoji: '💬'`、`allowed_domains: [dangerous.vip.cpolar.cn]`）；`credentials_usage` 里补一句：
 > 朋友圈与文章图片同样只发往这台服务器；上传走 multipart 的 `file` 字段，不额外传递任何口令或密钥（服务端自己持有加密密钥，客户端不做加密）。
 
 ### 5.2 正文要新增 / 修改的节

@@ -14,7 +14,7 @@ func fixedManifest() Manifest {
 		IssuedAt: time.Date(2026, 11, 9, 15, 30, 0, 0, time.UTC),
 		IssuedBy: "n0",
 		Nodes: []NodeEntry{{
-			ID: "n0", Name: "树莓派", API: "https://<N0_PUBLIC_HOST>",
+			ID: "n0", Name: "树莓派", API: "https://n0.example.test",
 			PubKey: "PUB0", Realm: "main", RealmMode: "owner",
 			Roles: []string{"relay"}, Weight: 50, AcceptNew: true,
 		}},
@@ -36,7 +36,7 @@ func TestCanonicalStringGolden(t *testing.T) {
 		"issued_at=2026-11-09T15:30:00Z",
 		"issued_by=n0",
 		"policy=probe_timeout_ms=800;probe_replicas=6;sticky_minutes=30;max_load_bp=8500;ticket_ttl_hours=720",
-		"node=id=n0;name=树莓派;api=https://<N0_PUBLIC_HOST>;pubkey=PUB0;realm=main;realm_mode=owner;roles=relay;weight=50;accept_new=true",
+		"node=id=n0;name=树莓派;api=https://n0.example.test;pubkey=PUB0;realm=main;realm_mode=owner;roles=relay;weight=50;accept_new=true",
 		"revoked=",
 		"",
 	}, "\n")

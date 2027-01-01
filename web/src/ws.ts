@@ -77,7 +77,7 @@ const BASE_BACKOFF_MS = 1000;
 
 function wsBaseUrl(): string {
   // 开发环境由 Vite 代理 /api 的 ws（vite.config.ts ws:true）；
-  // 生产由 nginx 反代，同源即可（prod 域即 <N0_PUBLIC_HOST>，location.host 一致）。
+  // 生产由 nginx 反代，同源即可（部署域名即 location.host，随部署自动变化）。
   const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
   return `${proto}//${window.location.host}/api/v1/ws`;
 }

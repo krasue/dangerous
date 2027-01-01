@@ -26,10 +26,10 @@ import time
 import urllib.error
 import urllib.request
 
-N0 = os.environ.get("N0", "https://<N0_PUBLIC_HOST>")
-N1 = os.environ.get("N1", "https://<USER_DOMAIN>")
+N0 = os.environ.get("N0", "")
+N1 = os.environ.get("N1", "")
 SSH0 = os.environ.get("SSH0", "pi")
-SSH1 = os.environ.get("SSH1", "root@<N1_PUBLIC_IP>")
+SSH1 = os.environ.get("SSH1", "")
 
 PW = "QaGroup2026!zz"
 ALICE = "qa_g0_alice"          # 在 n0 注册，群主

@@ -34,23 +34,39 @@ EXPECTED_CERT_SHA256="13139c358304ccd79c8a2a6534da028e2b0a4e9b01e312ff8b3f0a925e
 
 # 清单里 url 的来源。
 #
-# 默认 https://<USER_DOMAIN>/dl（**apex 域名，不带 www**），这有两个理由：
-#  1) 页面跑在 www.<USER_DOMAIN>，下载走另一个 origin —— 老壳（v0.45.0 之前
-#     没有应用内更新能力）只能靠「跳到浏览器」装包，而 WebView 里对**同源**
-#     的 .apk 链接常常是「下载静默失败」或直接被 SPA 路由吞掉；跨 origin 的
-#     导航会交给系统浏览器，那是唯一稳定能装上包的路径。
-#  2) 换成 CDN / 换域名时只改一个环境变量，不用重新发网页（网页只读清单里的 url）。
+# 下载地址不写死域名：跟随当前部署入口（可由 DANGEROUS_APK_URL_BASE 指向独立 CDN）。
+#  1) 老壳（v0.45.0 之前没有应用内更新能力）靠「跳到浏览器」装包，WebView 里对
+#     .apk 的下载容易被吞；独立下载 origin 更稳。
+#  2) 换域名时只改部署配置，不用重新发网页（网页只读清单里的 url）。
 #
 # 客户端会断言 url 必须以 https:// 开头（UpdateChecker.parseLatest），
 # 这里提前挡一次，免得发出一个「明知道自己收不到的清单」。
-URL_BASE="${DANGEROUS_APK_URL_BASE:-https://<USER_DOMAIN>/dl}"
+# 下载地址随部署域名走：DANGEROUS_APK_URL_BASE > DANGEROUS_ORIGIN > 本机 deploy-origin 记录；
+# 不预设任何具体域名，未配置时直接报错而不是发一份带错地址的清单。
+if [ -n "${DANGEROUS_APK_URL_BASE:-}" ]; then
+  URL_BASE="${DANGEROUS_APK_URL_BASE%/}"
+else
+  APK_ORIGIN="${DANGEROUS_ORIGIN:-}"
+  if [ -z "$APK_ORIGIN" ] && [ -f "$HOME/.config/dangerous/deploy-origin" ]; then
+    APK_ORIGIN="$(head -1 "$HOME/.config/dangerous/deploy-origin" | tr -d '\r\n')"
+  fi
+  if ! printf '%s' "$APK_ORIGIN" | grep -qE '^https?://[^[:space:]/]+$'; then
+    echo "错误：请设置 DANGEROUS_ORIGIN（部署域名）或 DANGEROUS_APK_URL_BASE" >&2
+    exit 2
+  fi
+  URL_BASE="${APK_ORIGIN%/}/dl"
+fi
+if ! printf '%s' "$URL_BASE" | grep -qE '^https?://'; then
+  echo "错误：URL_BASE 必须是 http(s) 绝对地址：$URL_BASE" >&2
+  exit 2
+fi
 
 # 目标机上的分发目录（只用于末尾打印上传命令，本脚本不上传）。
 # 必须与目标机 server.env 里的 DANGEROUS_APK_DIR 一致；不配的话后端默认取
-# 「对象目录的父目录/dl」，pi 上是 /home/<DEPLOY_USER>/dangerous/dl。
-REMOTE_DL_DIR="${DANGEROUS_REMOTE_DL_DIR:-/home/<DEPLOY_USER>/dangerous/dl}"
+# 「对象目录的父目录/dl」，pi 上是 /home/lingofstyle/dangerous/dl。
+REMOTE_DL_DIR="${DANGEROUS_REMOTE_DL_DIR:-/home/lingofstyle/dangerous/dl}"
 # n1 是同一台机器上的联邦测试节点（只监听回环），目录独立。
-REMOTE_N1_DL_DIR="${DANGEROUS_REMOTE_N1_DL_DIR:-/home/<DEPLOY_USER>/fed-test/n1/dl}"
+REMOTE_N1_DL_DIR="${DANGEROUS_REMOTE_N1_DL_DIR:-/home/lingofstyle/fed-test/n1/dl}"
 
 # 清单里的可选字段。
 NOTES="${DANGEROUS_APK_NOTES:-修复与稳定性改进}"
@@ -367,11 +383,11 @@ cat <<UPLOAD
 目标目录必须与目标机 server.env 里的 DANGEROUS_APK_DIR 一致。
 
   # n0（生产节点 · ssh 别名 pi）
-  ssh <N0_HOST> "mkdir -p ${REMOTE_DL_DIR}"
+  ssh pi "mkdir -p ${REMOTE_DL_DIR}"
   scp "${APK_ABS}" "${ABS_DIR}/latest.json" "pi:${REMOTE_DL_DIR}/"
 
   # n1（联邦测试节点 · 同一台机器，独立目录，只监听回环）
-  ssh <N0_HOST> "mkdir -p ${REMOTE_N1_DL_DIR}"
+  ssh pi "mkdir -p ${REMOTE_N1_DL_DIR}"
   scp "${APK_ABS}" "${ABS_DIR}/latest.json" "pi:${REMOTE_N1_DL_DIR}/"
 
 顺序要求：**先传 APK，再传 latest.json**。
@@ -381,7 +397,7 @@ cat <<UPLOAD
   才开始第二个，latest.json 落地的瞬间包已经完整。
 
 上传后自检（应返回 JSON，而不是 HTML）：
-  curl -s -o /dev/null -w '%{http_code} %{content_type}\\n' https://<USER_DOMAIN>/dl/latest.json
+  curl -s -o /dev/null -w '%{http_code} %{content_type}\\n' "${URL_BASE}/latest.json"
     → 期望 200 application/json（若得到 200 text/html，说明 nginx 的 SPA fallback 又接住了）
 
 ⚠️ 首次上传前，目标机的 nginx 必须有 location /dl/ 代理到后端、且后端进程已重启

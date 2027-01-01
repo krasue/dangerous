@@ -139,7 +139,7 @@ type Config struct {
 	// owner = 自己的机器（全量目录复制、role 全效）
 	// guest = 别人的机器（只拿公开路由、只能用 ticket 登录）
 	RealmMode string
-	// 本节点对外可达基址（如 https://<N0_PUBLIC_HOST>），写进 manifest
+	// 本节点对外可达基址（由部署机 DANGEROUS_API_BASE 注入，随部署域名变化），写进 manifest
 	// 供客户端 probe 与选点。留空则 manifest 里标 unreachable，客户端跳过它。
 	APIBase string
 	// ed25519 节点私钥路径（0600）。首次启动自动生成；绝不入库、绝不出快照。

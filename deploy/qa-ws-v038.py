@@ -30,12 +30,12 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-N0 = os.environ.get("N0", "https://<N0_PUBLIC_HOST>")
-N1 = os.environ.get("N1", "https://<USER_DOMAIN>")
+N0 = os.environ.get("N0", "")
+N1 = os.environ.get("N1", "")
 SSH0 = os.environ.get("SSH0", "pi")
-SSH1 = os.environ.get("SSH1", "root@<N1_PUBLIC_IP>")
-H0 = ("<N0_PUBLIC_HOST>", 443)
-H1 = ("<USER_DOMAIN>", 443)
+SSH1 = os.environ.get("SSH1", "")
+H0 = (urllib.parse.urlparse(N0).hostname or "", 443)
+H1 = (urllib.parse.urlparse(N1).hostname or "", 443)
 
 PW = "QaWsV0382026"
 TAG = "%d" % (int(time.time()) % 100000)

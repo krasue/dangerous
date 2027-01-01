@@ -38,7 +38,14 @@
 # 日志：/var/log/cpolar/watch.log（系统 journal 里也有，因为 unit 是 oneshot）
 set -u
 
-DOMAIN="${TUNNEL_DOMAIN:-https://<N0_PUBLIC_HOST>}"
+DOMAIN="${TUNNEL_DOMAIN:-${DANGEROUS_ORIGIN:-}}"
+if [ -z "$DOMAIN" ] && [ -f "$HOME/.config/dangerous/deploy-origin" ]; then
+  DOMAIN="$(head -1 "$HOME/.config/dangerous/deploy-origin" | tr -d '\r\n')"
+fi
+if [ -z "$DOMAIN" ]; then
+  echo "未配置部署域名（TUNNEL_DOMAIN / DANGEROUS_ORIGIN / deploy-origin.sh），退出巡检" >&2
+  exit 2
+fi
 STATE=/run/watch-tunnel.state          # 内容 "<502连续轮数> <连接层连续轮数>"
 LAST=/run/watch-tunnel.lastrestart
 LOG=/var/log/cpolar/watch.log

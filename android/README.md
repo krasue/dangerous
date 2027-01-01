@@ -158,7 +158,7 @@ appcompat 也没有对应属性。**⇒ 直接不用这个属性。**
 
 ### 接口形状
 
-- 基址：由用户在设置页填写并持久化（`Prefs.baseUrl` → `ApiClient.configure()`），不再硬编码域名；未配置时占位提示值为 `https://<N0_PUBLIC_HOST>`
+- 基址：由用户在设置页填写并持久化（`Prefs.baseUrl` → `ApiClient.configure()`）；客户端无内置默认域名，随部署域名变化，未配置时引导用户填写
 - 业务接口：`{base}/api/v1{path}`，`Authorization: Bearer <token>`
 - 错误体：`{ "error": { "code": "...", "message": "..." } }`
 - 登录响应：`{ token, account: {...}, must_change_password }`

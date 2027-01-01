@@ -57,10 +57,10 @@
 
 ```bash
 # 机器人的 home_node
-ssh <N0_HOST> 'set -a; . ~/.config/dangerous/server.env; set +a; \
+ssh pi 'set -a; . ~/.config/dangerous/server.env; set +a; \
   psql "$DANGEROUS_DB_DSN" -tAc "SELECT id, username, home_node FROM accounts WHERE account_kind='"'"'bot'"'"' AND deleted_at IS NULL;"'
 # 你的账号的 home_node（把 <你的用户名> 换成实际的）
-ssh <N0_HOST> '... psql "$DANGEROUS_DB_DSN" -tAc "SELECT id, username, home_node FROM accounts WHERE username='"'"'<你的用户名>'"'"';"'
+ssh pi '... psql "$DANGEROUS_DB_DSN" -tAc "SELECT id, username, home_node FROM accounts WHERE username='"'"'<你的用户名>'"'"';"'
 ```
 
 **通过条件**：两行的 `home_node` **相同**。不同则本组**全部记 N/A**，并在 §4 写明「跨节点机器人本版不支持（见 CHANGELOG §六.1），未验」。
@@ -119,7 +119,7 @@ curl -s https://<n0>/api/v1/admin/bots/settings -H "Authorization: Bearer $T_ADM
 1. 消息发送返回 **200**（好友关系已成立，发送侧不再 403）；
 2. `bot_call_logs` **没有**新行：
    ```bash
-   ssh <N0_HOST> '... psql "$DANGEROUS_DB_DSN" -tAc "SELECT count(*) FROM bot_call_logs WHERE bot_id = <bot_id>;"'
+   ssh pi '... psql "$DANGEROUS_DB_DSN" -tAc "SELECT count(*) FROM bot_call_logs WHERE bot_id = <bot_id>;"'
    ```
 3. 机器人**没有任何回复**。
 
@@ -172,7 +172,7 @@ curl -s -o /dev/null -w '%{http_code}\n' -X DELETE \
 4. DELETE 返回 **204**，之后 `avatar_object` 为 `null`；
 5. **换第二次头像后，旧文件不在了**（这是「两份实现会分叉」的那个坑，必须真验）：
    ```bash
-   ssh <N0_HOST> 'ls -l /opt/dangerous/data/objects/avatars/<bot_id>/ 2>/dev/null || ls -l <对象存储根>/avatars/<bot_id>/'
+   ssh pi 'ls -l /opt/dangerous/data/objects/avatars/<bot_id>/ 2>/dev/null || ls -l <对象存储根>/avatars/<bot_id>/'
    ```
    连续上传两次后，该目录下**只应有 1 个文件**（旧对象被删或已入 `file_delete_queue`；若在队列里，记下来但不判失败）。
 
@@ -182,7 +182,7 @@ curl -s -o /dev/null -w '%{http_code}\n' -X DELETE \
 1. 用**普通用户** token 打这两条接口，**全部 403**；
 2. `admin_audit` 里出现两条 `bot_update`，`detail` 分别含「修改机器人头像」「清除机器人头像」：
    ```bash
-   ssh <N0_HOST> '... psql "$DANGEROUS_DB_DSN" -tAc "SELECT action, detail FROM admin_audit WHERE action='"'"'bot_update'"'"' ORDER BY id DESC LIMIT 4;"'
+   ssh pi '... psql "$DANGEROUS_DB_DSN" -tAc "SELECT action, detail FROM admin_audit WHERE action='"'"'bot_update'"'"' ORDER BY id DESC LIMIT 4;"'
    ```
 3. 既有的 11 个 bot 审计动作仍能正常写入（**没有**因为本轮改动撞 23514）——随便改一次昵称，看 `bot_update` 是否照常落库。
 
@@ -331,7 +331,7 @@ git rev-list -n 1 v0.48.0
 # 3) 生成快照
 ./deploy/make-release.sh
 # 4) 发布后必跑（web/dist 不在 Git 里，漏带就是 healthz 全绿而站点 404）
-ssh <N0_HOST> '/opt/dangerous/current/deploy/check-live.sh /opt/dangerous 8081'
+ssh pi '/opt/dangerous/current/deploy/check-live.sh /opt/dangerous 8081'
 ```
 
 > 🔴 `DANGEROUS_VERSION` 是 `server.env` 里的环境变量。换二进制必须**同步改 env + 重启**，否则 healthz 报旧版本。
@@ -383,11 +383,11 @@ ssh <N0_HOST> '/opt/dangerous/current/deploy/check-live.sh /opt/dangerous 8081'
 
 **发布后暴露的一个前置事实**：v0.46.0 → v0.48.0 之间 30 个提交从未部署。用户现场看到的
 「加机器人不加通过 / 没有头像入口 / AI 区不美观」三个问题，全部是**旧版本的症状**，
-不是本轮代码没修好。判断依据：`https://<USER_DOMAIN>/healthz` 在发布前返回
+不是本轮代码没修好。判断依据：`https://lingofstyle.com/healthz` 在发布前返回
 `version: v0.46.0`，两台机器 `current` 都指向 `v0.46.0_20261113_201417`。
 
-**历史数据一次性修复**：「<BOT_ACCOUNT>」机器人（`accounts.id=472`，`account_kind=bot`，
-`home_node=0`）名下有一条 `friend_requests.id=19`（`from=3` 即 <OWNER_ACCOUNT>，`status=pending`，
+**历史数据一次性修复**：「孟子义」机器人（`accounts.id=472`，`account_kind=bot`，
+`home_node=0`）名下有一条 `friend_requests.id=19`（`from=3` 即 wenzhixin，`status=pending`，
 创建于 2026-11-14 16:47:52，v0.46.0 时期产生）。旧版本没有自动通过逻辑，这行永远不会被处理。
 按 `acceptFriendRequestFromBot` 的①分支同一口径修：申请行置 `accepted` + `handled_at`，
 并写双向 `friendships` 两行。**两库都做了**（n1 有这条申请、n0 没有该行但需要 `3↔472` 的

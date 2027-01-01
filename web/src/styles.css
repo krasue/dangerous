@@ -144,6 +144,51 @@ ul { padding: 0; list-style: none; }
   color: #fff; font-size: 24px; line-height: 44px; text-align: center;
 }
 
+/* ── 登录页安卓客户端下载入口（v0.62.0）─────────────────
+   与白袖章 / 微信绿同族：浅底卡片 + 左侧绿色细条，保持「登录」是页面上唯一的
+   主色大按钮；版本号与地址全部来自 /dl/latest.json，组件里没有硬编码。
+   老内核约定：不用 flex gap、不写 inset 简写、不用新 API。 */
+.login-apk { margin: 16px 0 4px; }
+.login-apk-row {
+  display: flex; align-items: center;
+  width: 100%; box-sizing: border-box; min-height: 62px;
+  padding: 10px 12px 10px 13px;
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--green);
+  border-radius: 10px;
+  text-align: left; cursor: pointer;
+  transition: border-color .18s ease, transform .18s ease;
+}
+.login-apk-row:hover { border-color: var(--green); }
+.login-apk-row:active { transform: translateY(1px); }
+.login-apk-row:disabled { opacity: 0.65; cursor: default; }
+.login-apk-icon {
+  flex: 0 0 auto; width: 38px; height: 38px; margin-right: 11px;
+  display: flex; align-items: center; justify-content: center;
+  background: var(--panel); border-radius: 9px;
+  color: var(--green);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.05);
+}
+.login-apk-text { display: flex; flex-direction: column; flex: 1 1 auto; min-width: 0; }
+.login-apk-title { font-size: 14px; font-weight: 600; color: var(--text); letter-spacing: 0.02em; }
+.login-apk-meta {
+  margin-top: 3px; font-size: 12px; color: var(--text-2);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.login-apk-action {
+  flex: 0 0 auto; margin-left: 10px;
+  display: inline-flex; align-items: center;
+  min-height: 32px; padding: 0 11px;
+  background: var(--green); color: #fff;
+  border-radius: 7px; font-size: 13px; font-weight: 500;
+}
+.login-apk-action svg { margin-right: 5px; }
+.login-apk-panel { margin-top: 8px; }
+.login-apk-panel .me-install-panel {
+  margin: 0; border: 1px solid var(--line); border-left: 3px solid var(--green);
+}
+
 /* ── 备案信息（v0.21.0）：认证页底部与管理后台预览共用同一套 ──
    只在配色和间距上分叉，不复制一份「长得像」的样式 —— 管理员在后台看到的
    预览必须就是访客在登录页看到的东西。 */

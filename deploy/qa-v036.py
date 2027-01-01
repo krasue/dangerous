@@ -39,10 +39,10 @@ import traceback
 import urllib.error
 import urllib.request
 
-N0 = os.environ.get("N0", "https://<N0_PUBLIC_HOST>")
-N1 = os.environ.get("N1", "https://<USER_DOMAIN>")
+N0 = os.environ.get("N0", "")
+N1 = os.environ.get("N1", "")
 SSH0 = os.environ.get("SSH0", "pi")
-SSH1 = os.environ.get("SSH1", "root@<N1_PUBLIC_IP>")
+SSH1 = os.environ.get("SSH1", "")
 
 PW = "QaR8Pass2026"
 # 每轮全新账号名：固定名字会撞上「上一轮的行还在、purge 只删库不删会话文件」这种跨轮残留。

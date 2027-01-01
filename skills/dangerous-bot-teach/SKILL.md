@@ -19,14 +19,13 @@ metadata:
     emoji: '🧠'
   security:
     credentials_usage: |
-      本 skill 只与用户自己配置的「危险」服务器通信（默认 https://<N0_PUBLIC_HOST>，
-      可用 configure 改为用户自填的域名或 IP）。复用 dangerous-im skill 已登录的
+      本 skill 只与用户自己配置的「危险」服务器通信（地址由 configure 或环境变量
+      DANGEROUS_BASE 提供，源码不预设任何部署域名）。复用 dangerous-im skill 已登录的
       Bearer token（~/.config/dangerous-ai/token，权限 600），只作为 Authorization 头发往该服务器。
       **本 skill 的任何命令都不需要、也不接受密码参数**；绝不打印、复述、记录 token。
       喂进知识库的正文会进入模型 prompt：所以不得把密码、密钥、身份证号、银行卡号等
       凭据类内容写进知识条目（见 §7）。
-    allowed_domains:
-      - <N0_PUBLIC_HOST>
+    allowed_domains: []   # 随部署域名；由本机 config.json.base 或 DANGEROUS_BASE 决定，不写死
 ---
 
 # dangerous-bot-teach —— 给机器人喂数据（知识 / 记忆）

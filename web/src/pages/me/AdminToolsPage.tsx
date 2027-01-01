@@ -305,7 +305,7 @@ function RolePanel() {
           value={username}
           onChange={(e) => setUsername(e.target.value)}
           maxLength={32}
-          placeholder="例如 <OWNER_ACCOUNT>"
+          placeholder="例如 wenzhixin"
           autoCapitalize="none"
           autoCorrect="off"
         />

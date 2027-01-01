@@ -30,7 +30,7 @@ for line in open(ENV, encoding="utf-8"):
         break
 
 PW = "QaAdmPass2026"
-ADM = ("qa_adm", "<OWNER_NAME>")
+ADM = ("qa_adm", "温知新")
 APP = ("qa_app", "Dr.阿甘")
 M1 = ("qa_m1", "小林同学")
 M2 = ("qa_m2", "陈默")

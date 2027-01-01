@@ -11,7 +11,7 @@
 //   A. 语法扫描：救援块里不许出现箭头函数 / 块级声明 / 模板字符串 / 类语法 /
 //      for-of / async-await / 新增内置方法（Promise、Object.assign、Array.from…）。
 //   B. 能被当作 classic script 解析（new Function 只解析不执行）。
-//   C. 内置种子与 src/seed-nodes.ts 的 SEED_NODES 逐字一致。
+//   C. 单一真源守卫：src/seed-nodes.ts 与 index.html 都从 seed-nodes.json 派生（产物注入由 seed-inject.selftest.ts 断言）。
 //   D. 手填地址校验：同一张向量表分别喂给 index.html 里的实现与
 //      src/nodes.ts 的 normalizeServerOrigin，要求逐个答案相同。
 //   另外还核对：脚本引用的每个 DOM id 在 HTML 里都存在（少一个就是点了没反应）。
@@ -22,10 +22,16 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import { normalizeServerOrigin } from '../src/node-origin.ts';
-import { SEED_NODES } from '../src/seed-nodes.ts';
+import { readSeedNodes } from './seed-source.ts';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
-const INDEX = join(HERE, '..', 'index.html');
+const WEB = join(HERE, '..');
+const INDEX = join(WEB, 'index.html');
+const SEED_JSON = join(WEB, 'seed-nodes.json');
+const SEED_TS = join(WEB, 'src', 'seed-nodes.ts');
+
+// 唯一真源读取函数与 vite.config.ts 共用；默认空数组，当前部署域名由 location.origin 提供。
+const SEED_NODES: string[] = readSeedNodes(WEB);
 
 const html = readFileSync(INDEX, 'utf8');
 
@@ -140,33 +146,25 @@ function checkParses(): void {
 // ────────────────────────── C. 种子列表一致 ──────────────────────────
 
 function checkSeeds(): void {
-  console.log('\n── C. 内置种子与 src/seed-nodes.ts 一致 ──');
-  if (RESCUE === null) {
-    return;
-  }
-  const m = /var DANGEROUS_SEEDS = \[([\s\S]*?)\];/.exec(RESCUE);
-  if (!m) {
-    check(false, '内联脚本里找不到 var DANGEROUS_SEEDS = [...]');
-    return;
-  }
-  const inline: string[] = [];
-  const re = /'([^']*)'/g;
-  let q = re.exec(m[1]);
-  while (q !== null) {
-    inline.push(q[1]);
-    q = re.exec(m[1]);
-  }
-  check(inline.length > 0, `内联种子解析出 ${inline.length} 条`);
+  console.log('\n── C. 内置种子单一真源（seed-nodes.json） ──');
+  const src = readFileSync(SEED_TS, 'utf8');
   check(
-    inline.length === SEED_NODES.length &&
-      inline.every((v, i) => v === SEED_NODES[i]),
-    '内联种子与 SEED_NODES 逐字一致（含顺序）',
-    `内联 ${JSON.stringify(inline)}\n源码 ${JSON.stringify(SEED_NODES)}`,
+    /import\s+seeds\s+from\s+'\.\.\/seed-nodes\.json'/.test(src),
+    'src/seed-nodes.ts 从 seed-nodes.json 导入（不硬编码地址）',
   );
+  check(
+    html.indexOf('var DANGEROUS_SEEDS = /* @dangerous:seeds */ [];') >= 0,
+    'index.html 保留构建期注入占位符（不手抄种子列表）',
+  );
+  check(Array.isArray(SEED_NODES), `唯一真源是数组，当前 ${SEED_NODES.length} 条种子（允许为空）`);
   // 种子本身必须是通过校验的 https 地址（写错一个字符就是「永远探不通」）。
-  for (const s of inline) {
+  for (const s of SEED_NODES) {
     check(normalizeServerOrigin(s) === s, `种子 ${s} 本身是合法 origin`);
   }
+  // 源码内不写死任何部署域名：种子只来自 seed-nodes.json 或构建期 DANGEROUS_SEED_NODES。
+  const jsonText = readFileSync(SEED_JSON, 'utf8');
+  check(!/https?:\/\//.test(jsonText), 'seed-nodes.json 无硬编码 URL（默认 []）');
+  // 产物里的逐字注入由 seed-inject.selftest.ts 在 vite build 之后断言。
 }
 
 // ────────────────────────── D. 手填地址判据一致 ──────────────────────────
@@ -351,7 +349,9 @@ function makeHarness(opts: {
   port?: string;
   origin?: string;
   alive?: (url: string) => boolean;
+  seeds?: string[];
 }): Harness {
+  const seeds = opts.seeds ?? SEED_NODES;
   const ids = [
     'root',
     'dangerous-rescue',
@@ -443,7 +443,12 @@ function makeHarness(opts: {
     },
   };
 
-  const block = slice('/* @dangerous:rescue:begin */', '/* @dangerous:rescue:end */', '救援脚本') ?? '';
+  // 与 vite.config.ts 的 seedNodesPlugin 等价：在内存里把唯一真源注入占位符，
+  // 让行为测试跑的是「构建后真正会下发给用户」的那份救援脚本。
+  const seedsLiteral = '[' + seeds.map((s) => `'${s}'`).join(', ') + ']';
+  const block = (
+    slice('/* @dangerous:rescue:begin */', '/* @dangerous:rescue:end */', '救援脚本') ?? ''
+  ).replace('/* @dangerous:seeds */ []', `/* @dangerous:seeds */ ${seedsLiteral}`);
   // 把脚本包进一个函数，用桩替换掉它依赖的宿主环境；它自己是 IIFE，会立即跑 boot。
   const factory = new Function(
     'document',
@@ -537,18 +542,17 @@ function checkBehavior(): void {
   allDead.triggerBoot();
   check(allDead.panelOpen(), '全部探不通 → 救援层出现');
   const servers = allDead.servers();
+  const expectedServers = ['https://current.example当前', ...SEED_NODES];
   check(
-    servers.length === 3 &&
-      servers[0] === 'https://current.example当前' &&
-      servers[1] === 'https://<N0_PUBLIC_HOST>' &&
-      servers[2] === 'https://<USER_DOMAIN>',
-    '候选列表 = 当前 origin（标「当前」）+ 主 + 备',
-    JSON.stringify(servers),
+    servers.length === expectedServers.length &&
+      expectedServers.every((v, i) => servers[i] === v),
+    '候选列表 = 当前 origin（标「当前」）+ 唯一真源的全部种子',
+    `实际 ${JSON.stringify(servers)}\n期望 ${JSON.stringify(expectedServers)}`,
   );
   check(
-    allDead.probeUrls.length === 3 &&
+    allDead.probeUrls.length === 1 + SEED_NODES.length &&
       allDead.probeUrls.every((u) => u.indexOf('/api/v1/federation/status') > 0),
-    '探测打的是 /api/v1/federation/status（三个候选并发）',
+    `探测打的是 /api/v1/federation/status（${1 + SEED_NODES.length} 个候选并发）`,
     JSON.stringify(allDead.probeUrls),
   );
 
@@ -557,8 +561,12 @@ function checkBehavior(): void {
   selfAlive.triggerBoot();
   check(!selfAlive.panelOpen(), '当前 origin 应答 → 救援层不出现');
 
-  // 3) 只有备用种子活着 → 也不出救援层。
-  const backupAlive = makeHarness({ alive: (u) => u.indexOf('https://<USER_DOMAIN>/') === 0 });
+  // 3) 注入外部种子时：只有备用种子活着 → 也不出救援层（验证种子机制在空真源下仍可用）。
+  const probeSeeds = ['https://seed.example'];
+  const backupAlive = makeHarness({
+    seeds: probeSeeds,
+    alive: (u) => u.indexOf(probeSeeds[0] + '/') === 0,
+  });
   backupAlive.triggerBoot();
   check(!backupAlive.panelOpen(), '只有备用种子应答 → 救援层不出现');
 

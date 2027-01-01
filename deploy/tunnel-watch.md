@@ -1,11 +1,12 @@
 # 公网入口（cpolar 隧道）的运维与自愈
 
 > 2026-11-10 15:15 一次真实事故之后补的，同日 15:45 因巡检脚本误重启而改判据（第二版）。
-> **建议每次换服务器部署后都照本文装一遍。**
+> **状态：巡检已停用（2027-01-01 `watch-tunnel.timer` stop + disable）**，本文留作历史事故与判据记录。
+> 部署域名现已由 `deploy/deploy-origin.sh` 统一管理，不再写死具体入口。
 
 ## 一、这套东西为什么存在
 
-公网唯一入口是 cpolar 的固定二级域名 `https://<N0_PUBLIC_HOST>`，
+当时公网唯一入口是 cpolar 的固定二级域名（现由 `deploy-origin.sh` 按部署设定，不再写死），
 它把公网请求转到本机 nginx 的 `127.0.0.1:8080`。
 
 2026-11-10 15:15，用户报「HTTP 502」。现场是这样的：
@@ -37,7 +38,7 @@
 （内网机器访问自己对外发布的入口），实测很不可靠：
 
 ```
-在 Pi 上连打 https://<N0_PUBLIC_HOST>/healthz 30 次
+在 Pi 上连打公网入口的 /healthz 30 次
   → 10 次拿不到响应（33%），全部是 000，耗时只有 0.07 秒
 同一时刻从 Mac 打：healthz 12/12 = 200，根路径 6/6 = 200
 ```
@@ -189,7 +190,7 @@ RestartPreventExitStatus=23   # 保留：23 是「隧道未找到」，别无限
 systemctl is-enabled cpolar              # enabled
 systemctl is-enabled watch-tunnel.timer  # enabled
 systemctl --user is-enabled dangerous    # enabled（注意是 user unit，要加 --user）
-loginctl show-user <DEPLOY_USER> -p Linger # Linger=yes（user unit 必需，见 pitfalls）
+loginctl show-user lingofstyle -p Linger # Linger=yes（user unit 必需，见 pitfalls）
 ```
 
 ## 六、日志与排查

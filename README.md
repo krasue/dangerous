@@ -1,17 +1,8 @@
 # 危险（Dangerous）· 源码仓库
 
-> 有准入门槛的小社区 IM。Go 后端 + PostgreSQL 17 + React 前端，端到端可运行；支持多节点联邦与服务端 AI 机器人。
-> 当前版本见 [VERSION](VERSION)。消息采用服务端代持密钥加密落库（详见下方「关于隐私」）。
-
-## 🚀 部署
-
-- **人类运维**：[DEPLOY.md](DEPLOY.md) — 从零到上线的完整说明书
-- **AI / Agent 自动部署**：[AGENT-DEPLOY.md](AGENT-DEPLOY.md) — 结构化、可断言的部署协议
-- 回滚：[ROLLBACK.md](ROLLBACK.md) · 历史坑位：[pitfalls.md](pitfalls.md) · 树莓派实战：[deploy/PI-DEV.md](deploy/PI-DEV.md)
-
-🔴 任何口令、密钥、真实域名都不在仓库里；配置模板见 `deploy/config/*.example`。
-
-> 仓库已脱敏开源：公网 IP、域名、账号名、密钥指纹等均以 `<...>` 占位符替代。
+> **本机（Mac）此目录是唯一权威源码副本。** 树莓派与其他服务器都是工作副本 / 部署目标。
+> 建立于 2026-11-07，当前 `v0.8.0`：认证审批闭环 + 角色体系 + 仿微信界面（React；「我」页含资料编辑 / 二维码名片 / 设置 / 管理工具）+ **IM 业务全量落地**（好友 / 私聊 / 聊天室 / 图片 / 头像 / 敏感词后台 / 管理后台）已上线，Go ↔ PostgreSQL 17 ↔ React 前端端到端可运行；**消息采用服务端代持密钥加密落库**（服务端持密钥可解密用于敏感词替换与离线补推）。
+> 树莓派开发机的部署、升级与回滚操作见 **[deploy/PI-DEV.md](deploy/PI-DEV.md)**。
 
 ## 一句话定位
 
@@ -22,7 +13,7 @@
 
 | 层 | 选型 | 本仓库位置 |
 |---|---|---|
-| 后端 | Go 1.26+（推荐 1.27.x）+ `pgx/v5` + `coder/websocket` | `server/` |
+| 后端 | Go 1.26+（本机 1.27.3）+ `pgx/v5` + `coder/websocket` | `server/` |
 | 前端 | TypeScript + Vite，纯网页仿微信 | `web/` |
 | 类型契约 | Protobuf（前后端共享） | `proto/` |
 | 数据库 | PostgreSQL 17（**禁用 SQLite**） | 迁移 SQL 在 `server/internal/store/migrations/`，说明在 `deploy/sql/` |
@@ -129,7 +120,9 @@ npm run typecheck && npm run build     # 产出 web/dist/
 
 ## 访问环境（现状，2026-11-07）
 
-- 公网唯一入口 `https://<N0_PUBLIC_HOST>`（China VIP 固定二级域名，**必须全小写**），HTTP Basic 已移除，公网直达登录/注册页，准入由管理员审批承担。
+- 公网入口不写死在代码、前端产物或本仓库配置里：前端跟随 `location.origin`，
+  服务端 `DANGEROUS_API_BASE` / `DANGEROUS_VAPID_SUBJECT` 由部署机 `deploy/deploy-origin.sh`
+  统一设定；换域名无需重建前端或改源码。准入由管理员审批承担。
 - 口令只存在树莓派 `/usr/local/etc/cpolar/cpolar.yml`（`640 root:nogroup`），**不写进本仓库、文档、日志或记忆**。
 - 公网 SSH 已关闭；nginx 仅监听 `127.0.0.1:8080`；PostgreSQL 5432 绝对禁止穿透。
 - 开发访问走 SSH 别名 `pi`（密钥免密）或 VS Code Remote-SSH / 端口转发，不增加公网暴露面。

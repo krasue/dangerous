@@ -29,8 +29,8 @@
         那段优化掉」——归因写成「本轮修复新增的证据」会误导下一轮复核的人。
 
 拓扑（2026-11-14 实测，两端均 >= v0.51.0）：
-  n0 = 树莓派，ssh `pi`，env ~/.config/dangerous/server.env，入口 https://<N0_PUBLIC_HOST>
-  n1 = 阿里云，ssh root@<N1_PUBLIC_IP>，env /etc/dangerous/server.env，入口 https://<USER_DOMAIN>
+  n0 = 树莓派，ssh `pi`，env ~/.config/dangerous/server.env，入口由 N0 环境变量提供
+  n1 = 阿里云，ssh 由 SSH1 指定，env /etc/dangerous/server.env，入口由 N1 环境变量提供
   两端 DB 串变量名都是 DANGEROUS_DB_DSN（不是 DATABASE_URL）。
 
 用法：
@@ -38,7 +38,7 @@
     python3 deploy/qa-v051.py --keep       # 跑完不清理（排查用）
     python3 deploy/qa-v051.py --only=n1    # 只跑 n1 主流程（跳过 n0 审计/跨节点组）
 
-🔴 这是**线上**服务（真实用户 + 真实机器人 <BOT_ACCOUNT> / accounts.id=472）：
+🔴 这是**线上**服务（真实用户 + 真实机器人 mengziyi / accounts.id=472）：
   · 所有造的数据都带本轮 run 码（qa_v51<run>_*），清理按 id / 精确用户名删；
   · 启动时记录 472 的条目数，收尾必须一模一样（多一条就是误伤）；
   · 绝不 DELETE 全表、绝不 UPDATE 别人的行。
@@ -66,14 +66,14 @@ import urllib.request
 # ── 拓扑 ──────────────────────────────────────────────────────
 NODES = {
     "n0": {
-        "base": "https://<N0_PUBLIC_HOST>",
+        "base": os.environ.get("N0", ""),
         "host": "pi",
         # 变量名是 DANGEROUS_DB_DSN（qa-v049 早期误写成 DATABASE_URL，取到空串）
         "env": "$HOME/.config/dangerous/server.env",
     },
     "n1": {
-        "base": "https://<USER_DOMAIN>",
-        "host": "root@<N1_PUBLIC_IP>",
+        "base": os.environ.get("N1", ""),
+        "host": os.environ.get("SSH1", ""),
         "env": "/etc/dangerous/server.env",
     },
 }

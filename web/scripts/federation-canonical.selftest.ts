@@ -95,7 +95,7 @@ function baseManifest(): FedManifest {
       {
         id: 'n0',
         name: '树莓派',
-        api: 'https://<N0_PUBLIC_HOST>',
+        api: 'https://n0.example.test',
         pubkey: 'PUB0',
         realm: 'main',
         realm_mode: 'owner',
@@ -205,7 +205,7 @@ function checkPinned(): void {
     'issued_by=n0\n' +
     'authority=n0;pubkey=PUB0\n' +
     'policy=probe_timeout_ms=800;probe_replicas=6;sticky_minutes=30;max_load_bp=8500;ticket_ttl_hours=720\n' +
-    'node=id=n0;name=树莓派;api=https://<N0_PUBLIC_HOST>;pubkey=PUB0;realm=main;realm_mode=owner;roles=relay;weight=50;accept_new=true\n' +
+    'node=id=n0;name=树莓派;api=https://n0.example.test;pubkey=PUB0;realm=main;realm_mode=owner;roles=relay;weight=50;accept_new=true\n' +
     'revoked=\n';
   const gotWithAuth = canonicalManifest(withAuth);
   sameBytes('有 authority：整串逐字节相等', gotWithAuth, wantWithAuth);

@@ -22,8 +22,8 @@
 set -uo pipefail
 
 REF="HEAD"
-NODE="root@<N1_PUBLIC_IP>"
-ENV_FILE="/etc/dangerous/server.env"
+NODE="${DANGEROUS_QA_NODE:-}"
+ENV_FILE="${DANGEROUS_QA_ENV_FILE:-/etc/dangerous/server.env}"
 LOCAL_PORT=""
 KEEP=0
 EXPECT_MAX_MIGRATION=""
@@ -44,6 +44,11 @@ while [ $# -gt 0 ]; do
     *) echo "未知参数：$1（--help 看用法）" >&2; exit 2 ;;
   esac
 done
+
+if [ -z "$NODE" ]; then
+  echo "错误：请通过 --node 或 DANGEROUS_QA_NODE 指定目标节点（不预设任何具体主机/域名）" >&2
+  exit 2
+fi
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 [ -n "$LOCAL_PORT" ] || LOCAL_PORT=$(( 15440 + RANDOM % 50 ))

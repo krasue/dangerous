@@ -234,7 +234,7 @@ func isCodeBuddyBridgeURL(baseURL string) bool {
 	return strings.HasPrefix(s, "http://") || strings.HasPrefix(s, "https://")
 }
 
-// codeBuddyBridgeRequest 是发给桥接口的请求体。字段名与 <N2_MACHINE> brain.js 对齐。
+// codeBuddyBridgeRequest 是发给桥接口的请求体。字段名与 voltaire brain.js 对齐。
 // 🔴 没有 tools / permission 字段 —— 禁用工具是服务端硬约束，客户端无法覆盖。
 type codeBuddyBridgeRequest struct {
 	System    string `json:"system,omitempty"`

@@ -4,7 +4,7 @@
 # ══════════════════════════════════════════════════════════════════════════
 # 两种大脑形态（v0.60.0 起）
 # ══════════════════════════════════════════════════════════════════════════
-#  A) 远程桥接（推荐，当前 <N2_MACHINE> 方案）：--url https://host/api/brain --token <令牌>
+#  A) 远程桥接（推荐，当前 voltaire 方案）：--url https://host/api/brain --token <令牌>
 #     CLI 装在第三台机器，IM 节点通过 HTTPS 调桥接口。桥接口强制 --tools ""。
 #  B) 本机 CLI：--bin /opt/codebuddy/bin/codebuddy
 #     CLI 装在机器人所在节点本机（v0.59.0 行为，保留兼容）。
@@ -21,8 +21,8 @@
 # 切换前用 psql 把原槽位配置存进备份表 bot_model_slots_cbcli_bak（--rollback 精确恢复）。
 #
 # 用法：
-#   # 远程桥接（<N2_MACHINE>）
-#   bash deploy/use-codebuddy-brain.sh --url https://<N2_PUBLIC_HOST>/api/brain \
+#   # 远程桥接（voltaire）
+#   bash deploy/use-codebuddy-brain.sh --url https://brain.example/api/brain \
 #        --token '<令牌>' --model hy4flash --apply
 #   # 本机 CLI
 #   bash deploy/use-codebuddy-brain.sh --bin /opt/codebuddy/bin/codebuddy --model sonnet --apply

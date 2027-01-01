@@ -8,7 +8,7 @@
 
 | 项 | 值 |
 |---|---|
-| 系统 | Debian 13 trixie aarch64，主机 `<DEPLOY_USER>`，SSH 别名 `pi` |
+| 系统 | Debian 13 trixie aarch64，主机 `lingofstyle`，SSH 别名 `pi` |
 | Go | 1.27.3，`~/.local/go` → `~/.local/bin/go` |
 | Node / npm | 22.22.2 / 10.9.7，`~/.local/node` → `~/.local/bin/{node,npm,npx}` |
 | PATH | `~/.profile` 原有 `$HOME/.local/bin` 规则 |
@@ -39,7 +39,7 @@
 ```bash
 # ── 本机 Mac（权威仓库）──
 cd "/Users/qclaw/workspace/其他文档/聊天软件项目/dangerous-src"
-./deploy/sync-to-server.sh pi /home/<DEPLOY_USER>/dangerous/releases/<SNAP_NAME>
+./deploy/sync-to-server.sh pi /home/lingofstyle/dangerous/releases/<SNAP_NAME>
 
 # ── 树莓派 ──
 export PATH="$HOME/.local/bin:$PATH"
@@ -84,7 +84,7 @@ sudo -u postgres createdb -O dangerous dangerous
 
 1. 本机改代码 → 更新 `VERSION` / `CHANGELOG.md` → commit → `./deploy/make-release.sh vX.Y.Z`
 2. `./deploy/verify-release.sh` 校验，`./deploy/verify-release.sh "$(cat releases/PREVIOUS)"` 确认上一版完好
-3. `./deploy/sync-to-server.sh pi /home/<DEPLOY_USER>/dangerous/releases/<新SNAP>`（**不带 `--delete`**，旧快照保留）
+3. `./deploy/sync-to-server.sh pi /home/lingofstyle/dangerous/releases/<新SNAP>`（**不带 `--delete`**，旧快照保留）
 4. Pi 上编译新快照、`ln -sfn <新SNAP> ~/dangerous/current`、
    **同步改 `~/.config/dangerous/server.env` 的 `DANGEROUS_VERSION`**、`systemctl --user restart dangerous`
 5. `curl /healthz` 的 `version` 必须等于新版本号，才算升级验收通过
@@ -107,9 +107,9 @@ curl -fsS http://127.0.0.1:8081/healthz   # version 应回到上一版
 - `nginx` 已从占位页切换为**反向代理**：`/etc/nginx/sites-available/dangerous`（本仓库对应 `deploy/config/nginx.pi-dev.conf`），仍只监听 `127.0.0.1:8080`。
   - `/api/` → 后端 `127.0.0.1:8081`（保留 URI，前端 `/api/v1/*` 直通后端）
   - `= /healthz`、`= /readyz` → 后端探针
-  - `/` → 前端静态产物 `/home/<DEPLOY_USER>/dangerous/current/web/dist`（`current` 软链，切软链即切前端）
-  - 🔴 为让 nginx 的 `www-data` 读到 dist，`/home/<DEPLOY_USER>` 已 `chmod 711`（仅加 `o+x`，不可列目录）；换服务器重做时勿忘此步。
-- 公网入口：cpolar 固定域名 `https://<N0_PUBLIC_HOST>`（隧道 `addr: 8080`，region `cn_vip`，subdomain `dangerous`，纯小写）。
+  - `/` → 前端静态产物 `/home/lingofstyle/dangerous/current/web/dist`（`current` 软链，切软链即切前端）
+  - 🔴 为让 nginx 的 `www-data` 读到 dist，`/home/lingofstyle` 已 `chmod 711`（仅加 `o+x`，不可列目录）；换服务器重做时勿忘此步。
+- 公网入口：由部署机 `deploy/deploy-origin.sh` 统一设定（同步 `DANGEROUS_API_BASE` 与 `DANGEROUS_VAPID_SUBJECT`）；前端跟随 `location.origin`，源码与快照不写死域名。
   - **HTTP Basic 已于 2026-11-07 移除**（隧道 `auth:` 字段删除，备份 `cpolar.yml.bak-20261107-remove-basic`），公网直达登录/注册页；准入改由「管理员审批」承担。
   - 内网主机自访问该公网域名会因 NAT hairpin 返回 000，属正常，不代表公网不通。
 - PostgreSQL 17 只监听 `127.0.0.1:5432` / `[::1]:5432`，**不穿透、不对外**。
@@ -121,15 +121,15 @@ curl -fsS http://127.0.0.1:8081/healthz   # version 应回到上一版
 
 ### 7.1 关键坑：这是 user 单元，不是系统单元
 
-Pi 上跑的是 `~/.config/systemd/user/dangerous.service`（用户级）。用户级 systemd 默认**只在有登录会话时存在** —— 一旦断电重启停在图形登录页，`<DEPLOY_USER>` 没有会话，用户级 systemd 根本不会启动，那么 `systemctl --user enable dangerous` 就是摆设。
+Pi 上跑的是 `~/.config/systemd/user/dangerous.service`（用户级）。用户级 systemd 默认**只在有登录会话时存在** —— 一旦断电重启停在图形登录页，`lingofstyle` 没有会话，用户级 systemd 根本不会启动，那么 `systemctl --user enable dangerous` 就是摆设。
 
-之前之所以「看起来能自启」，是因为 lightdm 在 `tty1` 上留着一个 `<DEPLOY_USER>` 的会话（`loginctl list-sessions` 能看到 `seat0`），恰好把用户级 systemd 拉起来了。**这是巧合，不是配置。**
+之前之所以「看起来能自启」，是因为 lightdm 在 `tty1` 上留着一个 `lingofstyle` 的会话（`loginctl list-sessions` 能看到 `seat0`），恰好把用户级 systemd 拉起来了。**这是巧合，不是配置。**
 
 必须开用户常驻（一次性，标记落在 `/var/lib/systemd/linger/`，掉电不丢）：
 
 ```bash
-loginctl enable-linger <DEPLOY_USER>
-loginctl show-user <DEPLOY_USER> -p Linger     # 期望 Linger=yes
+loginctl enable-linger lingofstyle
+loginctl show-user lingofstyle -p Linger     # 期望 Linger=yes
 ls -l /var/lib/systemd/linger/               # 期望有以用户名命名的空文件
 ```
 
@@ -145,7 +145,7 @@ ls -l /var/lib/systemd/linger/               # 期望有以用户名命名的空
 |---|---|---|
 | PostgreSQL 17 | `postgresql.service` | 数据库，仅回环 5432 |
 | nginx | `nginx.service` | 127.0.0.1:8080 反代 |
-| cpolar | `cpolar.service` | 公网隧道 `<N0_PUBLIC_HOST>` |
+| cpolar | `cpolar.service` | 公网隧道（域名由部署配置决定） |
 | 后端 | `dangerous.service`（user） | 127.0.0.1:8081 |
 
 ⚠️ `cpolar.service` 是 `After=network.target`（不是 `network-online.target`），而本机只有 wlan0（Wi-Fi DHCP），断电后 Wi-Fi 关联要十几秒 —— cpolar 有可能在没网时就启动。它是常驻 daemon，通常自己重连，实测能恢复；若某次公网打不开而本机正常，先查 `systemctl status cpolar`。
@@ -167,7 +167,7 @@ bash ~/dangerous/check-autostart.sh
 systemctl --user is-active dangerous      # active
 systemctl is-active postgresql nginx cpolar
 curl -s http://127.0.0.1:8081/api/healthz  # database=up
-curl -s https://<N0_PUBLIC_HOST>/api/healthz
+curl -s "$(head -1 ~/.config/dangerous/deploy-origin)/api/healthz"
 journalctl -t dangerous -b --no-pager | tail -20
 ```
 
@@ -192,7 +192,7 @@ journalctl -t dangerous -b --no-pager | tail -20
 所以 n0 的 user unit 改用落盘，**不经 journald**：
 
 ```ini
-StandardOutput=append:/home/<DEPLOY_USER>/.local/share/dangerous/logs/server.log
+StandardOutput=append:/home/lingofstyle/.local/share/dangerous/logs/server.log
 StandardError=inherit
 ```
 
@@ -200,7 +200,7 @@ StandardError=inherit
   后者是软链，切换 release 时会跟着指到新版本目录，日志会被打散进各版本快照。
 - `append:` 以 `O_APPEND` 打开，所以 logrotate 的 `copytruncate` 不会留空洞，
   也不需要重启服务（重启会断 WebSocket）。规则在 `/etc/logrotate.d/dangerous`
-  （daily / rotate 14 / maxsize 50M / copytruncate / su <DEPLOY_USER>）。
+  （daily / rotate 14 / maxsize 50M / copytruncate / su lingofstyle）。
 - **实测**：`logrotate -f` 轮转后 `server.log.1` 归档 1577B、`server.log` 归零，
   紧接着重启服务，新日志写进 `server.log` 而不是 `.1`，`.1` 稳定在 1577B。
 - 代价：`journalctl` 的 `--since` / `-p` / `-b` / `--vacuum-size` 在这台机器上

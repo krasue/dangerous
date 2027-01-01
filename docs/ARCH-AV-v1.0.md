@@ -1603,9 +1603,9 @@ POST /api/v1/calls/{call_id}/signal
       "relay": true, "cross_node": true, "ring_timeout_ms": 45000,
       "ice_ttl": 3600,
       "ice_servers":[
-        { "urls":["stun:<USER_DOMAIN>:3478"] },
-        { "urls":["turn:<USER_DOMAIN>:3478?transport=udp",
-                  "turn:<USER_DOMAIN>:5349?transport=tcp"],
+        { "urls":["stun:lingofstyle.com:3478"] },
+        { "urls":["turn:lingofstyle.com:3478?transport=udp",
+                  "turn:lingofstyle.com:5349?transport=tcp"],
           "username":"1793900400:7",
           "credential":"base64(hmac-sha1(turn_secret, username))" } ] }
 ```
@@ -2906,7 +2906,7 @@ tls-listening-port=5349
 # 🔴 REST API 凭证模式：密钥只存在于本机，服务端不需要存任何账号
 use-auth-secret
 static-auth-secret=<DANGEROUS_TURN_SECRET 同值>
-realm=<USER_DOMAIN>
+realm=lingofstyle.com
 # 中继端口段。收窄到 49152–65535 是 IANA 动态段，最省事也最不容易和别的服务撞。
 min-port=49152
 max-port=65535

@@ -5,7 +5,7 @@
     <string name="setup_title">危险 · 连接设置</string>
     <string name="setup_subtitle">填写服务器地址，网页端全部功能会原样加载</string>
     <string name="server_address_label">服务器地址</string>
-    <string name="server_address_hint"><N0_PUBLIC_HOST> 或 http://192.0.2.230:8080</string>
+    <string name="server_address_hint">https://你的服务器域名 或 http://192.168.x.x:8080</string>
     <string name="server_address_tip">请填 nginx 的入口（同时提供网页与 /api），不要填后端 8081 端口。支持域名、IP、端口与自签证书。</string>
     <string name="check_and_save">检测并保存</string>
 

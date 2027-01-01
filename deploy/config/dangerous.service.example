@@ -51,7 +51,7 @@ ReadWritePaths=/var/lib/dangerous
 #    （键能解析，但 journald 启动时从不 stat /var/log/journal，详见
 #    deploy/fix-node0-logging.sh 的「甲」段与 deploy/PI-DEV.md 7.4.1）。
 #    n0 用的是 **user 单元**，那边改成落盘：
-#        StandardOutput=append:/home/<DEPLOY_USER>/.local/share/dangerous/logs/server.log
+#        StandardOutput=append:/home/lingofstyle/.local/share/dangerous/logs/server.log
 #        StandardError=inherit
 #    路径不要写成 ~/dangerous/logs/ —— 那是指向 releases/vX 的软链，换版本会跑。
 #    n1 及以后的机器保持下面两行不动（n1 的 journal 正常持久化）。

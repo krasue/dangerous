@@ -4,6 +4,7 @@ import { Link, useNavigate } from 'react-router-dom';
 import { api, ApiError, setToken } from '../api';
 import { useAuth } from '../auth';
 import { SiteFiling } from '../components/SiteFiling';
+import LoginApkEntry from '../components/LoginApkEntry';
 import {
   DIRECTORY_STALE_DAYS,
   SWITCH_ERROR_KEY,
@@ -20,6 +21,7 @@ import {
   type Candidate,
 } from '../nodes';
 import { loadStatus } from '../federation';
+import { SEED_NODES } from '../seed-nodes';
 import type { LoginResponse } from '../types';
 
 /**
@@ -353,6 +355,8 @@ export default function Login() {
           <button type="submit" className="btn-primary" disabled={busy}>登录</button>
         </form>
 
+        <LoginApkEntry />
+
         {multiNode && (
           <div className="nodepick">
             <button type="button" className="nodepick-current"
@@ -469,14 +473,16 @@ export default function Login() {
                 </button>
               </div>
 
-              {/* 3) 问内置种子节点 */}
-              <div className="server-block">
-                <p className="server-block-title">或者问内置的种子节点</p>
-                <button type="button" className="server-go server-go-wide"
-                  onClick={() => { void onSeeds(); }} disabled={seedBusy}>
-                  {seedBusy ? '正在联系…' : '从内置种子节点拉取服务器列表'}
-                </button>
-              </div>
+              {/* 3) 问内置种子节点（仅在部署时注入了外部种子时显示；默认无硬编码种子） */}
+              {SEED_NODES.length > 0 && (
+                <div className="server-block">
+                  <p className="server-block-title">或者问内置的种子节点</p>
+                  <button type="button" className="server-go server-go-wide"
+                    onClick={() => { void onSeeds(); }} disabled={seedBusy}>
+                    {seedBusy ? '正在联系…' : '从内置种子节点拉取服务器列表'}
+                  </button>
+                </div>
+              )}
 
               {extraErr && <div className="banner" data-kind="error">{extraErr}</div>}
               {extraNote && <div className="banner" data-kind="info">{extraNote}</div>}

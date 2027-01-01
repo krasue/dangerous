@@ -26,12 +26,12 @@ import time
 import urllib.error
 import urllib.request
 
-N0 = os.environ.get("N0", "https://<N0_PUBLIC_HOST>")
-N1 = os.environ.get("N1", "https://www.<USER_DOMAIN>")
+N0 = os.environ.get("N0", "")
+N1 = os.environ.get("N1", "")
 
 # SQL 走 ssh：树莓派是普通用户 + 自己的 DSN，阿里云是 root + postgres 角色。
 SSH0 = os.environ.get("SSH0", "pi")
-SSH1 = os.environ.get("SSH1", "root@<N1_PUBLIC_IP>")
+SSH1 = os.environ.get("SSH1", "")
 
 PW = "QaFed2026!zz"
 ADM0 = "qa_adm_pi"

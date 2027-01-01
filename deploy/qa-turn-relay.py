@@ -21,8 +21,8 @@ v0.41.0 把通话的媒体层接通了，中继地址下发也配好了（coturn
 
 ## 用法
 
-    ./deploy/qa-turn-relay.py --host <USER_DOMAIN> --secret "$DANGEROUS_TURN_SECRET"
-    ./deploy/qa-turn-relay.py --host <N1_PUBLIC_IP> --secret ... --realm <USER_DOMAIN>
+    ./deploy/qa-turn-relay.py --host "$DANGEROUS_TURN_HOST" --secret "$DANGEROUS_TURN_SECRET"
+    ./deploy/qa-turn-relay.py --host "<TURN 服务器地址>" --secret ... --realm "<TURN realm>"
 
     --skip-permission   只验 Allocate，不做「对端→中继」回注（快速冒烟）
 

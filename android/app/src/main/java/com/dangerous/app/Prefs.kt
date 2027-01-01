@@ -29,8 +29,11 @@ object Prefs {
      */
     private const val KEY_PENDING_APK = "pending_install_apk"
 
-    /** 首次启动的占位提示值，不是硬编码依赖：用户随时可改。 */
-    const val DEFAULT_BASE_URL = "https://<N0_PUBLIC_HOST>"
+    /**
+     * 无内置服务器地址：首次启动必须先由用户在设置页填写部署域名（随部署变化，
+     * 客户端不预设任何域名、也不必随换域名重新发 APK）。
+     */
+    const val DEFAULT_BASE_URL = ""
 
     private fun sp(context: Context) =
         context.applicationContext.getSharedPreferences(FILE, Context.MODE_PRIVATE)
